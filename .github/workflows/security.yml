@@ -49,11 +49,11 @@ jobs:
           NPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')[1]")"
           npm install -g "npm@${NPM_VERSION}"
       - run: npm ci
-      - uses: github/codeql-action/init@v4.39.3
+      - uses: github/codeql-action/init@v4.39.4
         with:
           languages: javascript-typescript
       - run: npm run build
-      - uses: github/codeql-action/analyze@v4.39.3
+      - uses: github/codeql-action/analyze@v4.39.4
 
   npm-audit:
     name: npm audit
@@ -86,7 +86,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: zizmorcore/zizmor-action@v0.8.1
+      - uses: zizmorcore/zizmor-action@v0.9.2
         with:
           version: '1.32.0'
           advanced-security: false

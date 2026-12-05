@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * The one producer of patch bodies: byte-exact diffs between two trees, and
- * of a working tree against a commit.
+ * The one producer of patch bodies: byte-exact diffs between two trees.
  *
  * Output is pinned so the same change gives the same bytes on every host:
  * `a/`/`b/` prefixes, three lines of context, myers with the indent
@@ -20,9 +19,8 @@ import { isUtf8 } from 'node:buffer';
 import { join } from 'node:path';
 
 import { makeTempDir, remove, writeFile } from '../kernel/fs.js';
-import { captureWorktree, emptyTree, readBlobs } from './objects.js';
-import { resolveRevision } from './repo.js';
-import { chunkPaths, git, GIT_NULL, gitBytes, listPaths } from './run.js';
+import { readBlobs } from './objects.js';
+import { chunkPaths, GIT_NULL, gitBytes, listPaths } from './run.js';
 
 const DIFF_FORMAT = [
   '-p',
@@ -127,36 +125,6 @@ export async function diffTrees(
   } finally {
     await remove(directory);
   }
-}
-
-/**
- * The diff of a working tree against a commit: tracked changes, deletions
- * and untracked files (ignored ones only when named outright), directories
- * expanded. Computed through a private index, so the repository's index
- * does not move.
- *
- * @param cwd - The repository
- * @param options - `paths` limits the diff; `base` (default `HEAD`; an
- *   unborn HEAD is the empty tree)
- * @returns The patch bytes; empty when nothing changed
- */
-export async function diffWorktree(
-  cwd: string,
-  options: { paths?: readonly string[]; base?: string } = {}
-): Promise<Buffer> {
-  const base =
-    options.base === undefined
-      ? ((await resolveRevision(cwd, 'HEAD', 'tree')) ?? (await emptyTree(cwd)))
-      : (
-          await git(['rev-parse', '--verify', '--end-of-options', `${options.base}^{tree}`], {
-            cwd,
-          })
-        ).trim();
-  const tree = await captureWorktree(cwd, {
-    base,
-    ...(options.paths !== undefined && { paths: options.paths }),
-  });
-  return diffTrees(cwd, base, tree);
 }
 
 /**

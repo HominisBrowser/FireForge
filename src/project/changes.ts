@@ -83,17 +83,21 @@ export type OwnedChange = CreateChange | ModifyChange | DeleteChange;
 
 /**
  * A waiver of one lint rule for a group: the rule ID, which waives it at any
- * size, or a ceiling, which waives a measured size rule only while its
- * measurement stays at or below `max` (one ceiling per `share` for
- * `large-patch-lines`).
+ * size, or an entry that narrows the waiver. `max` makes it a ceiling, which
+ * waives a measured size rule only while its measurement stays at or below
+ * `max` (one ceiling per `share` for `large-patch-lines`). `files` makes it
+ * cover only the findings in the group's files those globs match (engine
+ * paths; a glob without a slash matches a file name at any depth). An entry
+ * has `max`, `files` or both.
  */
 export type LintIgnoreEntry =
   | string
   | {
       readonly rule: string;
-      readonly max: number;
+      readonly max?: number;
       readonly reason: string;
       readonly share?: 'product' | 'test';
+      readonly files?: readonly string[];
       readonly meta?: ChangeMeta;
     };
 

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** The working tree: its status, which files git tracks or ignores, and putting paths back. */
-import { chunkPaths, git, gitBytes, gitFailure, gitResult, listPaths, nulFields } from './run.js';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+
+import { exists } from '../kernel/fs.js';
+import { chunkPaths, git, gitBytes, gitResult, listPaths, nulFields } from './run.js';
 
 /** One `git status` entry. */
 export interface StatusEntry {
@@ -11,16 +15,67 @@ export interface StatusEntry {
   worktree: string;
 }
 
+/** The excludes files already resolved, by the environment values that select them. */
+const excludesFiles = new Map<string, Promise<string | undefined>>();
+
+/**
+ * The file of ignore patterns the user keeps for every repository: the
+ * `core.excludesFile` of their global git configuration, else git's default
+ * place for it (`$XDG_CONFIG_HOME/git/ignore`, or `~/.config/git/ignore`).
+ * Nothing else of the global configuration is read, and the answer is
+ * resolved once per process.
+ *
+ * @param cwd - A repository to run git in
+ * @param env - Where `HOME`, `XDG_CONFIG_HOME` and `GIT_CONFIG_GLOBAL` are read (default this process)
+ * @returns The file's absolute path, or undefined when the user has none
+ */
+export function userExcludesFile(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): Promise<string | undefined> {
+  const selectors = {
+    HOME: env['HOME'],
+    XDG_CONFIG_HOME: env['XDG_CONFIG_HOME'],
+    GIT_CONFIG_GLOBAL: env['GIT_CONFIG_GLOBAL'],
+  };
+  const key = JSON.stringify(selectors);
+  const known = excludesFiles.get(key);
+  if (known !== undefined) return known;
+  const resolved = (async (): Promise<string | undefined> => {
+    try {
+      // `--global` reads the user's file alone, whatever this call's environment pins.
+      const configured = await gitResult(
+        ['config', '--global', '--type=path', '--get', 'core.excludesFile'],
+        { cwd, env: selectors }
+      );
+      const named = configured.exitCode === 0 ? configured.stdout.toString('utf8').trim() : '';
+      const base = selectors.XDG_CONFIG_HOME ?? join(selectors.HOME ?? homedir(), '.config');
+      const file = named === '' ? join(base, 'git', 'ignore') : named;
+      return isAbsolute(file) && (await exists(file)) ? file : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  excludesFiles.set(key, resolved);
+  return resolved;
+}
+
 /**
  * The working tree's changes against HEAD, rename detection off, untracked
  * files listed one by one rather than as directories.
  *
  * @param cwd - The repository
- * @param options - `paths` limits the report; `untracked: false` leaves untracked files out
+ * @param options - `paths` limits the report; `untracked: false` leaves
+ *   untracked files out; `excludesFile` names a file of ignore patterns read
+ *   besides the repository's own (see {@link userExcludesFile})
  */
 export async function status(
   cwd: string,
-  options: { paths?: readonly string[]; untracked?: boolean } = {}
+  options: {
+    paths?: readonly string[];
+    untracked?: boolean;
+    excludesFile?: string | undefined;
+  } = {}
 ): Promise<StatusEntry[]> {
   const args = [
     'status',
@@ -29,7 +84,12 @@ export async function status(
     '--no-renames',
     `--untracked-files=${options.untracked === false ? 'no' : 'all'}`,
   ];
-  const records = await listPaths(args, options.paths, { cwd });
+  const records = await listPaths(args, options.paths, {
+    cwd,
+    ...(options.excludesFile === undefined
+      ? {}
+      : { config: { 'core.excludesFile': options.excludesFile } }),
+  });
   const entries = new Map<string, StatusEntry>();
   for (const record of records) {
     if (record.length < 4) continue;
@@ -61,39 +121,6 @@ export async function listFiles(
 ): Promise<string[]> {
   const args = ['ls-files', '-z', ...FILE_SET_ARGS[options.which ?? 'tracked']];
   return (await listPaths(args, options.paths, { cwd })).sort();
-}
-
-/**
- * Whether git tracks exactly this file (a directory is not tracked).
- *
- * @param cwd - The repository
- * @param path - Repository-relative path
- */
-export async function isTracked(cwd: string, path: string): Promise<boolean> {
-  return nulFields(await gitBytes(['ls-files', '-z', '--cached', '--', path], { cwd })).includes(
-    path
-  );
-}
-
-/**
- * The paths among `paths` that git's ignore rules match. A tracked file is
- * never ignored.
- *
- * @param cwd - The repository
- * @param paths - Repository-relative paths
- */
-export async function checkIgnore(cwd: string, paths: readonly string[]): Promise<Set<string>> {
-  if (paths.length === 0) return new Set();
-  const args = ['check-ignore', '-z', '--stdin'];
-  const result = await gitResult(args, {
-    cwd,
-    input: paths.map((path) => `${path}\0`).join(''),
-    // check-ignore reads paths, not pathspecs, and refuses pathspec magic.
-    env: { GIT_LITERAL_PATHSPECS: undefined },
-  });
-  // 1: none of them is ignored.
-  if (result.exitCode !== 0 && result.exitCode !== 1) throw gitFailure(args, result, cwd);
-  return new Set(nulFields(result.stdout));
 }
 
 /**

@@ -1,5 +1,141 @@
 # Changelog
 
+## 0.62.0
+
+Parallel sessions on one host stop reddening and delaying each other, and a gate spends its time on what a change can affect. Browser runs get ports of their own, the wait for a workspace is in arrival order, static checks get workspaces of their own, the lanes and controls of one gate run in several workspaces, a caught negative control is not run again while its inputs stand, slow entries move to a deep run, and a host that sleeps, fills its disk or is overloaded blocks an entry instead of failing it. The documents under `docs/` describe each feature in full.
+
+### Upgrading from 0.61
+
+- Move every checkout on a host to 0.62 together. Once a 0.62 command has made a static workspace, a 0.61 command refuses the whole pool; `fireforge workspace remove s1` from a 0.62 checkout lets 0.61 commands run again.
+- Run `fireforge merge-driver install` once per repository: the driver command changed, and `doctor` warns until it is rewritten.
+- `test` builds a stale build before it runs. Pass `--no-build` where the refusal (`build-stale`) is wanted.
+- A test that judged nothing is no longer a pass. A file its manifest skipped, and a browser test file whose test tasks were all skipped with `add_task(...).skip(…)`, count as skipped (`skipped=`, `skipped-tasks=` on the verdict line; `files[].skipped`, `files[].skippedTasks` and the `summary` counts in the results document). A `test` run or a gate lane whose files were all skipped is red (`no-tests`, exit 5), and a run with a skipped file is no green baseline. The mochitest harness ignores `skip-if` for a file it runs alone, so a test that cannot judge skips its tasks with `.skip(…)` instead of returning early.
+- A run of several xpcshell files reports `files=<n>` in place of `checks=<n>`: the harness keeps no per-assertion output for files it runs in parallel.
+- `test.mochitestPorts` defaults to `auto`. A test that names a mochitest server port on `127.0.0.1` or `localhost` itself needs `"mochitestPorts": "fixed"`.
+- A full gate runs only the declared controls without a standing proof. A proof, a recorded gate pass and the run `--resume` continues stand only for the FireForge build `fireforge version` prints, so the first gate after the upgrade runs every control once. `gate --all-controls` runs every control in the gate's scope. Push `refs/fireforge/controls` beside `refs/fireforge/verified` if other machines gate.
+- Every declared control is judged before a gate waits for a workspace, the deep ones a landing gate leaves out included: a diff that no longer fits its file, or that leaves a JavaScript file unparseable, refuses the gate, in one refusal that names every such control.
+- The controls of a gate run in two workspaces at once when a second built workspace is free, and the gate then holds two leases. `"controlWorkers": 1` under `gate` keeps them in turn.
+- A second `gate` on a commit whose running gate ends red reports that result and runs nothing. Use `--resume` or `--fresh` to run.
+- `gate`, `test --control` and `workspace add --build` start no work on a volume with less than `minFreeGb` free (`host.json`, default 10), and a gate starts none on a host whose short processes are slow (`host-slow`, exit 14; `slowCallMs` in `host.json`, `0` turns it off).
+- On a file system with copy-on-write clones, the first `check` or `typecheck` clones a built workspace into a static workspace `s1`. `"staticWorkspaces": 0` in `host.json` turns that off; a `check.extraSteps` entry that reads the object directory needs it off, or `check --workspace <a built one>`.
+- After a project moved to another Firefox, the first command that needs a build removes the pool workspaces left on the old one, and says so. `"workspace": { "renew": "manual" }` leaves that to `fireforge workspace renew`.
+- A lane key `quiet` exists again with a new meaning (no compile on the host beside the lane). `migrate` still drops a `quiet` key from a 0.56 configuration.
+- Stricter rules that can turn a project red: `observer-topic-naming` wants a topic that carries the binary name to start with it and be `<name>-<noun>-<verb>` to its end; `unlabelled-form-input` of `furnace validate` counts an `id` as a label only when a `<label for>` with text names it; a `patchLint.waivers` entry with `share` needs `max` and the rule `large-patch-lines`; a `# max-hits:` line of a console allow file needs a positive integer and an entry directly after it.
+- The moz.build editor (`register`, `furnace remove`) refuses a multi-line list in which an item shares its line with other code, and a removal from a list holding anything but quoted strings; `jar.mn` insertion refuses an entry whose only place is inside a preprocessor conditional. `migrate --to-source` refuses (`migrate-destination-occupied`, exit 8) a `src/` or `.fireforge-sources/` that is not an empty directory and a `patches/` holding anything but the queue's own files.
+- `config set`, `override` and `restore` take `--wait-lock` and wait up to two hours for their lock by default, where they gave up after 30 seconds.
+- Exit codes and output a script may branch on:
+  - `source-mode-required` exits 8 instead of 2; `engine-missing` exits 1 and `queue-blob-missing` 4 wherever they are raised.
+  - A `test` start that gets no harness turn exits 15 (`lock-timeout`) and is not retried.
+  - `check` exits 14 when no step failed and one could not judge (`check-inconclusive`), or when its workspace holds what a killed command left.
+  - With `gate.deep` declared, a deep pass whose record cannot be written fails the gate and moves neither ref, and a gate or `gate status` that cannot read or write where the deep run stands stops with the error.
+  - A command line of `check`, `test`, `gate` or `furnace validate` that does not validate writes `FIREFORGE-VERDICT: FAIL reason=invalid-argument`; the red verdict of `furnace validate` carries `reason=furnace-validation-failed`.
+  - The `test`, control and gtest documents carry a boolean `pass` beside `verdict`.
+  - On the gate's verdict line `reused`, `rerun`, `not-owed` and `controls-owed` name at most three IDs and then `+<n>` (`controls-owed=a,b,c,+143`); the JSON document lists every one.
+  - `worktree clear` lists the new reason `nested`; `package --jobs` needs `--release`; a source-mode `export` refuses the patch-mode options; `--version` prints the version only beside `--verbose`.
+
+### Gate
+
+Landing gate and deep run:
+
+- `"deep": true` on a lane, a stress run, a native test entry or a control leaves it out of a landing gate (`deep-left=<n>` on the verdict line). `fireforge gate --deep` runs the deep entries as well, also on a verified commit, and moves the new ref `refs/fireforge/deep` when it ends verified; `gate-deep-not-fast-forward` (exit 4) guards it as the verified ref is guarded.
+- `gate.deep` says when a deep run is owed: `paths`, `commits`, `days`, a changed file that a deep lane or stress run covers (reason `entry`), a changed pin or FireForge, and while none has passed. `gate status` reports it (`deep` in JSON). `gate.deep.grace` is the number of days after which a landing gate runs the deep entries itself.
+- A landing gate that runs the deep entries only because the grace ran out judges them as a deep run does: the commit is verified on its landing entries (exit 0), and a red deep entry leaves `refs/fireforge/deep` and the deep run owed (`deep=failed deep-red=<ids>` on the verdict line). `gate --deep` stays red on a red deep entry, and after such a gate runs only the deep entries that did not pass.
+- `gate.lanes[].paths` and `gate.stress[].paths` name the repository paths that can affect a lane. A lane with `paths` runs only when a path changed since the verified commit matches; otherwise it is `not-owed`. `--all-lanes` runs every lane, and a `--lane` run ignores `paths`.
+- `gate.acceptance[].paths` makes an acceptance owed only when a matching path changed. An acceptance that stands on a deep entry is owed only by a gate that ran the deep entries.
+
+Controls that are carried:
+
+- A caught control stands while its inputs are unchanged: its diff and declaration, the files the diff patches, its test and the head, support and manifest files in and around the test's directory, the FireForge build and the pinned Firefox. A gate does not run a control whose proof stands and lists it as `carried`. Proofs are shared by every worktree through `refs/fireforge/controls`; `gate status` names the changed inputs of a control that is owed.
+- A control of a full gate takes a lane's green run of exactly its test file, in the same workspace and on the same build, as its baseline (`baseline=lane:<id>`).
+
+Several workspaces:
+
+- `gate.controlWorkers` (default 2) and `gate.laneWorkers` (default 1) are the most workspaces the controls, and the lanes, stress runs and native test entries, of one gate run in at once. A further workspace takes an entry only when its engine, prepared and built, is the same tree as the gate's own. Lanes are handed out longest first by their last recorded time, and each entry's output is printed whole when it ends.
+- A gate that runs in fewer workspaces than configured says so in one line with who holds the others. `gate --wait-workers` waits for them in arrival order, bounded by `--wait-lock`.
+- `"quiet": true` on a lane or stress run keeps every compile on the host away while it runs, through the host lock `quiet`; the quiet entries of one gate share it.
+
+Scenes:
+
+- A lane key `scenes` compares the PNG files a lane writes with those of the verified commit (`dir`, `tolerance`, `masks`, `volatile`). Each scene is same, changed, resized, added, removed or renamed; the lane's output gets `scenes.json` and a page `scenes.html`, and the verdict line carries `scenes-changed` (and `scenes-renamed`). The comparison never makes a lane red. A verified gate stores the scenes under `~/.fireforge/scenes/`.
+- `scenes.acceptance` names an acceptance the comparison decides: it is owed exactly when a scene differs, `gate accept` records what was looked at, and the acceptance is owed again when the comparison in force names other scenes or files.
+- `scenes.variants` lists the name suffixes of a scene's looks (`dark`, `forced`), and the page then shows a scene and its looks in one row. `fireforge scenes diff <before> <after>` makes the same comparison between two directories.
+
+The host:
+
+- `gate` and `test` hold the host awake while they work (`"keepAwake": false` in `host.json` turns it off). The gate watches for sleep, a lost network and a display that went off; an entry that ends red on a disturbed host runs once more and the second run decides, with a red on a host disturbed again `blocked` (`host`, `gate-host-disturbed`, exit 14). A red whose failing test files had all ended before the first disturbance stands and is not run again (`notExcused`).
+- An entry is `blocked`, not red, when its browser could not start for the harness, a workspace setup step failed, the volume fell below `minFreeGb`, or the check could only not judge. A red, blocked or interrupted entry lists the other FireForge commands on the host and how slow the host was (`load.others`, `load.callMs`).
+
+Running and following a gate:
+
+- `gate --detach` starts the gate as the leader of a new session with its output in `.fireforge/gate/detached.log`, so it outlives the shell and the session that started it. `gate status --wait` follows a gate of the commit or a `gate --lane` run to its end; `gate status` names a run whose process is gone without a result (`died`), how the last `--lane` run ended (`feedback`) and every entry at work with its workspace.
+- A plain `gate` continues the last run of the commit when that run judged nothing red (killed, or every failed entry blocked); `--fresh` continues none. A gate that waited for a running gate of the same commit reports what that gate recorded. A gate a signal ends records its entry as interrupted.
+- An entry's `durationMs` is the time it ran, with its wait for a lock beside it as `waitedMs`. `gate.budgetMinutes` makes a gate that took longer say so with its three longest entries, and puts `duration-ms` on the verdict line.
+- A `--lane` value may be a glob over `kind:id` (`'control:sidebar-*'`), and a `--lane` run replaces only the output directories of the entries it runs.
+- A lane's `validate` also runs when the lane's tests ran to their end and some were red.
+- `gate.gtest[]` declares native test entries. `gate.controls[].headed` runs a control's test with a window, and `gate.controls[].lane` gives it a declared lane's dispatch, environment and window.
+- `gate accept` takes as evidence only an entry that ran in the recorded run under the gate as declared now, and records `user.name` as git resolves it.
+- Fixed: a tree is no longer dirty for a file only the user's global ignore file excludes; a gate whose checkout changed while it waited records no pass; an ID that is also the name of an object property (`constructor`) works; a controls-only change is recognized in a project below the repository's top directory.
+
+### Negative controls
+
+- A control diff is read in any form tools write it (git's prefixes, swapped, none, `--relative`, plain `---`/`+++`), and a diff written against component sources or a shared CSS fragment is applied to the sources and deployed.
+- `test --control` judges what needs no workspace before it waits for one: the diff, its paths, its hunks, the test files, a label that lists several test functions in one entry, and a mutation that leaves a JavaScript file unparseable.
+- `--expect` and `gate.controls[].assertions` match an assertion's message or the name of the test function it failed in, the message of an uncaught exception (a timed-out `waitForCondition`), and an error an xpcshell task throws. A `wrong-red` control lists what went red per file (`control-red=`).
+- `--allow <label>` and `gate.controls[].allowed` name reds the mutation may also produce, an xpcshell file's `Test timed out` included.
+- `test --control <diff> --expect-green` runs the tests under the diff alone and passes when nothing is red (`control=held`): the fixed half of a race proof with one timing injection.
+- A control is `caught` only when its failing assertions are all that went wrong; a crash, a timeout or an unfinished file beside them makes it `wrong-red`.
+- An ad hoc `test --control` counts for a declared control only under the gate's plan of it, and a proof is shared only from a clean checkout.
+- A mutation a killed command left applied is put back by the next command that takes the workspace, and a restore puts back file modes and removes the directories the mutation created.
+
+### Tests
+
+- Every run with mochitest files leases a Marionette port of its own, and each browser harness start takes a turn on the host, so two runs in two workspaces no longer race for ports or drive each other's browser. `--standalone` runs each mochitest file in an invocation of its own.
+- A browser that could not start for the harness is retried on another port and then reads `inconclusive` (exit 14, `note=harness-startup`). Only a failure before any test started is retried; a crash after a test started runs once.
+- `test --gtest <filter>` runs the engine's native googletest cases in a leased workspace, judged per test from the records the process writes.
+- `test --throttle` runs the harness at background priority, and `test --profile-file <path>` copies a project file or directory into the mochitest profile.
+- The results document times each task of a browser test file (`files[].tasks`), says when a file ended (`files[].endedAt`), and keeps a red's harness message for mochitests.
+- A planned test file the object directory does not install yet has the test backend generated first (`test-install-failed` when it cannot be).
+- The snapshot of an engine's working tree is made from a capture index kept in the engine's git directory, about two to three times faster on a Firefox tree.
+- A test path that does not exist is refused before the wait for a workspace, and one argument that holds several paths is named as a list the shell did not split. A `MOZ_UPLOAD_DIR` the environment names is created before the harness starts.
+- Fixed: a structured log counts as complete only with matched suite markers and no damaged line; a run that names a test by its full path no longer passes on another file of the same name; a run is recorded green only when every invocation passed at its first launch; a directory request takes the tests a manifest above it lists inside it.
+
+### Workspaces
+
+- The wait for a pool workspace is first come, first served, and the progress line says the place in line (`2nd of 5 waiting`); `workspace list --json` lists the `waiters`.
+- A command leases by what it needs: `build`, `run`, `test`, `watch`, `package` and `gate` take a built workspace first; `typecheck`, `check`, `bootstrap` and `furnace validate` take a static one first. `workspace add <name> --static` creates a workspace that is never built (`staticWorkspaces` in `host.json`, default 2).
+- `workspace.setup` in `fireforge.json` declares steps that run once in the engine of each workspace and again when their command or `inputs` change (`workspace-setup-failed`, exit 14).
+- `workspace add --build` creates and builds a workspace within `maxWorkspaces` and `minFreeGb`; `--for <label>` records who asked, and `workspace remove --for <label>` removes every free workspace with that label.
+- `fireforge workspace renew [--dry-run] [--no-build]` replaces the workspaces left on a Firefox the project no longer builds on, keeping any that is in use or holds work of its own; `workspace list` marks them `old`. `workspace.renew` (`auto` by default) lets a command that needs a build do it.
+- `fireforge worktree list` shows every git worktree with its branch, whether it has landed, and the FireForge commands running from it. `fireforge worktree clear [--dry-run] [--idle-for <duration>]` removes the worktrees that are clean, idle and landed, with their merged branches; `worktree.clear: "after-gate"` runs it after a verified gate.
+- A component deployment a killed command left half made is undone by the next command that takes the workspace.
+- A pool workspace whose record this version cannot read is listed as `unreadable` and passed over instead of stopping every command; an unknown key in `host.json` is a warning.
+- Fixed: a workspace name is validated before a path is built from it; `workspace add` and `renew` honour `--wait-lock`; a lock is released on a full disk; `workspace remove` keeps the lease's lock directory and removes a directory whose record is gone.
+
+### Build and release
+
+- A build marks its workspace as building until its record is written, so output a failed or killed build partly replaced is never tested as the earlier build.
+- `package --release` replaces a symbolic link whose target is not collected with it by a copy (`materialized`), and fails on a dangling one (`release-output-dangling-link`).
+- The post-build audit reads the locale sources of `jar.mn`; a failed build with `--disable-bootstrap` no longer hints at `fireforge bootstrap`; `download --force` carries the old engine's recovery snapshots into the new one.
+
+### Source mode, Furnace and lint
+
+- `fireforge upstream <path>` prints an upstream file as the pinned Firefox holds it, without a workspace; `--out <file>` writes it byte for byte and `--list` names a directory's entries.
+- `override --update` changes the component, classification or decision record of an existing override record.
+- A CSS fragment may include other fragments, each expanded once per stylesheet and a cycle refused.
+- `furnace validate` reports a component file that deployment does not copy (`undeployed-file`) and a `chrome://global/content/elements/` URL nothing packages (`unpackaged-element-url`); it accepts a class derived from `MozLitElement` through the engine's `lit-utils.mjs`, and reads a tag a formatter wrapped.
+- A `patchLint.waivers` entry takes `files`, globs that narrow the waiver to matching files of the group.
+- A `check.extraSteps` step that ends on its timeout while the host was overloaded is `inconclusive`, not failed.
+- The owned-files type pass gives a test the heads its manifest installs from another directory, reports a compiler exception as one error naming its program, and its shims know xpcshell's `add_task(properties, task)` and Lit's `mapped` option.
+- `doctor` checks the merge driver git would run, and the driver falls back to git's own text merge when the FireForge it finds cannot merge.
+- Fixed: `lint <paths>` judges waivers over the whole change set; a composite TypeScript project no longer fails with TS6379; `token-scale-vacuous`, multi-line `var()` references, commented-out `@import` and media queries are read correctly; a source-mode rebase takes a file mode one side changed; `register` and `wire` find the right `moz.build` and chrome package.
+
+### Patch queue, CLI and migration
+
+- `patch delete` and `retire` keep the patch when the applied record cannot be written; an export with `--order` and `patch compact` keep every patch where it belongs; a deleted file a patch created reads `missing`.
+- `--json` written before a subcommand's name reaches the subcommand (`gate --json status`), and `reset --json` writes its document also when the answer is no.
+- An interrupt waits for a running `git` up to two minutes before it undoes and releases; a command writing to a slow pipe exits without a ten-second wait; `doctor --recover` recovers a journal whose writer's PID was reused.
+- `migrate --to-source` keeps the configured `patchLint.waivers`, and both migrations judge a clean tree as the gate does.
+
 ## 0.61.0
 
 Negative controls and the gate cost less when several sessions share a host, and a round of fixes from two code reviews and an audit of parallel work.
@@ -76,7 +212,184 @@ Negative controls and the gate cost less when several sessions share a host, and
 
 ## 0.60.1
 
-A rework of the whole tool. The two ways of storing a fork stay (patch mode and source mode), and the daily commands (`status`, `lint`, `typecheck`, `check`, `build`, `test`, `run`) mean the same and take the same flags in both. Source mode no longer routes work through a host daemon: there are no jobs, slots, supervisor or proof ledger. The code base is about 49,000 lines instead of 164,000, and the command line has 66 commands and subcommands with 94 distinct flags, against 126 and 261. Upgrading needs configuration changes and one full rebuild; [`docs/migrating.md`](docs/migrating.md) lists every removed command, flag and key with its replacement, and the steps for each mode.
+A rework of the whole tool. The two ways of storing a fork stay (patch mode and source mode), and the daily commands (`status`, `lint`, `typecheck`, `check`, `build`, `test`, `run`) mean the same and take the same flags in both. Source mode no longer routes work through a host daemon: there are no jobs, slots, supervisor or proof ledger. The code base is about 49,000 lines instead of 164,000, and the command line has 66 commands and subcommands with 94 distinct flags, against 126 and 261. Upgrading needs configuration changes and one full rebuild; [Upgrading from 0.56](#upgrading-from-056) lists every removed command, flag and key with its replacement, and the steps for each mode.
+
+### Upgrading from 0.56
+
+`fireforge.json` keys that no longer exist are refused (exit 2) with the nearest known key, so a project does not run until `fireforge migrate` converts it. The tables say what replaces each command, flag and key.
+
+#### Commands
+
+| 0.56                                                       | 0.60.1                                                                                                               |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `config <key> [value]`                                     | `config get <key>`, `config set <key> <value>`                                                                       |
+| `source set --version ... --product ... --sha256 ...`      | `rebase --to <version> [--product ...] [--sha256 ...] [--candidate ...]`, which also downloads and moves the changes |
+| `export-all`                                               | `export --all --name <name>`                                                                                         |
+| `park`                                                     | none; `discard` saves a recovery snapshot of what it throws away                                                     |
+| `tree create\|exec\|list\|remove`                          | none; use git worktrees of a source-mode project ([docs/workspaces.md](docs/workspaces.md))                          |
+| `patch tier <patch> <tier>`                                | `patch set <patch> --tier branding\|none`                                                                            |
+| `patch lint-ignore`                                        | `patch set <patch> --lint-ignore <rule> [--max <n>] [--reason <text>]`, `--remove-lint-ignore <rule>`                |
+| `patch staged-dependency`                                  | `patch set <patch> --staged-dependency <file>:<creates>`, `--remove-staged-dependency`                               |
+| `patch body`                                               | none; `git -C engine diff` shows the engine against pristine                                                         |
+| `patch stage`                                              | none; `git add patches/`                                                                                             |
+| `patch reserve`                                            | none; `patch retire` keeps a deleted patch's order taken                                                             |
+| `lint cache clear`                                         | none; the type-check cache validates every entry against file digests                                                |
+| `furnace deploy`                                           | `furnace apply`; `build`, `run`, `test`, `package`, `watch` and `gate` deploy on their own                           |
+| `furnace init`                                             | none; `furnace.json` is created on the first Furnace edit                                                            |
+| `furnace list`, `furnace scan`                             | `furnace status`                                                                                                     |
+| `furnace refresh`, `furnace sync`                          | none; `furnace validate` reports `override-base-version-drift`, `furnace diff` shows the override against stock      |
+| `furnace preview`, `furnace chrome-doc create\|remove`     | none                                                                                                                 |
+| `authored capture`, `authored validate`, `authored prune`  | none; commands read the working tree directly and keep no snapshots                                                  |
+| `authored materialize`                                     | none; every workspace command materializes before it starts                                                          |
+| `authored status`, `authored delta`                        | `status`; `status --groups` lists the groups by ID                                                                   |
+| `authored lint`, `authored typecheck`, `authored verify`   | `lint`, `typecheck`, `verify`                                                                                        |
+| `authored override`, `authored restore-upstream`           | `override`, `restore`                                                                                                |
+| `authored export-queue --snapshot ... --out <dir>`         | `export [--out <dir>]`                                                                                               |
+| `authored migrate --out ... --verify`                      | `migrate --to-source` (in place, on a committed tree)                                                                |
+| `authored refresh ...`                                     | `rebase --to <version>`                                                                                              |
+| `authored pristine fetch`                                  | `download`                                                                                                           |
+| `authored merge-install`, `authored merge-driver`          | `merge-driver install` (git runs the driver itself)                                                                  |
+| `host init`                                                | none; the first workspace command creates workspace `w1`; `workspace add` adds more                                  |
+| `host status`                                              | `workspace list`, `doctor`                                                                                           |
+| `host prune`, `host upgrade`                               | none                                                                                                                 |
+| `slot create [--from <slot>]`                              | `workspace add <name> [--from <name>]`                                                                               |
+| `slot list`                                                | `workspace list`                                                                                                     |
+| `slot remove`                                              | `workspace remove <name>`                                                                                            |
+| `slot restore`, `slot audit`                               | `workspace repair <name>`                                                                                            |
+| `slot prepare`, `slot qualify-native`, `slot refresh-deps` | none; leasing materializes, `bootstrap` installs toolchains                                                          |
+| `job run --check`                                          | `check`                                                                                                              |
+| `job run --build ui\|full`                                 | `build --ui`, `build`                                                                                                |
+| `job run --test <path>`                                    | `test <path>` (`--build` to build first)                                                                             |
+| `job run --run`                                            | `run`                                                                                                                |
+| `job run --release`                                        | `package --release`                                                                                                  |
+| `job watch`                                                | `watch`                                                                                                              |
+| `job submit\|wait\|status\|list\|logs\|cancel\|host-clear` | none; commands run in the foreground, Ctrl+C stops them, `test` prints its log path                                  |
+| `prove`, `prove run`                                       | `gate`                                                                                                               |
+| `prove accept`                                             | `gate accept <id> --note <text>`                                                                                     |
+| `prove status`                                             | `gate status`                                                                                                        |
+| `prove publish`                                            | none; a passing `gate` moves `refs/fireforge/verified` itself                                                        |
+| `prove plan`, `prove waive`                                | none; `gate --lane <id>` runs entries for feedback                                                                   |
+
+The global `--ignore-corrupt-tree-marker` is gone with `tree`.
+
+#### Flags of commands that remain
+
+Flags not listed kept their name and meaning. Every command that works in a workspace takes `--workspace <name>` and `--wait-lock <seconds>`; the default wait is two hours.
+
+| Command                        | 0.56                                                                                                                                                                                                                                                                 | 0.60.1                                                                                                          |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `setup`                        | `--force`, `--yes`                                                                                                                                                                                                                                                   | removed; setup refuses a directory with `fireforge.json`. `--mode patches\|source` added                        |
+| `config`                       | `--force`                                                                                                                                                                                                                                                            | removed                                                                                                         |
+| `download`                     | `--yes`                                                                                                                                                                                                                                                              | removed; `--force` replaces `engine/` after a recovery snapshot                                                 |
+| `build`                        | `--brand`                                                                                                                                                                                                                                                            | removed; select branding with `--with-branding` in `configs/common.mozconfig`                                   |
+| `build`                        | `--keep-log`, `--refuse-unexported-drift`, `--rewrite-mozinfo`, `--wait-browser`                                                                                                                                                                                     | removed; an object directory configured for another path is removed and the build starts from nothing           |
+| `run`                          | `--no-purge-caches`                                                                                                                                                                                                                                                  | removed. `--build` and `--screenshot` added                                                                     |
+| `package`                      | `--recipe release`                                                                                                                                                                                                                                                   | `--release`                                                                                                     |
+| `package`                      | `--brand`, `--allow-stale-build`                                                                                                                                                                                                                                     | removed; `--build` builds first. `--out` and `-j, --jobs` added                                                 |
+| `test`                         | `--headless`                                                                                                                                                                                                                                                         | the default; `--headed` shows the browser                                                                       |
+| `test`                         | `--negative-control`                                                                                                                                                                                                                                                 | `--control <diff> --expect <assertion>`                                                                         |
+| `test`                         | `--restart-between-tests`                                                                                                                                                                                                                                            | `--standalone`                                                                                                  |
+| `test`                         | `--shard-size <n>`                                                                                                                                                                                                                                                   | `--shard` (default, one browser per file) or `--no-shard` (one browser)                                         |
+| `test`                         | `--auto-ports`                                                                                                                                                                                                                                                       | `test.mochitestPorts: "auto"`                                                                                   |
+| `test`                         | `--reap-orphans`, `--kill-stale-marionette`, `--wait-port`                                                                                                                                                                                                           | removed; leftovers of the workspace are reaped and foreign port holders waited for automatically                |
+| `test`                         | `--allow-stale-build`, `--allow-stale-components`, `--furnace-apply`, `--no-furnace-apply`, `--build-only`                                                                                                                                                           | removed; components are always deployed, a stale build is refused or built with `--build`; `build` builds alone |
+| `test`                         | `--auto`, `--canary`, `--doctor`, `--extend-coverage`, `--full-output`, `--generic-mach-test`, `--harness-retries`, `--jobs`, `--marionette-port`, `--perf-samples`, `--pgid-file`, `--profile-file`, `--refuse-unexported-drift`, `--shared-lock`, `--wait-browser` | removed. `--env NAME=VALUE` added                                                                               |
+| `status`                       | `--fail-on`, `--allow`, `--fail-on-unknown`                                                                                                                                                                                                                          | `check.status.failOn` and `check.status.allow`; `status --check` fails on anything pending                      |
+| `status`                       | `--raw`, `--summary`, `--ownership`, `--include-ownership`, `--unmanaged`, `--lock`, `--patches`, `--test-coverage`                                                                                                                                                  | removed; `status --json` lists every owned path with its group                                                  |
+| `lint`                         | `--report <path>`                                                                                                                                                                                                                                                    | `--json`, or `check.lintReport` inside `check`                                                                  |
+| `lint`                         | `--patches`, `--since`, `--only-introduced`, `--notices`, `--no-cache`                                                                                                                                                                                               | removed                                                                                                         |
+| `verify`, `check`              | `--patches`                                                                                                                                                                                                                                                          | removed                                                                                                         |
+| `check`                        | `--jobs`                                                                                                                                                                                                                                                             | removed. `--workspace` and `--wait-lock` added                                                                  |
+| `typecheck`                    | `--source-files`                                                                                                                                                                                                                                                     | removed; the owned files are always checked                                                                     |
+| `doctor`                       | `--repair-patches-manifest`, `--repair-files-affected`, `--repair-furnace`, `--allow-metadata-loss`, `--clear-resolution`, `--post-rebase-audit`, `--dry-run`, `--wait-lock`                                                                                         | `--recover` undoes interrupted changes; the rest removed                                                        |
+| `import`                       | `--dry-run`, `--yes`                                                                                                                                                                                                                                                 | removed; `verify` checks that the queue replays                                                                 |
+| `discard`                      | `--dry-run`, `--to-upstream`, `--yes`                                                                                                                                                                                                                                | removed; a recovery snapshot keeps what is discarded                                                            |
+| `reset`                        | `--dry-run`                                                                                                                                                                                                                                                          | removed                                                                                                         |
+| `resolve`                      | `--yes`                                                                                                                                                                                                                                                              | removed                                                                                                         |
+| `export`                       | `--category`                                                                                                                                                                                                                                                         | the first word of `--name` is the category                                                                      |
+| `export`                       | `--lint-ignore`                                                                                                                                                                                                                                                      | `patch set --lint-ignore`, or `patchLint.waivers`                                                               |
+| `export`                       | `--dry-run`, `--skip-lint`, `--allow-overlap`, `--allow-stale-furnace`, `--exclude-furnace`, `--force-unsafe`, `--supersede`, `--yes`                                                                                                                                | removed. `--all` and, in source mode, `--out` added                                                             |
+| `re-export`                    | `--tier`, `--lint-ignore`                                                                                                                                                                                                                                            | `patch set --tier`, `patch set --lint-ignore`                                                                   |
+| `re-export`                    | `--scan-file`, `--scan-files`                                                                                                                                                                                                                                        | `--scan`                                                                                                        |
+| `re-export`                    | `--files`, `--exclude-hunks`, `--hunks-from`, `--expect*`, `--adjacent-ignore*`, `--allow-shrink`, `--allow-stale-furnace`, `--declarations-out`, `--force-unsafe`, `--no-cache`, `--refuse-adjacent-unmanaged`, `--refuse-foreign-drift`, `--skip-lint`, `--yes`    | removed; an edit to a file several patches change goes to the last re-exported one                              |
+| `rebase`                       | `--max-fuzz`, `--yes`                                                                                                                                                                                                                                                | removed. `--to`, `--product`, `--sha256` added                                                                  |
+| `patch rename`                 | `--to <name>`, `--category`, `--description`, `--order`                                                                                                                                                                                                              | `patch rename <patch> <name>`; `patch set --description`; `patch reorder`                                       |
+| `patch reorder`                | `--to`, `--from`, `--through`, `--shift`, `--map-out`                                                                                                                                                                                                                | `--order <n>`, `--before <patch>`, `--after <patch>`                                                            |
+| `patch split`                  | `--files`, `--category`, `--declarations-out`, `--map-out`, `--skip-lint`                                                                                                                                                                                            | files as arguments: `patch split <patch> <files...> --name <name>`                                              |
+| `patch move-files`             | `--file`, `--scan-file`, `--create`, `--category`, `--description`, `--order`, `--retire-empty`, `--declarations-out`, `--skip-lint`                                                                                                                                 | `patch move-files <from> <to> <files...>`; an emptied source is removed                                         |
+| `patch delete`, `patch retire` | `--delete-created`                                                                                                                                                                                                                                                   | removed; `discard` the files afterwards                                                                         |
+| `patch *`                      | `--dry-run`, `--force-unsafe`, `--yes`                                                                                                                                                                                                                               | removed; operations that would change the produced tree are refused                                             |
+| `furnace apply`                | `--force`, `--watch`                                                                                                                                                                                                                                                 | removed; `watch` follows component edits                                                                        |
+| `furnace create`               | `--with-tests`, `--xpcshell`, `--test-style`, `--test-dir`                                                                                                                                                                                                           | `--tests browser-chrome\|mochikit\|xpcshell`                                                                    |
+| `furnace create`               | `--allow-prefix-mismatch`                                                                                                                                                                                                                                            | removed; change `componentPrefix` instead                                                                       |
+| `furnace override`             | `--type css-only\|full`                                                                                                                                                                                                                                              | `--css-only`                                                                                                    |
+| `furnace remove`               | `--yes`                                                                                                                                                                                                                                                              | removed; `--dry-run` shows what would change                                                                    |
+| `furnace validate`             | `--fix`                                                                                                                                                                                                                                                              | removed                                                                                                         |
+| `wire`                         | `--subscript-dir`, `--target`                                                                                                                                                                                                                                        | `wire.subscriptDir`, `wire.domTarget` in `fireforge.json`                                                       |
+
+#### Configuration
+
+| 0.56                                                                                                     | 0.60.1                                                                                                                     |
+| -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `sources: { schemaVersion, mode: "authored", root, metadataRoot, pristineCommit }`                       | `"mode": "source"` and `source: { root, metadataRoot, pristineCommit }`                                                    |
+| no `sources` block                                                                                       | `"mode": "patches"` (the default; may be left out)                                                                         |
+| `proof.gate.{build, lanes, stress, controls, runs, acceptance}`                                          | `gate.{build, lanes, stress, controls, runs, acceptance}`                                                                  |
+| `proof.noneRoutes`                                                                                       | `gate.documents`                                                                                                           |
+| `proof.mainBranch`, `proof.consumerLimit`, `proof.gate.mode`, `proof.gate.check`                         | removed                                                                                                                    |
+| lane `owns`, `quiet`, `args`, `keepAwake`, `holdFront`, `throttle`; `validate.footprint`                 | removed                                                                                                                    |
+| stress `context`                                                                                         | removed                                                                                                                    |
+| control `compiled`, `always`                                                                             | removed; a control builds what its mutation needs and always runs                                                          |
+| run `args: ["--smoke-exit", "20", "--headless", "--console-allow-file", "f", "--", "-url", "about:"]`    | `{ "smokeExit": 20, "headless": true, "consoleAllowFile": "f", "args": ["-url", "about:"] }`                               |
+| run `quiet`, `env`, `uploadDir`, `keepAwake`                                                             | removed                                                                                                                    |
+| acceptance `owns`                                                                                        | removed                                                                                                                    |
+| `slots` (`dependencyCaches`)                                                                             | removed                                                                                                                    |
+| `test.canaryPath`, `test.canaryTimeoutSeconds`, `test.reapOrphans`, `test.lockMode`, `test.furnaceApply` | removed; `test.mochitestPorts` stays, `test.harnessFailurePatterns` added                                                  |
+| `check.extraSteps[].command` as a shell string, `cwd`, `footprint`                                       | `command` as an argument vector run from the project root without a shell; `engine: true` for a step that reads the engine |
+| `check.extraSteps[].timeout` unbounded by default                                                        | default 600 seconds                                                                                                        |
+| `check.timeout`, `check.timeouts`, `check.status.failOnUnknown`                                          | removed                                                                                                                    |
+| `check.skip` steps                                                                                       | adds `token-lint`                                                                                                          |
+| `patchLint.jsdocClassMethods`                                                                            | `patchLint.rules["jsdoc-class-method"]`                                                                                    |
+| `patchLint.chromeScriptJsDoc`                                                                            | `patchLint.rules["chrome-script-jsdoc"]`                                                                                   |
+| `patchLint.testAssertionFloor`                                                                           | `patchLint.rules["test-needs-assertion"]`                                                                                  |
+| `patchLint.forwardRegistration`                                                                          | removed; `forward-registration` always runs in patch mode, its severity set in `patchLint.rules`                           |
+| `patchLint.prettier`                                                                                     | removed; run Prettier as a `check.extraSteps` entry                                                                        |
+| `<metadataRoot>/waivers.json` (source mode)                                                              | `patchLint.waivers`, and `exportQueue.componentTiers` for tiers                                                            |
+| `<metadataRoot>/policy.json`, `cutover-map.json`, `legacy-manifest.json` (source mode)                   | removed; a scope rule `policy.json` retired is dropped, and created files are judged file by file, not by group size       |
+| `history.path`                                                                                           | removed                                                                                                                    |
+| `patchPolicy.mutationMode: "force"`                                                                      | `"error"`                                                                                                                  |
+| no `license` key (it meant `MPL-2.0`)                                                                    | `"license": "MPL-2.0"`, written out; the default is `EUPL-1.2`                                                             |
+| `patchPolicy.scopeRules[].category`, `.filenamePattern`                                                  | `patchPolicy.scopeRules[].group`, a regular expression over group IDs                                                      |
+| `wire` with `subscriptDir`                                                                               | adds `domTarget`                                                                                                           |
+
+The severity keys take `off`, `warning` or `error` in 0.56 and `off`, `notice`, `warning` or `error` in `patchLint.rules`.
+
+A `scopeRules` entry with `category: "ui"` becomes `{ "group": "^\\d+-ui-", "files": [...] }`; one with `filenamePattern: "X"` becomes `{ "group": "X", ... }`. The expression runs over group IDs: patch file names in patch mode, and in source mode the names `status --groups` lists ([docs/source-workflow.md](docs/source-workflow.md#groups)).
+
+A source-mode override record carried `schemaVersion`, its own `path` and the archive digest `base.pin`. A record holds `kind`, `base` (`commit`, `blob`, `mode`), `component`, `classification` and `adr`; the path is the record file's location. The component is kept as written. The merge driver `fireforge-authored` is `fireforge`.
+
+#### Steps
+
+1. With 0.56, let running jobs finish (source mode) or finish any paused import or rebase and capture every edit (patch mode), and commit everything.
+2. Install 0.60.1 (`npm install --save-dev @hominis/fireforge@0.60.1`) and run `npx fireforge migrate`. In source mode it also applies the decisions of `policy.json`, turns `waivers.json` into `patchLint.waivers` and `exportQueue.componentTiers`, and deletes `waivers.json`, `policy.json`, `cutover-map.json` and `legacy-manifest.json`. A scope rule `policy.json` retained as a path scope is a blocker.
+3. When no checkout uses the old merge driver any more: `git config --remove-section merge.fireforge-authored`.
+4. Finish the configuration by hand where the old keys had no mechanical equivalent:
+   - `check.extraSteps`: set `"engine": true` on every step that reads engine files; it then runs holding a workspace, with `FIREFORGE_ENGINE` naming the engine. A command that used shell syntax runs as `["sh", "-c", "..."]`.
+   - `gate` validators: the harness uploads into `{artifacts}/upload`, so an argument that names an uploaded file needs that directory (`migrate` names each such validator).
+   - `gate`: lanes that `owns` restricted to some paths, and acceptances with `owns`, apply always; use `gate.documents` for the commits that need `check` alone.
+   - `patchLint.prettier` is gone: run Prettier as a `check.extraSteps` entry.
+   - A patch-mode project that had no `license` key: add `"license": "MPL-2.0"` to keep the header `lint` expects.
+5. Build. In source mode the first build creates a workspace and builds it in full; `workspace add` adds more. In patch mode replace `engine/` with a checkout of the pin and convert the manifest at once:
+
+   ```sh
+   npx fireforge download --force
+   npx fireforge import
+   npx fireforge build
+   npx fireforge re-export --all --stamp
+   ```
+
+   The old `engine/obj-*` directory can be deleted.
+
+6. Host state. 0.56 kept its coordinator, slots, job artifacts and frozen toolchains under `~/.fireforge/host/` and `~/.fireforge/toolchains/`, and the download cache in each project's `.fireforge/cache/`. A pristine repository 0.56 left under `~/.fireforge/pristine/` serves the pin as it is, so nothing is downloaded and `source.pristineCommit` does not change (a release-candidate pin 0.56 filed without its `candidate` is used when its record and `firefox.sha256` name the same archive). Builds held in slots are not reused. To keep a download on a host without the pristine repository, move the archive together with its `<archive>.json` record from the project's `.fireforge/cache/` to `~/.fireforge/cache/`: the cache takes an archive only with a record that describes it, and otherwise downloads it again. Once no 0.56 command or supervisor runs on the host and the first build has passed, delete `~/.fireforge/host`, `~/.fireforge/toolchains` and any pristine donor created with `authored pristine fetch --out <dir>`.
 
 ### Workflow
 

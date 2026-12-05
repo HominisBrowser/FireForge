@@ -3,15 +3,15 @@
  * Running real programs. The fixtures are `node -e` and `sh -c` one-liners,
  * so every assertion is about a real exit status, real pipes and real signals.
  */
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useTempDir } from '../../testing/temp.js';
 import * as log from '../log.js';
-import { resetShutdown, runShutdown } from '../signals.js';
+import { onShutdown, resetShutdown, runShutdown } from '../signals.js';
 import { isProcessAlive, processHasExited, processIdentity } from './identity.js';
 import { findExecutable, onProcessGroup, run, runBytes } from './spawn.js';
 import type { ProcessOwnership } from './tree.js';
@@ -374,6 +374,31 @@ describe.skipIf(process.platform === 'win32')('run: interrupts', () => {
     await runShutdown('SIGTERM');
     expect((await running).exitCode).toBe(0);
   });
+
+  it('releases nothing while a captured child still runs, however long it takes', async () => {
+    const script = `console.log('ready'); setTimeout(() => process.exit(0), 1_000);`;
+    let ready: () => void = () => undefined;
+    const isReady = new Promise<void>((resolve) => (ready = resolve));
+    const running = run(node, ['-e', script], { onLine: ready });
+    await isReady;
+    let released = false;
+    const unregister = onShutdown('release', () => {
+      released = true;
+    });
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const shutdown = runShutdown('SIGTERM');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(released).toBe(false);
+      vi.useRealTimers();
+      expect((await running).exitCode).toBe(0);
+      await shutdown;
+      expect(released).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      unregister();
+    }
+  });
 });
 
 describe('runBytes, findExecutable', () => {
@@ -403,6 +428,20 @@ describe('runBytes, findExecutable', () => {
     expect(await findExecutable('git')).toMatch(/[\\/]git(\.exe)?$/i);
     expect(await findExecutable('fireforge-no-such-program')).toBeUndefined();
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'passes over a directory of the same name earlier on PATH',
+    async () => {
+      const git = await findExecutable('git');
+      await mkdir(join(dir(), 'git'));
+      vi.stubEnv('PATH', `${dir()}${delimiter}${process.env['PATH'] ?? ''}`);
+      try {
+        expect(await findExecutable('git')).toBe(git);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+  );
 
   // Process groups and `sh` are POSIX.
   it.skipIf(process.platform === 'win32')(

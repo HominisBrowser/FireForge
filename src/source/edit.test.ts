@@ -4,10 +4,18 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { acquireLock } from '../kernel/lock.js';
 import { git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import { override, readSourceFile, restore, verifySource, writeSourceFile } from './index.js';
+import {
+  override,
+  readSourceFile,
+  restore,
+  updateOverride,
+  verifySource,
+  writeSourceFile,
+} from './index.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';
@@ -108,6 +116,78 @@ describe('override', () => {
   });
 });
 
+describe('updateOverride', () => {
+  it('changes the component and the classification and leaves the identity and the owned bytes', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    const declared = await override(project, value.pristine, MANIFEST, { component: 'browser' });
+    await value.write({ [`src/${MANIFEST}`]: 'edited first\n', 'docs/adr/0051.md': 'Approved.\n' });
+    const { previous, record } = await updateOverride(project, MANIFEST, {
+      component: 'gfx-exception',
+      classification: 'exception',
+      adr: 'docs/adr/0051.md',
+    });
+    expect(previous).toEqual(declared.record);
+    expect(record).toEqual({
+      kind: 'override',
+      base: declared.record.base,
+      component: 'gfx-exception',
+      classification: 'exception',
+      adr: 'docs/adr/0051.md',
+    });
+    expect(JSON.parse(await readFile(join(value.root, RECORD), 'utf8'))).toEqual(record);
+    expect(await readFile(join(value.root, 'src', MANIFEST), 'utf8')).toBe('edited first\n');
+    // A key left out keeps its value, and a record made a registration drops its decision record.
+    const renamed = await updateOverride(project, MANIFEST, { component: 'gfx' });
+    expect(renamed.record).toEqual({ ...record, component: 'gfx' });
+    const plain = await updateOverride(project, MANIFEST, { classification: 'registration' });
+    expect(plain.record).toEqual({
+      kind: 'override',
+      base: declared.record.base,
+      component: 'gfx',
+      classification: 'registration',
+    });
+    expect(await verifySource(project, value.pristine)).toEqual([]);
+  });
+
+  it('keeps a tombstone a tombstone', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    await override(project, value.pristine, MANIFEST, { delete: true });
+    const { record } = await updateOverride(project, MANIFEST, { component: 'cleanup' });
+    expect(record).toMatchObject({ kind: 'delete', component: 'cleanup' });
+    await expect(readFile(join(value.root, 'src', MANIFEST))).rejects.toThrow();
+  });
+
+  it('refuses a path without a record, an update that changes nothing, and values a declaration refuses', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    expect(await failureCode(updateOverride(project, MANIFEST, { component: 'ui' }))).toBe(
+      'source-not-overridden'
+    );
+    await override(project, value.pristine, MANIFEST, { component: 'ui' });
+    const before = await readFile(join(value.root, RECORD), 'utf8');
+    expect(await failureCode(updateOverride(project, MANIFEST, {}))).toBe(
+      'source-override-unchanged'
+    );
+    expect(await failureCode(updateOverride(project, MANIFEST, { component: 'ui' }))).toBe(
+      'source-override-unchanged'
+    );
+    expect(await failureCode(updateOverride(project, MANIFEST, { component: '-ui' }))).toBe(
+      'source-invalid-component'
+    );
+    expect(
+      await failureCode(updateOverride(project, MANIFEST, { classification: 'exception' }))
+    ).toBe('source-adr-required');
+    expect(
+      await failureCode(
+        updateOverride(project, MANIFEST, { classification: 'exception', adr: 'docs/none.md' })
+      )
+    ).toBe('source-adr-missing');
+    expect(await readFile(join(value.root, RECORD), 'utf8')).toBe(before);
+  });
+});
+
 describe('restore', () => {
   it('refuses uncommitted edits, but not seeded or committed bytes', async () => {
     const value = await fixture();
@@ -126,6 +206,33 @@ describe('restore', () => {
     await expect(readFile(join(value.root, 'src', MANIFEST))).rejects.toThrow();
     await expect(readFile(join(value.root, RECORD))).rejects.toThrow();
     expect(await failureCode(restore(project, MANIFEST))).toBe('source-not-overridden');
+  });
+
+  it('waits for another writer of the checkout no longer than it is told to', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    await override(project, value.pristine, MANIFEST);
+    const other = await acquireLock(join(project.paths.stateDir, 'source.lock'));
+    try {
+      expect(await failureCode(restore(project, MANIFEST, { waitMs: 0 }))).toBe('lock-timeout');
+      expect(await failureCode(updateOverride(project, MANIFEST, { waitMs: 0 }))).toBe(
+        'lock-timeout'
+      );
+    } finally {
+      await other.release();
+    }
+  });
+
+  it('points an unreadable record at the record file, not back at restore', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    await override(project, value.pristine, MANIFEST);
+    await value.write({ [RECORD]: '{' });
+    const { hint } = (await restore(project, MANIFEST).catch((error: unknown) => error)) as {
+      hint: string;
+    };
+    expect(hint).toContain(join(value.root, RECORD));
+    expect(hint).not.toContain('fireforge restore');
   });
 });
 

@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { type HostPaths, hostPaths } from '../project/index.js';
-import { type CliResult, runCli } from '../testing/cli.js';
+import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { MINIMAL_CONFIG } from '../testing/config.js';
 import { seedPristine, useMachSandbox } from '../testing/engine.js';
 import { SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
@@ -31,9 +31,6 @@ const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') })
 
 const cli = (root: string, ...args: string[]): Promise<CliResult> =>
   runCli(args, { cwd: root, env: { FIREFORGE_HOME: host().root } });
-
-const json = (result: CliResult): Record<string, unknown> =>
-  JSON.parse(result.stdout) as Record<string, unknown>;
 
 const read = (root: string, path: string): Promise<string> => readFile(join(root, path), 'utf8');
 

@@ -40,13 +40,12 @@ function checkJsInput(context: RuleContext): CheckJsInput {
 const checkJs: Rule = {
   id: 'checkjs-type-error',
   severity: 'error',
-  description: 'Created modules (and with checkJsTestFiles, test scripts) type-check',
   check(context) {
     return context.config.patchLint.checkJs ? checkOwnedJs(checkJsInput(context)) : [];
   },
 };
 
-/** Every rule, in report order within a path. */
+/** Every rule; the report sorts findings by group, path, line and rule. */
 export const RULES: readonly Rule[] = [
   ...licenseRules,
   ...javascriptRules,
@@ -144,9 +143,16 @@ export async function runLint(
   const findings: Finding[] = [];
   for (const rule of RULES) findings.push(...(await runRule(rule, context)));
   const outcome = applyWaivers(changes, findings);
+  const paths = options.paths ?? [];
+  const wanted = under(paths);
+  const selected = (finding: Finding): boolean =>
+    paths.length === 0 || finding.path === undefined || wanted(finding.path);
   return {
-    findings: outcome.kept.flatMap((finding) => configured(config, finding)).sort(compare),
-    suppressed: outcome.suppressed.sort(compare),
+    findings: outcome.kept
+      .filter(selected)
+      .flatMap((finding) => configured(config, finding))
+      .sort(compare),
+    suppressed: outcome.suppressed.filter(selected).sort(compare),
     waivers: outcome.waivers,
   };
 }

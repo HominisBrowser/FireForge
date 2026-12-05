@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { build, type Workspace } from '../engine/index.js';
 import { makeEngineProject, makeProjectEngine } from './engine.js';
 import type { MachScript } from './firefox.js';
-import type { FileTree } from './temp.js';
+import { type FileTree, writeTree } from './temp.js';
 
 /** Paths of the tests in {@link makeTestWorkspace}. */
 export const TEST_PATHS = {
@@ -67,18 +67,21 @@ export async function makeTestWorkspace(
 /**
  * Writes a diff that replaces the stand-in's script for `command` with
  * `script`: a mutation of the behaviour the harness shows, for a negative
- * control. It applies to the script as it is now.
+ * control. It applies to the script as it is now. With `title`, it also
+ * changes a front-end file, so that applying the mutation needs a build.
  *
  * @param engineDir - The synthetic engine
  * @param command - The mach command, such as `mochitest`
  * @param script - The script with the mutation
  * @param diffPath - Where the diff goes
+ * @param title - The title the front-end file is changed to, when it is changed
  */
 export async function writeScriptMutation(
   engineDir: string,
   command: string,
   script: MachScript,
-  diffPath: string
+  diffPath: string,
+  title?: string
 ): Promise<void> {
   const path = `.mach-state/script-${command}.json`;
   const before = await readFile(join(engineDir, path), 'utf8');
@@ -93,9 +96,41 @@ export async function writeScriptMutation(
       '\\ No newline at end of file',
       `+${JSON.stringify(script)}`,
       '\\ No newline at end of file',
+      ...(title === undefined
+        ? []
+        : [
+            'diff --git a/browser/base/content/browser.js b/browser/base/content/browser.js',
+            '--- a/browser/base/content/browser.js',
+            '+++ b/browser/base/content/browser.js',
+            '@@ -1 +1 @@',
+            '-export const browserTitle = "baseline";',
+            `+export const browserTitle = "${title}";`,
+          ]),
       '',
     ].join('\n')
   );
+}
+
+/**
+ * A mutation of the `mochitest` script from `before` to `after`, as text, for
+ * a control's diff file: it is written in a scratch directory that holds
+ * `before` as the script, so the engine need not.
+ *
+ * @param scratch - A directory for the stand-in script and the diff
+ * @param before - The script the diff applies to
+ * @param after - The script with the mutation
+ * @param title - See {@link writeScriptMutation}
+ */
+export async function scratchMutation(
+  scratch: string,
+  before: MachScript,
+  after: MachScript,
+  title?: string
+): Promise<string> {
+  await writeTree(scratch, { '.mach-state/script-mochitest.json': JSON.stringify(before) });
+  const path = join(scratch, 'control.diff');
+  await writeScriptMutation(scratch, 'mochitest', after, path, title);
+  return readFile(path, 'utf8');
 }
 
 const record = (action: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({

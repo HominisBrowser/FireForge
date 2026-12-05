@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { REPO_ROOT } from '../testing/script.js';
 
@@ -36,13 +36,24 @@ async function pack(...flags: string[]): Promise<PackRecord> {
   return record;
 }
 
+/** The one real pack, written to a directory of its own so no tarball of the repository is touched. */
+let packed: PackRecord;
+let tarball: string;
+
+beforeAll(async () => {
+  const destination = await mkdtemp(join(tmpdir(), 'fireforge-tarball-'));
+  cleanup.push(destination);
+  packed = await pack('--pack-destination', destination);
+  tarball = join(destination, packed.filename);
+});
+
 afterAll(async () => {
   await Promise.all(cleanup.map((path) => rm(path, { recursive: true, force: true })));
 });
 
 describe('the packed package', () => {
-  it('holds the compiled tree, the templates and the documentation, and nothing else', async () => {
-    const files = (await pack('--dry-run')).files.map((file) => file.path);
+  it('holds the compiled tree, the templates and the documentation, and nothing else', () => {
+    const files = packed.files.map((file) => file.path);
     expect(files).toEqual(
       expect.arrayContaining([
         'package.json',
@@ -70,8 +81,6 @@ describe('the packed package', () => {
     const { version } = JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       version: string;
     };
-    const tarball = join(REPO_ROOT, (await pack()).filename);
-    cleanup.push(tarball);
     const project = await mkdtemp(join(tmpdir(), 'fireforge-pack-'));
     cleanup.push(project);
     await writeFile(join(project, 'package.json'), '{ "name": "consumer", "private": true }\n');

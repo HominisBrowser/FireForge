@@ -101,6 +101,15 @@ describe('moduleJsDocProblems', () => {
     ]);
   });
 
+  it('judges a class exported by a list, and skips a constructor without parameters', () => {
+    expect(messages(moduleJsDocProblems('class Thing {}\nexport { Thing };'))).toEqual([
+      'Class "Thing" at line 1 has no JSDoc comment.',
+    ]);
+    expect(
+      moduleJsDocProblems('/** Thing. */\nclass Thing {\n  constructor() {}\n}\nexport { Thing };')
+    ).toEqual([]);
+  });
+
   it('reports source that does not parse as one problem', () => {
     expect(messages(moduleJsDocProblems('export function ('))[0]).toMatch(
       /^The module did not parse, so its JSDoc was not checked: /

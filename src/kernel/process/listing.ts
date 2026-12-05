@@ -5,9 +5,19 @@
  * process.
  */
 
-/** Columns FireForge reads. `args` and `command` take the rest of the line. */
+/** Columns FireForge reads. `args`, `command` and `comm` take the rest of the line. */
 export type ProcessColumn =
-  'pid' | 'ppid' | 'pgid' | 'stat' | 'etime' | 'time' | 'lstart' | 'args' | 'command';
+  | 'pid'
+  | 'ppid'
+  | 'pgid'
+  | 'stat'
+  | 'etime'
+  | 'time'
+  | 'pcpu'
+  | 'lstart'
+  | 'args'
+  | 'command'
+  | 'comm';
 
 type NumericColumn = 'pid' | 'ppid' | 'pgid';
 
@@ -84,7 +94,7 @@ function parseRow(
   const row: Partial<Record<ProcessColumn, number | string>> = {};
   const next = (): string | undefined => tokenizer.exec(line)?.[0];
   for (const column of columns) {
-    if (column === 'args' || column === 'command') {
+    if (column === 'args' || column === 'command' || column === 'comm') {
       const rest = line.slice(tokenizer.lastIndex).trim();
       if (rest.length === 0) return undefined;
       row[column] = rest;

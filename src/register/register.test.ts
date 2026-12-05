@@ -339,6 +339,13 @@ describe('test manifest registration', () => {
     expect(plan.entry).toBe('"tests/aiFeatures/browser-srd.toml",');
   });
 
+  it('finds a manifest the engine-root moz.build already lists', async () => {
+    const files = memoryFiles({ 'moz.build': 'XPCSHELL_TESTS_MANIFESTS += ["xpcshell.toml"]\n' });
+    const plan = await planRegister(files, request('xpcshell.toml'));
+    expect(plan.edits).toEqual([]);
+    expect(plan.manifest).toBe('moz.build');
+  });
+
   it('adds a manifest to the nearest moz.build that lists its flavour', async () => {
     const files = engine({ 'browser/base/content/moz.build': 'DIRS += []\n' });
     const plan = await register(files, 'browser/base/content/test/mid/browserNova.toml');

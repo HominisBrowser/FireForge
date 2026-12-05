@@ -9,7 +9,8 @@ import { useTempDir, writeTree } from '../testing/temp.js';
 import { parseApplyOutput } from './apply.js';
 import {
   apply,
-  diffWorktree,
+  captureWorktree,
+  diffTrees,
   listTree,
   mergeFile,
   reset,
@@ -25,7 +26,7 @@ async function patched(): Promise<{ repo: string; patch: Buffer }> {
   const repo = dir();
   await initRepo(repo, { 'f.txt': ORIGINAL, 'other.txt': 'o\n' });
   await writeTree(repo, { 'f.txt': ORIGINAL.replace('line 6\n', 'line six\n') });
-  const patch = await diffWorktree(repo);
+  const patch = await diffTrees(repo, 'HEAD', await captureWorktree(repo));
   await reset(repo);
   return { repo, patch };
 }

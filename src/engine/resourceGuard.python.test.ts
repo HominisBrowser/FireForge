@@ -463,49 +463,6 @@ async function runMonitorHarness(): Promise<MonitorHarnessReport> {
 }
 
 /**
- * Healthy psutil: this case is about the monitor-class descriptor dispatch,
- * so nothing may degrade the host first.
- */
-const FAKE_PSUTIL_HEALTHY = `
-from collections import namedtuple
-
-svmem = namedtuple("svmem", ["total", "available", "percent", "used", "free", "active", "inactive", "wired"])
-sswap = namedtuple("sswap", ["total", "used", "free", "percent", "sin", "sout"])
-scputimes = namedtuple("scputimes", ["user", "nice", "system", "idle"])
-sdiskio = namedtuple("sdiskio", ["read_count", "write_count", "read_bytes", "write_bytes", "read_time", "write_time"])
-
-
-class _common(object):
-    svmem = svmem
-    sswap = sswap
-    scputimes = scputimes
-    sdiskio = sdiskio
-
-
-_psplatform = _common
-
-
-def virtual_memory():
-    return svmem(8, 8, 0.0, 0, 8, 0, 0, 0)
-
-
-def swap_memory():
-    return sswap(0, 0, 0, 0.0, 0, 0)
-
-
-def cpu_percent(interval=None, percpu=False):
-    return [] if percpu else 0.0
-
-
-def cpu_times(percpu=False):
-    return [] if percpu else scputimes(0.0, 0.0, 0.0, 0.0)
-
-
-def disk_io_counters():
-    return sdiskio(0, 0, 0, 0, 0, 0)
-`;
-
-/**
  * A monitor whose `record_marker` and `record_event` are `@staticmethod`s
  * taking no receiver, as recent Firefox declares them.
  */
@@ -575,7 +532,7 @@ print(
 `;
 
 async function runStaticmethodHarness(): Promise<StaticmethodHarnessReport> {
-  const dir = await makeHarnessDir(FAKE_PSUTIL_HEALTHY);
+  const dir = await makeHarnessDir(FAKE_PSUTIL_FLAPPING);
   await mkdir(join(dir, 'mozsystemmonitor'));
   await writeFile(join(dir, 'mozsystemmonitor', '__init__.py'), '');
   await writeFile(

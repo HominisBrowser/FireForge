@@ -24,7 +24,7 @@ import { commitAll, git, initRepo } from './git.js';
 import { type FileTree, writeTree } from './temp.js';
 
 /** File edits by engine path: new content, or null to delete. */
-export type FileChanges = Readonly<Record<string, string | Uint8Array | null>>;
+type FileChanges = Readonly<Record<string, string | Uint8Array | null>>;
 
 /** A temporary patch-mode project. */
 export interface PatchFixture {

@@ -4,7 +4,7 @@ import type { Transaction } from '../kernel/journal.js';
 import type { TrackedFiles } from '../project/index.js';
 
 /** Tracked files held in memory. */
-export interface MemoryFiles extends TrackedFiles {
+interface MemoryFiles extends TrackedFiles {
   /** The files by path; tests read and set them directly. */
   readonly contents: Map<string, string>;
 }

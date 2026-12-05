@@ -7,14 +7,12 @@ import { engineFiles, textChangeSet, type TextStep } from '../testing/changes.js
 import { testConfig } from '../testing/config.js';
 import { lintReport } from '../testing/lint.js';
 import {
-  type Finding,
   type LintReport,
   lintReportJson,
   lintVerdict,
   renderLintReport,
   RULES,
   runLint,
-  type Severity,
 } from './index.js';
 
 const big = (group: string, count: number): TextStep[] =>
@@ -129,23 +127,24 @@ describe('configured severities and the report', () => {
     ]);
   });
 
-  it('fails on errors, on warnings past --max-warnings, never on notices', () => {
-    const finding = (severity: Severity): Finding => ({
-      rule: 'r',
-      severity,
-      message: 'm',
-    });
-    const report = (severities: Severity[]): LintReport => ({
-      findings: severities.map(finding),
-      suppressed: [],
-      waivers: [],
-    });
-    expect(lintVerdict(report(['notice', 'warning'])).pass).toBe(true);
-    expect(lintVerdict(report(['warning']), 0)).toMatchObject({
-      pass: false,
-      reason: '1 warning(s), more than --max-warnings 0',
-    });
-    expect(lintVerdict(report(['error']), 5)).toMatchObject({ pass: false, reason: '1 error(s)' });
+  it('judges waivers over the whole change set when paths narrow the report', async () => {
+    const lintIgnore = [{ rule: 'file-too-large', max: 800, reason: 'r', files: ['other/b.js'] }];
+    const run = (paths: string[]): Promise<LintReport> =>
+      lintReport(
+        [
+          { path: 'browser/a.js', group: 'g', after: 'x();\n' },
+          { path: 'other/b.js', group: 'g', after: 'x();\n'.repeat(800) },
+        ],
+        { groups: [group('g', lintIgnore)], paths }
+      );
+    const narrowed = await run(['browser/']);
+    const whole = await run([]);
+    expect(whole.waivers).toMatchObject([{ state: 'within' }]);
+    expect(narrowed.waivers).toEqual(whole.waivers);
+    expect(narrowed.findings.map((f) => f.rule)).toEqual(
+      whole.findings.filter((f) => f.path !== 'other/b.js').map((f) => f.rule)
+    );
+    expect(narrowed.suppressed.map((f) => f.path)).toEqual([]);
   });
 
   it('renders findings under their group with notices summarised, and a JSON document', async () => {

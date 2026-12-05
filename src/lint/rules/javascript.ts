@@ -22,13 +22,7 @@ import { moduleJsDocProblems, scriptJsDocProblems } from './jsdoc.js';
 function jsFiles(context: RuleContext, accept: (file: OwnedFile) => boolean): OwnedFile[] {
   return context.owned
     .all()
-    .filter(
-      (file) =>
-        file.text !== undefined &&
-        isJsFile(file.path) &&
-        context.selected(file.path) &&
-        accept(file)
-    );
+    .filter((file) => file.text !== undefined && isJsFile(file.path) && accept(file));
 }
 
 function text(file: OwnedFile): string {
@@ -104,13 +98,7 @@ export function hasAssertion(source: string): boolean {
 
 function isBrowserTest(path: string): boolean {
   const name = basename(path);
-  return (
-    path.endsWith('.js') &&
-    /\/tests?\//.test(path) &&
-    name.startsWith('browser_') &&
-    name !== 'head.js' &&
-    !/^head_.*\.js$/.test(name)
-  );
+  return path.endsWith('.js') && /\/tests?\//.test(path) && name.startsWith('browser_');
 }
 
 /** Firefox's own topics, which owned code may observe or simulate under any name. */
@@ -161,8 +149,8 @@ function observerTopic(node: estree.Node): string | undefined {
 }
 
 /**
- * Observer topics a source names that carry the binary name but not the
- * `<name>-<noun>-<verb>` shape: the second argument of `addObserver`,
+ * Observer topics a source names that carry the binary name but are not
+ * `<name>-<noun>-<verb>` throughout (a noun or verb may hyphenate): the second argument of `addObserver`,
  * `removeObserver` and `notifyObservers`, when a plain string. Source acorn
  * cannot parse is matched as comment-blanked text.
  *
@@ -191,7 +179,10 @@ export function misnamedObserverTopics(
         !FIREFOX_TOPICS.has(topic) &&
         !topic.startsWith('quit-application') &&
         topic.toLowerCase().includes(binaryName) &&
-        !/^\w+-[a-z]+-[a-z]+/.test(topic)
+        !(
+          topic.startsWith(`${binaryName}-`) &&
+          /^[a-z0-9]+(?:-[a-z0-9]+)+$/.test(topic.slice(binaryName.length + 1))
+        )
     )
     .map(({ topic, offset }) => ({ topic, line: lineAt(source, offset) }));
 }
@@ -199,7 +190,6 @@ export function misnamedObserverTopics(
 const relativeImport: Rule = {
   id: 'relative-import',
   severity: 'error',
-  description: 'Owned JavaScript imports through resource:// or chrome:// URLs, not relative paths',
   async check(context) {
     const drafts: Draft[] = [];
     const binary = context.config.binaryName;
@@ -225,7 +215,6 @@ const relativeImport: Rule = {
 const modificationComment: Rule = {
   id: 'missing-modification-comment',
   severity: 'warning',
-  description: 'An edit to upstream JavaScript carries the `// MARKER:` comment',
   async check(context) {
     const marker = `// ${markerComment(context.config).toUpperCase()}:`;
     const drafts: Draft[] = [];
@@ -247,9 +236,6 @@ function jsdocRule(id: 'jsdoc' | 'jsdoc-class-method', classMethods: boolean): R
   return {
     id,
     severity: classMethods ? 'off' : 'error',
-    description: classMethods
-      ? 'Methods of exported classes of owned modules carry JSDoc'
-      : 'Exports of owned modules carry JSDoc naming their parameters and return',
     check(context) {
       return jsFiles(context, (file) => file.created && file.path.endsWith('.sys.mjs')).flatMap(
         (file) =>
@@ -269,7 +255,6 @@ function jsdocRule(id: 'jsdoc' | 'jsdoc-class-method', classMethods: boolean): R
 const chromeScriptJsDoc: Rule = {
   id: 'chrome-script-jsdoc',
   severity: 'off',
-  description: 'Top-level functions and classes of owned chrome scripts carry JSDoc',
   check(context) {
     return jsFiles(
       context,
@@ -299,7 +284,6 @@ const chromeScriptJsDoc: Rule = {
 const testAssertion: Rule = {
   id: 'test-needs-assertion',
   severity: 'off',
-  description: 'Every owned or modified browser test makes at least one assertion',
   check(context) {
     return jsFiles(context, (file) => isBrowserTest(file.path))
       .filter((file) => !hasAssertion(text(file)))
@@ -316,7 +300,6 @@ const testAssertion: Rule = {
 const observerTopics: Rule = {
   id: 'observer-topic-naming',
   severity: 'warning',
-  description: 'Observer topics carrying the binary name follow `<name>-<noun>-<verb>`',
   check(context) {
     const name = context.config.binaryName.toLowerCase();
     return jsFiles(context, () => true).flatMap((file) =>

@@ -2,7 +2,7 @@
 
 # Testing
 
-`fireforge test` runs Firefox's own test harnesses (mochitest, xpcshell, reftest) through `mach` in the project's workspace and judges the result. It is the same command in patch mode and source mode.
+`fireforge test` runs Firefox's own test harnesses (mochitest, xpcshell, reftest) and its native googletest cases through `mach` in the project's workspace and judges the result. It is the same command in patch mode and source mode.
 
 ```sh
 npx fireforge test browser/base/content/test/sidebar/browser_focus.js
@@ -13,21 +13,22 @@ npx fireforge test 'browser/base/content/test/sidebar/browser_*.js'
 
 ## What to run
 
-Paths are engine-relative test files, directories, test manifests or globs; at least one is required. FireForge resolves them through the manifests to the exact test files, each with the harness that runs it, and hands every file to `mach` by name, so a directory never sweeps in a sibling that shares its prefix.
+Paths are engine-relative test files, directories, test manifests or globs; at least one is required, unless `--gtest` selects native tests instead ([Native tests](#native-tests)). FireForge resolves them through the manifests to the exact test files, each with the harness that runs it, and hands every file to `mach` by name, so a directory never sweeps in a sibling that shares its prefix.
 
 - A named file that is not a test is refused before anything runs. When a manifest lists it as a support file, the refusal names the tests that read it.
-- A path that does not exist, or that selects no test, is refused.
-- A reftest list (`reftest*.list`, `crashtests*.list`) runs as one `mach test` invocation.
+- A path that does not exist, or that selects no test, is refused. In a source-mode project a path that the source root, the files the components deploy and the pinned Firefox all lack is refused before the wait for a workspace; a glob, and a path this host cannot judge without a workspace, is judged once the workspace is held. In both modes an argument too long to be a path, which is several paths the shell did not split, is refused before the wait.
+- A directory also takes the tests that a manifest a few directories above it lists inside it.
+- The selected reftest lists (`reftest*.list`, `crashtests*.list`) run together in one `mach test` invocation.
 
 ## How tests are dispatched
 
-| Option         | Mochitest files run                                     |
-| -------------- | ------------------------------------------------------- |
-| `--shard`      | each in a browser of its own; this is the default       |
-| `--no-shard`   | all in one browser                                      |
-| `--standalone` | in one invocation, restarting the browser between files |
+| Option         | Mochitest files run                                                                                                                          |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--shard`      | each in a browser of its own; this is the default                                                                                            |
+| `--no-shard`   | all in one browser                                                                                                                           |
+| `--standalone` | each in an invocation of its own, started with the harness's restart-between-tests mode, so a test whose manifest asks for `standalone` runs |
 
-xpcshell runs every file in a process of its own, so all xpcshell files go to one invocation. A run that mixes harnesses runs one invocation per harness.
+xpcshell runs every file in a process of its own, so all xpcshell files go to one invocation. It runs several files in parallel and then logs one result per file and no assertion: the verdict of such a run reports `files=<n>` in place of `checks=<n>`, the line above it says so, and a file run by itself reports its checks. A run that mixes harnesses runs one invocation per harness.
 
 Other options:
 
@@ -37,6 +38,8 @@ Other options:
 - `--mach-arg <arg>` passes `--setpref=<name>=<value>` (a value that names no path, outside `marionette.*`), `--timeout=<seconds>` or `--app-path=<absolute path>` to mach. FireForge owns the log, the profile, the control port, the test list and the run shape.
 - `--env NAME=VALUE` sets a variable in the harness environment. `FIREFORGE_*` names are reserved.
 - `--coverage <dir>` writes the harnesses' per-test JavaScript coverage under that directory (mochitest and xpcshell).
+- `--throttle` runs the harness, and the browser under it, at background priority: under `taskpolicy -b` on macOS, which also throttles its disk and network use and keeps it off the performance cores, and under `nice -n 19` on Linux. FireForge itself and a build the run starts are not throttled. Other platforms refuse the option.
+- `--profile-file <path>` copies a file or directory of the project into the root of the test profile under its base name; repeat it for several. A directory named `chrome` holding `userChrome.css` therefore lands as `chrome/userChrome.css`. The path must lie inside the project once every symbolic link on the way is followed. Neither it nor anything inside a named directory may be a symbolic link, and no two may share a base name. The run must hold mochitest files only: the xpcshell and reftest harnesses take no profile file.
 - `--workspace <name>` and `--wait-lock <seconds>` as for every workspace command.
 
 A rebranded build's application name is not `firefox`, so the `firefox-appdir` key of an xpcshell manifest does not apply to it. When a manifest has only that key, FireForge passes `--app-path` itself so `resource:///modules/...` imports resolve. Each xpcshell invocation also gets a profile of its own.
@@ -46,14 +49,15 @@ A rebranded build's application name is not `firefox`, so the `firefox-appdir` k
 A test must run against a build of the source it is testing. Before the harness starts, `test`:
 
 1. Deploys the project's Furnace components into the engine.
-2. Compares the engine with the last build. Compiled sources and build definitions are compared with the last full build; packaged front-end files with the last build of any kind (and do not count while the object directory serves them by symlink); a `jar.mn` counts only when the build backend has never seen it or it installs outside the default chrome root; tests, documentation and dot files never make a build stale; any other file is assumed to be packaged, needing a full build under a `branding` directory (icons, installer scripts) and a UI build elsewhere.
-3. Refuses a stale build with `FAIL reason=preflight note=build-stale`, naming the build that catches up. `--build` runs that build first instead: `build --ui` when it is enough, a full build otherwise.
+2. Compares the engine with the last build. Compiled sources and build definitions are compared with the last full build; packaged front-end files with the last build of any kind (and do not count while the object directory serves them by symlink); a `jar.mn` counts only when the build backend has never seen it or it installs outside the default chrome root; tests, documentation and dot files never make a build stale; any other file is assumed to be packaged, needing a full build under a `branding` directory (icons, installer scripts) and a UI build elsewhere. A build that failed or was killed before it was recorded as successful leaves its workspace stale whatever the tree says: it needs at least that build, a full one where a full build failed, and no recorded green run is taken for it, since its output may be partly replaced.
+3. Builds a stale build first, with the smallest build that catches up: `build --ui` when it is enough, a full build otherwise. In a pool every lease brings the engine to the checkout's source, so a workspace another checkout used in between is stale for this one; building first is what makes a second run from the same checkout work. `--no-build` refuses a stale build instead, with `FAIL reason=preflight note=build-stale`, naming the build that catches up.
+4. Installs a planned test file the object directory does not know yet. The test backend lists every test file it installs under `_tests`, and a test file never makes a build stale, so a file a commit added is in none of its lists: `test` generates the test backend again (`mach build-backend --backend TestManifest`) and the harness then installs the file. A backend that cannot be generated refuses the run with `note=test-install-failed`.
 
-`run` and `package` apply the same rule.
+`run` and `package` compare the engine with the build the same way; they refuse a stale build unless `--build` is passed.
 
 ## The verdict
 
-Every run ends stdout with one line, written on every way out, including Ctrl+C:
+Without `--json`, every run ends stdout with one line, written on every way out, including Ctrl+C ([machine-output.md](machine-output.md#the-verdict-line)):
 
 ```
 FIREFORGE-VERDICT: PASS checks=12 unexpected=0 log=/Users/me/.fireforge/workspaces/w1/test-runs/<id>/output.log
@@ -63,11 +67,15 @@ FIREFORGE-VERDICT: FAIL reason=crash started=2/8 first-unstarted=browser/base/co
 A test result is not the harness's exit code or its summary line. The verdict keys on what the harness itself writes: start and end markers for each file, the suite summary, crash markers, and the structured log each invocation writes. So:
 
 - A crash, a hang, or a browser that quit mid-suite is a failure, even when mach exits 0 or the summary reads `Failed: 0`.
-- A structured log whose last suite never ended is a crash, whatever else let the run look green: a clean exit, a green summary, or teardown noise FireForge otherwise ignores.
+- A structured log counts as complete only when a suite started in it, every suite end closed a suite that was open, and no line before the last is anything but a record. A last line cut off mid-write is not held against it.
+- A structured log whose last suite never ended is a crash, whatever went red or green before it: a clean exit, a green summary, or teardown noise FireForge otherwise ignores does not make it a pass, and the expected reds of a control whose harness never finished do not make it caught.
 - When the structured log is complete, reports every test passed and the harness exited 0, text a test printed to the console cannot make the run red, whatever it looks like. Only lines the harness wrote, a crash and a harness failure still do.
 - Every planned file must start and finish. A file that never started or never finished is a failure.
+- A skipped file ran none of its tests, so it is not a pass. A file is skipped when the harness skips it because a condition of its manifest entry holds for the run (`skip-if = ["headless"]` in a run without `--headed`, say), and when the browser harness skipped test tasks of it (`add_task(...).skip(<condition>)`) and no test task ran; setup tasks do not count, and a file with a task that ran is judged by that. A skipped file is counted as skipped (`skipped=<n>` on the verdict line, `skipped` in the summary of the results document, a line naming the files) and never as passed, and a run with one is not recorded green. A run with files that passed beside it stays a pass; a run whose planned files were all skipped is `no-tests` (exit 5). Skipped tasks are named per file in the results document and counted as `skipped-tasks=<n>`.
+- A test that cannot judge under the run's conditions (it needs a window and the run is headless, say) skips its tasks with `.skip(<condition>)` rather than returning early; FireForge then reports it as skipped. A manifest condition does not do that for a browser test under the default dispatch: the mochitest harness runs a file it is handed alone whatever its manifest says, so it skips a mochitest file only in an invocation of several (`--no-shard`), not under the default dispatch or `--standalone`. xpcshell skips a file in any invocation; the tasks an xpcshell file skips are not counted.
 - An engine that changed while the harness ran makes the result `inconclusive` (exit 14): run again.
-- A harness failure FireForge recognizes before any test ran (mach's resource monitor failing at startup, for instance) is retried up to twice, because it says nothing about the tests. `test.harnessFailurePatterns` adds output lines that mean the browser failed before any test ran.
+- A harness failure FireForge recognizes before any test ran (mach's resource monitor failing at startup, for instance) is retried up to twice, because it says nothing about the tests. Nothing else is retried: a crash after a test started is not run again, and its report says so. `test.harnessFailurePatterns` adds output lines that mean the browser failed before any test ran.
+- A browser that could not start for the harness is not a test result. Before any test started, `Could not bind to port`, `Marionette server failed to start` and `Could not install Add-on: ERROR_FILE_ACCESS` say that another process held the browser's control port, or that the harness reached a browser that was not its own. Whether a test started is read from the output and from the structured log alike: an invocation whose structured log holds a started or ended test is judged by that, and is never tried again as a browser that could not start. The invocation is retried up to twice, each time on another Marionette port, and when it still cannot start the run is `inconclusive` (exit 14) with `note=harness-startup` and the `port=` in question, never `no-tests`, `crash` or a red. A negative control whose run ends that way is `inconclusive`, and a gate entry is `blocked`. When another invocation of the same run failed its tests, the run keeps that red.
 
 [machine-output.md](machine-output.md#test) lists every `reason` and key of the verdict line and the shape of the results document. [exit-codes.md](exit-codes.md#test) lists the exit codes.
 
@@ -80,17 +88,30 @@ npx fireforge test browser/base/content/test/sidebar/ --keep-log sidebar.log --r
 ```
 
 - `--keep-log <path>` also writes the complete output there.
-- `--results <path>` writes the per-file results document (the same document `--json` prints): the planned tests, each invocation with its exit code, attempts and verdict, one record per file with its failures, and a summary. A red run lists, for each file, its failing assertions with their messages (the first 10, each clipped to 400 characters) in this document and in the lines `test` prints; the complete output has the rest.
+- `--results <path>` writes the per-file results document (the same document `--json` prints): the planned tests, each invocation with its exit code, attempts and verdict, one record per file with its failures and, for a browser test, how long each of its tasks ran (`tasks`), and a summary. A red run lists, for each file, its failing assertions with their messages (the first 10, each clipped to 400 characters) in this document and in the lines `test` prints; the complete output has the rest.
 
 ## The host around a run
 
 While a command holds the workspace, no other FireForge run uses its engine. `test` uses that to keep the host clean without touching anything else:
 
 - **Before**: harness processes an earlier, killed run of this workspace left behind (their parent died, or they carry this engine's marker) are terminated by exact process identity. The verdict reports `orphans-reaped=<n>`.
-- **Ports**: a browser harness binds the Marionette port and mochitest server ports. A leftover of this workspace holding one is terminated. A leftover is a process that carries the engine's marker, or a harness process naming this workspace whose parent has died; one that cannot be terminated refuses the run with `port-busy`. A process of anyone else is never signalled: the run waits for it up to `--wait-lock`, then refuses with `port-busy` naming it. With `test.mochitestPorts: "auto"`, a run proceeds while another workspace holds the Marionette port (FireForge moves this run's to a free one) or a server port the harness can move away from by itself.
+- **Ports**: a browser harness binds a Marionette port and the mochitest server ports, and ports belong to the whole host, not to a workspace ([Ports](#ports)). A leftover of this workspace holding one is terminated. A leftover is a process that carries the engine's marker, or a harness process naming this workspace whose parent has died; one that cannot be terminated refuses the run with `port-busy`. A process of anyone else is never signalled.
 - **After**: helpers this run started that escaped its process group (xpcshell's HTTP/2 server, for instance) are found by the run marker in their environment and terminated.
 
-Nothing about this is configurable; it is what a correct run needs.
+Apart from `test.mochitestPorts`, nothing about this is configurable; it is what a correct run needs.
+
+### Ports
+
+A harness checks that a port is free and binds it seconds later, when its browser or server is up. Two runs in two workspaces that look in the same moment both find the port free; one browser then fails to bind it, and its harness may drive the other run's browser. So FireForge keeps the runs of a host apart with host locks under `~/.fireforge/locks`, whatever project or checkout they belong to:
+
+- **Marionette.** Every run with mochitest files leases a Marionette port of its own for the whole run, the first free one from 28300 to 28699, and passes it to every browser it starts. No other FireForge run uses that port while the run lasts, also between two browsers of the run, when nothing is bound to it. The range lies below the ports an operating system hands out by itself, so a harness that picks a free port on its own never lands in it. A reftest list runs through `mach test`, which takes no port: such a run holds the lock of Marionette's default port, 2828, and waits for a process outside FireForge that holds it.
+- **Server ports** (8888, 4443, 9988). With `test.mochitestPorts: "auto"`, the default, and an engine whose mochitest harness moves away from a busy server port by itself, the harness takes the usual ports when they are free and others when they are not. Such a run holds the locks of the three usual ports shared for its whole length: runs that move overlap each other, and none runs beside a run that needs the ports as they are. Tests reach the servers through the proxy the harness configures, so `mochi.test:8888` and `example.com` keep working on other ports; a test that names a server port on `127.0.0.1` or `localhost` itself does not.
+- **Fixed server ports.** With `"fixed"`, or with a harness that cannot move, a run holds the lock of each server port alone for its whole length: it waits for every browser run on the host that holds them, moving or not, and those wait for it. Runs that keep arriving cannot starve it: once it waits, no new run takes the locks before it. The run waits for the locks, and for a process outside FireForge holding one of the ports, up to `--wait-lock`, then ends with `lock-timeout` (exit 15) for a FireForge holder or `port-busy` (exit 1) for another process, naming the holder. It looks for such a process again in its start turn, immediately before each harness starts; while it waits for one it gives the turn back, so other runs keep starting.
+- **One start at a time.** Each browser harness start takes a turn on the host: from just before mach starts until the first test starts, the invocation ends, or two minutes pass. Inside that turn the harness checks and binds its ports alone. The two minutes are a cap, not a judgement: a browser that needs longer to come up gives the turn to the next start, and from then on only its own Marionette port and, for a fixed run, its port locks keep it apart from the others. A start waits for its turn for as long as `--wait-lock` allows, and at least ten minutes. One that gets no turn in that time starts no harness, and the run ends with `lock-timeout` (exit 15).
+
+A process that is not a FireForge run can still take a port between the check and the bind. That shows as a browser that could not start, which is retried and then reads `inconclusive` ([The verdict](#the-verdict)).
+
+`test` also holds the host awake while it works, from before it leases its workspace, as the gate does ([gate.md](gate.md#a-host-that-sleeps-or-loses-its-network)); `"keepAwake": false` in `~/.fireforge/host.json` turns that off. Only the gate watches the host and runs a red entry again: `test` reports a run as it saw it.
 
 ## Negative controls
 
@@ -102,23 +123,104 @@ npx fireforge test browser/base/content/test/sidebar/browser_focus.js \
   --expect "focus moves to the first item"
 ```
 
-1. The tests run unmutated and must be green. This is skipped when the workspace recorded a green run of exactly these tests on exactly this engine state. A red baseline fails the control as `baseline-red`, and the mutation is not applied.
-2. The diff is applied to the engine inside a transaction, and what the mutation needs is built. A path in the diff names an engine file: engine-relative, under `engine/`, or as the checkout holds it, so the output of `git diff` works as it is (`src/<path>` in source mode, and a component's `components/custom/<tag>/<file>` or `components/overrides/<name>/<file>` in either mode).
-3. The tests run again. They must go red at every `--expect` assertion and at no other. Repeat `--expect` for each assertion.
-4. Every byte is restored, whatever happened: an error, Ctrl+C or a crash (on the next run) puts the engine back. When the mutation needed a build, the restored engine is built again so the workspace does not keep a mutated binary (`control-restore-build=done|failed`).
+1. The control is judged as far as it can be without a workspace, so one that cannot run is refused before the wait for one ([Before the wait](#before-the-wait)).
+2. The tests run unmutated and must be green. This is skipped when the workspace recorded a green run of exactly these tests on exactly this engine state and build; a run is recorded green only when every invocation passed at its first launch and no file was skipped, and never for a run with `--profile-file`. A red baseline fails the control as `baseline-red`, and the mutation is not applied. `baseline=` on the verdict line says which it was: `run` or `recorded`. A control that a full gate runs can also take the green of a lane of that gate, only when the lane ran exactly the control's test files in one invocation, in the same workspace on the same engine tree and build, with the same display mode ([gate.md](gate.md#the-baseline-of-a-control)); `test --control` never does.
+3. The diff is applied to the engine inside a transaction, and what the mutation needs is built ([The diff](#the-diff)).
+4. The tests run again. They must go red at every `--expect` label, and at nothing but what an `--expect` or an `--allow` label names ([Expected labels](#expected-labels)). Repeat `--expect` for each label.
+5. Every byte is restored, whatever happened: an error or Ctrl+C puts the engine back at once, and after a crash or a kill the next command that takes the workspace does, before it looks at the engine. When the mutation needed a build, the restored engine is built again so the workspace does not keep a mutated binary (`control-restore-build=done|failed`).
+
+A control puts the engine back by writing to the workspace's volume. While that volume has less free space than `minFreeGb` of `~/.fireforge/host.json` ([configuration.md](configuration.md#host-configuration)), the mutation is not applied and the control ends `inconclusive`.
+
+### The diff
+
+A control diff is a unified diff in any form tools write it:
+
+- with git's `a/` and `b/` prefixes, with them swapped as `git diff -R` writes them, with none (`--no-prefix`), or as `git diff --relative` writes it;
+- with or without a `diff --git` line: `---` and `+++` lines followed by hunks are enough, and a timestamp after the path is ignored;
+- with several sections for one file, which apply one after another.
+
+A path in it names an engine file: engine-relative (`browser/base/content/browser.js`), under `engine/`, absolute inside an engine, or as the checkout holds it, so the output of `git diff` works as it is (`src/<path>` in source mode, and a component's `components/custom/<tag>/<file>` or `components/overrides/<name>/<file>` in either mode). A control edits text in place: a rename, a copy and a binary change are refused. A diff that names no file is refused with the paths that were read from it.
+
+A path under a component's directory names the component's source, and its hunks are read against the source as the checkout holds it, not against the engine's copy. The engine then gets what a deployment of the changed source would write ([furnace.md](furnace.md#shared-css-fragments)): a stylesheet of a custom component with its fragments inlined, a module or an override's file as it is, a Fluent file in the Fluent directory. A hunk may therefore add, drop or change an `@fireforge-include` line, and its context lines are the source's. A diff of a component file that was written against the engine's copy, with a fragment's text inlined, is accepted too: the hunks are tried on the source first and on the deployed form when they do not fit the source, and a diff that fits neither is refused with both reasons.
+
+A path under `components/shared/` names a shared fragment. Its hunks are read against the fragment, and every stylesheet that includes the fragment is changed in the engine, each with the changed text inlined. A fragment no component stylesheet includes changes no engine file and is refused, as is a component file deployment does not copy, a change that removes a component source, and a diff that reaches one engine file through two paths (a fragment and a stylesheet that includes it, say). This holds in both modes, since both keep components in the project.
+
+A section whose two sides carry the same one-letter prefix (`--- a/file.js` and `+++ a/file.js`) reads two ways: `git diff -R --relative` writes it for `file.js`, and a tool that writes no prefixes writes it for a file in a directory `a`. It names whichever of the two files the engine holds. When the engine holds both or neither, the control is refused with both readings: write the section with `a/` and `b/`, or with no prefix.
+
+A mutation that leaves a JavaScript file (`.js`, `.mjs`, `.sys.mjs`, `.jsm`) unparseable is refused, naming the file, the line and the parser's message: a browser that cannot load a script starts no test, and the run would end only at the harness's timeout. A file whose unmutated text FireForge's parser does not read is not judged.
+
+### Before the wait
+
+Before `test --control` waits for a workspace, it checks what needs none: the diff reads, each path in it names a file the checkout's engine holds (the owned file, else the pinned Firefox's), each hunk fits that file and leaves a JavaScript file parseable, and each test named as a file exists. A failure is a refusal (`negative-control` or `test-path-missing`, exit 1) and nothing waited. A path under `components/` is judged here in full, from the checkout's component sources: the hunks fit the source or its deployed form, and the change reaches an engine file. A diff that names such a file by its engine path, or a `jar.mn` or `customElements.js` a deployment edits, is judged once the workspace holds the file, as are test directories, manifests' contents and globs. In patch mode the checkout's engine is `engine/` itself: while another command holds it for writing, or a change a killed command left applied waits to be undone, its files are not read, and only the diff and its paths are judged before the wait.
+
+### Expected labels
+
+A label names a red in either of two ways: by the assertion's message, or by the name of the test function (the `add_task` function) the assertion failed in. Both work for browser tests and for xpcshell tests. A message matches whole, or up to the ` - <details>` a harness or `Assert` appends (`"the stream settled"` matches `the stream settled - false == true`). The red of an uncaught exception, such as a timed-out `waitForCondition` (`Uncaught exception in test - <its message> - timed out after 50 tries`), is also named by the exception's own message, matched the same way. An error an xpcshell task throws (a `waitUntil` that timed out, say) is a red of that task: the test function names it, and so does the exception's message without its error name and its ` at <file>:<line>` (`"waitUntil timed out: the row is gone"`).
+
+The control is caught when every `--expect` label names at least one red and every red is named by a label. A label that is a test function's name therefore covers every assertion that failed in that function, and a label that is a message covers that assertion alone.
+
+`--allow <label>` (repeat for several) names a red the mutation may also produce. A red it names is not held against the control, and it does not have to go red: the control is judged by its `--expect` labels alone, each of which must still go red, in every repetition under `--repeat`. It is for an assertion the same mutation breaks that the run cannot be relied on to reach or that is not the point of the control, such as a later test function of an xpcshell file or a browser test that fails downstream of the expected one. A label is either expected or allowed, not both, and `--allow` needs `--control`.
+
+The failing assertions must also be all that went wrong. A file that crashed, timed out, never started or never finished, a subtest that timed out or crashed, a file that ended red with no failing assertion, and an invocation that ended as anything but failed tests are not explained by a label, so a run that has one is `wrong-red`, naming the file and how it ended, even when every expected assertion failed as well. One of them can be named: a file that ended `TIMEOUT` is accounted for when an `--allow` label is what the harness said of that end, as `--allow "Test timed out"` is for an xpcshell file that a task left hanging after the expected red.
+
+An xpcshell file ends at its first failing assertion. A label for a later assertion or test function of the same file cannot go red in the same run: expect the first one, and name the later one with `--allow` or give it a control of its own. Several xpcshell files in one control are judged file by file.
 
 The verdict reports how the control came out:
 
-| `control=`     | Meaning                                                                                                                                                                                                                      | Exit | `code`                 |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---: | ---------------------- |
-| `caught`       | Red at exactly the expected assertions                                                                                                                                                                                       |    0 |                        |
-| `missed`       | The tests stayed green with the mutation                                                                                                                                                                                     |    5 | `control-missed`       |
-| `wrong-red`    | Red with the mutation, but not at exactly the expected assertions: an expected one stayed green, another one failed, or the run failed some other way (a crash). The message names the expected assertions and what was seen |    5 | `control-wrong-red`    |
-| `baseline-red` | The tests were red without the mutation                                                                                                                                                                                      |    5 | `control-baseline-red` |
-| `inconclusive` | The engine changed while one of the two runs was under way: run again                                                                                                                                                        |   14 | `control-inconclusive` |
+| `control=`     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                           | Exit | `code`                 |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---: | ---------------------- |
+| `caught`       | Red at exactly the expected assertions                                                                                                                                                                                                                                                                                                                                                                            |    0 |                        |
+| `missed`       | The tests stayed green with the mutation                                                                                                                                                                                                                                                                                                                                                                          |    5 | `control-missed`       |
+| `wrong-red`    | Red with the mutation, but not at exactly the expected labels: an expected one stayed green, another assertion failed, or the run failed some other way (a crash, a timeout, a file that never ran), alone or beside the expected reds. The message names the expected labels and, per file, the test functions and assertion messages that went red; `control-red=` on the verdict line lists the test functions |    5 | `control-wrong-red`    |
+| `baseline-red` | The tests were red without the mutation                                                                                                                                                                                                                                                                                                                                                                           |    5 | `control-baseline-red` |
+| `inconclusive` | One of the two runs could not judge the tests (the engine changed under it, or the browser could not start for the harness), or the mutation was not applied because the workspace's volume is below the free-space floor: run again                                                                                                                                                                              |   14 | `control-inconclusive` |
 
-A `wrong-red` control is a failed control, not a result to retry: correct `--expect`, or narrow the mutation or the tests until only the expected assertions fail. [gate.md](gate.md) declares controls under `gate.controls` so every gate run repeats them.
+A `wrong-red` control is a failed control, not a result to retry: correct `--expect`, name a further red the mutation causes with `--allow`, or narrow the mutation or the tests until only the expected assertions fail. [gate.md](gate.md) declares controls under `gate.controls` so every gate run repeats them.
 
 A control needs only that its diff applies to the engine the workspace holds. It is judged the same whatever the project otherwise changes, and whether or not the file it mutates is one the project changed.
 
-Each run is also written to the checkout's control record, `.fireforge/gate/controls.json`: the diff by path and content hash, the tests and `--expect` labels, the commit and tree it ran against when the working tree was clean, the engine state, the outcome, and the assertions that went red including unexpected ones. `fireforge gate status` lists the declared controls that are owed a run ([gate.md](gate.md#controls-owed)); a `test --control` run counts for the declared control whose diff, test and assertions it repeats. To run every declared control at once, in one workspace with a verdict each, use `fireforge gate --lane 'control:*'`.
+Each run is also written to the checkout's control record, `.fireforge/gate/controls.json`: the diff by path and content hash, the tests, the `--expect` and `--allow` labels, the commit and tree it ran against when the working tree was clean, the engine state, the outcome, and what went red including unexpected reds (each with its file, test function and assertion message). `fireforge gate status` lists the declared controls that are owed a run ([gate.md](gate.md#controls-owed)); a `test --control` run counts for the declared control whose diff, test, assertions and allowed labels it repeats when it ran them as the gate does (no `--env`, `--mach-arg`, `--repeat`, `--shuffle`, `--coverage`, `--throttle` or `--profile-file`, the default dispatch, and the declared window), and when it caught the mutation on a tree that was clean and committed before the run and after it, its proof is shared with every worktree of the repository. To run every declared control at once, in one workspace with a verdict each, use `fireforge gate --lane 'control:*'`.
+
+### Green under a diff
+
+A race fix is proven in two halves with one timing injection: the tests go red under it without the fix, and stay green under it with the fix. The first half is a control. The second is `--expect-green`:
+
+```sh
+npx fireforge test browser/base/content/test/sidebar/browser_focus.js \
+  --control controls/sidebar-delay.diff --expect-green
+```
+
+The diff is judged before the wait, applied, built and put back exactly as a control's is. The tests run under it and are not run without it: the claim is about the mutated engine alone. A run with nothing red is `PASS … control=held` (exit 0). A red is `FAIL reason=control-not-held … control=not-held` (exit 5), with the first red in the message and as `control-red=`, and a run that could not judge the tests is `inconclusive` (exit 14). `--expect-green` takes neither `--expect` nor `--allow`. The run is not written to the control record and counts for no declared control. Its artifacts are kept as any run's, so a capture test run under a mutation leaves pictures that `fireforge scenes diff` compares with those of an unmutated run.
+
+## Native tests
+
+```sh
+npx fireforge test --gtest 'Layers.*'
+npx fireforge test --gtest 'Layers.*-Layers.Slow*'
+npx fireforge test --gtest Layers.Clip --gtest 'Gfx.Round*'
+```
+
+`--gtest <filter>` runs the engine's googletest cases, Gecko's native unit tests (`mach gtest`), instead of test files. A run takes either paths or `--gtest`. A filter is test names of the form `Suite.Name` with `*` and `?`, several joined by `:`, optionally followed by `-` and the names to leave out. Repeating `--gtest` joins the filters with `:`; a filter with a `-` part stands alone. A filter googletest would not read as given is refused before the wait for a workspace.
+
+A run has three steps, in the leased workspace:
+
+1. The workspace's build must match the engine, as for any test ([Build freshness](#build-freshness)).
+2. The gtest variant of the engine's library is built. It holds the native test code and is linked only for this: `mach build recurse_gtest`, a compile of its own that holds a host build slot ([workspaces.md](workspaces.md#host-locks)). Make decides what is out of date, so a variant that is current costs only that check, and the first run after a full build links it. The variant sits beside the library the browser loads and is no part of what `build` records, so it never makes a build stale for `test`, `run` or `package`. A build configured with `--disable-tests` has no gtest variant, and the run ends with `build-failed` (exit 5).
+3. The selected tests run in one process (`mach gtest --combine-suites`), holding no build slot and no display. The process writes one record per test to a structured log of its own.
+
+The verdict is per test, read from those records and never from the exit code alone:
+
+- A failed test is `test-failures`. The lines above the verdict name each failed check with its message and its `file:line`. A test with a failed check on record is failed whatever its end record says. The records are read from the structured log and from the process's output; the fuller of the two decides what ran and what ended, and a failure either of them holds makes the run red.
+- Every test that started must have ended. A process that died inside a test is a `crash` with `note=died-in-test` and `unfinished=<Suite.Name>`; no later test ran, because all tests share the process.
+- The test program must end after its last test and exit 0. One that stopped between tests is a `crash` (`note=never-ended`), as is one that ended every test green and exited non-zero (`note=exit-after-tests`), and one that exited before googletest started a test (`note=never-started`).
+- A filter that selects no test, or only disabled ones, is `no-tests`, never a pass.
+- A test that skipped itself counts as run; the verdict line counts them as `skipped=<n>`.
+- One process may run for 20 minutes. `--mach-arg --timeout=<seconds>` sets another deadline; past it the process is ended and the run is a `crash` with `note=timeout`, naming the test that was running.
+- An engine that changed while the tests ran makes the result `inconclusive` (exit 14).
+
+```
+FIREFORGE-VERDICT: PASS tests=42 unexpected=0 log=<path>
+FIREFORGE-VERDICT: FAIL reason=crash note=died-in-test tests=7 unexpected=0 unfinished=Layers.Radius log=<path>
+```
+
+`--repeat <n>` runs the filter that many times, each in a process of its own, and every repetition must pass. `--env`, `--results`, `--keep-log`, `--json`, `--workspace` and `--wait-lock` work as for test files; the run's directory holds `output.log` and the structured log of each process, `run<n>.gtest.jsonl`. `--mach-arg` takes only `--timeout=<seconds>`. The options that shape a browser harness (`--headed`, `--shard`, `--standalone`, `--shuffle`, `--coverage`, `--throttle`, `--profile-file`) and `--control` are refused with `--gtest`, and `--env` refuses the names the run sets itself (`GTEST_FILTER`, `GTEST_TOTAL_SHARDS`, `GTEST_SHARD_INDEX`, `MOZ_GTEST_LOG_PATH`).

@@ -9,15 +9,22 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { addWorkspace, listWorkspaces, repairWorkspace } from '../engine/index.js';
+import { addWorkspace, listWorkspaces, readPoolWaiters, repairWorkspace } from '../engine/index.js';
+import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { sleep } from '../kernel/time.js';
 import type { SourceProject } from '../project/index.js';
 import { override } from '../source/index.js';
-import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
+import {
+  makeEngineProject,
+  makeProjectEngine,
+  makeSourceProject,
+  useMachSandbox,
+} from '../testing/engine.js';
 import { SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { deployComponents, pinnedPristine, withWorkspace } from './index.js';
+import { waitUntil } from '../testing/wait.js';
+import { deployComponents, pinnedPristine, withSpareWorkspace, withWorkspace } from './index.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -181,5 +188,239 @@ describe('a pool workspace', () => {
     });
     expect(await exists(join(engine, chip))).toBe(false);
     expect(await readFile(join(engine, PATHS.widgetsJar), 'utf8')).not.toContain('moz-test-chip');
+  });
+});
+
+/** A setup step that copies an engine file into `node_modules/` and counts its runs there. */
+const installStep = {
+  name: 'engine-tools',
+  command: [
+    process.execPath,
+    '-e',
+    "const fs = require('node:fs'); fs.mkdirSync('node_modules', { recursive: true }); " +
+      "fs.copyFileSync('browser/new.js', 'node_modules/seen.js'); fs.appendFileSync('node_modules/runs', 'x');",
+  ],
+  inputs: ['browser/new.js'],
+};
+
+describe('the check a command makes right before its workspace is prepared', () => {
+  it('runs after the lease and before the engine is brought to the checkout, and ends a command that throws', async () => {
+    const project = await makeSourceProject(dir(), { files: { 'src/browser/new.js': 'A\n' } });
+    const seen: string[] = [];
+    const engineHad = (name: string): Promise<boolean> =>
+      exists(join(project.host.workspaces, name, 'engine', 'browser/new.js'));
+    await withWorkspace(
+      project,
+      {
+        command: 'gate',
+        before: async () => {
+          seen.push(`before, engine holds the file: ${await engineHad('w1')}`);
+        },
+      },
+      (workspace) => {
+        seen.push(`body in ${workspace.name}`);
+        return Promise.resolve();
+      }
+    );
+    expect(seen).toEqual(['before, engine holds the file: false', 'body in w1']);
+
+    // On a later lease the engine holds the file already, and a refusal stops the command with the lease released.
+    await writeFile(join(project.root, 'src/browser/new.js'), 'B\n');
+    let worked = false;
+    const refused = await withWorkspace(
+      project,
+      {
+        command: 'gate',
+        before: () => Promise.reject(new FireForgeError('gate-tree-moved', 'It moved.')),
+      },
+      () => {
+        worked = true;
+        return Promise.resolve();
+      }
+    ).catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: 'gate-tree-moved' });
+    expect(worked).toBe(false);
+    expect(
+      await readFile(join(project.host.workspaces, 'w1', 'engine', 'browser/new.js'), 'utf8')
+    ).toBe('A\n');
+    expect((await listWorkspaces(project.host))[0]?.holders).toEqual([]);
+  });
+
+  it('keeps a spare workspace out of use when it throws, before or after the preparation', async () => {
+    const project = await makeSourceProject(dir(), { files: { 'src/browser/new.js': 'A\n' } });
+    const engine = await lease(project);
+    await writeTree(engine, { 'obj-fireforge/config.status': '' });
+    const worked: string[] = [];
+    const spare = (guard: {
+      before?: () => Promise<void>;
+      prepared?: () => Promise<void>;
+    }): ReturnType<typeof withSpareWorkspace<string>> =>
+      withSpareWorkspace(project, { command: 'gate', except: [], ...guard }, (workspace) => {
+        worked.push(workspace.name);
+        return Promise.resolve('done');
+      });
+    const stop = (): Promise<void> =>
+      Promise.reject(new FireForgeError('gate-tree-moved', 'It moved.'));
+
+    expect(await spare({ before: stop })).toMatchObject({
+      taken: false,
+      name: 'w1',
+      why: 'It moved.',
+    });
+    expect(await spare({ prepared: stop })).toMatchObject({
+      taken: false,
+      name: 'w1',
+      why: 'It moved.',
+    });
+    expect(worked).toEqual([]);
+    expect(await spare({})).toEqual({ taken: true, result: 'done' });
+    expect(worked).toEqual(['w1']);
+  });
+
+  it('takes a spare only when one is free, or waits in the line for one when given a wait', async () => {
+    const project = await makeSourceProject(dir(), { files: { 'src/browser/new.js': 'A\n' } });
+    await writeTree(await lease(project), { 'obj-fireforge/config.status': '' });
+    const spare = (
+      options: { except?: string[]; waitMs?: number } = {}
+    ): ReturnType<typeof withSpareWorkspace<string>> =>
+      withSpareWorkspace(project, { command: 'gate', except: [], ...options }, (workspace) =>
+        Promise.resolve(workspace.name)
+      );
+    let entered = (): void => undefined;
+    let leave = (): void => undefined;
+    const inside = new Promise<void>((resolve) => (entered = resolve));
+    const holder = withWorkspace(project, { command: 'build' }, () => {
+      entered();
+      return new Promise<void>((resolve) => (leave = resolve));
+    });
+    await inside;
+    // Without a wait the spare is refused at once, and says who holds the workspace.
+    expect(await spare()).toMatchObject({
+      taken: false,
+      why: expect.stringContaining('"w1"') as string,
+    });
+    const waiting = spare({ waitMs: 60_000 });
+    await sleep(200);
+    leave();
+    await holder;
+    expect(await waiting).toEqual({ taken: true, result: 'w1' });
+    // A pool that holds no workspace the spare may be is not waited for.
+    const asked = Date.now();
+    expect(await spare({ except: ['w1'], waitMs: 60_000 })).toMatchObject({
+      taken: false,
+      why: expect.stringContaining('the pool holds none') as string,
+    });
+    expect(Date.now() - asked).toBeLessThan(30_000);
+  });
+
+  it('leaves a free unbuilt workspace to a later command while a spare waits in the line for a built one', async () => {
+    const project = await makeSourceProject(dir(), { files: { 'src/browser/new.js': 'A\n' } });
+    await writeTree(await lease(project), { 'obj-fireforge/config.status': '' });
+    await addWorkspace(project.host, 'unbuilt', { pin: project.config.firefox });
+    let entered = (): void => undefined;
+    let leave = (): void => undefined;
+    const inside = new Promise<void>((resolve) => (entered = resolve));
+    const holder = withWorkspace(project, { command: 'build', workspace: 'w1' }, () => {
+      entered();
+      return new Promise<void>((resolve) => (leave = resolve));
+    });
+    await inside;
+    const spare = withSpareWorkspace(
+      project,
+      { command: 'gate', except: [], waitMs: 60_000 },
+      (workspace) => Promise.resolve(workspace.name)
+    );
+    await waitUntil(
+      async () => (await readPoolWaiters(project.host)).length === 1,
+      'the spare to stand in the line'
+    );
+    // The later command does not wait: the spare ahead of it would not take the unbuilt workspace.
+    const later = withWorkspace(
+      project,
+      { command: 'check', needs: 'source', waitMs: 0 },
+      (workspace) => Promise.resolve(workspace.name)
+    );
+    expect(await later).toBe('unbuilt');
+    leave();
+    await holder;
+    expect(await spare).toEqual({ taken: true, result: 'w1' });
+  });
+});
+
+describe('the setup steps a project declares for its workspaces', () => {
+  it('run after the checkout is materialized, once per workspace, and again after a repair', async () => {
+    const project = await makeSourceProject(dir(), {
+      files: { 'src/browser/new.js': 'A\n' },
+      config: { workspace: { setup: [installStep] } },
+    });
+    const seen = (engine: string): Promise<string> =>
+      readFile(join(engine, 'node_modules/seen.js'), 'utf8');
+    const runs = async (engine: string): Promise<number> =>
+      (await readFile(join(engine, 'node_modules/runs'), 'utf8')).length;
+    const engine = await withWorkspace(project, { command: 'check', needs: 'source' }, (leased) =>
+      // The step ran before the command's work, on the owned file the lease brought in.
+      seen(leased.engineDir).then(() => leased.engineDir)
+    );
+    expect(await seen(engine)).toBe('A\n');
+    // What the step wrote is not taken for a change made behind FireForge's back.
+    expect(await lease(project)).toBe(engine);
+    expect(await runs(engine)).toBe(1);
+    // A changed input runs it again, on the new content.
+    await writeFile(join(project.root, 'src/browser/new.js'), 'B\n');
+    await lease(project);
+    expect(await seen(engine)).toBe('B\n');
+    expect(await runs(engine)).toBe(2);
+    // A repair takes away what was added to this engine and forgets the step, so it runs afresh.
+    await repairWorkspace(project.host, 'w1');
+    expect(await exists(join(engine, 'node_modules'))).toBe(false);
+    await lease(project);
+    expect(await runs(engine)).toBe(1);
+  });
+
+  it('stop the command before its work when one fails, and leave the workspace free', async () => {
+    const project = await makeSourceProject(dir(), {
+      files: { 'src/browser/new.js': 'A\n' },
+      config: {
+        workspace: {
+          setup: [{ name: 'broken', command: [process.execPath, '-e', 'process.exit(1)'] }],
+        },
+      },
+    });
+    let worked = false;
+    const refused = await withWorkspace(project, { command: 'test' }, () => {
+      worked = true;
+      return Promise.resolve();
+    }).catch((error: unknown) => error);
+    expect(refused).toMatchObject({
+      code: 'workspace-setup-failed',
+      exitCode: ExitCode.INCONCLUSIVE,
+      message: expect.stringContaining('Setup step "broken" of workspace "w1" exited 1') as string,
+    });
+    expect(worked).toBe(false);
+    expect((await listWorkspaces(project.host))[0]?.holders).toEqual([]);
+  });
+
+  it("run in a patch-mode project's own engine", async () => {
+    const project = await makeEngineProject(dir(), {
+      config: {
+        workspace: {
+          setup: [
+            {
+              name: 'mark',
+              command: [
+                process.execPath,
+                '-e',
+                "require('node:fs').writeFileSync('setup-ran', process.env.FIREFORGE_PROJECT_ROOT)",
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const workspace = await makeProjectEngine(project);
+    await withWorkspace(project, { command: 'check', write: false }, async (leased) => {
+      expect(await readFile(join(leased.engineDir, 'setup-ran'), 'utf8')).toBe(project.root);
+    });
+    expect(workspace.engineDir).toBe(join(project.root, 'engine'));
   });
 });

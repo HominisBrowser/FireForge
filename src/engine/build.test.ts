@@ -135,6 +135,20 @@ describe('build', () => {
     // Once built, the same file is no longer a change, so the next build is quiet.
     expect((await build(workspace)).unpackaged).toEqual([]);
   });
+
+  it('counts a Fluent file a localization glob of the locale manifest packages', async () => {
+    const workspace = await workspaceWith();
+    await build(workspace);
+    await writeTree(workspace.engineDir, {
+      'browser/locales/jar.mn':
+        '[localization] @AB_CD@.jar:\n  browser  (%browser/**/*.ftl)\n@AB_CD@.jar:\n',
+      'browser/locales/en-US/browser/mybrowser-panel.ftl': 'panel-title = Panel\n',
+      'browser/locales/en-US/installer/orphan.ftl': 'orphan = Orphan\n',
+    });
+    expect((await build(workspace)).unpackaged).toEqual([
+      'browser/locales/en-US/installer/orphan.ftl',
+    ]);
+  });
 });
 
 describe('an object directory that came from another path', () => {

@@ -93,7 +93,7 @@ export const tokenSettingsKeys = {
     .optional(),
   tokenHostDocuments: s
     .array(relativePath)
-    .describe('Documents that load the token file')
+    .describe('Accepted and not read: it changes no check')
     .optional(),
   tokenSiblingSheets: s
     .record(s.array(relativePath, { min: 1 }))

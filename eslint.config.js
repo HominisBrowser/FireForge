@@ -67,6 +67,7 @@ const MODULE_IMPORTS = {
   furnace: [...FEATURE, 'engine', 'register', 'tokens'],
   tokens: FEATURE,
   register: FEATURE,
+  scenes: FEATURE,
   mode: [...FEATURE, 'engine', 'queue', 'source', 'lint', 'furnace'],
 };
 const ALL_MODULES = [...Object.keys(MODULE_IMPORTS), 'check', 'doctor', 'commands'];
@@ -75,6 +76,8 @@ MODULE_IMPORTS.check = ALL_MODULES.filter(
 );
 MODULE_IMPORTS.doctor = ALL_MODULES.filter((name) => !['doctor', 'commands'].includes(name));
 MODULE_IMPORTS.commands = ALL_MODULES.filter((name) => name !== 'commands');
+// The fixtures may use every module, through its index; no production module may use them.
+MODULE_IMPORTS.testing = ALL_MODULES;
 
 const NODE_IO = ['node:fs', 'node:fs/promises', 'node:child_process', 'node:crypto'];
 
@@ -82,7 +85,7 @@ function layeringFor(moduleName, production) {
   const allowed = new Set([...MODULE_IMPORTS[moduleName], moduleName]);
   if (!production) allowed.add('testing');
   const patterns = [];
-  const refused = ALL_MODULES.filter((name) => !allowed.has(name));
+  const refused = [...ALL_MODULES, 'testing'].filter((name) => !allowed.has(name));
   if (refused.length > 0) {
     patterns.push({
       regex: `^(?:\\.\\./)+(?:${refused.join('|')})/`,
@@ -108,17 +111,20 @@ function layeringFor(moduleName, production) {
   return { 'no-restricted-imports': ['error', { paths, patterns }] };
 }
 
-const layeringConfigs = ALL_MODULES.flatMap((moduleName) => [
-  {
-    files: [`src/${moduleName}/**/*.ts`],
-    ignores: testFiles,
-    rules: layeringFor(moduleName, true),
-  },
-  {
-    files: [`src/${moduleName}/**/*.test.ts`],
-    rules: layeringFor(moduleName, false),
-  },
-]);
+const layeringConfigs = [
+  { files: ['src/testing/**/*.ts'], rules: layeringFor('testing', false) },
+  ...ALL_MODULES.flatMap((moduleName) => [
+    {
+      files: [`src/${moduleName}/**/*.ts`],
+      ignores: testFiles,
+      rules: layeringFor(moduleName, true),
+    },
+    {
+      files: [`src/${moduleName}/**/*.test.ts`],
+      rules: layeringFor(moduleName, false),
+    },
+  ]),
+];
 
 const jsdocSourceFiles = ['src/**/*.ts'];
 

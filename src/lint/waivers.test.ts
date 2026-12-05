@@ -87,6 +87,89 @@ describe('applyWaivers', () => {
     expect(outcome.suppressed.map((kept) => kept.share)).toEqual(['product']);
   });
 
+  it('waives only the findings in the files a waiver names, at any size', () => {
+    const vendored = { rule: 'raw-color-value', reason: 'vendored', files: ['vendor-*.js'] };
+    const set = textChangeSet(
+      [
+        { path: 'toolkit/widgets/w/vendor-xterm.js', group: 'w', after: 'x\n' },
+        { path: 'toolkit/widgets/w/w.css', group: 'w', after: 'y\n' },
+      ],
+      [{ id: 'w', meta: {}, lintIgnore: [vendored] }]
+    );
+    const outcome = applyWaivers(set, [
+      finding({ rule: 'raw-color-value', path: 'toolkit/widgets/w/vendor-xterm.js', group: 'w' }),
+      finding({ rule: 'raw-color-value', path: 'toolkit/widgets/w/w.css', group: 'w' }),
+      // A finding that names no file is the group's, which the waiver does not cover.
+      finding({ rule: 'raw-color-value', path: undefined, group: 'w' }),
+    ]);
+    expect(outcome.suppressed.map((kept) => kept.path)).toEqual([
+      'toolkit/widgets/w/vendor-xterm.js',
+    ]);
+    expect(outcome.kept.map((kept) => kept.path)).toEqual(['toolkit/widgets/w/w.css', undefined]);
+    expect(outcome.waivers).toEqual([
+      {
+        group: 'w',
+        rule: 'raw-color-value',
+        max: null,
+        reason: 'vendored',
+        files: ['vendor-*.js'],
+        measurement: null,
+        state: 'within',
+      },
+    ]);
+  });
+
+  it('holds a ceiling to the files it names and prefers it to the ceiling of the whole group', () => {
+    const entries: LintIgnoreEntry[] = [
+      { rule: 'file-too-large', max: 100, reason: 'whole group' },
+      { rule: 'file-too-large', max: 900, reason: 'bundle', files: ['browser/a.js'] },
+    ];
+    const outcome = applyWaivers(changes(entries), [
+      finding({ measurement: 900 }),
+      finding({ path: 'browser/shared.js', measurement: 900 }),
+      finding({ path: 'browser/shared.js', measurement: 100 }),
+    ]);
+    expect(outcome.suppressed.map((kept) => [kept.path, kept.measurement])).toEqual([
+      ['browser/a.js', 900],
+      ['browser/shared.js', 100],
+    ]);
+    expect(outcome.kept.map((kept) => kept.message)).toEqual([
+      'Too large. This exceeds the lintIgnore ceiling for file-too-large (max 100: whole group).',
+    ]);
+    const grown = applyWaivers(changes(entries), [finding({ measurement: 901 })]);
+    expect(grown.kept[0]?.message).toContain('(max 900: bundle)');
+  });
+
+  it('reports a waiver whose files match no file of its group, and a file ceiling nothing reaches', () => {
+    const outcome = applyWaivers(
+      changes([
+        { rule: 'raw-color-value', reason: 'vendored', files: ['vendor/**', '*.mjs'] },
+        { rule: 'file-too-large', max: 10, reason: 'r', files: ['a.js'] },
+        // A waiver at any size that names existing files stays silent, as one of a whole group does.
+        { rule: 'relative-import', reason: 'r', files: ['a.js'] },
+      ]),
+      [finding({ rule: 'raw-color-value' })]
+    );
+    expect(outcome.kept.map((kept) => [kept.rule, kept.severity, kept.message])).toEqual([
+      ['raw-color-value', 'warning', 'Too large.'],
+      [
+        'lint-ignore-removable',
+        'notice',
+        'The lintIgnore waiver for raw-color-value names files ("vendor/**", "*.mjs") that match no file of g. Correct the globs or remove it.',
+      ],
+      [
+        'lint-ignore-removable',
+        'notice',
+        'The lintIgnore ceiling for file-too-large (max 10, files "a.js") is no longer needed: the rule reports nothing at warning or error on those files of g. Remove it.',
+      ],
+    ]);
+    expect(outcome.waivers.map((waiver) => waiver.state)).toEqual([
+      'removable',
+      'removable',
+      'removable',
+    ]);
+  });
+
   it('judges a finding against every group with a step on its path', () => {
     const outcome = applyWaivers(changes([], ['relative-import']), [
       finding({ rule: 'relative-import', path: 'browser/shared.js', group: 'g' }),

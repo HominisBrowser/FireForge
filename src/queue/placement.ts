@@ -267,6 +267,11 @@ export function compactOrders(policy: PatchPolicyConfig | undefined, slots: Slot
     const others = new Set(sorted.filter((row) => !members.includes(row)).map((row) => row.order));
     let order = first.order;
     for (const row of members) {
+      // A member stays after every patch that stays in place before it, keeping the apply order.
+      order = Math.max(
+        order,
+        ...[...others].filter((other) => other < row.order).map((o) => o + 1)
+      );
       while (others.has(order) || reservedAt(policy, order) !== undefined) order++;
       row.order = order++;
     }

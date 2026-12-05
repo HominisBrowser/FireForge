@@ -115,7 +115,7 @@ export function compileAllowlist(sources: readonly string[]): AllowEntry[] {
   );
 }
 
-const MAX_HITS = /^#\s*max-hits:\s*(\S+)\s*$/i;
+const MAX_HITS = /^#\s*max-hits:\s*(.*?)\s*$/i;
 
 /**
  * Parses an allowlist file: one regular expression per line, blank lines and
@@ -142,8 +142,11 @@ export function parseAllowlistFile(body: string, path: string): AllowEntry[] {
     } else if (line.startsWith('#')) {
       const value = MAX_HITS.exec(line)?.[1];
       if (value === undefined) continue;
-      if (!/^[1-9]\d*$/.test(value)) {
+      if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
         throw invalid(`The max-hits directive at ${at} needs a positive integer (got "${value}")`);
+      }
+      if (pending !== undefined) {
+        throw invalid(`The max-hits directive at ${pending.at} is followed by another at ${at}`);
       }
       pending = { maxHits: Number(value), at };
     } else {

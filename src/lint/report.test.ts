@@ -87,6 +87,15 @@ describe('lintReportJson', () => {
           measurement: null,
           state: 'removable',
         },
+        {
+          group: 'g',
+          rule: 'raw-color-value',
+          max: null,
+          reason: 'vendored',
+          files: ['vendor-*.js'],
+          measurement: null,
+          state: 'within',
+        },
       ],
     };
     expect(lintReportJson(withWaiver, lintVerdict(withWaiver))).toEqual({
@@ -114,8 +123,19 @@ describe('lintReportJson', () => {
           max: null,
           reason: null,
           share: null,
+          files: null,
           measurement: null,
           state: 'removable',
+        },
+        {
+          group: 'g',
+          rule: 'raw-color-value',
+          max: null,
+          reason: 'vendored',
+          share: null,
+          files: ['vendor-*.js'],
+          measurement: null,
+          state: 'within',
         },
       ],
     });

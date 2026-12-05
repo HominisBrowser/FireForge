@@ -18,6 +18,7 @@ import { s, type Schema } from '../kernel/schema.js';
 
 const PackageManifest = s.object(
   {
+    name: s.string().optional(),
     version: s.string().optional(),
     bin: s.union(s.string(), s.record(s.string())).optional(),
     bugs: s.object({ url: s.string().optional() }, { unknownKeys: 'keep' }).optional(),
@@ -47,6 +48,7 @@ export interface BuildIdentity {
 
 interface PackageInfo {
   path: string;
+  name: string;
   version: string;
   issuesUrl: string | undefined;
 }
@@ -61,6 +63,7 @@ async function locate(): Promise<PackageInfo> {
     if (typeof manifest?.bin === 'object' && manifest.bin['fireforge'] !== undefined) {
       return {
         path: current,
+        name: manifest.name ?? 'fireforge',
         version: manifest.version ?? '0.0.0',
         issuesUrl: manifest.bugs?.url,
       };
@@ -73,6 +76,12 @@ async function locate(): Promise<PackageInfo> {
 export async function packageRoot(): Promise<string> {
   root ??= locate();
   return (await root).path;
+}
+
+/** The name a project installs the package under. */
+export async function packageName(): Promise<string> {
+  root ??= locate();
+  return (await root).name;
 }
 
 /** The package's semantic version. */

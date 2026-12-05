@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** `workspace` and `bootstrap` through the CLI, over a seeded pristine repository and the stand-in mach. */
-import { writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -9,7 +9,7 @@ import { engineLockPath, workspaceLockPath } from '../engine/index.js';
 import { ExitCode } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
 import { hostPaths, type Project } from '../project/index.js';
-import { type CliResult, runCli } from '../testing/cli.js';
+import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
 import {
   makeEngineProject,
@@ -26,9 +26,6 @@ useMachSandbox();
 
 const cli = (project: Project, ...args: string[]): Promise<CliResult> =>
   runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: project.host.root } });
-
-const json = (result: CliResult): Record<string, unknown> =>
-  JSON.parse(result.stdout) as Record<string, unknown>;
 
 describe('fireforge workspace', () => {
   it('adds, lists, repairs and removes pool workspaces', async () => {
@@ -116,11 +113,99 @@ describe('fireforge workspace', () => {
           unidentifiedHolders: 0,
           waiting: 0,
         },
+        quiet: { leased: false, leases: [], unidentifiedHolders: 0, waiting: 0 },
       },
       workspaces: [],
+      unreadable: [],
+      waiters: [],
     });
     expect((await cli(project, 'workspace', 'list')).stdout).toBe(
       `engine  ${workspace.engineDir}  free\n`
+    );
+  });
+});
+
+describe('fireforge workspace add and remove, static workspaces, labels and limits', () => {
+  it('creates a static workspace, shows it, and refuses to build in it', async () => {
+    const project = await makeSourceProject(dir());
+    const added = await cli(project, 'workspace', 'add', 'still', '--static', '--json');
+    expect(json(added)).toMatchObject({ name: 'still', built: false, static: true, for: null });
+    expect((await cli(project, 'workspace', 'add', 'quiet', '--static')).stdout).toContain(
+      'It is static: commands that only read the source work in it, and it is never built.'
+    );
+    expect((await cli(project, 'workspace', 'list')).stdout).toContain(
+      `still  ${TEST_PIN_KEY}  static  free  never leased\n`
+    );
+    const refused = await cli(project, 'build', '--workspace', 'still', '--json');
+    expect(refused.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(json(refused)).toMatchObject({ code: 'workspace-static' });
+    const both = await cli(project, 'workspace', 'add', 'x', '--static', '--build');
+    expect(both.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+  });
+
+  it('builds a new workspace in the same command, and reports what it was built from', async () => {
+    const project = await makeSourceProject(dir());
+    const added = await cli(project, 'workspace', 'add', 'alpha', '--build', '--for', 'round-7');
+    expect(added.exitCode).toBe(ExitCode.SUCCESS);
+    expect(added.stdout).toMatch(/Created workspace "alpha" at .*\nBuilt it in /);
+    const engine = join(project.host.workspaces, 'alpha', 'engine');
+    expect((await readMachLog(engine)).map((call) => call.args[0])).toContain('build');
+    const listed = json(await cli(project, 'workspace', 'list', '--json'));
+    expect(listed['workspaces']).toMatchObject([
+      {
+        name: 'alpha',
+        built: true,
+        static: false,
+        for: 'round-7',
+        build: {
+          kind: 'full',
+          checkout: project.root,
+          tree: expect.stringMatching(/^[0-9a-f]{40}$/) as string,
+          builtAt: expect.any(String) as string,
+        },
+      },
+    ]);
+    expect(listed['waiters']).toEqual([]);
+    expect((await cli(project, 'workspace', 'list')).stdout).toContain('  for round-7\n');
+  });
+
+  it('refuses --build before creating anything when the host limits do not allow it', async () => {
+    const project = await makeSourceProject(dir());
+    await writeFile(join(project.host.root, 'host.json'), '{"minFreeGb":1000000000}');
+    const low = await cli(project, 'workspace', 'add', 'alpha', '--build', '--json');
+    expect(low.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(json(low)).toMatchObject({ code: 'disk-low' });
+    await writeFile(join(project.host.root, 'host.json'), '{"maxWorkspaces":1}');
+    expect((await cli(project, 'workspace', 'add', 'alpha')).exitCode).toBe(ExitCode.SUCCESS);
+    const full = await cli(project, 'workspace', 'add', 'beta', '--json');
+    expect(json(full)).toMatchObject({ code: 'workspace-limit' });
+    expect(
+      (json(await cli(project, 'workspace', 'list', '--json'))['workspaces'] as unknown[]).length
+    ).toBe(1);
+  });
+
+  it('removes the workspaces added for a label, and wants a name or a label', async () => {
+    const project = await makeSourceProject(dir());
+    await cli(project, 'workspace', 'add', 'alpha', '--for', 'round-7');
+    await cli(project, 'workspace', 'add', 'beta', '--for', 'round-7');
+    await cli(project, 'workspace', 'add', 'gamma');
+    const lease = await acquireLock(workspaceLockPath(project.host, 'beta'), {});
+    try {
+      const removed = await cli(project, 'workspace', 'remove', '--for', 'round-7', '--json');
+      expect(removed.exitCode).toBe(ExitCode.SUCCESS);
+      expect(json(removed)).toMatchObject({ for: 'round-7', removed: ['alpha'], leased: ['beta'] });
+    } finally {
+      await lease.release();
+    }
+    expect((await cli(project, 'workspace', 'remove', '--for', 'round-7')).stdout).toBe(
+      'Removed workspace "beta"\n'
+    );
+    expect((await cli(project, 'workspace', 'remove', '--for', 'round-7')).stdout).toBe(
+      'No workspace was added for "round-7".\n'
+    );
+    expect((await cli(project, 'workspace', 'remove')).exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect((await cli(project, 'workspace', 'remove', 'gamma', '--for', 'x')).exitCode).toBe(
+      ExitCode.INVALID_ARGUMENT
     );
   });
 });
@@ -201,6 +286,7 @@ describe('fireforge workspace list --json, lease state', () => {
           unidentifiedHolders: 0,
           waiting: 0,
         },
+        quiet: { leased: false, leases: [], unidentifiedHolders: 0, waiting: 0 },
       });
       // Reading changed nothing: the same holders show again, and nobody lost a lock.
       expect(await state()).toEqual(busy);
@@ -226,6 +312,20 @@ describe('fireforge workspace list --json, lease state', () => {
     } finally {
       await lock.release();
     }
+  });
+  it('shows a holder it cannot identify as in use, in the text and in the document', async () => {
+    const project = await makeEngineProject(dir());
+    const workspace = await makeProjectEngine(project);
+    await mkdir(engineLockPath(project), { recursive: true });
+    await writeFile(join(engineLockPath(project), 'gate.1'), '{"pid": ');
+    expect((await cli(project, 'workspace', 'list')).stdout).toBe(
+      `engine  ${workspace.engineDir}  in use by 1 unidentified\n`
+    );
+    expect(json(await cli(project, 'workspace', 'list', '--json'))['engine']).toMatchObject({
+      holders: [],
+      leased: true,
+      unidentifiedHolders: 1,
+    });
   });
 });
 
@@ -259,4 +359,63 @@ describe('fireforge bootstrap', () => {
     expect(result.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(result.stderr).toContain('fireforge download');
   });
+});
+
+describe('fireforge with a workspace another FireForge version wrote', () => {
+  it('lists it as unreadable, passes it over with one warning, and refuses only a command that names it', async () => {
+    const project = await makeSourceProject(dir());
+    await cli(project, 'workspace', 'add', 'alpha');
+    await cli(project, 'workspace', 'add', 'beta');
+    const record = join(project.host.workspaces, 'alpha', 'workspace.json');
+    const document = JSON.parse(await readFile(record, 'utf8')) as {
+      workspace: Record<string, unknown>;
+    };
+    await writeFile(
+      record,
+      JSON.stringify({ ...document, workspace: { ...document.workspace, sandboxed: true } })
+    );
+
+    const listed = await cli(project, 'workspace', 'list', '--json');
+    expect(listed.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(listed)).toMatchObject({
+      workspaces: [{ name: 'beta' }],
+      unreadable: [
+        {
+          name: 'alpha',
+          path: join(project.host.workspaces, 'alpha'),
+          reason: expect.stringContaining('"workspace.sandboxed" is not a known key') as string,
+        },
+      ],
+    });
+    const text = await cli(project, 'workspace', 'list');
+    expect(text.stdout).toContain('alpha  unreadable  this FireForge cannot read its record');
+    expect(text.stdout).toContain('every checkout on this host should use the same version');
+
+    const built = await cli(project, 'build', '--ui');
+    expect(built.exitCode).toBe(ExitCode.SUCCESS);
+    expect(built.stderr.match(/Workspace "alpha" is passed over/g)).toHaveLength(1);
+    expect(json(await cli(project, 'workspace', 'list', '--json'))).toMatchObject({
+      workspaces: [{ name: 'beta', built: true }],
+    });
+
+    const named = await cli(project, 'build', '--workspace', 'alpha', '--json');
+    expect(named.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(json(named)).toMatchObject({ code: 'workspace-unreadable' });
+    expect((await cli(project, 'doctor')).stdout).toContain(
+      'this FireForge cannot read the record of "alpha"'
+    );
+
+    const repaired = await cli(project, 'workspace', 'repair', 'alpha', '--json');
+    expect(json(repaired)).toEqual({
+      schemaVersion: 1,
+      name: 'alpha',
+      repaired: true,
+      dropped: ['sandboxed'],
+      buildDropped: false,
+    });
+    expect(json(await cli(project, 'workspace', 'list', '--json'))).toMatchObject({
+      workspaces: [{ name: 'alpha' }, { name: 'beta' }],
+      unreadable: [],
+    });
+  }, 120_000);
 });

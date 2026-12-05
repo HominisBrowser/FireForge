@@ -26,7 +26,10 @@ export const reset = defineCommand({
       if (!ctx.interactive) {
         throw usageError('reset discards every change in engine/.', 'Pass --yes to confirm.');
       }
-      if (!(await confirm('Discard every change in engine/?'))) return;
+      if (!(await confirm('Discard every change in engine/?'))) {
+        ctx.out.json({ changed: false, snapshot: null });
+        return;
+      }
     }
     const result = await withEngineLock(
       project,

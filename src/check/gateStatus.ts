@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: EUPL-1.2
+/**
+ * `gate status`: where the verified ref is relative to HEAD, what the last
+ * gate on HEAD recorded, which lanes a gate of HEAD would run, and where the
+ * deep run stands. It changes nothing but the time a deep run was first
+ * found owed for the last deep pass, and can wait for a running gate of HEAD's commit and
+ * for the feedback runs of the checkout to end without taking a lock a gate needs or starting
+ * any work.
+ *
+ * Also here: starting a gate detached, since the caller is told about it as
+ * the status tells about any running gate.
+ */
+import { join } from 'node:path';
+
+import { git, isAncestor, resolveRevision } from '../git/index.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { COMMAND_WAIT_MS, PROGRESS_EVERY_MS } from '../kernel/lock.js';
+import { info } from '../kernel/log.js';
+import { isProcessAlive, startDetached } from '../kernel/process/index.js';
+import { isShuttingDown } from '../kernel/signals.js';
+import { formatDuration, sleep } from '../kernel/time.js';
+import type { Project } from '../project/index.js';
+import { type OwedControl, owedControls } from './controls.js';
+import { acceptanceState, type NotOwed } from './gateAccept.js';
+import { type DeepStatus, deepStatus } from './gateDeep.js';
+import { declaredEntries, deepEntryIds } from './gateEntries.js';
+import { dirtyPaths, type Head, headCommit } from './gateHead.js';
+import { type EntryState, entryStates, shortRun } from './gateLanes.js';
+import { headScenes } from './gateScenes.js';
+import {
+  type Acceptance,
+  describeRunning,
+  type EndedRun,
+  type FeedbackEnd,
+  type GateEntry,
+  readAcceptances,
+  readEndedRun,
+  readFeedbackEnds,
+  readResult,
+  readRunningGates,
+  type RunningGate,
+  VERIFIED_REF,
+} from './record.js';
+
+/** Where the verified ref is and what is known about HEAD. */
+export interface GateStatus {
+  head: string;
+  /** Whether the working tree equals HEAD. */
+  clean: boolean;
+  /** The verified commit, or undefined when no gate has passed yet. */
+  verified?: string;
+  /** How HEAD relates to the verified commit. */
+  relation: 'verified' | 'ahead' | 'diverged' | 'unverified';
+  /** Commits on HEAD since the verified one, when HEAD descends from it. */
+  ahead?: number;
+  /**
+   * The recorded result of HEAD in this checkout, when it still stands;
+   * `durationMs` is how long that run took by the clock, or null when the
+   * result does not say.
+   */
+  result?: { pass: boolean; finishedAt: string; durationMs: number | null; entries: GateEntry[] };
+  /** The run of HEAD in this checkout whose process ended without a verdict, when its record is left. */
+  died?: EndedRun;
+  /** Recorded and outstanding acceptances of HEAD's tree. */
+  accepted: Record<string, Acceptance>;
+  pending: string[];
+  /** Recorded acceptances (in `accepted`) that the gate owes again, because the scenes or the baseline differ from what was accepted, each with why. */
+  reopened: NotOwed[];
+  /** Declared acceptances nobody recorded and that HEAD's change does not owe, each with why. */
+  notOwed: NotOwed[];
+  /** Declared controls with no standing proof in this checkout, each with why. */
+  controls: OwedControl[];
+  /**
+   * The declared controls that are not in `controls` and whose proof was not
+   * judged, because the working tree has uncommitted changes: a proof stands
+   * for a committed tree.
+   */
+  unjudged: string[];
+  /** The scene comparisons the gate of HEAD made in this checkout, one per lane that has one. */
+  scenes: SceneStatus[];
+  /**
+   * The declared lanes and stress runs, each with whether a gate of HEAD runs
+   * it: `owed`, `not-owed` (its `paths` match no change since the verified
+   * commit, the commit needs only part of the gate, or it is verified
+   * already), or `deep`.
+   */
+  lanes: EntryState[];
+  /** Where the deep run stands for HEAD. */
+  deep: DeepStatus;
+  /** Gates running in this checkout right now; `onHead` marks the one judging HEAD. */
+  running: (RunningGate & { onHead: boolean })[];
+  /** The last feedback run of each feedback directory of this checkout, when it is over. */
+  feedback: FeedbackEnd[];
+  /** How long the status waited for a running gate of HEAD and the feedback runs, in milliseconds, when it was asked to wait. */
+  waitedMs?: number;
+}
+
+/** What the gate of HEAD found about one lane's scenes. */
+export interface SceneStatus {
+  lane: string;
+  /** The acceptance the comparison decides, or null. */
+  acceptance: string | null;
+  /** The commit the scenes were compared with, or null when there was none. */
+  baseline: string | null;
+  /** Changed, resized, added and removed scenes together. */
+  differing: number;
+  /** The page showing them side by side, or null when none was written. */
+  page: string | null;
+}
+
+/** How often a waiting status looks whether the gate still runs. */
+const WAIT_POLL_MS = 500;
+
+/** The file under the checkout's gate state that a detached gate appends its output to. */
+const DETACHED_OUTPUT = 'detached.log';
+/** How long the start of a detached gate is watched for the gate taking its run slot. */
+const DETACHED_SETTLE_MS = 15_000;
+
+/** A gate that was started detached. */
+export interface DetachedGate {
+  pid: number;
+  /** The file its stdout and stderr are appended to. */
+  output: string;
+  /**
+   * `running`: it holds its run slot, so `gate status` lists it. `ended`: it
+   * has ended already. `starting`: neither yet, as while it waits for
+   * another gate.
+   */
+  state: 'running' | 'ended' | 'starting';
+}
+
+/**
+ * Starts a gate as a process that outlives the caller: the leader of a
+ * session of its own, reading nothing, with its output appended to
+ * `gate/detached.log` in the checkout's state directory. It returns once the
+ * gate holds its run slot or has ended, a few seconds at most, so that a
+ * `gate status --wait` right after finds the gate it is to wait for.
+ *
+ * @param project - The project
+ * @param command - The program that runs the gate and its argument vector
+ * @param cwd - The directory the gate runs from
+ */
+export async function detachGate(
+  project: Project,
+  command: readonly string[],
+  cwd: string
+): Promise<DetachedGate> {
+  const [program = '', ...args] = command;
+  const output = join(project.paths.stateDir, 'gate', DETACHED_OUTPUT);
+  const pid = await startDetached(program, args, { cwd, output });
+  const until = Date.now() + DETACHED_SETTLE_MS;
+  for (;;) {
+    const running = await readRunningGates(project).catch(() => []);
+    if (running.some((gate) => gate.pid === pid)) return { pid, output, state: 'running' };
+    if (!isProcessAlive(pid)) return { pid, output, state: 'ended' };
+    if (Date.now() >= until) return { pid, output, state: 'starting' };
+    await sleep(WAIT_POLL_MS / 5);
+  }
+}
+
+/**
+ * Waits while a full gate of `commit` or a feedback run runs in this
+ * checkout. It reads the run's lock and its record; it holds nothing a gate
+ * waits for.
+ *
+ * @returns How long it waited, in milliseconds
+ * @throws `lock-timeout` (exit code 15) when the run still runs after `waitMs`
+ */
+async function waitForGate(project: Project, commit: string, waitMs: number): Promise<number> {
+  const startedAt = Date.now();
+  let lastProgress: number | undefined;
+  for (;;) {
+    const running = (await readRunningGates(project).catch(() => [])).find(
+      (gate) => gate.kind === 'feedback' || gate.commit === commit
+    );
+    const waited = Date.now() - startedAt;
+    if (running === undefined || isShuttingDown()) return waited;
+    const what = running.kind === 'feedback' ? 'feedback run' : `gate of ${commit.slice(0, 12)}`;
+    const where = `${what} (${describeRunning(running.pid, running.since, running.entries)})`;
+    if (waited >= waitMs) {
+      throw new FireForgeError(
+        'lock-timeout',
+        `${waitMs > 0 ? `Timed out after ${formatDuration(waitMs)} waiting for` : 'Not waiting for'} the running ${where}.`,
+        {
+          exitCode: ExitCode.LOCK_TIMEOUT,
+          hint: 'Wait for that run to end, or allow a longer wait with --wait-lock <seconds>.',
+        }
+      );
+    }
+    if (lastProgress === undefined || Date.now() - lastProgress >= PROGRESS_EVERY_MS) {
+      lastProgress = Date.now();
+      info(
+        `Waiting for the running ${where}: ` +
+          `${formatDuration(waited)} of up to ${formatDuration(waitMs)}. Nothing is started.`
+      );
+    }
+    await sleep(Math.max(1, Math.min(WAIT_POLL_MS, waitMs - waited)));
+  }
+}
+
+/** A deep status with nothing known and nothing owed: where no `gate.deep` is declared, and the base of one that could not be read. */
+const NO_DEEP: DeepStatus = {
+  scheduled: false,
+  entries: [],
+  commit: null,
+  ahead: null,
+  passedAt: null,
+  ageDays: null,
+  owed: false,
+  reasons: [],
+  owedSince: null,
+  grace: null,
+  forced: false,
+};
+
+/** The declared lanes and stress runs with whether a landing gate of HEAD runs each. */
+async function laneStates(
+  project: Project,
+  head: Head,
+  refs: { verified: string | undefined; descends: boolean; deep: DeepStatus }
+): Promise<EntryState[]> {
+  const { verified, descends, deep } = refs;
+  const lanes = declaredEntries(project).filter(
+    (entry) => entry.id.startsWith('lane:') || entry.id.startsWith('stress:')
+  );
+  if (lanes.length === 0) return [];
+  if (verified === head.commit) {
+    const why = 'HEAD is the verified commit, so a gate of it runs nothing';
+    return lanes.map((entry) => ({ id: entry.id, state: 'not-owed', why }));
+  }
+  // A commit that needs only part of the gate runs no lane at all.
+  const light =
+    verified !== undefined && descends && verified !== head.commit && !deep.forced
+      ? await shortRun(project, verified, head.commit).catch(() => undefined)
+      : undefined;
+  if (light !== undefined) {
+    const why = light.documentsOnly
+      ? 'only documents changed since the verified commit'
+      : 'only documents, control diffs and gate.controls changed since the verified commit';
+    return lanes.map((entry) => ({ id: entry.id, state: 'not-owed', why }));
+  }
+  return entryStates(project, head, lanes, {
+    verified,
+    deepRef: deep.commit ?? undefined,
+    deep: deep.forced,
+    allLanes: false,
+  });
+}
+
+/**
+ * Reads where the verified ref is relative to HEAD and what the last gate on
+ * HEAD recorded. It changes nothing but the time a deep run was first found
+ * owed.
+ *
+ * @param project - The project
+ * @param options - `wait` first waits while a gate of HEAD's commit or a
+ *   feedback run runs in this checkout, `waitMs` at most (default as long as
+ *   a run takes)
+ * @throws `gate-no-commit` (exit code 4); `lock-timeout` (exit code 15) when
+ *   a run that was waited for still runs after `waitMs`
+ */
+export async function gateStatus(
+  project: Project,
+  options: { wait?: boolean | undefined; waitMs?: number | undefined } = {}
+): Promise<GateStatus> {
+  const waitedMs =
+    options.wait === true
+      ? await waitForGate(
+          project,
+          (await headCommit(project)).commit,
+          options.waitMs ?? COMMAND_WAIT_MS
+        )
+      : undefined;
+  const checkedOut = await headCommit(project);
+  const { repository, commit: head, tree } = checkedOut;
+  const verified = await resolveRevision(repository, VERIFIED_REF, 'commit');
+  const descends = verified !== undefined && (await isAncestor(repository, verified, head));
+  const result = await readResult(project, head, tree);
+  const clean = (await dirtyPaths(repository)).length === 0;
+  const controls = await owedControls(project, clean ? { tree, commit: head } : undefined).catch(
+    () => []
+  );
+  const died = await readEndedRun(project, head).catch(() => undefined);
+  const acceptances = await acceptanceState(project, checkedOut, verified ?? null, {
+    deep: result?.deep === true,
+  });
+  const deep = await deepStatus(project, checkedOut, { record: true }).catch(
+    (error: unknown): DeepStatus =>
+      // Without gate.deep nothing is ever owed; with it, a status that cannot tell says so.
+      project.config.gate?.deep === undefined
+        ? NO_DEEP
+        : {
+            ...NO_DEEP,
+            scheduled: true,
+            entries: deepEntryIds(project),
+            grace: project.config.gate.deep.grace ?? null,
+            error: toError(error).message,
+          }
+  );
+  return {
+    head,
+    clean,
+    ...(verified === undefined ? {} : { verified }),
+    relation:
+      verified === undefined
+        ? 'unverified'
+        : verified === head
+          ? 'verified'
+          : descends
+            ? 'ahead'
+            : 'diverged',
+    ...(descends && verified !== head
+      ? {
+          ahead: Number(
+            (await git(['rev-list', '--count', `${verified}..${head}`], { cwd: repository })).trim()
+          ),
+        }
+      : {}),
+    ...(result === undefined
+      ? {}
+      : {
+          result: {
+            pass: result.pass,
+            finishedAt: result.finishedAt,
+            durationMs: result.durationMs ?? null,
+            entries: result.entries,
+          },
+        }),
+    ...(died === undefined ? {} : { died }),
+    accepted: await readAcceptances(repository, tree),
+    pending: acceptances.pending,
+    reopened: acceptances.reopened,
+    notOwed: acceptances.notOwed,
+    controls,
+    unjudged: clean
+      ? []
+      : (project.config.gate?.controls ?? [])
+          .map((control) => control.id)
+          .filter((id) => !controls.some((owed) => owed.id === id)),
+    scenes: (await headScenes(project, { commit: head, tree })).map(
+      ({ lane, acceptance, document }) => ({
+        lane,
+        acceptance: acceptance ?? null,
+        baseline: document.baseline,
+        differing: document.differing,
+        page: document.page,
+      })
+    ),
+    lanes: await laneStates(project, checkedOut, { verified, descends, deep }),
+    deep,
+    running: (await readRunningGates(project).catch(() => [])).map((gate) => ({
+      ...gate,
+      onHead: gate.commit === head,
+    })),
+    // Read after the running ones, so a run that ends in between is in one of the two.
+    feedback: await readFeedbackEnds(project),
+    ...(waitedMs === undefined ? {} : { waitedMs }),
+  };
+}

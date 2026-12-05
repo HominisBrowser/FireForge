@@ -5,7 +5,7 @@ import { engineFiles, textChangeSet, type TextStep } from './changes.js';
 import { testConfig } from './config.js';
 
 /** What {@link lintSteps} lints besides the steps. */
-export interface LintStepsOptions {
+interface LintStepsOptions {
   readonly groups?: readonly (string | ChangeGroup)[];
   /** Root keys of fireforge.json. */
   readonly config?: Readonly<Record<string, unknown>>;

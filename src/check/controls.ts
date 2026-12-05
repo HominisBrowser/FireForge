@@ -8,35 +8,21 @@
  * those, and documents, leaves the product code, the lanes and every other
  * control as the verified commit proved them. {@link lightChange} says
  * whether a change is that small and which controls it makes run again.
- * {@link owedControls} reads the control record against the declarations and
- * the checkout, and names every control that has no standing proof, with the
- * reason. Both inform: nothing here fails a gate.
+ * {@link owedControls} names every declared control that has no standing
+ * proof for the checkout, with the reason (`proofs.ts` judges each one).
+ * Both inform: nothing here fails a gate.
  */
 import { posix as posixPath, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import type { GateConfig } from '../config/index.js';
 import { changedPaths, readBlobs } from '../git/index.js';
-import { readBytesIfExists, toPosixPath } from '../kernel/fs.js';
+import { toPosixPath } from '../kernel/fs.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
-import { hash } from '../kernel/hash.js';
 import { isRecord, parseJson } from '../kernel/json.js';
 import type { Project } from '../project/index.js';
-import { type ControlRun, readControlRuns } from '../test/index.js';
+import { controlStandings, type OwedControl, type StandingHead } from './proofs.js';
 
-type Control = NonNullable<GateConfig['controls']>[number];
-
-/** Why a declared control has no standing proof. */
-export type OwedReason =
-  'never-run' | 'changed' | 'tree-changed' | 'missed' | 'wrong-red' | 'not-caught';
-
-/** A declared control that is owed a run. */
-export interface OwedControl {
-  id: string;
-  reason: OwedReason;
-  /** One sentence for a person. */
-  detail: string;
-}
+export type { OwedControl } from './proofs.js';
 
 /** A change that leaves the verified proof standing but for some controls. */
 export interface LightChange {
@@ -53,8 +39,9 @@ async function rawConfigAt(
   project: Project,
   revision: string
 ): Promise<{ rest: unknown; controls: Map<string, unknown> } | undefined> {
-  const spec = `${revision}:${posix(relative(project.root, project.paths.config))}`;
-  const text = (await readBlobs(project.root, [spec])).get(spec)?.toString('utf8');
+  const repository = project.checkout.worktree ?? project.root;
+  const spec = `${revision}:${posix(relative(repository, project.paths.config))}`;
+  const text = (await readBlobs(repository, [spec])).get(spec)?.toString('utf8');
   if (text === undefined) return undefined;
   let document;
   try {
@@ -133,7 +120,13 @@ export async function lightChange(
   from: string,
   to: string
 ): Promise<LightChange | undefined> {
-  const changed = (await changedPaths(project.root, from, to)).map(posix);
+  const repository = project.checkout.worktree ?? project.root;
+  const offset = posix(relative(repository, project.root));
+  const changed = (await changedPaths(repository, from, to))
+    .map(posix)
+    .map((path) =>
+      offset !== '' && path.startsWith(`${offset}/`) ? path.slice(offset.length + 1) : path
+    );
   const gate = project.config.gate;
   const documents = gate?.documents ?? [];
   const declared = gate?.controls ?? [];
@@ -178,81 +171,19 @@ export async function lightChange(
   return { rerun, documentsOnly };
 }
 
-const sameSet = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === b.length && [...a].sort().every((value, index) => value === [...b].sort()[index]);
-
-/** Whether a recorded run is of the control as declared now: same tests and same expected labels. */
-const sameDeclaration = (run: ControlRun, control: Control): boolean =>
-  run.diff.path === posix(control.diff) &&
-  sameSet(run.tests, [control.test]) &&
-  sameSet(run.expect, control.assertions);
-
-/** The runs that count for a declared control: its ID's, or an ad hoc run of exactly its declaration. */
-const runsOf = (runs: readonly ControlRun[], control: Control): ControlRun[] =>
-  runs.filter(
-    (run) => run.id === control.id || (run.id === undefined && sameDeclaration(run, control))
-  );
-
-const quoted = (labels: readonly string[]): string =>
-  labels.map((label) => JSON.stringify(label)).join(', ');
-
 /**
  * The declared controls that are owed a run, each with why: never run; the
- * diff or the declaration changed since the last run; the tree changed since
- * the last run caught; or the last run stayed green, went red beyond the
- * expected assertions, or was otherwise not caught.
+ * diff, the declaration, FireForge or the pinned Firefox changed since the
+ * last run; an input of the control changed since it was last caught; or the
+ * last run stayed green, went red beyond the expected assertions, or was
+ * otherwise not caught. A control with a standing proof is not listed
+ * ({@link controlStandings}).
  *
  * @param project - The project
- * @param head - The checked-out commit's tree, when the working tree equals it; without it a control is not owed for a changed tree
+ * @param head - The checked-out commit and its tree, when the working tree equals it; without it a control is not owed for a changed tree
  */
-export async function owedControls(
-  project: Project,
-  head?: { tree: string }
-): Promise<OwedControl[]> {
-  const declared = project.config.gate?.controls ?? [];
-  if (declared.length === 0) return [];
-  const runs = await readControlRuns(project);
-  const owed: OwedControl[] = [];
-  for (const control of declared) {
-    const last = runsOf(runs, control).at(-1);
-    const found = (reason: OwedReason, detail: string): void => {
-      owed.push({ id: control.id, reason, detail });
-    };
-    if (last === undefined) {
-      found('never-run', 'it has not run in this checkout');
-      continue;
-    }
-    const bytes = await readBytesIfExists(`${project.root}/${control.diff}`);
-    const identity = bytes === undefined ? '' : hash(bytes);
-    if (identity !== last.diff.hash || !sameDeclaration(last, control)) {
-      const what =
-        identity !== last.diff.hash ? 'its diff' : 'its declaration (tests or assertions)';
-      found('changed', `${what} changed since it last ran`);
-    } else if (last.outcome === 'missed') {
-      found('missed', 'the last run stayed green with the mutation applied');
-    } else if (last.outcome === 'wrong-red') {
-      found(
-        'wrong-red',
-        last.unexpected.length > 0
-          ? `the last run was red beyond the expected assertions: ${quoted(last.unexpected)}`
-          : `the last run was not red at exactly the expected assertions${last.why === undefined ? '' : ` (${last.why})`}`
-      );
-    } else if (last.outcome !== 'caught') {
-      found('not-caught', `the last run ended ${last.outcome}`);
-    } else if (head !== undefined && last.against.tree !== head.tree) {
-      const light =
-        last.against.tree === undefined
-          ? undefined
-          : await lightChange(project, last.against.tree, head.tree).catch(() => undefined);
-      if (light === undefined || light.rerun.includes(control.id)) {
-        found(
-          'tree-changed',
-          last.against.tree === undefined
-            ? 'it was last caught on a tree that was not committed'
-            : 'the tree changed since it was last seen caught'
-        );
-      }
-    }
-  }
-  return owed;
+export async function owedControls(project: Project, head?: StandingHead): Promise<OwedControl[]> {
+  return (await controlStandings(project, head)).flatMap((standing) =>
+    standing.owed === undefined ? [] : [standing.owed]
+  );
 }

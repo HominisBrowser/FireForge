@@ -113,7 +113,9 @@ const validator = s
       ? 'must run node on a committed script: node <script> [arguments]'
       : undefined;
   })
-  .describe('Judges what the harness produced, after it exits clean; nonzero reads red');
+  .describe(
+    'Judges what the harness produced, after it exits clean or its tests ran to their end red; nonzero reads red'
+  );
 
 /** The one form of mach argument a lane holds: a pref whose value names no path. */
 const machArgument = s
@@ -128,6 +130,12 @@ const machArgument = s
 const id = s.string({ pattern: ID_PATTERN, format: 'a lowercase ID such as "tiles"' });
 const tests = s.array(enginePath, { min: 1 });
 
+/** Marks an entry a landing gate leaves out. */
+const deep = s
+  .boolean()
+  .describe('Left out of a landing gate: only a deep run (gate --deep) runs it')
+  .default(false);
+
 const laneKeys = {
   id: id.describe('Lane ID'),
   files: tests.describe('Engine-relative globs or literal paths of the tests the lane runs'),
@@ -137,6 +145,12 @@ const laneKeys = {
     .describe('A browser per file, one browser for all, or a restart between files')
     .default('shards'),
   headed: s.boolean().describe('Runs with a visible window, holding the display').default(false),
+  quiet: s
+    .boolean()
+    .describe(
+      'Runs while no compile runs on the host: it waits for compiles, and compiles wait for it'
+    )
+    .default(false),
   env: environment.optional(),
   uploadDir: s
     .boolean()
@@ -144,22 +158,151 @@ const laneKeys = {
     .default(false),
   machArgs: s.array(machArgument, { min: 1 }).describe('Mach --setpref arguments').optional(),
   validate: validator.optional(),
+  paths: s
+    .array(text, { min: 1 })
+    .describe(
+      'Globs of repository paths that can affect the lane (a pattern without a slash matches a file name at any depth): the lane is owed only when a path changed since the verified commit matches one'
+    )
+    .optional(),
+  deep,
 };
 
-const laneSchema = s.object(laneKeys);
+/** Stays under the entry's output directory: the placeholder alone, or a path below it that never climbs. */
+function inArtifacts(value: string): string | undefined {
+  const inside = value === ARTIFACTS_PLACEHOLDER || value.startsWith(`${ARTIFACTS_PLACEHOLDER}/`);
+  const path = value.slice(ARTIFACTS_PLACEHOLDER.length + 1);
+  return inside && !path.includes(ARTIFACTS_PLACEHOLDER) && !/(^|\/)\.\.(\/|$)/.test(path)
+    ? undefined
+    : `must be ${ARTIFACTS_PLACEHOLDER} or a path under it, such as ${ARTIFACTS_PLACEHOLDER}/captures`;
+}
+
+/** When two pictures of a scene count as the same, where a declaration says nothing else. */
+export const DEFAULT_SCENE_TOLERANCE = { channel: 24, ratio: 0.0005 } as const;
+
+const sceneGlob = text.describe('Glob over scene names');
+
+const scenesSchema = s.object({
+  dir: s
+    .string({ pattern: /\S/, format: `a path starting ${ARTIFACTS_PLACEHOLDER}` })
+    .refine(inArtifacts)
+    .describe(
+      'Where the lane writes its scenes, in its output directory: each PNG directly in it is a scene named after the file'
+    ),
+  tolerance: s
+    .object({
+      channel: s
+        .int({ min: 0, max: 255 })
+        .describe('A pixel differs when its red, green, blue or alpha differs by more than this')
+        .default(DEFAULT_SCENE_TOLERANCE.channel),
+      ratio: s
+        .number({ min: 0, max: 1 })
+        .describe('A scene has changed when more than this share of its pixels differ')
+        .default(DEFAULT_SCENE_TOLERANCE.ratio),
+    })
+    .describe('When two pictures of a scene count as the same')
+    .default({ ...DEFAULT_SCENE_TOLERANCE }),
+  masks: s
+    .array(
+      s.object({
+        scene: sceneGlob,
+        rect: s
+          .array(s.int({ min: 0 }))
+          .refine(({ length, 2: width = 0, 3: height = 0 }) =>
+            length !== 4
+              ? `must be four numbers, [x, y, width, height] (got ${length})`
+              : width > 0 && height > 0
+                ? undefined
+                : 'must have a width and a height above 0'
+          )
+          .describe('[x, y, width, height] in pixels: what lies inside never counts'),
+      }),
+      { min: 1 }
+    )
+    .describe('Regions that vary from run to run, such as a date')
+    .optional(),
+  volatile: s
+    .array(sceneGlob, { min: 1 })
+    .describe(
+      'Scenes whose content varies from run to run: compared and listed apart, never counted as changed'
+    )
+    .optional(),
+  variants: s
+    .array(text, { min: 1 })
+    .describe(
+      'Name suffixes of the looks of a scene: on the page, a scene named <scene>-<variant> shares the row of <scene>, in this order'
+    )
+    .optional(),
+  acceptance: id
+    .describe(
+      'The gate.acceptance entry this comparison decides: owed exactly when a scene changed, was added or was removed'
+    )
+    .optional(),
+});
+
+const laneSchema = s.object({
+  ...laneKeys,
+  scenes: scenesSchema
+    .describe('Compares the screenshots the lane writes with those of the verified commit')
+    .optional(),
+});
 
 const stressSchema = s.object({
   ...laneKeys,
   repeat: positive.describe('How many times the lane runs; every repeat must pass'),
 });
 
-const controlSchema = s.object({
+const gtestSchema = s
+  .object({
+    id: id.describe('Native test entry ID'),
+    filters: s
+      .array(
+        s.string({
+          pattern: /^[A-Za-z0-9_.*?/:-]+$/,
+          format: 'a googletest filter such as "Suite.*"',
+        }),
+        { min: 1 }
+      )
+      .describe('googletest filters of the native tests the entry runs, joined into one run'),
+    repeat: positive.describe('How many times the tests run; every repeat must pass').optional(),
+    env: environment.optional(),
+    deep,
+  })
+  .refine(({ filters }) =>
+    filters.length > 1 && filters.some((filter) => filter.includes('-'))
+      ? 'combines an excluding filter with another; give one filter'
+      : undefined
+  );
+
+const controlObject = s.object({
   id: id.describe('Control ID'),
   diff: projectPath.describe('Committed diff holding the mutation'),
   test: enginePath.describe('Engine-relative test that must catch it'),
   assertions: s
     .array(text, { min: 1 })
-    .describe('Labels of the reds it must produce, every one and no other'),
+    .describe('Labels of the reds it must produce, every one, and no other but those in allowed'),
+  allowed: s
+    .array(text, { min: 1 })
+    .describe(
+      'Labels of reds it may also produce and need not: a red they name is not held against it'
+    )
+    .optional(),
+  headed: s
+    .boolean()
+    .describe('Runs its test with a visible window, holding the display')
+    .default(false),
+  lane: id
+    .describe(
+      'A declared lane whose way of running a test it takes: its dispatch, env, mach arguments, upload directory and window'
+    )
+    .optional(),
+  deep,
+});
+
+const controlSchema = controlObject.refine(({ assertions, allowed }) => {
+  const both = (allowed ?? []).find((label) => assertions.includes(label));
+  return both === undefined
+    ? undefined
+    : `names ${JSON.stringify(both)} in both assertions and allowed; a label is either required or allowed`;
 });
 
 const runSchema = s.object({
@@ -178,9 +321,45 @@ const acceptanceSchema = s.object({
   reason: text.describe('What the person decides'),
   evidence: s
     .array(
-      s.string({ pattern: /^(lane|stress|control|run):/, format: 'kind:id, such as lane:captures' })
+      s.string({
+        pattern: /^(lane|stress|gtest|control|run):/,
+        format: 'kind:id, such as lane:captures',
+      })
     )
-    .describe('Declared lanes, stress runs, controls or runs whose outputs the person looks at')
+    .describe(
+      'Declared lanes, stress runs, native test entries, controls or runs whose outputs the person looks at'
+    )
+    .optional(),
+  paths: s
+    .array(text, { min: 1 })
+    .describe(
+      'Globs of repository paths (a pattern without a slash matches a file name at any depth): the acceptance is owed only when a path changed since the verified commit matches one'
+    )
+    .optional(),
+});
+
+const deepSchema = s.object({
+  paths: s
+    .array(text, { min: 1 })
+    .describe(
+      'Globs of repository paths (a pattern without a slash matches a file name at any depth): a change to one since the last deep pass makes a deep run owed'
+    )
+    .optional(),
+  commits: s
+    .int({ min: 0 })
+    .describe(
+      'A deep run is owed when HEAD is more than this many commits ahead of the last deep pass'
+    )
+    .optional(),
+  days: s
+    .number({ min: 0 })
+    .describe('A deep run is owed when the last deep pass is older than this many days')
+    .optional(),
+  grace: s
+    .number({ min: 0 })
+    .describe(
+      'Days a deep run may stay owed: after them a landing gate runs the deep entries itself'
+    )
     .optional(),
 });
 
@@ -200,12 +379,39 @@ const gateObject = s.object({
     .optional(),
   lanes: byId(laneSchema, 'lane').describe('Groups of tests run as declared').optional(),
   stress: byId(stressSchema, 'stress').describe('Lanes run repeatedly').optional(),
+  gtest: byId(gtestSchema, 'gtest')
+    .describe("Native googletest cases of the engine, run through the engine's gtest route")
+    .optional(),
   controls: byId(controlSchema, 'control')
     .describe('Expected reds: a mutation each test must catch')
     .optional(),
   runs: byId(runSchema, 'run').describe('Smoke starts of the built browser').optional(),
   acceptance: byId(acceptanceSchema, 'acceptance')
     .describe('Decisions only a person can make, recorded by gate accept')
+    .optional(),
+  controlWorkers: s
+    .int({ min: 1 })
+    .describe(
+      'The most workspaces the controls of one gate run in at once: its own, and built ones of the pool that are free'
+    )
+    .default(2),
+  laneWorkers: s
+    .int({ min: 1 })
+    .describe(
+      'The most workspaces the lanes, stress runs and native test entries of one gate run in at once: its own, and built ones of the pool that are free'
+    )
+    .default(1),
+  budgetMinutes: s
+    .number({ min: 0 })
+    .refine((minutes) => (minutes > 0 ? undefined : 'must be above 0'))
+    .describe(
+      'Minutes a full gate may take: one that takes longer says so, with its three longest entries; the verdict is unchanged'
+    )
+    .optional(),
+  deep: deepSchema
+    .describe(
+      'When a deep run is owed; without it none ever is, and no landing gate runs deep entries'
+    )
     .optional(),
 });
 
@@ -215,11 +421,15 @@ export type GateConfig = Infer<typeof gateObject>;
 /** One declared lane; a stress entry is a lane with `repeat`. */
 export type GateLane = Infer<typeof laneSchema> & { repeat?: number };
 
+/** What a lane declares about the screenshots it writes. */
+export type GateScenes = Infer<typeof scenesSchema>;
+
 /** An acceptance can only stand on something the gate declares and runs. */
 function evidenceProblem(gate: GateConfig): string | undefined {
   const declared = new Set([
     ...(gate.lanes ?? []).map(({ id }) => `lane:${id}`),
     ...(gate.stress ?? []).map(({ id }) => `stress:${id}`),
+    ...(gate.gtest ?? []).map(({ id }) => `gtest:${id}`),
     ...(gate.controls ?? []).map(({ id }) => `control:${id}`),
     ...(gate.runs ?? []).map(({ id }) => `run:${id}`),
   ]);
@@ -232,7 +442,31 @@ function evidenceProblem(gate: GateConfig): string | undefined {
   return undefined;
 }
 
+/** A scene comparison can only decide an acceptance the gate declares. */
+function scenesProblem(gate: GateConfig): string | undefined {
+  const declared = new Set((gate.acceptance ?? []).map((entry) => entry.id));
+  const lost = (gate.lanes ?? []).find(
+    (lane) => lane.scenes?.acceptance !== undefined && !declared.has(lane.scenes.acceptance)
+  );
+  return lost === undefined
+    ? undefined
+    : `has lane "${lost.id}" naming acceptance "${lost.scenes?.acceptance ?? ''}" in scenes.acceptance, which gate.acceptance does not declare`;
+}
+
+/** A control can only take the way of running a test of a lane the gate declares. */
+function controlLaneProblem(gate: GateConfig): string | undefined {
+  const declared = new Set((gate.lanes ?? []).map((lane) => lane.id));
+  const lost = (gate.controls ?? []).find(
+    (control) => control.lane !== undefined && !declared.has(control.lane)
+  );
+  return lost === undefined
+    ? undefined
+    : `has control "${lost.id}" naming lane "${lost.lane ?? ''}", which gate.lanes does not declare`;
+}
+
 /** The `gate` section. */
 export const gateSection = gateObject
   .refine(evidenceProblem)
+  .refine(scenesProblem)
+  .refine(controlLaneProblem)
   .describe('What fireforge gate runs besides check');

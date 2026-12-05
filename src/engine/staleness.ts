@@ -3,6 +3,12 @@
  * Whether a workspace's build still matches its engine. The one answer
  * `test`, `run` and `package` all ask for.
  *
+ * A build marks the workspace as building in its state before mach starts,
+ * and a successful build clears the mark when it records its baseline. While
+ * the mark stands, an earlier build's baseline vouches for nothing: the build
+ * that failed or was killed may have replaced part of the output. The
+ * workspace is stale, needing at least that build.
+ *
  * A successful build records a baseline in the workspace's state: a snapshot
  * of the engine's working tree as a git tree (kept alive by a ref in the
  * engine's repository), a second one for the last full build, and the digest
@@ -30,12 +36,12 @@ import {
   commitTree,
   readBlobs,
   resolveRevision,
-  updateRef,
+  updateRefs,
 } from '../git/index.js';
 import { exists, readTextIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { type Infer, s } from '../kernel/schema.js';
-import { defineStateSection, readState, updateState } from '../project/index.js';
+import { defineStateSection, readStateIfReadable, updateState } from '../project/index.js';
 import { deliveryOf, readInstallIndex } from './installManifests.js';
 import { renderMozconfig } from './mozconfig.js';
 import { findBrowserBinary, movedFrom } from './objdir.js';
@@ -55,12 +61,24 @@ const baselineSection = defineStateSection(
     fullTree: s.string({ min: 1 }),
     /** SHA-256 of the mozconfig the object directory was configured with. */
     mozconfig: s.string({ min: 1 }),
+    /** The project directory whose source the build was made from. */
+    checkout: s.string().optional(),
   }),
   'fireforge build'
 );
 
 /** What a workspace records about its last successful build. */
 export type BuildBaseline = Infer<typeof baselineSection.schema>;
+
+const buildingSection = defineStateSection(
+  'building',
+  s.object({
+    /** The build that started and has not been recorded as successful. */
+    kind: s.enum(['full', 'ui']),
+    startedAt: s.string(),
+  }),
+  'fireforge build'
+);
 
 /** The answer of {@link buildStaleness}. */
 export type BuildStaleness =
@@ -185,6 +203,41 @@ export async function snapshotEngine(workspace: Workspace): Promise<EngineSnapsh
 }
 
 /**
+ * Marks the workspace's build as in progress, before mach starts: a build
+ * that fails or is killed leaves the mark, and only {@link recordBuild}
+ * clears it.
+ *
+ * @param workspace - The workspace
+ * @param kind - The build about to run
+ */
+export async function markBuilding(workspace: Workspace, kind: BuildKind): Promise<void> {
+  await updateState(
+    workspace,
+    buildingSection,
+    () => ({ kind, startedAt: new Date().toISOString() }),
+    { replaceUnreadable: true }
+  );
+}
+
+/**
+ * The build a workspace was left owing: the one that started and was never
+ * recorded as successful. A mark this FireForge cannot read counts as a full
+ * build.
+ *
+ * @param workspace - The workspace
+ * @returns Undefined when no build is marked
+ */
+export async function interruptedBuild(
+  workspace: Pick<Workspace, 'paths'>
+): Promise<BuildKind | undefined> {
+  const read = { unreadable: false };
+  const marked = await readStateIfReadable(workspace, buildingSection, () => {
+    read.unreadable = true;
+  });
+  return read.unreadable ? 'full' : marked?.kind;
+}
+
+/**
  * Records that a build of the workspace succeeded, as the baseline
  * {@link buildStaleness} measures from.
  *
@@ -200,26 +253,45 @@ export async function recordBuild(
 ): Promise<BuildBaseline> {
   const { engineDir } = workspace;
   const { tree, mozconfig } = snapshot;
-  await updateRef(engineDir, 'refs/fireforge/build/last', tree);
-  if (kind === 'full') await updateRef(engineDir, 'refs/fireforge/build/full', tree);
-  const recorded = await updateState(workspace, baselineSection, (previous) => ({
-    kind,
-    builtAt: new Date().toISOString(),
-    tree,
-    // A UI build on top of nothing recorded can only follow a full build made elsewhere.
-    fullTree: kind === 'full' ? tree : (previous?.fullTree ?? tree),
-    mozconfig,
-  }));
+  const refs = kind === 'full' ? ['last', 'full'] : ['last'];
+  await updateRefs(
+    engineDir,
+    refs.map((ref) => ({ ref: `refs/fireforge/build/${ref}`, value: tree }))
+  );
+  const recorded = await updateState(
+    workspace,
+    baselineSection,
+    (previous) => ({
+      kind,
+      builtAt: new Date().toISOString(),
+      tree,
+      // A UI build on top of nothing recorded can only follow a full build made elsewhere.
+      fullTree: kind === 'full' ? tree : (previous?.fullTree ?? tree),
+      mozconfig,
+      checkout: workspace.project.root,
+    }),
+    // A record another FireForge version wrote in a form this one cannot read is replaced.
+    { replaceUnreadable: true }
+  );
+  // Cleared only once the baseline stands: a crash between the two leaves the workspace stale.
+  await updateState(workspace, buildingSection, () => undefined, { replaceUnreadable: true });
   return recorded as BuildBaseline;
 }
 
 /**
- * The baseline of a workspace's last successful build.
+ * The baseline of a workspace's last successful build. A record this
+ * FireForge cannot read (another version wrote it with a key this one does
+ * not know) reads as no record: nothing then says the build is current, so
+ * the next build is a full one.
  *
  * @param workspace - The workspace
+ * @param unreadable - Told why, when a record is there and cannot be read
  */
-export function readBuildBaseline(workspace: Workspace): Promise<BuildBaseline | undefined> {
-  return readState(workspace, baselineSection);
+export function readBuildBaseline(
+  workspace: Pick<Workspace, 'paths'>,
+  unreadable?: (reason: string) => void
+): Promise<BuildBaseline | undefined> {
+  return readStateIfReadable(workspace, baselineSection, unreadable);
 }
 
 function stale(needs: BuildKind, why: string, paths: string[] = []): BuildStaleness {
@@ -269,14 +341,39 @@ async function unserved(workspace: Workspace, paths: readonly string[]): Promise
 }
 
 /**
- * Whether the workspace's development build matches its engine.
+ * Whether the workspace's development build matches its engine. A build that
+ * started and was never recorded as successful makes it stale whatever the
+ * tree says, needing at least that build.
  *
  * @param workspace - The workspace
  * @returns `fresh`, or what changed and the smallest build that catches up
  */
 export async function buildStaleness(workspace: Workspace): Promise<BuildStaleness> {
+  const owed = await interruptedBuild(workspace);
+  const staleness = await treeStaleness(workspace);
+  if (owed === undefined) return staleness;
+  const why = `a ${owed} build of this workspace started and did not end successfully, so its output may be partly replaced`;
+  if (staleness.state === 'fresh') return stale(owed, why);
+  return {
+    ...staleness,
+    needs: owed === 'full' ? 'full' : staleness.needs,
+    why: `${why}; also ${staleness.why}`,
+  };
+}
+
+/** Whether the engine's tree matches what the last recorded build read. */
+async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
   const { engineDir, objDir, project } = workspace;
-  const baseline = await readBuildBaseline(workspace);
+  let unreadable: string | undefined;
+  const baseline = await readBuildBaseline(workspace, (reason) => {
+    unreadable = reason;
+  });
+  if (unreadable !== undefined) {
+    return stale(
+      'full',
+      `the record of this workspace's last build is not one this FireForge reads (${unreadable}); another FireForge version probably wrote it`
+    );
+  }
   if (baseline === undefined) return stale('full', 'no build of this workspace is recorded');
   if ((await findBrowserBinary(objDir, project.config.binaryName)) === undefined) {
     return stale('full', 'the object directory holds no launchable browser');

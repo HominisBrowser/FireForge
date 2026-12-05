@@ -121,6 +121,7 @@ describe('mutateQueue', () => {
     const fixture = await threePatches();
     const project = await fixture.project();
     const before = await files(fixture.patches);
+    const manifest = await readFile(join(fixture.patches, 'patches.json'), 'utf8');
     const sidebar = await readFile(join(fixture.patches, '001-ui-sidebar.patch'));
     // A directory where the renamed patch's file has to go makes that write fail.
     await mkdir(join(fixture.patches, '005-infra-pipeline.patch'));
@@ -134,6 +135,7 @@ describe('mutateQueue', () => {
     ).rejects.toThrow();
     expect(await files(fixture.patches)).toEqual([...before, '005-infra-pipeline.patch'].sort());
     expect(await readFile(join(fixture.patches, '001-ui-sidebar.patch'))).toEqual(sidebar);
+    expect(await readFile(join(fixture.patches, 'patches.json'), 'utf8')).toBe(manifest);
     expect((await loadQueue(project)).patches.map((patch) => patch.name)).toEqual([
       'ui-sidebar',
       'infra-ci',
@@ -216,32 +218,6 @@ describe('mutateQueue', () => {
       })
     ).rejects.toMatchObject({ code: 'queue-invalid' });
     expect(await readFile(join(fixture.patches, 'patches.json'), 'utf8')).toBe(manifest);
-  });
-
-  it('rolls every file back when a write fails part way', async () => {
-    const fixture = await threePatches();
-    const project = await fixture.project();
-    const manifest = await readFile(join(fixture.patches, 'patches.json'), 'utf8');
-    const listing = await files(fixture.patches);
-    await mkdir(join(fixture.patches, '030-ui-blocked.patch'));
-    await expect(
-      mutateQueue(project, 'test', (draft) => {
-        const first = draft.patches[0];
-        if (first !== undefined) first.body = Buffer.from(BODY('changed.js'));
-        draft.patches.push({
-          order: 30,
-          name: 'ui-blocked',
-          description: '',
-          firefox: STAMP,
-          body: Buffer.from(BODY('b')),
-        });
-      })
-    ).rejects.toThrow();
-    expect(await readFile(join(fixture.patches, 'patches.json'), 'utf8')).toBe(manifest);
-    expect(await readFile(join(fixture.patches, '001-ui-sidebar.patch'), 'utf8')).toContain(
-      'sidebar'
-    );
-    expect(await files(fixture.patches)).toEqual([...listing, '030-ui-blocked.patch'].sort());
   });
 });
 

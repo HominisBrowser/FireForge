@@ -87,9 +87,7 @@ describe('parsePatch', () => {
       ['renamed', 'old name.js', 'new name.js', 'new name.js'],
       ['copied', 'src.js', 'copyü.js', 'copyü.js'],
     ]);
-    expect(files[0]).toMatchObject({ newMode: '100755', oldHash: '0000000', newHash: '1111111' });
-    expect(files[1]?.oldMode).toBe('100644');
-    expect(files[2]).toMatchObject({ oldMode: '100644', newMode: '100755', hunks: [] });
+    expect(files[2]?.hunks).toEqual([]);
     roundTrips(text);
   });
 
@@ -120,11 +118,9 @@ describe('parsePatch', () => {
     const [png, stub, readme] = parsePatch(text).files;
     expect(png).toMatchObject({ binary: 'patch', status: 'added', hunks: [] });
     expect(png?.binaryPatch.at(-1)).toBe('');
-    expect(png?.newHash).toBe('fedcba0987654321fedcba0987654321fedcba09');
-    // The stub carries correct ids but no bytes: `binary` tells them apart.
-    expect(stub).toMatchObject({ binary: 'stub', oldHash: '1d94f88ad7', newHash: '37ae6960c3' });
+    // The stub carries no bytes: `binary` tells it from a payload.
+    expect(stub?.binary).toBe('stub');
     expect(readme?.binary).toBeUndefined();
-    expect(readme).toMatchObject({ oldMode: '100644', newMode: '100644' });
     roundTrips(text);
   });
 

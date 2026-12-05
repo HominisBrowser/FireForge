@@ -5,6 +5,7 @@
  * policy, typecheck scope, `status` and `verify` read this and never learn
  * the storage.
  */
+import type { Pristine } from '../engine/index.js';
 import { defined } from '../kernel/errors.js';
 import { readBytes } from '../kernel/fs.js';
 import { mapLimit } from '../kernel/time.js';
@@ -19,7 +20,6 @@ import {
 } from '../project/index.js';
 import { planGroups } from './groups.js';
 import { diffSections, readPristineBlobs, writeDeltaTrees } from './objects.js';
-import type { Pristine } from './records.js';
 import { readSourceTree, type SourceEntry, type SourceProblem, type SourceTree } from './tree.js';
 
 /** Files read at once while classifying content. */

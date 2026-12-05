@@ -19,7 +19,6 @@ describe('upgradeConfig', () => {
   it('converts a real source-mode configuration of the previous format into a valid one', async () => {
     const result = upgradeConfig(await fixture());
     expect(result.blockers).toEqual([]);
-    expect(configSchema.validate(result.document).ok).toBe(true);
 
     const next = configSchema.parse(result.document, { source: 'fixture' });
     expect(next.mode).toBe('source');

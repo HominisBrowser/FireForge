@@ -62,6 +62,8 @@ export interface HostPaths {
   readonly locks: string;
   /** Downloaded archives. */
   readonly cache: string;
+  /** The screenshots of verified commits, per repository. */
+  readonly scenes: string;
 }
 
 interface ProjectBase {
@@ -132,6 +134,7 @@ export function hostPaths(env: Environment = process.env): HostPaths {
     workspaces: join(root, 'workspaces'),
     locks: join(root, 'locks'),
     cache: join(root, 'cache'),
+    scenes: join(root, 'scenes'),
   };
 }
 
@@ -184,6 +187,25 @@ export async function loadProject(cwd: string, env: Environment = process.env): 
       sourceMetadata: join(root, source.metadataRoot),
     },
   };
+}
+
+/**
+ * {@link loadProject} for a command that also works outside a project.
+ *
+ * @param cwd - Where the command was run
+ * @param env - The environment of the invocation
+ * @returns The project, or undefined when `cwd` is in none; every other loading error propagates
+ */
+export async function loadProjectIfAny(
+  cwd: string,
+  env: Environment = process.env
+): Promise<Project | undefined> {
+  try {
+    return await loadProject(cwd, env);
+  } catch (error: unknown) {
+    if (error instanceof FireForgeError && error.code === 'project-not-found') return undefined;
+    throw error;
+  }
 }
 
 /** A path as the configuration writes it, resolved to the tree it names. */

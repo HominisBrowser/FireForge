@@ -12,14 +12,26 @@
  * signalled: it is waited for under `--wait-lock`, or the run is refused
  * naming it.
  *
+ * Ports are shared by the whole host, so they are kept apart by host locks
+ * rather than by looking who listens: a harness checks that a port is free
+ * and binds it seconds later, and two runs that look in the same moment
+ * both see it free ({@link openRunPorts}).
+ *
  * Every harness process inherits two environment markers: the run's id, and
  * the engine it runs in. A helper that detaches into a session of its own
  * (xpcshell's `moz-http2.js` server) leaves the process group but keeps its
  * environment, which is how teardown still finds it.
  */
 import { createServer } from 'node:net';
+import { join } from 'node:path';
 
-import { PROGRESS_EVERY_MS, PROGRESS_FIRST_MS } from '../kernel/lock.js';
+import {
+  acquireLock,
+  type HeldLock,
+  PROGRESS_EVERY_MS,
+  PROGRESS_FIRST_MS,
+  tryAcquireLock,
+} from '../kernel/lock.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import {
   commandNamesRoot,
@@ -209,10 +221,26 @@ export async function sweepRun(
   return { reaped: signalled.length - survivors.length, survivors: left };
 }
 
-/** Marionette's default control port. */
+/** Marionette's default control port, which a harness FireForge gives no port of its own binds. */
 const MARIONETTE_PORT = 2828;
 /** The ports desktop mochitest's servers bind: HTTP, ssltunnel, WebSocket. */
 const SERVER_PORTS = [8888, 4443, 9988] as const;
+/**
+ * The Marionette ports FireForge hands to mochitest runs. The range lies
+ * below what a kernel gives out for a port it is asked to choose, so a
+ * harness that picks a free port by itself never lands in it.
+ */
+const MARIONETTE_RANGE = { first: 28_300, last: 28_699 } as const;
+/**
+ * How a harness start waits for its turn. `floorMs` is the least it waits,
+ * whatever the run's own wait is, so that the lanes one gate runs side by
+ * side queue for the turn and do not refuse each other: a turn is held for
+ * {@link START_HOLD_MS} at most, so ten minutes are several starts' worth.
+ * The tests shorten it.
+ */
+export const startTurn: { floorMs: number } = { floorMs: 10 * 60_000 };
+/** The longest one harness start keeps the others waiting. */
+const START_HOLD_MS = 2 * 60_000;
 
 /**
  * Reads the listener pids of `lsof -F p` output.
@@ -262,6 +290,21 @@ export function harnessFallsBack(runtests: string | undefined): {
   };
 }
 
+/** Whether a loopback TCP port can be bound right now. */
+export async function portIsFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once('error', () => {
+      resolve(false);
+    });
+    server.listen(port, '127.0.0.1', () => {
+      server.close(() => {
+        resolve(true);
+      });
+    });
+  });
+}
+
 /** A free loopback TCP port, chosen by the kernel. */
 export async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -279,13 +322,13 @@ export async function freePort(): Promise<number> {
 
 /** How {@link preparePorts} treats a port another process holds. */
 export interface PortOptions {
-  /** `auto`: step aside for a foreign holder where the harness can move. */
+  /** `auto`: step aside for a foreign holder of a server port where the harness can move. */
   ports: 'fixed' | 'auto';
   /** What the engine's harness can move by itself. */
   fallback: { servers: boolean; marionette: boolean };
   /** How long to wait for a foreign holder to let go, in milliseconds. */
   waitMs: number;
-  /** The ports to check, in order; the harness's own by default. */
+  /** The ports to check, in order; the mochitest server ports by default. */
   checkPorts?: readonly number[];
 }
 
@@ -307,26 +350,20 @@ async function isOwnedLeftover(holder: HostProcess, workspace: HostWorkspace): P
 }
 
 /**
- * Makes the ports a browser harness binds usable: a leftover of this
- * workspace is terminated, a foreign holder is waited for or, under
- * `auto`, stepped around (Marionette moves to a free port FireForge picks;
- * a server port only where the harness falls back by itself).
+ * Makes ports a browser harness binds usable: a leftover of this workspace
+ * is terminated, and a foreign holder is waited for or, under `auto` where
+ * the harness falls back by itself, stepped around.
  *
  * @param workspace - The engine and object directory
  * @param options - See {@link PortOptions}
- * @returns The mach arguments that move Marionette, if it moved
  * @throws `port-busy` naming the holder when the wait expires, or when a leftover
  *   of this workspace holding a port could not be terminated
  */
-export async function preparePorts(
-  workspace: HostWorkspace,
-  options: PortOptions
-): Promise<string[]> {
+export async function preparePorts(workspace: HostWorkspace, options: PortOptions): Promise<void> {
   const startedAt = Date.now();
   const deadline = startedAt + options.waitMs;
   let lastProgress = startedAt;
-  const args: string[] = [];
-  for (const port of options.checkPorts ?? [MARIONETTE_PORT, ...SERVER_PORTS]) {
+  for (const port of options.checkPorts ?? SERVER_PORTS) {
     let terminations = 0;
     for (;;) {
       const holder = await portHolder(port);
@@ -342,14 +379,8 @@ export async function preparePorts(
         throw refusal(
           'port-busy',
           `Port ${port} is held by PID ${holder.pid}, a leftover of this workspace that could not be cleared: ${holder.command.slice(0, 200)}`,
-          'Stop it by hand, or set test.mochitestPorts to "auto".'
+          'Stop it by hand.'
         );
-      }
-      if (options.ports === 'auto' && port === MARIONETTE_PORT) {
-        const moved = await freePort();
-        info(`Marionette port ${port} is held by PID ${holder.pid}; this run uses port ${moved}.`);
-        args.push(`--setpref=marionette.port=${moved}`, `--marionette=127.0.0.1:${moved}`);
-        break;
       }
       if (options.ports === 'auto' && options.fallback.servers) {
         info(
@@ -361,7 +392,9 @@ export async function preparePorts(
         throw refusal(
           'port-busy',
           `Port ${port} is held by PID ${holder.pid}, which is not a leftover of this workspace: ${holder.command.slice(0, 200)}`,
-          'Stop it, allow a longer wait with --wait-lock <seconds>, or set test.mochitestPorts to "auto".'
+          options.ports === 'auto'
+            ? 'Stop it, or allow a longer wait with --wait-lock <seconds>.'
+            : 'Stop it, allow a longer wait with --wait-lock <seconds>, or set test.mochitestPorts to "auto".'
         );
       }
       if (
@@ -377,5 +410,244 @@ export async function preparePorts(
       await sleep(Math.min(1_000, Math.max(0, deadline - Date.now())));
     }
   }
-  return args;
+}
+
+/** Where the host lock of a port lives: whoever holds it is the one FireForge run using that port. */
+const portLock = (locks: string, port: number): string => join(locks, `port-${port}`);
+
+/** A Marionette port no other FireForge run on the host uses while it is held. */
+export interface PortLease {
+  readonly port: number;
+  release(): Promise<void>;
+}
+
+/** How {@link leaseMarionettePort} looks for a port. */
+export interface LeaseOptions {
+  /** Start after this port, so a renewed lease is another port. */
+  after?: number;
+  /** The ports to lease from; FireForge's range by default. */
+  range?: { first: number; last: number };
+  /** Describes the holder to whoever reads the lock. */
+  holder?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Leases a Marionette port: the first of the range whose host lock is free
+ * and that nothing is bound to. The lock is what keeps two runs apart, also
+ * between two browsers of one run, when the port is bound by nobody.
+ *
+ * @param locks - The host's lock directory
+ * @param options - See {@link LeaseOptions}
+ * @throws `port-busy` when every port of the range is leased or bound
+ */
+export async function leaseMarionettePort(
+  locks: string,
+  options: LeaseOptions = {}
+): Promise<PortLease> {
+  const { first, last } = options.range ?? MARIONETTE_RANGE;
+  const size = last - first + 1;
+  const from =
+    options.after !== undefined && options.after >= first && options.after <= last
+      ? options.after + 1 - first
+      : 0;
+  for (let step = 0; step < size; step += 1) {
+    const port = first + ((from + step) % size);
+    const lock = await tryAcquireLock(portLock(locks, port), {
+      label: `port ${port}`,
+      ...(options.holder === undefined ? {} : { info: options.holder }),
+    });
+    if (lock === undefined) continue;
+    if (await portIsFree(port)) return { port, release: () => lock.release() };
+    await lock.release();
+  }
+  throw refusal(
+    'port-busy',
+    `No Marionette port between ${first} and ${last} is free: each is leased by another FireForge run or bound by another process.`,
+    'Wait for other test runs on this host to end; "fireforge workspace list" names them.'
+  );
+}
+
+/** What a run tells {@link openRunPorts}. */
+export interface RunPortOptions extends Omit<PortOptions, 'checkPorts'> {
+  /** The host's lock directory. */
+  locks: string;
+  /** Whether the run has mochitest dispatches, which get a Marionette port of their own. */
+  mochitest: boolean;
+  /** Whether the run has `mach test` dispatches, whose harness binds Marionette's default port. */
+  generic: boolean;
+  /** Describes the run to whoever waits on one of its ports. */
+  holder?: Readonly<Record<string, string>>;
+  /** The ports the harness binds when it is given none; the harness's own by default. */
+  harnessPorts?: { marionette: number; servers: readonly number[] };
+}
+
+/** The ports of one test run, held until {@link RunPorts.release}. */
+export interface RunPorts {
+  /** The Marionette port the run's mochitest dispatches use, when it has any. */
+  readonly marionette: number | undefined;
+  /** The mach arguments that put a mochitest dispatch on that port. */
+  marionetteArgs(): string[];
+  /** Leases another Marionette port, for a browser that could not start on this one. */
+  renewMarionette(): Promise<void>;
+  /**
+   * Takes this run's turn to start a browser harness, and under it checks
+   * once more that no process outside FireForge holds a port the harness
+   * binds as it is. Call the function it returns when the harness is up or
+   * gone; the turn also ends by itself after two minutes.
+   *
+   * @param suite - The harness about to start: a `mach test` one binds Marionette's default port
+   * @throws `lock-timeout` (exit code 15) when the turn does not come within
+   *   the run's wait or ten minutes, whichever is longer, and `port-busy`
+   *   when a foreign process keeps such a port past the run's wait
+   */
+  guardStart(suite: 'mochitest' | 'generic'): Promise<() => void>;
+  release(): Promise<void>;
+}
+
+/**
+ * Takes the ports a browser run needs, so that no two FireForge runs on the
+ * host bind the same one:
+ *
+ * - **Marionette.** A mochitest dispatch gets a port leased from FireForge's
+ *   range for the whole run. A `mach test` dispatch takes no port argument,
+ *   so its run holds the host lock of Marionette's default port instead.
+ * - **Server ports.** The run holds the host lock of each default server
+ *   port: shared where the harness moves away from a busy port by itself and
+ *   the project allows it (`auto`), so such runs overlap and the check and
+ *   the bind of each harness start happen under {@link RunPorts.guardStart};
+ *   exclusively otherwise, so a run that needs the ports as they are runs
+ *   beside no other browser run, moving or not.
+ *
+ * @param workspace - The engine and object directory
+ * @param options - See {@link RunPortOptions}
+ * @throws `lock-timeout` (exit code 15) when another run kept a fixed port
+ *   past the wait, and what {@link preparePorts} and {@link leaseMarionettePort} throw
+ */
+export async function openRunPorts(
+  workspace: HostWorkspace,
+  options: RunPortOptions
+): Promise<RunPorts> {
+  const described = options.holder === undefined ? {} : { info: options.holder };
+  const leasing = options.holder === undefined ? {} : { holder: options.holder };
+  const held: HeldLock[] = [];
+  let lease: PortLease | undefined;
+  const release = async (): Promise<void> => {
+    await lease?.release();
+    lease = undefined;
+    for (const lock of held.splice(0).reverse()) await lock.release();
+  };
+  const usual = options.harnessPorts ?? { marionette: MARIONETTE_PORT, servers: SERVER_PORTS };
+  const moves = options.ports === 'auto' && options.fallback.servers;
+  const taken: { port: number; mode: 'exclusive' | 'shared' }[] = [
+    ...(options.generic ? [{ port: usual.marionette, mode: 'exclusive' as const }] : []),
+    // A run that moves holds the default ports shared: it keeps a run that needs them as they are out, and no other.
+    ...usual.servers.map((port) => ({
+      port,
+      mode: moves ? ('shared' as const) : ('exclusive' as const),
+    })),
+  ];
+  try {
+    for (const { port, mode } of taken) {
+      held.push(
+        await acquireLock(portLock(options.locks, port), {
+          label: `port ${port}`,
+          mode,
+          waitMs: options.waitMs,
+          ...described,
+        })
+      );
+    }
+    // The Marionette port of a mach test run is waited for whatever the project allows.
+    if (options.generic) {
+      await preparePorts(workspace, { ...options, ports: 'fixed', checkPorts: [usual.marionette] });
+    }
+    await preparePorts(workspace, { ...options, checkPorts: usual.servers });
+    if (options.mochitest) lease = await leaseMarionettePort(options.locks, leasing);
+  } catch (error: unknown) {
+    await release();
+    throw error;
+  }
+  return {
+    get marionette() {
+      return lease?.port;
+    },
+    marionetteArgs: () =>
+      lease === undefined
+        ? []
+        : [`--setpref=marionette.port=${lease.port}`, `--marionette=127.0.0.1:${lease.port}`],
+    async renewMarionette() {
+      if (lease === undefined) return;
+      const previous = lease;
+      lease = await leaseMarionettePort(options.locks, { ...leasing, after: previous.port });
+      await previous.release();
+      info(`This run moves from Marionette port ${previous.port} to ${lease.port}.`);
+    },
+    guardStart: (suite) =>
+      guardStart(workspace, options, [
+        ...(suite === 'generic' ? [usual.marionette] : []),
+        ...(moves ? [] : usual.servers),
+      ]),
+    release,
+  };
+}
+
+/** The first of `ports` that some process listens on. */
+async function firstHeld(ports: readonly number[]): Promise<number | undefined> {
+  for (const port of ports) {
+    if ((await portHolder(port)) !== undefined) return port;
+  }
+  return undefined;
+}
+
+/**
+ * Waits for this run's turn to start a browser harness. A harness checks
+ * which ports are free and binds them a moment later; two that start in the
+ * same moment both find a port free. One start at a time on the host closes
+ * that window.
+ *
+ * Under the turn the ports the harness must bind as they are (`needed`) are
+ * looked at once more: a process outside FireForge may have taken one since
+ * the run began. It is waited for without the turn, so other runs keep
+ * starting, and the turn is taken again afterwards.
+ *
+ * The wait for the turn is the run's own wait, and at least ten minutes. A
+ * start that gets no turn in that time does not go ahead without it.
+ *
+ * @throws `lock-timeout` when the turn does not come in time, `port-busy`
+ *   when a foreign process keeps a needed port past the run's wait
+ */
+async function guardStart(
+  workspace: HostWorkspace,
+  options: RunPortOptions,
+  needed: readonly number[]
+): Promise<() => void> {
+  const turnDeadline = Date.now() + Math.max(options.waitMs, startTurn.floorMs);
+  const portDeadline = Date.now() + options.waitMs;
+  for (;;) {
+    const lock = await acquireLock(join(options.locks, 'harness-start'), {
+      label: 'harness start',
+      waitMs: Math.max(0, turnDeadline - Date.now()),
+      ...(options.holder === undefined ? {} : { info: options.holder }),
+    });
+    if ((await firstHeld(needed)) !== undefined) {
+      await lock.release();
+      await preparePorts(workspace, {
+        ...options,
+        ports: 'fixed',
+        waitMs: Math.max(0, portDeadline - Date.now()),
+        checkPorts: needed,
+      });
+      continue;
+    }
+    let done = false;
+    const end = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      void lock.release().catch(() => undefined);
+    };
+    const timer = setTimeout(end, START_HOLD_MS);
+    timer.unref();
+    return end;
+  }
 }

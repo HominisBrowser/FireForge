@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { engineLockPath } from '../engine/index.js';
+import { speedReader } from '../git/index.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
@@ -131,6 +132,28 @@ describe('fireforge doctor', () => {
     expect(checks(result)).not.toHaveProperty('pristine');
   });
 
+  it('shows how long a git call takes against the limit, as a warning above it, and nothing when the check is off', async () => {
+    await writeTree(dir(), { 'fireforge.json': '{ "name": 1 }' });
+    const fast = await cli({ root: dir() }, 'doctor', '--json');
+    expect(checks(fast)['speed']).toMatchObject({
+      status: 'ok',
+      detail: 'A git call takes 9 ms (limit 75 ms, usual about 10 ms)',
+    });
+    speedReader.callMs = () => Promise.resolve(180);
+    const slow = await cli({ root: dir() }, 'doctor', '--json');
+    expect(checks(slow)['speed']).toMatchObject({
+      status: 'warn',
+      detail: expect.stringContaining('A git call takes 180 ms (limit 75 ms') as unknown,
+      fix: expect.stringContaining('"slowCallMs" in host.json') as unknown,
+    });
+    await writeTree(join(dir(), 'home'), { 'host.json': '{"slowCallMs":0}' });
+    expect(checks(await cli({ root: dir() }, 'doctor', '--json'))).not.toHaveProperty('speed');
+    await writeTree(join(dir(), 'home'), { 'host.json': '{"slowCallMs":200}' });
+    expect(checks(await cli({ root: dir() }, 'doctor', '--json'))['speed']).toMatchObject({
+      status: 'ok',
+    });
+  });
+
   it.skipIf(process.platform === 'win32')(
     'probes each declared tool by path, by xcrun and on PATH, failing only for a required one',
     async () => {
@@ -213,6 +236,29 @@ describe('fireforge doctor', () => {
       });
 
       expect((await cli(project, 'merge-driver', 'install')).exitCode).toBe(ExitCode.SUCCESS);
+
+      // A driver of an earlier format whose program went away with its worktree: git would run it
+      // for every file that still names it, so a setting that merely exists is not "configured".
+      const gone = '/nonexistent/removed-worktree/node_modules/.bin/fireforge';
+      await git(project.root, [
+        'config',
+        'merge.fireforge-authored.driver',
+        `${gone} authored merge-driver %O %A %B`,
+      ]);
+      const stale = await cli(project, 'doctor', '--json');
+      expect(stale.exitCode).toBe(ExitCode.GENERAL_ERROR);
+      expect(checks(stale)['merge-driver']).toMatchObject({
+        status: 'fail',
+        detail: `merge.fireforge-authored.driver runs ${gone}, which does not exist (no worktree names it)`,
+        fix: expect.stringContaining('fireforge merge-driver install') as unknown,
+      });
+      const repaired = await cli(project, 'merge-driver', 'install');
+      expect(repaired.exitCode).toBe(ExitCode.SUCCESS);
+      expect(repaired.stdout).toContain('Removed the stale driver merge.fireforge-authored');
+      expect(checks(await cli(project, 'doctor', '--json'))['merge-driver']).toMatchObject({
+        status: 'ok',
+      });
+
       expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
       const healthy = await cli(project, 'doctor', '--json');
       expect(healthy.exitCode).toBe(ExitCode.SUCCESS);

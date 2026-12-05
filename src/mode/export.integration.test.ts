@@ -68,6 +68,20 @@ describe('export over a queue that holds a file named like a patch to come', () 
   }, 60_000);
 });
 
+describe('export in source mode with patch-only fields', () => {
+  it('refuses each one and names it', async () => {
+    const project = await makeSourceProject(dir(), { files: {} });
+    await expect(
+      exportChanges(project, { ...REQUEST, before: 'ui-a', tier: 'branding' })
+    ).rejects.toMatchObject({
+      code: 'invalid-argument',
+      exitCode: ExitCode.INVALID_ARGUMENT,
+      message: expect.stringContaining('--before, --tier') as unknown,
+    });
+    expect(await exists(project.paths.patches)).toBe(false);
+  }, 60_000);
+});
+
 describe('replaceDirectory', () => {
   it('puts the staged directory in place and leaves nothing beside it', async () => {
     await writeTree(dir(), { 'out/old.txt': 'old\n', 'staged/new.txt': 'new\n' });

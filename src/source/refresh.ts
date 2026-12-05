@@ -18,6 +18,7 @@ import { join, relative } from 'node:path';
 
 import type { FirefoxConfig } from '../config/index.js';
 import { setConfigValue } from '../config/index.js';
+import type { Pristine } from '../engine/index.js';
 import {
   git,
   gitDir,
@@ -40,7 +41,6 @@ import {
   defaultComponent,
   encodeRecord,
   type OverrideRecord,
-  type Pristine,
   type RegularMode,
 } from './records.js';
 import { readSourceTree, recordFile, type SourceEntry, type SourceTree } from './tree.js';
@@ -54,8 +54,6 @@ export type RefreshConflict =
   | 'content'
   /** Both sides changed binary content; the owned file keeps our bytes. */
   | 'binary'
-  /** Both sides changed the executable bit differently. */
-  | 'mode'
   /** One side deleted the file and the other changed it. */
   | 'delete-edit'
   /** Upstream added a file where the project had created one. */
@@ -201,14 +199,8 @@ async function mergeThree(
   record: OverrideRecord
 ): Promise<Plan> {
   const { base, ours, theirs } = sides;
-  const mode =
-    ours.mode === theirs.mode
-      ? ours.mode
-      : ours.mode === base.mode
-        ? theirs.mode
-        : theirs.mode === base.mode
-          ? ours.mode
-          : undefined;
+  // A regular file has two modes, so one side that differs from the other agrees with base.
+  const mode = ours.mode === base.mode ? theirs.mode : ours.mode;
   const merged = await mergeContent(
     cwd,
     { base: base.bytes, ours: ours.bytes, theirs: theirs.bytes },
@@ -217,12 +209,11 @@ async function mergeThree(
   const conflict = (reason: RefreshConflict, bytes: Buffer): Plan => ({
     path: entry.path,
     result: { path: entry.path, outcome: 'conflict', reason },
-    file: { bytes, mode: mode ?? ours.mode },
+    file: { bytes, mode },
     record,
     stages: sides,
   });
   if (!merged.clean) return conflict(merged.reason, merged.markers ?? ours.bytes);
-  if (mode === undefined) return conflict('mode', merged.content);
   if (same({ bytes: merged.content, mode }, theirs)) {
     return {
       path: entry.path,
@@ -345,7 +336,7 @@ export function refreshPin(
   firefox: FirefoxPin
 ): Promise<RefreshResult> {
   // Under the source lock, so no other FireForge writer changes an owned file between the read and the merge.
-  return withSourceLock(project, async () => {
+  return withSourceLock(project, undefined, async () => {
     const tree = await readSourceTree(project, oldPristine);
     await assertReady(tree, oldPristine, newPristine);
     const plans = await planRefresh(tree, oldPristine, newPristine);

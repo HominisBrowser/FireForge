@@ -6,19 +6,53 @@
  * and negative controls that prove the tests catch what they claim to.
  */
 export {
+  adoptBaselines,
   type ControlOutcome,
   type ControlResult,
   type ControlSession,
   controlSession,
+  greenDispatches,
+  type GreenRun,
   proveBaselines,
   runControl,
+  runHeld,
   settleControls,
 } from './control.js';
-export { type ControlRun, readControlRuns, recordControlRun } from './controlRecord.js';
-export { envAssignments, planTests, type TestPlan } from './plan.js';
-export { runTests, validatorEnvironment } from './run.js';
+export { controlDiffPaths, preflightControl } from './controlDiff.js';
+export { type ControlProof, CONTROLS_REF, readControlProofs } from './controlProofs.js';
+export {
+  cleanCheckout,
+  controlPin,
+  type ControlRun,
+  readControlRuns,
+  recordControlRun,
+  shareControlRun,
+} from './controlRecord.js';
+export { gtestReport, planGtest, runGtest } from './gtest.js';
+export { requireThrottle, resolveProfileFiles } from './options.js';
+export {
+  envAssignments,
+  globBase,
+  isGlob,
+  normalizeRequest,
+  planTests,
+  refuseMissingPaths,
+  type TestPlan,
+  type TestRequest,
+} from './plan.js';
+export {
+  buildIdentity,
+  describeInconclusive,
+  holdsPortsExclusively,
+  lastFailure,
+  planKey,
+  runTests,
+  type TestRunResult,
+  validatorEnvironment,
+} from './run.js';
 export {
   controlReport,
+  heldReport,
   refusalLines,
   refusalVerdict,
   runReport,

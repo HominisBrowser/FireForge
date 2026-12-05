@@ -10,7 +10,12 @@
  *
  * Slicing: a patch of some of a patch's sections is
  * `formatPatch({ ...patch, preamble: [], files })`.
+ *
+ * `parsePatch` reads what git writes. `parseLoosePatch` reads a diff a
+ * person hands over in any form tools write it, for applying, not for
+ * writing back.
  */
 export { applyFileDiff } from './apply.js';
+export { parseLoosePatch } from './loose.js';
 export { type FileDiff, formatPatch, type Hunk, parsePatch, type Patch } from './model.js';
 export { addedLines, affectedPaths, hunkSides } from './query.js';

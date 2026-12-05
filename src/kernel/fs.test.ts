@@ -15,12 +15,13 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
+import { diskReader } from './disk.js';
 import {
   appendText,
   cloneTree,
   copyFile,
+  duplicate,
   exists,
-  freeDiskSpace,
   isInside,
   listDir,
   move,
@@ -45,6 +46,8 @@ import {
 import { hash, hashFile, randomId } from './hash.js';
 
 const dir = useTempDir();
+/** The real reader, taken before the setup file installs a roomy one for every test. */
+const realFree = diskReader.free;
 
 describe('reading', () => {
   it('describes a path without following a symlink, and reports absence as undefined', async () => {
@@ -239,6 +242,24 @@ describe('copying', () => {
     expect(await readFile(join(dir(), 'out/tool.sh'), 'utf8')).toBe('#!/bin/sh\n');
   });
 
+  it('duplicates a file under a second name with its modification time, apart from the first', async () => {
+    await writeTree(dir(), { index: 'one\n' });
+    const when = new Date('2020-01-02T03:04:05Z');
+    await utimes(join(dir(), 'index'), when, when);
+    await duplicate(join(dir(), 'index'), join(dir(), 'copy'));
+    expect((await stat(join(dir(), 'copy'))).mtimeMs).toBeLessThanOrEqual(when.getTime());
+    expect(await readFile(join(dir(), 'copy'), 'utf8')).toBe('one\n');
+    // A replacement of one name leaves the other.
+    await writeFile(join(dir(), 'copy'), 'two\n');
+    expect(await readFile(join(dir(), 'index'), 'utf8')).toBe('one\n');
+    await expect(duplicate(join(dir(), 'missing'), join(dir(), 'other'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(duplicate(join(dir(), 'index'), join(dir(), 'copy'))).rejects.toMatchObject({
+      code: 'EEXIST',
+    });
+  });
+
   it('clones a tree with symlinks and modes intact, falling back to a copy when allowed', async () => {
     await writeTree(dir(), { 'src/a.txt': 'a', 'src/bin/run': '#!/bin/sh\n' });
     await chmod(join(dir(), 'src/bin/run'), 0o755);
@@ -322,8 +343,8 @@ describe('containment', () => {
 
 describe('disk and hashing', () => {
   it('reports free space for an existing path and undefined for a missing one', async () => {
-    expect(await freeDiskSpace(dir())).toBeGreaterThan(0);
-    expect(await freeDiskSpace(join(dir(), 'nope'))).toBeUndefined();
+    expect(await realFree(dir())).toBeGreaterThan(0);
+    expect(await realFree(join(dir(), 'nope'))).toBeUndefined();
   });
 
   it('hashes strings, bytes and files identically', async () => {

@@ -47,13 +47,14 @@ function hasLocalChanges() {
 }
 
 async function checkUntracked() {
-  const result = spawnSync('git', ['ls-files', '-z', '--others', '--exclude-standard'], {
-    encoding: 'utf8',
-  });
+  const result = spawnSync(
+    'git',
+    ['ls-files', '-z', '--others', '--exclude-standard', ...pathspecs],
+    { encoding: 'utf8' }
+  );
   if (result.error || result.status !== 0) throw new Error(result.error?.message ?? result.stderr);
   let failed = false;
   for (const path of result.stdout.split('\0').filter(Boolean)) {
-    if (/^patches\/.*\.patch$/.test(path)) continue;
     // Inspect text inputs, including extensionless configs. Binary inputs and
     // link targets do not have a source-whitespace contract.
     if (!(await lstat(path)).isFile()) continue;

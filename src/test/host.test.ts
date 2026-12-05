@@ -5,12 +5,14 @@
  * helpers have, so every assertion is about who really got signalled.
  */
 import { execFile, spawn } from 'node:child_process';
+import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FireForgeError } from '../kernel/errors.js';
+import { readLockStatus } from '../kernel/lock.js';
 import { isProcessAlive, terminateByIdentity } from '../kernel/process/index.js';
 import { sleep } from '../kernel/time.js';
 import { useMachSandbox } from '../testing/engine.js';
@@ -21,10 +23,14 @@ import {
   freePort,
   harnessFallsBack,
   isHarnessCommand,
+  leaseMarionettePort,
+  openRunPorts,
   parseLsofPids,
+  portIsFree,
   preparePorts,
   reapLeftovers,
   RUN_MARKER,
+  startTurn,
   sweepRun,
 } from './host.js';
 
@@ -278,7 +284,7 @@ describe.skipIf(process.platform === 'win32' || !hasLsof)('ports held by a proce
       [ENGINE_MARKER]: engine,
     });
 
-    await expect(preparePorts(workspaceOf(engine), options(port, 0))).resolves.toEqual([]);
+    await expect(preparePorts(workspaceOf(engine), options(port, 0))).resolves.toBeUndefined();
 
     await vi.waitFor(() => {
       expect(isProcessAlive(pid)).toBe(false);
@@ -320,4 +326,273 @@ describe.skipIf(process.platform === 'win32' || !hasLsof)('ports held by a proce
     expect(outcome).toBe('port-busy');
     expect(isProcessAlive(pid)).toBe(true);
   }, 30_000);
+});
+
+/** A range of Marionette ports of this test's own, so parallel test files never meet. */
+async function ownRange(size: number): Promise<{ first: number; last: number }> {
+  for (;;) {
+    const first = 20_000 + Math.floor(Math.random() * 8_000);
+    const ports = Array.from({ length: size }, (_, index) => first + index);
+    if ((await Promise.all(ports.map(portIsFree))).every(Boolean)) {
+      return { first, last: first + size - 1 };
+    }
+  }
+}
+
+function listen(port: number): Promise<Server> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      resolve(server);
+    });
+  });
+}
+
+const closed = (server: Server): Promise<void> =>
+  new Promise((resolve) => {
+    server.close(() => {
+      resolve();
+    });
+  });
+
+describe('leaseMarionettePort', () => {
+  it('gives each lease another port, skips a bound one, and gives a released port again', async () => {
+    const locks = join(dir(), 'locks');
+    const range = await ownRange(3);
+    const bound = await listen(range.first);
+    try {
+      const first = await leaseMarionettePort(locks, { range, holder: { command: 'test' } });
+      expect(first.port).toBe(range.first + 1);
+      const second = await leaseMarionettePort(locks, { range });
+      expect(second.port).toBe(range.first + 2);
+      expect((await readLockStatus(join(locks, `port-${first.port}`))).holders).toMatchObject([
+        { info: { command: 'test' } },
+      ]);
+      // Every port is bound or leased.
+      await expect(leaseMarionettePort(locks, { range })).rejects.toMatchObject({
+        code: 'port-busy',
+      });
+      await first.release();
+      const again = await leaseMarionettePort(locks, { range });
+      expect(again.port).toBe(first.port);
+      await again.release();
+      await second.release();
+    } finally {
+      await closed(bound);
+    }
+  });
+
+  it('starts after the port a renewed lease leaves, and wraps around', async () => {
+    const locks = join(dir(), 'locks');
+    const range = await ownRange(3);
+    const next = await leaseMarionettePort(locks, { range, after: range.first });
+    expect(next.port).toBe(range.first + 1);
+    const wrapped = await leaseMarionettePort(locks, { range, after: range.last });
+    expect(wrapped.port).toBe(range.first);
+    await next.release();
+    await wrapped.release();
+  });
+});
+
+describe('openRunPorts', () => {
+  const workspace = (): { engineDir: string; objDir: string } => ({
+    engineDir: join(dir(), 'engine'),
+    objDir: join(dir(), 'engine', 'obj-fireforge'),
+  });
+  const moving = { servers: true, marionette: true };
+  const holdersOf = async (locks: string, name: string): Promise<number> =>
+    (await readLockStatus(join(locks, name))).holders.length;
+
+  it('gives a mochitest run a Marionette port of its own and lets runs whose harness moves share the server ports', async () => {
+    const locks = join(dir(), 'locks');
+    const one = await openRunPorts(workspace(), {
+      locks,
+      ports: 'auto',
+      fallback: moving,
+      waitMs: 0,
+      mochitest: true,
+      generic: false,
+    });
+    const two = await openRunPorts(workspace(), {
+      locks,
+      ports: 'auto',
+      fallback: moving,
+      waitMs: 0,
+      mochitest: true,
+      generic: false,
+    });
+    let leased: number | undefined;
+    try {
+      expect(one.marionette).toBeGreaterThanOrEqual(28_300);
+      expect(two.marionette).not.toBe(one.marionette);
+      expect(one.marionetteArgs()).toEqual([
+        `--setpref=marionette.port=${one.marionette}`,
+        `--marionette=127.0.0.1:${one.marionette}`,
+      ]);
+      // Both hold the default server ports, shared: they overlap each other.
+      expect(await readLockStatus(join(locks, 'port-8888'))).toMatchObject({
+        holders: [{ mode: 'shared' }, { mode: 'shared' }],
+      });
+      const before = one.marionette;
+      await one.renewMarionette();
+      expect(one.marionette).not.toBe(before);
+      expect(one.marionette).not.toBe(two.marionette);
+    } finally {
+      leased = two.marionette;
+      await one.release();
+      await two.release();
+    }
+    expect(leased).toBeDefined();
+    expect(await holdersOf(locks, `port-${String(leased)}`)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32' || !hasLsof)(
+    'holds the server ports of a run that keeps them, and the default Marionette port of a mach test run',
+    async () => {
+      const locks = join(dir(), 'locks');
+      // Ports of this test's own stand in for the harness's, which another session may be using.
+      const { first } = await ownRange(4);
+      const harnessPorts = { marionette: first, servers: [first + 1, first + 2, first + 3] };
+      const fixed = await openRunPorts(workspace(), {
+        locks,
+        ports: 'fixed',
+        fallback: moving,
+        waitMs: 0,
+        mochitest: false,
+        generic: true,
+        harnessPorts,
+      });
+      try {
+        expect(fixed.marionette).toBeUndefined();
+        expect(fixed.marionetteArgs()).toEqual([]);
+        for (const port of [first, first + 1, first + 2, first + 3]) {
+          expect(await holdersOf(locks, `port-${port}`)).toBe(1);
+        }
+        // Another run that keeps its ports waits for this one, and says who holds them.
+        await expect(
+          openRunPorts(workspace(), {
+            locks,
+            ports: 'auto',
+            fallback: { servers: false, marionette: false },
+            waitMs: 0,
+            mochitest: true,
+            generic: false,
+            harnessPorts,
+          })
+        ).rejects.toMatchObject({ code: 'lock-timeout' });
+      } finally {
+        await fixed.release();
+      }
+      expect(await holdersOf(locks, `port-${first + 1}`)).toBe(0);
+    }
+  );
+
+  it('keeps a run that needs the server ports as they are apart from a run whose harness moves, both ways', async () => {
+    const locks = join(dir(), 'locks');
+    const { first } = await ownRange(4);
+    const harnessPorts = { marionette: first, servers: [first + 1, first + 2, first + 3] };
+    const base = { locks, waitMs: 0, mochitest: true, generic: false, harnessPorts };
+    const auto = await openRunPorts(workspace(), { ...base, ports: 'auto', fallback: moving });
+    try {
+      // A fixed run does not start beside a moving one, which could bind a default port first.
+      await expect(
+        openRunPorts(workspace(), { ...base, ports: 'fixed', fallback: moving })
+      ).rejects.toMatchObject({ code: 'lock-timeout' });
+    } finally {
+      await auto.release();
+    }
+    const fixed = await openRunPorts(workspace(), { ...base, ports: 'fixed', fallback: moving });
+    try {
+      // And a moving run waits for a fixed one, instead of taking the ports its tests name.
+      await expect(
+        openRunPorts(workspace(), { ...base, ports: 'auto', fallback: moving })
+      ).rejects.toMatchObject({ code: 'lock-timeout' });
+    } finally {
+      await fixed.release();
+    }
+    for (const port of harnessPorts.servers) expect(await holdersOf(locks, `port-${port}`)).toBe(0);
+  });
+
+  it.skipIf(process.platform === 'win32' || !hasLsof)(
+    'looks at the ports a fixed run needs once more under its start turn, and gives the turn back while it waits',
+    async () => {
+      const locks = join(dir(), 'locks');
+      const { first } = await ownRange(4);
+      const harnessPorts = { marionette: first, servers: [first + 1, first + 2, first + 3] };
+      const fixed = await openRunPorts(workspace(), {
+        locks,
+        ports: 'fixed',
+        fallback: moving,
+        waitMs: 0,
+        mochitest: true,
+        generic: false,
+        harnessPorts,
+      });
+      // A process outside FireForge takes a server port after the run began.
+      const foreign = await listen(first + 2);
+      try {
+        await expect(fixed.guardStart('mochitest')).rejects.toMatchObject({ code: 'port-busy' });
+        expect(await holdersOf(locks, 'harness-start')).toBe(0);
+      } finally {
+        await new Promise((resolve) => foreign.close(resolve));
+      }
+      const end = await fixed.guardStart('mochitest');
+      end();
+      await fixed.release();
+    }
+  );
+
+  it('does not start a harness without its turn', async () => {
+    const locks = join(dir(), 'locks');
+    const ports = await openRunPorts(workspace(), {
+      locks,
+      ports: 'auto',
+      fallback: moving,
+      waitMs: 0,
+      mochitest: false,
+      generic: false,
+    });
+    const first = await ports.guardStart('mochitest');
+    const usual = startTurn.floorMs;
+    startTurn.floorMs = 200;
+    try {
+      await expect(ports.guardStart('mochitest')).rejects.toMatchObject({
+        code: 'lock-timeout',
+        message: expect.stringContaining('harness start') as unknown,
+      });
+    } finally {
+      startTurn.floorMs = usual;
+    }
+    first();
+    await ports.release();
+  });
+
+  it('lets one harness start at a time, until the first says it is up', async () => {
+    const locks = join(dir(), 'locks');
+    const ports = await openRunPorts(workspace(), {
+      locks,
+      ports: 'auto',
+      fallback: moving,
+      waitMs: 30_000,
+      mochitest: false,
+      generic: false,
+    });
+    const up = await ports.guardStart('mochitest');
+    let second: (() => void) | undefined;
+    const waiting = ports.guardStart('mochitest').then((end) => {
+      second = end;
+    });
+    await sleep(150);
+    expect(second).toBeUndefined();
+    up();
+    up();
+    await waiting;
+    expect(second).toBeDefined();
+    second?.();
+    await vi.waitFor(async () => {
+      expect(await holdersOf(locks, 'harness-start')).toBe(0);
+    });
+    await ports.release();
+  });
 });

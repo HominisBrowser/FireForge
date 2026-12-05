@@ -7,7 +7,13 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
 import { s } from '../kernel/schema.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { defineStateSection, projectPaths, readState, updateState } from './index.js';
+import {
+  defineStateSection,
+  projectPaths,
+  readState,
+  readStateIfReadable,
+  updateState,
+} from './index.js';
 
 const dir = useTempDir();
 
@@ -108,5 +114,41 @@ describe('project state', () => {
       )
     );
     expect(await readState(project(), build)).toEqual({ mode: 'dev', count: 8 });
+  });
+
+  it('reads a section it cannot read as nothing when asked to, and replaces it only when told to', async () => {
+    await writeTree(dir(), {
+      '.fireforge/state.json': '{"build":{"mode":"dev","count":1,"compiler":"newer"},"other":1}',
+    });
+    const reasons: string[] = [];
+    expect(
+      await readStateIfReadable(project(), build, (reason) => reasons.push(reason))
+    ).toBeUndefined();
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toContain('"build.compiler" is not a known key');
+    await expect(readState(project(), build)).rejects.toMatchObject({ code: 'state-invalid' });
+    await expect(
+      updateState(project(), build, () => ({ mode: 'dev', count: 2 }))
+    ).rejects.toMatchObject({ code: 'state-invalid' });
+
+    const seen: unknown[] = [];
+    await updateState(
+      project(),
+      build,
+      (current) => {
+        seen.push(current);
+        return { mode: 'release' as const, count: 2 };
+      },
+      { replaceUnreadable: true }
+    );
+    expect(seen).toEqual([undefined]);
+    expect(await document()).toEqual({ build: { mode: 'release', count: 2 }, other: 1 });
+
+    // A document that is not JSON reads as nothing the same way, and is never written over.
+    await writeTree(dir(), { '.fireforge/state.json': '{ not json' });
+    expect(await readStateIfReadable(project(), build)).toBeUndefined();
+    await expect(
+      updateState(project(), build, () => ({ mode: 'dev', count: 1 }), { replaceUnreadable: true })
+    ).rejects.toMatchObject({ code: 'json-invalid' });
   });
 });

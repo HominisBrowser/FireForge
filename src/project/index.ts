@@ -33,11 +33,18 @@ export {
   type HostPaths,
   hostPaths,
   loadProject,
+  loadProjectIfAny,
   type PatchProject,
   type Project,
   type ProjectPaths,
   projectPaths,
   type SourceProject,
 } from './project.js';
-export { defineStateSection, readState, updateState } from './state.js';
+export {
+  defineStateSection,
+  isUnreadableState,
+  readState,
+  readStateIfReadable,
+  updateState,
+} from './state.js';
 export type { TrackedFiles } from './tracked.js';

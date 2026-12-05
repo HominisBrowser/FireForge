@@ -40,12 +40,14 @@ describe('defaults', () => {
     const config = configSchema.parse(MINIMAL);
     expect(config.mode).toBe('patches');
     expect(config.firefox.allowUnverifiedDownload).toBe(false);
-    expect(config.test).toEqual({ mochitestPorts: 'fixed' });
+    expect(config.test).toEqual({ mochitestPorts: 'auto' });
     expect(config.patchLint.undefinedIdentifiers).toBe('warning');
     expect(config.check.failOnSkipped).toBe(false);
     expect(config.exportQueue.maxGroupBytes).toBe(1_048_576);
     expect(config.wire.subscriptDir).toBe('browser/base/content');
     expect(config.wire.domTarget).toBe('browser/base/content/browser.xhtml');
+    expect(config.workspace).toEqual({ renew: 'auto' });
+    expect(config.worktree).toEqual({ clear: 'manual' });
     expect(config.license).toBe(DEFAULT_LICENSE);
     expect(DEFAULT_LICENSE).toBe('EUPL-1.2');
     expect(config.gate).toBeUndefined();
@@ -58,12 +60,17 @@ describe('defaults', () => {
       gate: { lanes: [{ id: 'a', files: ['x/browser_a.js'] }] },
     });
     expect(config.gate?.build).toBe('ui');
+    expect(config.gate?.controlWorkers).toBe(2);
+    expect(config.gate?.laneWorkers).toBe(1);
+    expect(config.gate?.deep).toBeUndefined();
     expect(config.gate?.lanes?.[0]).toEqual({
       id: 'a',
       files: ['x/browser_a.js'],
       dispatch: 'shards',
       headed: false,
+      quiet: false,
       uploadDir: false,
+      deep: false,
     });
   });
 });
@@ -214,6 +221,33 @@ describe('patchLint', () => {
       'patchLint: sets checkJsTestShim, which needs checkJsTestFiles: true',
     ],
     [{ litTypes: true }, 'patchLint: sets litTypes, which needs checkJs: true'],
+    [
+      {
+        waivers: [
+          {
+            group: 'ui',
+            rule: 'large-patch-lines',
+            max: 9,
+            reason: 'r',
+            share: 'test',
+            files: ['a'],
+          },
+        ],
+      },
+      'patchLint.waivers[0]: sets both "files" and "share": a share bounds the whole group',
+    ],
+    [
+      { waivers: [{ group: 'ui', rule: 'large-patch-lines', reason: 'r', share: 'test' }] },
+      'patchLint.waivers[0]: sets "share" without "max" or on a rule other than large-patch-lines',
+    ],
+    [
+      { waivers: [{ group: 'ui', rule: 'raw-color-value', reason: 'r', max: 1, share: 'test' }] },
+      'patchLint.waivers[0]: sets "share" without "max" or on a rule other than large-patch-lines',
+    ],
+    [
+      { waivers: [{ group: 'ui', rule: 'raw-color-value', reason: 'r', files: [] }] },
+      'patchLint.waivers[0].files: must have a length of at least 1 (got 0)',
+    ],
     [
       { checkJsExtraShim: '/abs/x.d.ts' },
       'patchLint.checkJsExtraShim: must be a project-relative path inside the project',
@@ -479,20 +513,29 @@ describe('gate', () => {
             dispatch: 'one-browser',
             env: { BRAND_DIR: '{artifacts}/x' },
             uploadDir: true,
+            quiet: true,
           },
         ],
-        stress: [{ ...lane, repeat: 10 }],
+        stress: [{ ...lane, repeat: 10, quiet: true }],
         controls: [
           {
             id: 'guard',
             diff: 'tools/guard.diff',
             test: 'browser/a/browser_a.js',
             assertions: ['holds'],
+            allowed: ['a later task'],
+            headed: true,
+            lane: 'tiles',
           },
         ],
         runs: [{ id: 'smoke', smokeExit: 30, consoleAllowFile: 'tools/allow.txt' }],
         acceptance: [
-          { id: 'scene', reason: 'A person looks.', evidence: ['lane:tiles', 'run:smoke'] },
+          {
+            id: 'scene',
+            reason: 'A person looks.',
+            evidence: ['lane:tiles', 'run:smoke'],
+            paths: ['browser/themes/**', '*.css'],
+          },
         ],
       })
     ).toEqual([]);
@@ -505,7 +548,34 @@ describe('gate', () => {
       { lanes: [{ ...lane, files: [] }] },
       'gate.lanes[0].files: must have a length of at least 1 (got 0)',
     ],
-    [{ lanes: [{ ...lane, quiet: true }] }, 'gate.lanes[0].quiet: is not a known key.'],
+    [{ lanes: [{ ...lane, quiet: 'yes' }] }, 'gate.lanes[0].quiet: must be'],
+    [
+      { controls: [{ id: 'g', diff: 'g.diff', test: 'a/b.js', assertions: ['x'], allowed: [] }] },
+      'gate.controls[0].allowed: must have a length of at least 1 (got 0)',
+    ],
+    [
+      {
+        controls: [
+          { id: 'g', diff: 'g.diff', test: 'a/b.js', assertions: ['x', 'y'], allowed: ['y'] },
+        ],
+      },
+      'gate.controls[0]: names "y" in both assertions and allowed; a label is either required or allowed',
+    ],
+    [
+      {
+        lanes: [lane],
+        controls: [{ id: 'g', diff: 'g.diff', test: 'a/b.js', assertions: ['x'], lane: 'nobody' }],
+      },
+      'gate: has control "g" naming lane "nobody", which gate.lanes does not declare',
+    ],
+    [
+      { acceptance: [{ id: 'a', reason: 'r', paths: [] }] },
+      'gate.acceptance[0].paths: must have a length of at least 1 (got 0)',
+    ],
+    [
+      { runs: [{ id: 'smoke', smokeExit: 5, quiet: true }] },
+      'gate.runs[0].quiet: is not a known key.',
+    ],
     [{ lanes: [{ ...lane, owns: ['a/**'] }] }, 'gate.lanes[0].owns: is not a known key.'],
     [{ runs: [{ id: 'smoke' }] }, 'gate.runs[0].smokeExit: is required'],
     [{ mode: 'debug' }, 'gate.mode: is not a known key.'],
@@ -570,8 +640,170 @@ describe('gate', () => {
     [{ check: { quiet: true } }, 'gate.check: is not a known key.'],
     [{ noneRoutes: ['tools/**'] }, 'gate.noneRoutes: is not a known key.'],
     [{ consumerLimit: 3 }, 'gate.consumerLimit: is not a known key.'],
+    [
+      { lanes: [{ ...lane, paths: [] }] },
+      'gate.lanes[0].paths: must have a length of at least 1 (got 0)',
+    ],
+    [{ lanes: [{ ...lane, deep: 'yes' }] }, 'gate.lanes[0].deep: must be'],
+    [
+      { runs: [{ id: 'smoke', smokeExit: 1, deep: true }] },
+      'gate.runs[0].deep: is not a known key.',
+    ],
+    [
+      { runs: [{ id: 'smoke', smokeExit: 1, paths: ['a/**'] }] },
+      'gate.runs[0].paths: is not a known key.',
+    ],
+    [
+      { gtest: [{ id: 'native', filters: ['Suite.*'], paths: ['a/**'] }] },
+      'gate.gtest[0].paths: is not a known key.',
+    ],
+    [
+      { gtest: [{ id: 'native', filters: ['Suite.*-Suite.Skip', 'Other.*'] }] },
+      'gate.gtest[0]: combines an excluding filter with another; give one filter',
+    ],
+    [{ controlWorkers: 0 }, 'gate.controlWorkers: must be an integer of at least 1 (got 0)'],
+    [{ controlWorkers: 1.5 }, 'gate.controlWorkers: must be an integer'],
+    [{ laneWorkers: 0 }, 'gate.laneWorkers: must be an integer of at least 1 (got 0)'],
+    [{ laneWorkers: 1.5 }, 'gate.laneWorkers: must be an integer'],
+    [{ deep: true }, 'gate.deep: must be'],
+    [{ deep: { paths: [] } }, 'gate.deep.paths: must have a length of at least 1 (got 0)'],
+    [{ deep: { commits: 2.5 } }, 'gate.deep.commits: must be an integer'],
+    [{ deep: { days: -1 } }, 'gate.deep.days: must be'],
+    [{ deep: { grace: '7' } }, 'gate.deep.grace: must be'],
+    [{ deep: { every: 'week' } }, 'gate.deep.every: is not a known key.'],
   ])('refuses %j', (fields, expected) => {
     expect(gate(fields)).toEqual([expect.stringContaining(expected) as string]);
+  });
+
+  it('accepts paths on lanes and stress runs, deep entries, control workers and a deep schedule', () => {
+    const fields = {
+      lanes: [{ ...lane, paths: ['browser/tiles/**', '*.css'] }],
+      stress: [{ ...lane, repeat: 20, paths: ['browser/tiles/**'], deep: true }],
+      gtest: [{ id: 'native', filters: ['Suite.*'], deep: true }],
+      controls: [
+        {
+          id: 'guard',
+          diff: 'tools/guard.diff',
+          test: 'browser/a/browser_a.js',
+          assertions: ['holds'],
+          deep: true,
+        },
+      ],
+      controlWorkers: 3,
+      laneWorkers: 2,
+      deep: { paths: ['browser/tiles/**'], commits: 20, days: 7, grace: 2.5 },
+    };
+    expect(gate(fields)).toEqual([]);
+    const parsed = configSchema.parse({ ...MINIMAL, gate: fields }).gate;
+    expect(parsed?.controlWorkers).toBe(3);
+    expect(parsed?.laneWorkers).toBe(2);
+    expect(parsed?.deep).toEqual(fields.deep);
+    expect(parsed?.stress?.[0]).toMatchObject({ deep: true, paths: ['browser/tiles/**'] });
+    expect(parsed?.gtest?.[0]?.deep).toBe(true);
+    expect(parsed?.controls?.[0]?.deep).toBe(true);
+    expect(parsed?.lanes?.[0]).toMatchObject({ deep: false, paths: ['browser/tiles/**', '*.css'] });
+    expect(gate({ deep: {} })).toEqual([]);
+  });
+});
+
+describe('gate.lanes[].scenes', () => {
+  const lane = { id: 'captures', files: ['browser/captures/browser_*.js'] };
+  const visual = { id: 'visual', reason: 'A person looks.' };
+  const withScenes = (scenes: Doc, rest: Doc = {}): Doc => ({
+    ...MINIMAL,
+    gate: { lanes: [{ ...lane, scenes }], acceptance: [visual], ...rest },
+  });
+
+  it('fills the tolerance, whole or in part, and leaves the lists out', () => {
+    const scenesOf = (scenes: Doc): unknown =>
+      configSchema.parse(withScenes(scenes)).gate?.lanes?.[0]?.scenes;
+    expect(scenesOf({ dir: '{artifacts}/captures' })).toEqual({
+      dir: '{artifacts}/captures',
+      tolerance: { channel: 24, ratio: 0.0005 },
+    });
+    expect(scenesOf({ dir: '{artifacts}', tolerance: { channel: 0 } })).toEqual({
+      dir: '{artifacts}',
+      tolerance: { channel: 0, ratio: 0.0005 },
+    });
+    expect(scenesOf({ dir: '{artifacts}/a/b', tolerance: { ratio: 1 } })).toMatchObject({
+      tolerance: { channel: 24, ratio: 1 },
+    });
+  });
+
+  it('accepts masks, volatile scenes and the acceptance the comparison decides', () => {
+    expect(
+      issues(
+        withScenes({
+          dir: '{artifacts}/captures',
+          tolerance: { channel: 255, ratio: 0 },
+          masks: [{ scene: 'about-*', rect: [0, 10, 300, 20] }],
+          volatile: ['memory-*', 'clock'],
+          acceptance: 'visual',
+        })
+      )
+    ).toEqual([]);
+  });
+
+  const scenes = 'gate.lanes[0].scenes';
+  it.each<[Doc, string]>([
+    [{}, `${scenes}.dir: is required`],
+    [{ dir: 'captures' }, `${scenes}.dir: must be {artifacts} or a path under it`],
+    [{ dir: '{artifacts}x' }, `${scenes}.dir: must be {artifacts} or a path under it`],
+    [{ dir: '{artifacts}/../captures' }, `${scenes}.dir: must be {artifacts} or a path under it`],
+    [{ dir: '{artifacts}/a/{artifacts}' }, `${scenes}.dir: must be {artifacts} or a path under it`],
+    [{ dir: '/tmp/captures' }, `${scenes}.dir: must be {artifacts} or a path under it`],
+    [
+      { dir: '{artifacts}', tolerance: { channel: 256 } },
+      `${scenes}.tolerance.channel: must be an integer between 0 and 255 (got 256)`,
+    ],
+    [
+      { dir: '{artifacts}', tolerance: { channel: 1.5 } },
+      `${scenes}.tolerance.channel: must be an integer`,
+    ],
+    [
+      { dir: '{artifacts}', tolerance: { ratio: 1.1 } },
+      `${scenes}.tolerance.ratio: must be a number between 0 and 1 (got 1.1)`,
+    ],
+    [
+      { dir: '{artifacts}', tolerance: { ratio: -0.1 } },
+      `${scenes}.tolerance.ratio: must be a number between 0 and 1 (got -0.1)`,
+    ],
+    [
+      { dir: '{artifacts}', tolerance: { pixels: 3 } },
+      `${scenes}.tolerance.pixels: is not a known key.`,
+    ],
+    [
+      { dir: '{artifacts}', masks: [{ scene: 'a', rect: [0, 0, 10] }] },
+      `${scenes}.masks[0].rect: must be four numbers, [x, y, width, height] (got 3)`,
+    ],
+    [
+      { dir: '{artifacts}', masks: [{ scene: 'a', rect: [0, 0, 0, 10] }] },
+      `${scenes}.masks[0].rect: must have a width and a height above 0`,
+    ],
+    [
+      { dir: '{artifacts}', masks: [{ scene: 'a', rect: [-1, 0, 5, 5] }] },
+      `${scenes}.masks[0].rect[0]: must be an integer of at least 0`,
+    ],
+    [
+      { dir: '{artifacts}', masks: [{ rect: [0, 0, 5, 5] }] },
+      `${scenes}.masks[0].scene: is required`,
+    ],
+    [{ dir: '{artifacts}', masks: [] }, `${scenes}.masks: must have a length of at least 1`],
+    [{ dir: '{artifacts}', volatile: [] }, `${scenes}.volatile: must have a length of at least 1`],
+    [{ dir: '{artifacts}', volatile: [' '] }, `${scenes}.volatile[0]: must be a non-empty string`],
+    [
+      { dir: '{artifacts}', acceptance: 'nobody' },
+      'gate: has lane "captures" naming acceptance "nobody" in scenes.acceptance, which gate.acceptance does not declare',
+    ],
+    [{ dir: '{artifacts}', baseline: 'main' }, `${scenes}.baseline: is not a known key.`],
+  ])('refuses %j', (fields, expected) => {
+    expect(issues(withScenes(fields))).toEqual([expect.stringContaining(expected) as string]);
+  });
+
+  it('is a key of a lane, not of a stress run', () => {
+    expect(
+      issuesWith({ gate: { stress: [{ ...lane, repeat: 2, scenes: { dir: '{artifacts}' } }] } })
+    ).toEqual(['gate.stress[0].scenes: is not a known key.']);
   });
 });
 
@@ -639,7 +871,33 @@ describe('other sections', () => {
       'patchPolicy.mutationMode',
     ],
     [{ history: { path: '.fireforge/history.jsonl' } }, 'history'],
+    [
+      { workspace: { renew: 'always' } },
+      'workspace.renew: must be one of: auto, manual (got "always")',
+    ],
+    [{ workspace: { renew: true } }, 'workspace.renew: must be one of: auto, manual'],
+    [
+      { worktree: { clear: 'auto' } },
+      'worktree.clear: must be one of: manual, after-gate (got "auto")',
+    ],
+    [
+      { worktree: { clear: 'after-gate', idleFor: '24h' } },
+      'worktree.idleFor: is not a known key.',
+    ],
+    [{ worktrees: {} }, 'worktrees: is not a known key. Did you mean "worktree"?'],
   ])('refuses %j', (patch, expected) => {
     expect(issuesWith(patch)).toEqual([expect.stringContaining(expected) as string]);
+  });
+
+  it('accepts who renews old workspaces and when worktrees are cleared', () => {
+    expect(issuesWith({ workspace: { renew: 'manual' } })).toEqual([]);
+    expect(issuesWith({ worktree: { clear: 'after-gate' } })).toEqual([]);
+    const config = configSchema.parse({
+      ...MINIMAL,
+      workspace: { setup: [{ name: 'engine-npm', command: ['npm', 'ci'] }] },
+      worktree: {},
+    });
+    expect(config.workspace.renew).toBe('auto');
+    expect(config.worktree.clear).toBe('manual');
   });
 });

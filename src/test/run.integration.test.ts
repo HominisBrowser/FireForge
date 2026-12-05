@@ -11,7 +11,9 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import { build, type Workspace } from '../engine/index.js';
+import { exists } from '../kernel/fs.js';
+import { acquireLock, readLockStatus } from '../kernel/lock.js';
 import { isProcessAlive } from '../kernel/process/index.js';
 import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import { useMachSandbox } from '../testing/engine.js';
@@ -24,8 +26,15 @@ import {
 } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { runControl } from './control.js';
+import { startTurn } from './host.js';
 import { planTests, type TestRequest } from './plan.js';
-import { runTests, type TestRunResult } from './run.js';
+import {
+  buildIdentity,
+  holdsPortsExclusively,
+  isRecordedGreen,
+  runTests,
+  type TestRunResult,
+} from './run.js';
 import { controlReport, runReport } from './verdict.js';
 
 const dir = useTempDir();
@@ -66,6 +75,7 @@ describe('runTests', () => {
         expected: 'OK',
         unexpected: false,
         durationMs: 400,
+        endedAt: 1400,
         failures: [],
       },
     ]);
@@ -120,24 +130,134 @@ describe('runTests', () => {
 
     await scriptMach(ws.engineDir, 'mochitest', harnessScript([A, B]));
     expect((await runRequest(ws, { paths: [FORK], dispatch: 'standalone' })).pass).toBe(true);
-    const last = (await calls(ws, 'mochitest')).at(-1) ?? [];
+    // An invocation per file, each in the harness's standalone mode.
+    const [first = [], last = []] = (await calls(ws, 'mochitest')).slice(-2);
+    expect(first).toContain('--restart-between-tests');
     expect(last).toContain('--restart-between-tests');
-    expect(last.slice(-2)).toEqual([A, B]);
+    expect([first.at(-1), last.at(-1)]).toEqual([A, B]);
   });
 
   it('runs xpcshell files in one invocation with a profile of their own', async () => {
     const ws = await makeTestWorkspace(dir());
     await scriptMach(ws.engineDir, 'xpcshell-test', xpcshell([X, Y]));
+    const upload = join(dir(), 'uploads', 'new');
     const result = await runRequest(ws, {
       paths: [TEST_PATHS.xpcshellDir],
-      env: { SUITE_SETTING: 'on' },
+      env: { SUITE_SETTING: 'on', MOZ_UPLOAD_DIR: upload },
     });
     expect(result.pass).toBe(true);
+    // The upload directory the environment names is there before the harness starts.
+    expect(await exists(upload)).toBe(true);
     const call = (await readMachLog(ws.engineDir)).at(-1);
     expect(call?.args.slice(-2)).toEqual([X, Y]);
     expect(call?.args).not.toContain('--headless');
     expect(call?.env['XPCSHELL_TEST_PROFILE_DIR']).toContain('fireforge-xpcshell-profile-');
     expect(call?.env['SUITE_SETTING']).toBe('on');
+  });
+
+  it('counts a file the harness skipped as skipped, and ends a run of only skipped files as no-tests', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const skipping = (skipped: readonly string[]): MachScript => {
+      const script = xpcshell([X, Y]);
+      return {
+        ...script,
+        rawLog: (script.rawLog ?? []).map((entry) => {
+          const record = entry as Record<string, unknown>;
+          return record['action'] === 'test_end' && skipped.includes(String(record['test']))
+            ? { ...record, status: 'SKIP', message: 'skip-if: headless' }
+            : record;
+        }),
+      };
+    };
+    await scriptMach(ws.engineDir, 'xpcshell-test', skipping([X, Y]));
+    const none = await runRequest(ws, { paths: [X, Y] });
+    expect(none).toMatchObject({ pass: false, reason: 'no-tests' });
+    expect(await isRecordedGreen(ws, none.plan)).toBe(false);
+    const report = runReport(none);
+    expect(report.fields).toMatchObject({ reason: 'no-tests', skipped: 2 });
+    expect(report.document['summary']).toMatchObject({ files: 2, passed: 0, skipped: 2 });
+    expect(report.failure).toMatchObject({ code: 'test-failure', exitCode: 5 });
+    expect(report.lines.at(-1)).toBe(
+      'No requested test ran: the harness skipped every requested file (a condition of the manifest ' +
+        `holds for this run, or every test task was skipped), so none of their test tasks ran: ${X}, ${Y}`
+    );
+
+    await scriptMach(ws.engineDir, 'xpcshell-test', skipping([Y]));
+    const some = await runRequest(ws, { paths: [X, Y] });
+    expect(some.pass).toBe(true);
+    const mixed = runReport(some);
+    expect(mixed.fields).toMatchObject({ skipped: 1 });
+    expect(mixed.document['summary']).toMatchObject({ files: 2, passed: 1, skipped: 1 });
+    expect(mixed.lines.at(-1)).toContain('The harness skipped 1 requested file(s)');
+    // A pass beside a skipped file is no green to take for a control later.
+    expect(await isRecordedGreen(ws, some.plan)).toBe(false);
+  });
+
+  it('reads a browser file whose test tasks were all skipped as skipped, and one with a task run as passed', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const withTasks = (file: string, messages: readonly string[]): MachScript => {
+      const script = harnessScript([file]);
+      const [suiteStart, testStart, ...rest] = script.rawLog ?? [];
+      const logged = messages.map((message) => ({
+        action: 'log',
+        test: file,
+        time: 1100,
+        message,
+      }));
+      return { ...script, rawLog: [suiteStart, testStart, ...logged, ...rest] };
+    };
+    const skip = 'Skipping test test_needs_a_window';
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: {
+        [A]: withTasks(A, ['Entering setup bound tripwire', 'Leaving setup bound tripwire', skip]),
+        [B]: withTasks(B, [skip, 'Entering test test_runs', 'Leaving test test_runs']),
+      },
+    });
+    const none = await runRequest(ws, { paths: [A] });
+    expect(none).toMatchObject({ pass: false, reason: 'no-tests' });
+    expect(none.dispatches[0]?.files[0]).toMatchObject({
+      status: 'OK',
+      skipped: true,
+      skippedTasks: ['test_needs_a_window'],
+    });
+    const report = runReport(none);
+    expect(report.fields).toMatchObject({ reason: 'no-tests', skipped: 1, 'skipped-tasks': 1 });
+    expect(report.failure).toMatchObject({ code: 'test-failure', exitCode: 5 });
+    expect(report.lines.at(-1)).toContain(`none of their test tasks ran: ${A}`);
+
+    const both = await runRequest(ws, { paths: [A, B] });
+    expect(both.pass).toBe(true);
+    expect(both.dispatches[1]?.files[0]).not.toHaveProperty('skipped');
+    const mixed = runReport(both);
+    expect(mixed.fields).toMatchObject({ skipped: 1, 'skipped-tasks': 2 });
+    expect(mixed.document['summary']).toMatchObject({ passed: 1, skipped: 1, skippedTasks: 2 });
+    expect(await isRecordedGreen(ws, both.plan)).toBe(false);
+  });
+
+  it('carries the time of each task of a file into its record and the results document', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const script = harnessScript([A]);
+    const [suiteStart, testStart, ...rest] = script.rawLog ?? [];
+    const logged = (time: number, message: string): unknown => ({
+      action: 'log',
+      test: A,
+      time,
+      message,
+    });
+    await scriptMach(ws.engineDir, 'mochitest', {
+      ...script,
+      rawLog: [
+        suiteStart,
+        testStart,
+        logged(1010, 'Entering test test_slow'),
+        logged(1310, 'Leaving test test_slow'),
+        ...rest,
+      ],
+    });
+    const result = await runRequest(ws, { paths: [A] });
+    const tasks = [{ name: 'test_slow', ms: 300 }];
+    expect(result.dispatches[0]?.files[0]?.tasks).toEqual(tasks);
+    expect(runReport(result).document['files']).toMatchObject([{ test: A, tasks }]);
   });
 
   it('retries a recognized harness crash and reports it once the retries are spent', async () => {
@@ -154,6 +274,21 @@ describe('runTests', () => {
     expect(result.dispatches[0]?.attempts).toBe(3);
     expect(await calls(ws, 'xpcshell-test')).toHaveLength(3);
     expect(runReport(result).lines.join('\n')).toContain('on all 3 attempt(s)');
+  });
+
+  it('runs a harness that crashed after a test started once, and reports the crash', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const cut = harnessScript([X], {}, 'xpcshell');
+    // The harness dies after the test ended: no suite_end, no summary, mach exits 0.
+    await scriptMach(ws.engineDir, 'xpcshell-test', {
+      stdout: (cut.stdout ?? []).slice(0, 3),
+      rawLog: (cut.rawLog ?? []).slice(0, -1),
+    });
+    const result = await runRequest(ws, { paths: [X] });
+    expect(result).toMatchObject({ pass: false, reason: 'crash' });
+    expect(result.dispatches[0]?.attempts).toBe(1);
+    expect(await calls(ws, 'xpcshell-test')).toHaveLength(1);
+    expect(runReport(result).lines.join('\n')).toContain('after a test started');
   });
 
   it('reads a hang before any test as a crash, and a run with no test start as no-tests', async () => {
@@ -191,6 +326,26 @@ describe('runTests', () => {
       },
     });
     expect(accepted).toMatchObject({ pass: true, validateExit: 0 });
+  });
+
+  it('runs the validator inside the turn the caller gives it', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'xpcshell-test', xpcshell([X]));
+    const events: string[] = [];
+    const validating = async <T>(body: () => Promise<T>): Promise<T> => {
+      events.push('turn starts');
+      try {
+        return await body();
+      } finally {
+        events.push('turn ends');
+      }
+    };
+    const plan = await planTests(ws.engineDir, {
+      paths: [X],
+      validate: { command: [process.execPath, '-e', 'process.exit(0)'], cwd: ws.project.root },
+    });
+    await runTests(ws, plan, { validating });
+    expect(events).toEqual(['turn starts', 'turn ends']);
   });
 
   it('discards a result when the engine changed under the harness', async () => {
@@ -242,6 +397,136 @@ describe('runTests', () => {
     }
   );
 
+  it('puts every browser on a Marionette port leased for the run, and gives the lease back', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: { [A]: harnessScript([A]), [B]: harnessScript([B]) },
+    });
+    const result = await runRequest(ws, { paths: [FORK] });
+    expect(result.pass).toBe(true);
+    const port = result.marionettePort ?? 0;
+    expect(port).toBeGreaterThanOrEqual(28_300);
+    for (const call of await calls(ws, 'mochitest')) {
+      expect(call).toContain(`--setpref=marionette.port=${port}`);
+      expect(call).toContain(`--marionette=127.0.0.1:${port}`);
+    }
+    const locks = ws.project.host.locks;
+    expect((await readLockStatus(join(locks, `port-${port}`))).holders).toEqual([]);
+    expect((await readLockStatus(join(locks, 'harness-start'))).holders).toEqual([]);
+  });
+
+  it('retries a browser that could not start on another port, and reads the run as inconclusive, not red', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', {
+      stdout: [
+        ' 0:02.10 GECKO(4242) | 1700000000000 Marionette DEBUG Could not bind to port 28300 (NS_ERROR_SOCKET_ADDRESS_IN_USE)',
+        ' 6:12.00 ERROR TEST-UNEXPECTED-FAIL | automation.py | application timed out after 370.0 seconds with no output',
+        'Passed: 0',
+      ],
+      exit: 1,
+    });
+    const result = await runRequest(ws, { paths: [A] });
+    expect(result).toMatchObject({
+      pass: false,
+      reason: 'inconclusive',
+      harnessStartup: { port: 28_300, attempts: 3 },
+    });
+    expect(result.harnessStartup?.line).toContain('Could not bind to port 28300');
+    const ports = (await calls(ws, 'mochitest')).map(
+      (call) => call.find((arg) => arg.startsWith('--marionette=')) ?? ''
+    );
+    expect(new Set(ports).size).toBe(3);
+    const report = runReport(result);
+    expect(report.fields).toMatchObject({
+      reason: 'inconclusive',
+      note: 'harness-startup',
+      port: 28_300,
+    });
+    expect(report.failure).toMatchObject({ code: 'test-inconclusive', exitCode: 14 });
+    expect(report.lines.join('\n')).toContain(
+      'could not start for the harness on all 3 attempt(s)'
+    );
+    expect(report.document).toMatchObject({ harnessStartup: { port: 28_300 } });
+  });
+
+  it('starts no harness without its turn, and ends with lock-timeout once the wait is spent', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    // Another run on the host keeps the turn for longer than this run waits.
+    const other = await acquireLock(join(ws.project.host.locks, 'harness-start'), {
+      info: { command: 'test', checkout: '/elsewhere' },
+    });
+    const usual = startTurn.floorMs;
+    startTurn.floorMs = 100;
+    try {
+      await expect(runRequest(ws, { paths: [A] }, { waitMs: 100 })).rejects.toMatchObject({
+        code: 'lock-timeout',
+        exitCode: 15,
+      });
+      // Nothing was started: mach never ran the harness.
+      expect(await calls(ws, 'mochitest')).toEqual([]);
+    } finally {
+      startTurn.floorMs = usual;
+      await other.release();
+    }
+  });
+
+  it('keeps a real red when another dispatch could not start its browser', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: {
+        [A]: { stdout: ['Could not install Add-on: ERROR_FILE_ACCESS: undefined'], exit: 1 },
+        [B]: harnessScript([B], { [B]: 'the tile keeps its size' }),
+      },
+    });
+    const result = await runRequest(ws, { paths: [FORK] });
+    expect(result).toMatchObject({ pass: false, reason: 'test-failures' });
+    expect(result.harnessStartup?.line).toContain('ERROR_FILE_ACCESS');
+    expect(runReport(result).fields).toMatchObject({ reason: 'test-failures' });
+    expect(runReport(result).fields['note']).toBeUndefined();
+  });
+
+  it('generates the test backend for a planned test the object directory does not install yet', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'xpcshell-test', xpcshell([X, Y]));
+    const entry = (path: string): string =>
+      ['1', `xpcshell/./${path}`, join(ws.engineDir, path)].join('\x1f');
+    await writeTree(ws.objDir, { '_build_manifests/install/_test_files': `5\n${entry(X)}\n` });
+    expect((await runRequest(ws, { paths: [X] })).pass).toBe(true);
+    expect(await calls(ws, 'build-backend')).toEqual([]);
+
+    expect((await runRequest(ws, { paths: [X, Y] })).pass).toBe(true);
+    expect(await calls(ws, 'build-backend')).toEqual([
+      ['build-backend', '--backend', 'TestManifest'],
+    ]);
+    const order = (await readMachLog(ws.engineDir)).map((call) => call.args[0]);
+    expect(order.lastIndexOf('build-backend')).toBeLessThan(order.lastIndexOf('xpcshell-test'));
+
+    await writeTree(ws.engineDir, { '.mach-state/fail-build-backend': '' });
+    await expect(runRequest(ws, { paths: [X, Y] })).rejects.toMatchObject({
+      code: 'test-install-failed',
+    });
+  });
+
+  it('hands profile files to mochitest, and runs a throttled harness', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const chrome = join(ws.project.root, 'profile', 'chrome');
+    await writeTree(chrome, { 'userChrome.css': ':root {}\n' });
+    const result = await runRequest(ws, {
+      paths: [A],
+      profileFiles: [chrome],
+      ...(process.platform === 'win32' ? {} : { throttle: true }),
+    });
+    expect(result.pass).toBe(true);
+    expect((await calls(ws, 'mochitest')).at(-1)).toContain(`--extra-profile-file=${chrome}`);
+    // The files can change in place, so a green run with them stands for no later one.
+    expect(await isRecordedGreen(ws, result.plan)).toBe(false);
+    await expect(
+      planTests(ws.engineDir, { paths: [X], profileFiles: [chrome] })
+    ).rejects.toMatchObject({ code: 'invalid-argument' });
+  });
+
   it('refuses a stale build with the command that repairs it, and builds first when asked', async () => {
     const ws = await makeTestWorkspace(dir());
     await writeFile(
@@ -257,6 +542,42 @@ describe('runTests', () => {
     const result = await runRequest(ws, { paths: [X] }, { build: true });
     expect(result).toMatchObject({ pass: true, built: 'ui' });
     expect(await calls(ws, 'build')).toHaveLength(builds + 1);
+  });
+
+  it('takes no recorded green once a build did not end successfully', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'xpcshell-test', xpcshell([X]));
+    const plan = await planTests(ws.engineDir, { paths: [X] });
+    expect(await runTests(ws, plan)).toMatchObject({ pass: true });
+    expect(await isRecordedGreen(ws, plan)).toBe(true);
+    const identity = await buildIdentity(ws);
+    // A build that failed leaves the tree as the last green saw it, and a workspace that is not to be trusted.
+    await scriptMach(ws.engineDir, 'build', { exit: 2 });
+    await expect(build(ws, { ui: true })).rejects.toMatchObject({ code: 'build-failed' });
+    expect(await buildIdentity(ws)).not.toBe(identity);
+    expect(await isRecordedGreen(ws, plan)).toBe(false);
+    await expect(runTests(ws, plan)).rejects.toMatchObject({ code: 'build-stale' });
+  });
+});
+
+describe('holdsPortsExclusively', () => {
+  it('is true for a browser run that needs the ports as they are, false for one that moves and for xpcshell', async () => {
+    const moving = await makeTestWorkspace(dir());
+    const browser = await planTests(moving.engineDir, { paths: [A] });
+    const unit = await planTests(moving.engineDir, { paths: [X] });
+    // The harness of the stand-in moves a busy port by itself, and the project allows it.
+    expect(await holdsPortsExclusively(moving, browser)).toBe(false);
+    expect(await holdsPortsExclusively(moving, unit)).toBe(false);
+    // The harness cannot move away from a busy port.
+    await writeFile(join(moving.engineDir, 'testing/mochitest/runtests.py'), 'nothing here\n');
+    expect(await holdsPortsExclusively(moving, browser)).toBe(true);
+    expect(await holdsPortsExclusively(moving, unit)).toBe(false);
+    const fixed = await makeTestWorkspace(join(dir(), 'fixed'), {
+      test: { mochitestPorts: 'fixed' },
+    });
+    expect(
+      await holdsPortsExclusively(fixed, await planTests(fixed.engineDir, { paths: [A] }))
+    ).toBe(true);
   });
 });
 
@@ -355,6 +676,46 @@ describe('runControl', () => {
       `+export const browserTitle = "${to}";`,
       '',
     ].join('\n');
+
+  it('is inconclusive, not red, when a browser could not start with the mutation', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const stuck: MachScript = {
+      stdout: ['Marionette DEBUG Could not bind to port 28300 (NS_ERROR_SOCKET_ADDRESS_IN_USE)'],
+      exit: 1,
+    };
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const diff = join(dir(), 'control.diff');
+    await writeScriptMutation(ws.engineDir, 'mochitest', stuck, diff);
+    const plan = await planTests(ws.engineDir, { paths: [A] });
+    const mutated = await runControl(ws, plan, { diff, expect: ['the guard holds'] });
+    expect(mutated).toMatchObject({
+      outcome: 'inconclusive',
+      why: expect.stringMatching(/could not start for the harness .* with the mutation$/) as string,
+    });
+    expect(controlReport(mutated).failure).toMatchObject({
+      code: 'control-inconclusive',
+      exitCode: 14,
+    });
+  });
+
+  it('is inconclusive when a browser could not start before the mutation, and applies nothing', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', {
+      stdout: ['Marionette DEBUG Could not bind to port 28300 (NS_ERROR_SOCKET_ADDRESS_IN_USE)'],
+      exit: 1,
+    });
+    const diff = join(dir(), 'control.diff');
+    await writeScriptMutation(ws.engineDir, 'mochitest', harnessScript([A]), diff);
+    const plan = await planTests(ws.engineDir, { paths: [A] });
+    const baseline = await runControl(ws, plan, { diff, expect: ['the guard holds'] });
+    expect(baseline).toMatchObject({
+      outcome: 'inconclusive',
+      why: expect.stringMatching(
+        /could not start for the harness .* without the mutation$/
+      ) as string,
+    });
+    expect(baseline.mutated).toBeUndefined();
+  });
 
   it('reports a missed mutation, building what it needs and the restored engine after', async () => {
     const ws = await makeTestWorkspace(dir());

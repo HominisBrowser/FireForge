@@ -4,13 +4,14 @@
  * pipe early, and output still queued when the process is about to exit.
  */
 
-/** The slice of a writable stream the drain wait needs. */
+/** The slice of a writable stream the flush wait needs. */
 export interface DrainableStream {
   readonly destroyed: boolean;
   readonly writableFinished: boolean;
   readonly writableLength: number;
-  on(event: 'drain' | 'error' | 'close', listener: () => void): unknown;
-  off(event: 'drain' | 'error' | 'close', listener: () => void): unknown;
+  write(chunk: string, callback: () => void): unknown;
+  on(event: 'error' | 'close', listener: () => void): unknown;
+  off(event: 'error' | 'close', listener: () => void): unknown;
 }
 
 let brokenPipeHandled = false;
@@ -39,19 +40,16 @@ function drain(stream: DrainableStream, timeoutMs: number): Promise<void> {
   return new Promise((resolve) => {
     const settle = (): void => {
       clearTimeout(timer);
-      stream.off('drain', onDrain);
       stream.off('error', settle);
       stream.off('close', settle);
       resolve();
     };
-    const onDrain = (): void => {
-      if (flushed(stream)) settle();
-    };
     const timer = setTimeout(settle, timeoutMs);
-    stream.on('drain', onDrain);
     // A destroyed pipe can never drain and must not stall the exit behind it.
     stream.on('error', settle);
     stream.on('close', settle);
+    // Writes complete in order, so an empty one calls back once the queue ahead of it is handed over.
+    stream.write('', settle);
   });
 }
 

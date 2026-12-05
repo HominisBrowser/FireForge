@@ -314,13 +314,13 @@ describe('describeKeys and schemaAt', () => {
   });
 
   it('finds the schema of one key, so a single edited value can be validated', () => {
-    const jobs = schemaAt(Config, 'build.jobs');
+    const jobs = schemaAt(Config, ['build', 'jobs']);
     expect(jobs?.parse(8)).toBe(8);
     expect(() => jobs?.parse(0, { source: 'build.jobs' })).toThrow('between 1 and 256');
-    expect(schemaAt(Config, 'env.ANYTHING')?.type).toBe('a string');
-    expect(schemaAt(Config, 'build.lanes.0.name')?.type).toBe('a string');
-    expect(schemaAt(Config, 'build.nope')).toBeUndefined();
-    expect(schemaAt(Config, 'name.deeper')).toBeUndefined();
-    expect(schemaAt(Config, '')).toBe(Config);
+    expect(schemaAt(Config, ['env', 'ANYTHING'])?.type).toBe('a string');
+    expect(schemaAt(Config, ['build', 'lanes', '0', 'name'])?.type).toBe('a string');
+    expect(schemaAt(Config, ['build', 'nope'])).toBeUndefined();
+    expect(schemaAt(Config, ['name', 'deeper'])).toBeUndefined();
+    expect(schemaAt(Config, [])).toBe(Config);
   });
 });

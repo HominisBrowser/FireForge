@@ -52,7 +52,7 @@ import { pathsOf, type Queue, queueError, queueJournal } from './queue.js';
  * The engine's HEAD commit, the pristine Firefox the queue applies to.
  *
  * @param project - A patch-mode project
- * @throws `engine-missing` (exit code 2) when `engine/` is not a git checkout with a commit
+ * @throws `engine-missing` (exit code 1) when `engine/` is not a git checkout with a commit
  */
 export async function engineHead(project: PatchProject): Promise<string> {
   const engine = project.paths.engine;
@@ -61,7 +61,7 @@ export async function engineHead(project: PatchProject): Promise<string> {
     : undefined;
   if (head === undefined) {
     throw new FireForgeError('engine-missing', `${engine} is not a Firefox checkout.`, {
-      exitCode: ExitCode.CONFIG_ERROR,
+      exitCode: ExitCode.GENERAL_ERROR,
       hint: 'Run "fireforge download" to fetch the pinned Firefox into engine/.',
     });
   }
@@ -351,7 +351,8 @@ export function sameState(
  *    queue has changed since (a pulled patch, a removed one). Not an edit;
  *    `import` brings it up to date.
  *  - `modified`: holds something else (an edit not exported yet).
- *  - `missing`: absent, where upstream has a file and the queue leaves one.
+ *  - `missing`: absent, where the queue leaves a file and upstream or the last
+ *    engine write left one.
  *  - `unmanaged`: differs from HEAD, and no patch touches it.
  */
 export type EngineState = 'clean' | 'unapplied' | 'outdated' | 'modified' | 'missing' | 'unmanaged';
@@ -397,12 +398,15 @@ export async function classifyEngine(
   ]);
   const outdated = (path: string): boolean =>
     applied.has(path) && sameState(current.get(path), applied.get(path));
+  // Absent where the last import left a file: deleted since, not waiting to be applied.
+  const deleted = (path: string, state: TreeState | null): boolean =>
+    state === null && (applied.get(path) ?? null) !== null;
   const result: EnginePath[] = [];
   for (const path of owned) {
     const state = current.get(path) ?? null;
     const verdict: EngineState = sameState(state, projection.final(path))
       ? 'clean'
-      : sameState(state, projection.history(path)[0]?.state)
+      : sameState(state, projection.history(path)[0]?.state) && !deleted(path, state)
         ? 'unapplied'
         : outdated(path)
           ? 'outdated'

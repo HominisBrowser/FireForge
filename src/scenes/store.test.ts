@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: EUPL-1.2
+import { mkdir, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+import { tempPathFor } from '../kernel/fs.js';
+import { hash } from '../kernel/hash.js';
+import { sleep } from '../kernel/time.js';
+import { paintPng } from '../testing/png.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
+import { storedSets, storeScenes } from './store.js';
+
+const dir = useTempDir();
+
+const host = (): { scenes: string } => ({ scenes: join(dir(), 'home', 'scenes') });
+const REPOSITORY = '/repositories/browser/.git';
+const repositoryDir = (): string => join(host().scenes, hash(REPOSITORY).slice(0, 16));
+const commit = (letter: string): string => letter.repeat(40);
+
+/** Writes a lane's scenes and stores them for a commit. */
+async function store(
+  letter: string,
+  scenes: readonly string[],
+  lane = 'captures'
+): ReturnType<typeof storeScenes> {
+  const from = join(dir(), 'out', letter);
+  await rm(from, { recursive: true, force: true });
+  await writeTree(from, {
+    'output.log': 'not a scene\n',
+    'nested/deep.png': paintPng(1, 1, () => [0, 0, 0, 255]),
+    ...Object.fromEntries(
+      scenes.map((name, index) => [`${name}.png`, paintPng(2, 2, () => [index, 0, 0, 255])])
+    ),
+  });
+  const stored = await storeScenes(host(), {
+    repository: REPOSITORY,
+    commit: commit(letter),
+    lane,
+    from,
+  });
+  // The order of sets is the order they were stored in, by the clock.
+  await sleep(5);
+  return stored;
+}
+
+describe('storeScenes', () => {
+  it('copies the scenes of a lane, and nothing else, under the repository and the commit', async () => {
+    const stored = await store('a', ['home', 'menu']);
+    expect(stored).toMatchObject({ commit: commit('a'), lane: 'captures', scenes: 2, dropped: [] });
+    expect(stored.dir).toBe(join(repositoryDir(), commit('a'), 'captures'));
+    expect((await readdir(stored.dir)).sort()).toEqual(['home.png', 'menu.png', 'set.json']);
+    expect(await readFile(join(stored.dir, 'home.png'))).toEqual(
+      await readFile(join(dir(), 'out', 'a', 'home.png'))
+    );
+    expect(await storedSets(host(), REPOSITORY, 'captures')).toEqual([
+      {
+        commit: commit('a'),
+        lane: 'captures',
+        dir: stored.dir,
+        storedAt: stored.storedAt,
+        scenes: 2,
+      },
+    ]);
+    expect(await storedSets(host(), REPOSITORY, 'other')).toEqual([]);
+    expect(await storedSets(host(), '/another/.git', 'captures')).toEqual([]);
+  });
+
+  it('keeps the three newest sets of a lane and leaves the other lanes alone', async () => {
+    await store('a', ['home'], 'popups');
+    for (const letter of ['a', 'b', 'c']) await store(letter, ['home']);
+    const fourth = await store('d', ['home']);
+    expect(fourth.dropped).toEqual([commit('a')]);
+    const fifth = await store('e', ['home']);
+    expect(fifth.dropped).toEqual([commit('b')]);
+    expect((await storedSets(host(), REPOSITORY, 'captures')).map((set) => set.commit)).toEqual([
+      commit('e'),
+      commit('d'),
+      commit('c'),
+    ]);
+    expect((await storedSets(host(), REPOSITORY, 'popups')).map((set) => set.commit)).toEqual([
+      commit('a'),
+    ]);
+    // The directory of a commit stays when its last lane is gone: a writer may be filling it.
+    await store('f', ['home']);
+    expect((await readdir(repositoryDir())).sort()).toEqual(
+      ['a', 'b', 'c', 'd', 'e', 'f'].map((letter) => commit(letter))
+    );
+  });
+
+  it('replaces the set of a commit that is stored again', async () => {
+    await store('a', ['home', 'menu']);
+    const again = await store('a', ['home']);
+    expect((await readdir(again.dir)).sort()).toEqual(['home.png', 'set.json']);
+    expect(await storedSets(host(), REPOSITORY, 'captures')).toMatchObject([{ scenes: 1 }]);
+  });
+
+  it('reads a set without its record, or with the record of another commit, as none', async () => {
+    const stored = await store('a', ['home']);
+    const copied = join(repositoryDir(), commit('b'), 'captures');
+    await mkdir(copied, { recursive: true });
+    await writeFile(join(copied, 'set.json'), await readFile(join(stored.dir, 'set.json')));
+    await mkdir(join(repositoryDir(), commit('c'), 'captures'), { recursive: true });
+    await writeFile(join(repositoryDir(), 'stray.txt'), '');
+    await rm(join(stored.dir, 'set.json'));
+    expect(await storedSets(host(), REPOSITORY, 'captures')).toEqual([]);
+  });
+
+  it('fails to read a set whose record is damaged instead of reading it as none', async () => {
+    const stored = await store('a', ['home']);
+    await writeFile(join(stored.dir, 'set.json'), '{ not json');
+    await expect(storedSets(host(), REPOSITORY, 'captures')).rejects.toThrow();
+  });
+
+  it('removes what a store that died left behind, once it is old', async () => {
+    await store('a', ['home']);
+    const commitDir = join(repositoryDir(), commit('a'));
+    const [old, fresh] = [tempPathFor(join(commitDir, 'x')), tempPathFor(join(commitDir, 'y'))];
+    await mkdir(old);
+    await mkdir(fresh);
+    const lastWeek = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    await utimes(old, lastWeek, lastWeek);
+    await store('b', ['home']);
+    const left = await readdir(commitDir);
+    expect(left).toContain('captures');
+    expect(left).toHaveLength(2);
+  });
+
+  it('fails without leaving a set when the directory is missing or a scene cannot be read', async () => {
+    const missing = storeScenes(host(), {
+      repository: REPOSITORY,
+      commit: commit('a'),
+      lane: 'captures',
+      from: join(dir(), 'nowhere'),
+    });
+    await expect(missing).rejects.toMatchObject({
+      code: 'scenes-store-failed',
+      message: expect.stringContaining('is not a directory') as string,
+    });
+    // A store whose root cannot be created: a file is where the directory would go.
+    await writeTree(join(dir(), 'out', 'b'), { 'home.png': paintPng(1, 1, () => [0, 0, 0, 255]) });
+    await writeTree(join(dir(), 'blocked'), { scenes: 'a file' });
+    const blocked = storeScenes(
+      { scenes: join(dir(), 'blocked', 'scenes') },
+      {
+        repository: REPOSITORY,
+        commit: commit('b'),
+        lane: 'captures',
+        from: join(dir(), 'out', 'b'),
+      }
+    );
+    await expect(blocked).rejects.toMatchObject({
+      code: 'scenes-store-failed',
+      message: expect.stringContaining('The scenes of captures were not stored') as string,
+    });
+    expect(await storedSets(host(), REPOSITORY, 'captures')).toEqual([]);
+  });
+
+  it('stores an empty set for a lane that wrote no scene', async () => {
+    const stored = await store('a', []);
+    expect(stored.scenes).toBe(0);
+    expect(await readdir(stored.dir)).toEqual(['set.json']);
+  });
+});

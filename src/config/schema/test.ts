@@ -9,9 +9,9 @@ export const testSection = s
     mochitestPorts: s
       .enum(['fixed', 'auto'])
       .describe(
-        'auto lets a run proceed while another workspace holds the Marionette port or, where the harness can move, a mochitest server port'
+        'auto lets a run use other mochitest server ports while the usual ones are taken, where the harness can move; fixed keeps the usual ports and makes runs that need them take turns'
       )
-      .default('fixed'),
+      .default('auto'),
     harnessFailurePatterns: s
       .array(s.string({ min: 1 }).refine(validRegExp), { min: 1 })
       .describe(

@@ -1,9 +1,20 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
-import { makeEngineProject, makeSourceProject, useMachSandbox } from '../testing/engine.js';
-import { useTempDir } from '../testing/temp.js';
-import { mutationRoots } from './index.js';
+import { engineLockPath } from '../engine/index.js';
+import { acquireLock } from '../kernel/lock.js';
+import { hostPaths } from '../project/index.js';
+import {
+  makeEngineProject,
+  makeSourceProject,
+  seedPristine,
+  useMachSandbox,
+} from '../testing/engine.js';
+import { initRepo } from '../testing/git.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
+import { checkoutEngine, checkoutLacks, mutationRoots } from './index.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -30,20 +41,112 @@ const FURNACE = JSON.stringify({
 });
 
 describe('mutationRoots', () => {
-  it('names the source root and every component directory with the engine directory it fills', async () => {
-    const project = await makeSourceProject(dir(), { files: { 'furnace.json': FURNACE } });
-    expect(await mutationRoots(project)).toEqual([
+  it('names the source root, every component directory with the engine directory it fills, and the shared fragments', async () => {
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': FURNACE,
+        'components/custom/moz-acme-chip/moz-acme-chip.css':
+          '/* @fireforge-include base.css */\n.chip { gap: 0; }\n',
+        'components/shared/base.css': ':host { display: block; }\n',
+      },
+    });
+    const roots = await mutationRoots(project);
+    expect(roots.map(({ directory, engine }) => ({ directory, engine }))).toEqual([
       { directory: 'src', engine: '' },
       {
         directory: 'components/custom/moz-acme-chip',
         engine: 'toolkit/content/widgets/moz-acme-chip',
       },
       { directory: 'components/overrides/moz-card', engine: 'toolkit/content/widgets/moz-card' },
+      // The fragments have no directory of their own in the engine.
+      { directory: 'components/shared', engine: 'components/shared' },
+    ]);
+    // A source root's file is the engine's file; a component's is what it deploys as.
+    expect(roots[0]?.component).toBeUndefined();
+    const deployed = await roots[3]?.component?.deploy(
+      'base.css',
+      Buffer.from(':host { display: none; }\n')
+    );
+    expect(deployed?.map((file) => [file.path, Buffer.from(file.content).toString()])).toEqual([
+      [
+        'toolkit/content/widgets/moz-acme-chip/moz-acme-chip.css',
+        '/* @fireforge-include base.css */\n:host { display: none; }\n/* @fireforge-end-include base.css */\n.chip { gap: 0; }\n',
+      ],
     ]);
   });
 
   it('has no source root in patch mode, whose engine is edited in place', async () => {
     const project = await makeEngineProject(dir());
     expect(await mutationRoots(project)).toEqual([]);
+  });
+});
+
+describe('checkoutEngine in patch mode', () => {
+  it('reads engine/ only while no command changes it and no change was left half-done', async () => {
+    const project = await makeEngineProject(dir());
+    await initRepo(join(project.root, 'engine'), { 'browser/a.js': 'one\n' });
+    const text = async (): Promise<string | undefined> => {
+      const engine = await checkoutEngine(project);
+      const bytes = await engine?.read('browser/a.js').catch(() => undefined);
+      return bytes === undefined ? undefined : Buffer.from(bytes).toString('utf8');
+    };
+    expect(await text()).toBe('one\n');
+
+    // A command that only reads holds the engine shared: nothing changes under it.
+    const reader = await acquireLock(engineLockPath(project), { mode: 'shared' });
+    expect(await text()).toBe('one\n');
+    await reader.release();
+
+    // A negative control holds it for writing while its mutation is applied.
+    const writer = await acquireLock(engineLockPath(project));
+    expect(await checkoutEngine(project)).toBeUndefined();
+    await writer.release();
+    expect(await text()).toBe('one\n');
+
+    // A holder that comes while a file is read: that read is not trusted.
+    const engine = await checkoutEngine(project);
+    const late = await acquireLock(engineLockPath(project));
+    await expect(engine?.read('browser/a.js')).rejects.toMatchObject({ code: 'engine-busy' });
+    await late.release();
+
+    // A mutation a killed command left applied.
+    await writeTree(project.root, { '.fireforge/journals/negative-control': '{}' });
+    expect(await checkoutEngine(project)).toBeUndefined();
+  });
+});
+
+describe('checkoutLacks', () => {
+  it('holds a file or directory of the pristine tree, the source root or a component, and tells nothing in patch mode', async () => {
+    await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
+      'browser/t/browser.toml': '',
+      'browser/t/browser_a.js': '',
+    });
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': JSON.stringify({ ...(JSON.parse(FURNACE) as object), overrides: {} }),
+        'components/custom/moz-acme-chip/moz-acme-chip.css': '.chip { gap: 0; }\n',
+        'src/browser/own/browser_own.js': '',
+      },
+    });
+    const held = [
+      'browser/t',
+      'browser/t/browser.toml',
+      'browser/t/browser_a.js',
+      'browser/own',
+      'browser/own/browser_own.js',
+      'toolkit/content/widgets/moz-acme-chip',
+    ];
+    const missing = [
+      'browser/t/browser_a.js browser/t/browser_b.js',
+      'browser/t/browser_none.js',
+      'browser/t/brow',
+    ];
+    expect(await checkoutLacks(project, [...held, ...missing])).toEqual(missing);
+    const patches = await makeEngineProject(dir(), {}, 'patches');
+    expect(await checkoutLacks(patches, missing)).toEqual([]);
+    // A list the shell did not split is too long to be a path: no file system holds it, in either mode.
+    const list = Array.from({ length: 200 }, (_, at) => `browser/t/browser_${at}.js`).join(' ');
+    expect(await checkoutLacks(project, [...held, list])).toEqual([list]);
+    expect(await checkoutLacks(patches, [...held, list])).toEqual([list]);
   });
 });

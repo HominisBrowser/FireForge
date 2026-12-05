@@ -8,7 +8,7 @@
 import { usageError } from '../cli/command.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { type CssBlock, parseCss, type Stylesheet } from '../syntax/index.js';
-import { appendToBlock, baseRoot, declarationsIn, isolateClose } from './css.js';
+import { appendToBlock, baseRoot, declarationsIn, isolateClose, terminateBefore } from './css.js';
 import { categories } from './model.js';
 
 /** How a token behaves in dark mode: it follows the platform, never changes, or has its own dark value. */
@@ -361,6 +361,7 @@ function addBase(text: string, request: AddTokenRequest): AddTokenResult {
       break;
     }
   }
+  terminateBefore(lines, at);
   lines.splice(
     at,
     0,

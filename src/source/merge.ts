@@ -14,24 +14,29 @@
  * the driver merges the empty ancestor as given, which is git's own add/add
  * conflict.
  */
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 
+import type { Pristine } from '../engine/index.js';
 import {
   getConfig,
   git,
   listTree,
+  listWorktrees,
+  matchConfig,
   mergeFile,
   readBlobs,
+  removeConfigSection,
   resolveRevision,
   setConfig,
 } from '../git/index.js';
 import { toError } from '../kernel/errors.js';
-import { readBytes, toPosixPath, writeFile } from '../kernel/fs.js';
+import { exists, readBytes, readTextIfExists, toPosixPath, writeFile } from '../kernel/fs.js';
 import { parseJson } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
-import type { SourceProject } from '../project/index.js';
+import { escapeRegExp } from '../kernel/text.js';
+import { type SourceProject, textContent } from '../project/index.js';
 import { readPristineBlobs } from './objects.js';
-import { overrideRecordSchema, type Pristine } from './records.js';
+import { overrideRecordSchema } from './records.js';
 import { layoutOf, recordFile } from './tree.js';
 
 /** The driver's name in `.gitattributes` and git configuration. */
@@ -55,16 +60,6 @@ export type ContentMerge =
   /** `markers` holds the text merge with conflict markers; absent for binary content. */
   | { readonly clean: false; readonly reason: 'content' | 'binary'; readonly markers?: Buffer };
 
-function isText(bytes: Uint8Array): boolean {
-  if (bytes.includes(0)) return false;
-  try {
-    new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Three-way merges content. A side equal to the base yields the other side;
  * text merges line by line; competing binary edits conflict without markers.
@@ -81,7 +76,8 @@ export async function mergeContent(
   const { base, ours, theirs } = sides;
   if (ours.equals(theirs) || theirs.equals(base)) return { clean: true, content: ours };
   if (ours.equals(base)) return { clean: true, content: theirs };
-  if (![base, ours, theirs].every(isText)) return { clean: false, reason: 'binary' };
+  if (![base, ours, theirs].every((bytes) => textContent(bytes) !== undefined))
+    return { clean: false, reason: 'binary' };
   const merged = await mergeFile(cwd, sides, labels);
   return merged.conflicts === 0
     ? { clean: true, content: merged.content }
@@ -100,13 +96,23 @@ async function gitPassesAncestorLabel(cwd: string): Promise<boolean> {
 }
 
 /**
+ * Environment variable naming a file the driver creates when it merged the
+ * file itself and found a conflict, so the shell program can tell a conflict
+ * FireForge judged from a FireForge that could not run.
+ */
+export const JUDGED_MARKER = 'FIREFORGE_MERGE_JUDGED';
+
+/**
  * The shell program git runs as the driver. It finds FireForge where the
  * project installs it (`<project>/node_modules/.bin/fireforge`, in this
  * worktree or else in the main one), else on PATH, so moving or upgrading
  * the tool never leaves a stale path behind.
- * Whatever goes wrong in FireForge, the merge still ends as a conflict with
- * both sides in it: when the driver fails without writing a result, git's
- * own text merge writes the conflict markers instead.
+ * Whatever goes wrong in FireForge, the merge ends as git alone would end
+ * it: when the driver fails without writing a result, git's own text merge
+ * runs instead. Its outcome is the merge's when FireForge could not merge
+ * the file at all (a FireForge without this command, one that does not
+ * start), so a clean text merge stays clean; a conflict FireForge judged
+ * stays a conflict.
  */
 const DRIVER_SCRIPT = [
   'd=${1:-.}',
@@ -115,10 +121,11 @@ const DRIVER_SCRIPT = [
   '[ -x "$f" ] || f=$(git rev-parse --path-format=absolute --git-common-dir)/../$d/node_modules/.bin/fireforge',
   '[ -x "$f" ] || f=fireforge',
   'cp "$2" "$2.fireforge-ours" || exit 1',
-  '"$f" merge-driver run "$@"',
+  'rm -f "$2.fireforge-judged"',
+  `${JUDGED_MARKER}="$2.fireforge-judged" "$f" merge-driver run "$@"`,
   's=$?',
-  'if [ $s -ne 0 ] && cmp -s "$2" "$2.fireforge-ours"; then git merge-file -L ours -L base -L theirs "$2" "$1" "$3"; fi',
-  'rm -f "$2.fireforge-ours"',
+  'if [ $s -ne 0 ] && cmp -s "$2" "$2.fireforge-ours"; then git merge-file -L ours -L base -L theirs "$2" "$1" "$3"; m=$?; [ -e "$2.fireforge-judged" ] || s=$m; fi',
+  'rm -f "$2.fireforge-ours" "$2.fireforge-judged"',
   '[ $s -eq 0 ]',
 ].join('; ');
 
@@ -134,19 +141,106 @@ export function mergeDriverCommand(project: SourceProject): string {
   return `sh -c '${DRIVER_SCRIPT}' fireforge-merge-driver ${quoted} %O %A %B %P %S`;
 }
 
+/**
+ * A merge driver in the repository's configuration that runs FireForge and is
+ * not the one this FireForge configures: one an earlier format named
+ * differently, or one written with the path of a checkout.
+ */
+export interface StaleMergeDriver {
+  /** The driver's name: its setting is `merge.<name>.driver`. */
+  readonly name: string;
+  /** The command line git would run. */
+  readonly command: string;
+  /** A program the command names by absolute path that does not exist. */
+  readonly missing?: string;
+  /** The `.gitattributes` files of the repository's worktrees that route files through it. */
+  readonly usedBy: readonly string[];
+}
+
+/** The words of a driver command line, quotes removed. */
+function commandWords(command: string): string[] {
+  return (command.match(/(?:[^\s'"]+|'[^']*'|"[^"]*")+/g) ?? []).map((word) =>
+    word.replace(/'([^']*)'|"([^"]*)"/g, '$1$2')
+  );
+}
+
+/**
+ * A program a driver command line names by absolute path that is not there:
+ * the command itself, or a FireForge it hands to an interpreter.
+ *
+ * @param command - The driver command line
+ */
+export async function missingDriverProgram(command: string): Promise<string | undefined> {
+  const words = commandWords(command);
+  const programs = words.filter(
+    (word, index) => isAbsolute(word) && (index === 0 || /fireforge/i.test(word))
+  );
+  for (const program of programs) if (!(await exists(program))) return program;
+  return undefined;
+}
+
+/** The `.gitattributes` files of every worktree that send files to the driver `name`. */
+async function attributeUsers(project: SourceProject, name: string): Promise<string[]> {
+  const { worktree } = layoutOf(project);
+  const source = relative(worktree, project.paths.source);
+  const uses = new RegExp(`(?:^|\\s)merge=${escapeRegExp(name)}(?=\\s|$)`, 'm');
+  const users: string[] = [];
+  for (const entry of await listWorktrees(worktree)) {
+    if (entry.bare || entry.prunable) continue;
+    for (const file of new Set([
+      join(entry.path, '.gitattributes'),
+      join(entry.path, source, '.gitattributes'),
+    ])) {
+      const text = await readTextIfExists(file).catch(() => undefined);
+      if (text !== undefined && uses.test(text)) users.push(file);
+    }
+  }
+  return users;
+}
+
+/**
+ * The FireForge merge drivers of the repository's configuration other than
+ * the one this FireForge configures, each with the program it names that is
+ * gone and the attribute files that still use it.
+ *
+ * @param project - A source-mode project
+ */
+export async function staleMergeDrivers(project: SourceProject): Promise<StaleMergeDriver[]> {
+  const { worktree } = layoutOf(project);
+  const stale: StaleMergeDriver[] = [];
+  for (const { key, value } of await matchConfig(worktree, '^merge\\..*\\.driver$')) {
+    const name = key.slice('merge.'.length, -'.driver'.length);
+    if (name === MERGE_DRIVER || !/fireforge/i.test(`${name} ${value}`)) continue;
+    const missing = await missingDriverProgram(value);
+    stale.push({
+      name,
+      command: value,
+      ...(missing === undefined ? {} : { missing }),
+      usedBy: await attributeUsers(project, name),
+    });
+  }
+  return stale;
+}
+
 /** What {@link installMergeDriver} did. */
 export interface DriverInstall {
   /** The driver command line as configured. */
   readonly driver: string;
-  /** False when the driver was already configured so. */
+  /** False when the driver was already configured so and nothing was removed. */
   readonly changed: boolean;
   /** Whether this git passes the ancestor label; without it first touches conflict. */
   readonly labelSupported: boolean;
+  /** The names of the stale FireForge drivers taken out of the configuration. */
+  readonly removed: readonly string[];
 }
 
 /**
  * Configures the merge driver in the repository's own configuration, shared
- * by all its worktrees, replacing any other command configured for it.
+ * by all its worktrees, replacing any other command configured for it. A
+ * stale FireForge driver (see {@link staleMergeDrivers}) is removed when the
+ * program it names is gone or no worktree's attributes use it; files that
+ * still name a removed driver merge as plain text. One that still runs and
+ * is still used, by a checkout not yet upgraded, stays.
  *
  * @param project - A source-mode project
  */
@@ -155,12 +249,18 @@ export async function installMergeDriver(project: SourceProject): Promise<Driver
   const key = `merge.${MERGE_DRIVER}.driver`;
   const labelSupported = await gitPassesAncestorLabel(worktree);
   const driver = mergeDriverCommand(project);
+  const removed: string[] = [];
+  for (const stale of await staleMergeDrivers(project)) {
+    if (stale.missing === undefined && stale.usedBy.length > 0) continue;
+    await removeConfigSection(worktree, `merge.${stale.name}`);
+    removed.push(stale.name);
+  }
   if ((await getConfig(worktree, key)) === driver) {
-    return { driver, changed: false, labelSupported };
+    return { driver, changed: removed.length > 0, labelSupported, removed };
   }
   await setConfig(worktree, `merge.${MERGE_DRIVER}.name`, 'FireForge owned source');
   await setConfig(worktree, key, driver);
-  return { driver, changed: true, labelSupported };
+  return { driver, changed: true, labelSupported, removed };
 }
 
 /** The commit `name` resolves to, or undefined. */

@@ -14,7 +14,7 @@ import { GIT_PASSES_ANCESTOR_LABEL } from '../testing/git.js';
 import { REPO_ROOT } from '../testing/script.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import { installMergeDriver, override } from './index.js';
+import { installMergeDriver, override, staleMergeDrivers } from './index.js';
 
 const dir = useTempDir();
 const PATH = 'browser/manifest.txt';
@@ -169,6 +169,27 @@ describe('first touches', () => {
     expect(content).toContain('FIFTH');
   }, 60_000);
 
+  it('merge as git alone would when FireForge cannot run, so a clean text merge stays clean', async () => {
+    // An owned file both branches inherit: the ancestor is in history, so git needs no pristine blob.
+    const value = await driven('broken');
+    await override(await value.load(), value.pristine, PATH, { component: 'fixture' });
+    await value.write({ [`src/${PATH}`]: 'first\nsecond\nthird\nfourth\nfifth\n' });
+    await value.commit('owned');
+    for (const [branch, content] of [
+      ['agent-a', OURS],
+      ['agent-b', THEIRS],
+    ] as const) {
+      git(value.root, 'checkout', '-q', '-b', branch, 'main');
+      await value.write({ [`src/${PATH}`]: content });
+      await value.commit(`edit on ${branch}`);
+    }
+    git(value.root, 'checkout', '-q', 'agent-a');
+    const merge = git(value.root, 'merge', '--no-edit', 'agent-b');
+    expect(merge.output).not.toContain('CONFLICT');
+    expect(merge.status).toBe(0);
+    expect(await owned(value)).toBe(MERGED);
+  }, 60_000);
+
   it.skipIf(!GIT_PASSES_ANCESTOR_LABEL)(
     'use one configuration for every linked worktree',
     async () => {
@@ -198,4 +219,65 @@ describe('a committed empty file as the common ancestor', () => {
       expect(content).toContain('fifth');
     }
   }, 120_000);
+});
+
+describe('stale FireForge drivers in the repository configuration', () => {
+  const GONE = '/nonexistent/removed-worktree/node_modules/.bin/fireforge';
+
+  it('names a driver whose program is gone and the attribute files that still use it', async () => {
+    const value = await driven('installed');
+    git(value.root, 'config', 'merge.fireforge-authored.name', 'FireForge authored source');
+    git(
+      value.root,
+      'config',
+      'merge.fireforge-authored.driver',
+      `${GONE} authored merge-driver %O %A %B`
+    );
+    git(value.root, 'config', 'merge.union-notes.driver', 'cat %A %B > %A');
+    await value.write({ 'src/.gitattributes': '* -text\n* merge=fireforge-authored\n' });
+    const project = await value.load();
+    expect(await staleMergeDrivers(project)).toEqual([
+      {
+        name: 'fireforge-authored',
+        command: `${GONE} authored merge-driver %O %A %B`,
+        missing: GONE,
+        usedBy: [join(value.root, 'src', '.gitattributes')],
+      },
+    ]);
+
+    const installed = await installMergeDriver(project);
+    expect(installed).toMatchObject({ changed: true, removed: ['fireforge-authored'] });
+    expect(git(value.root, 'config', '--get-regexp', '^merge\\.fireforge-authored\\.').output).toBe(
+      ''
+    );
+    // Another tool's driver and the current one stay.
+    expect(git(value.root, 'config', '--get', 'merge.union-notes.driver').status).toBe(0);
+    expect(git(value.root, 'config', '--get', 'merge.fireforge.driver').output).toContain(
+      'merge-driver run'
+    );
+    expect(await installMergeDriver(project)).toMatchObject({ changed: false, removed: [] });
+  });
+
+  it('keeps one that still runs and is still used, and removes it once nothing uses it', async () => {
+    const value = await driven('installed');
+    const working = join(value.root, 'node_modules', '.bin', 'fireforge');
+    git(
+      value.root,
+      'config',
+      'merge.fireforge-authored.driver',
+      `${working} authored merge-driver %O %A %B`
+    );
+    await value.write({ 'src/.gitattributes': '* -text\n* merge=fireforge-authored\n' });
+    const project = await value.load();
+    expect(await staleMergeDrivers(project)).toMatchObject([
+      { name: 'fireforge-authored', usedBy: [join(value.root, 'src', '.gitattributes')] },
+    ]);
+    expect((await staleMergeDrivers(project))[0]).not.toHaveProperty('missing');
+    expect((await installMergeDriver(project)).removed).toEqual([]);
+    expect(git(value.root, 'config', '--get', 'merge.fireforge-authored.driver').status).toBe(0);
+
+    await value.write({ 'src/.gitattributes': '* -text\n* merge=fireforge\n' });
+    expect((await installMergeDriver(project)).removed).toEqual(['fireforge-authored']);
+    expect(await staleMergeDrivers(project)).toEqual([]);
+  });
 });

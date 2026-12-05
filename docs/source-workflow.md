@@ -55,6 +55,24 @@ The record lives at `<metadataRoot>/overrides/<path>.json`:
 
 `base` is the upstream identity: the pristine commit, the file's blob and mode at that commit. `kind` is `override` or `delete`.
 
+Declaring a file that already has a record is refused (`source-override-exists`), unless the declaration repeats the record exactly. To change what a record says about its change, pass `--update`:
+
+```sh
+npx fireforge override gfx/wr/webrender/src/print_tree.rs --update --component gfx-diagnostics
+```
+
+```
+Updated the override record of gfx/wr/webrender/src/print_tree.rs.
+  was: component gfx, exception, decision record docs/adr/0051.md
+  is:  component gfx-diagnostics, exception, decision record docs/adr/0051.md
+```
+
+- `--update` changes the component, the classification and the decision record, each only when its option is given. The upstream identity, the kind and the owned file under `src/` stay as they are, so an edit in progress is not touched.
+- The new values pass the checks of a first declaration: a valid component name, and an existing decision record for an exception. Whether the component is one the patch policy allows for the file is judged by `lint` and `check`, as for a first declaration.
+- `--classification registration` without `--adr` drops the record's decision record.
+- An update that changes nothing is refused (`source-override-unchanged`), and so is a path without a record (`source-not-overridden`). `--update` cannot be combined with `--delete`.
+- With `--json` the document holds `previous` and `record`, and `updated: true`.
+
 The first override in a repository also configures the merge driver (see below).
 
 The commands that edit tracked files for you (`register`, `wire`, `token add`, `furnace`) write the owned copy under `src/`. Their first edit of an upstream build manifest declares its override as a `registration` on the way.
@@ -67,6 +85,15 @@ npx fireforge restore browser/base/content/browser.js
 
 `restore` removes the record and the owned file; the next build brings the upstream bytes back into the workspace. It refuses while the owned file has uncommitted edits; `--discard` drops them.
 
+## Reading an upstream file: `upstream`
+
+```sh
+npx fireforge upstream toolkit/mozapps/extensions/AddonManager.sys.mjs
+npx fireforge upstream --list toolkit/mozapps/extensions
+```
+
+`upstream <path>` prints the file as the pinned Firefox holds it, as text, whether or not the project overrides it; `--out <file>` writes it byte for byte, which a binary file needs; `--list` prints the names in a directory (`.` for the top). It reads the pristine repository of the pin, so it needs `fireforge download` to have run on the host and takes no workspace and no lock.
+
 ## `status` and `verify`
 
 ```sh
@@ -76,7 +103,7 @@ npx fireforge verify
 
 Both read `src/` and the pristine repository directly; neither needs a workspace or a build.
 
-`status` lists every owned path with its group, and these problems:
+`status` counts the owned paths and their groups (`--groups` lists the groups, `--json` every path with its group) and lists these problems:
 
 | Code                 | Meaning                                                                                   |
 | -------------------- | ----------------------------------------------------------------------------------------- |
@@ -94,7 +121,7 @@ Both read `src/` and the pristine repository directly; neither needs a workspace
 | `invalid-path`       | A path Firefox cannot hold                                                                |
 | `invalid-record`     | A record that does not parse or does not match its schema                                 |
 
-Each problem carries the command that fixes it. The last seven make a path's content undefined: builds, tests and `export` refuse until they are fixed. `status --check` exits 1 while anything is listed.
+Each problem carries the command that fixes it. The last seven make a path's content undefined: builds, tests and `export` refuse until they are fixed. `status --check` exits 1 while any problem is listed.
 
 `verify` checks every override record and owned file against the pristine repository and reports the same kinds of problem.
 
@@ -114,7 +141,7 @@ npx fireforge status --groups
 ```
 
 ```
-214 owned path(s) in 4 group(s), and 1 Furnace component(s)
+214 owned path(s) in 3 group(s), and 1 Furnace component(s)
   ui-sidebar  component  3 path(s)
   created-browser-modules  created  180 path(s)
   ui-tiles  created  31 path(s)
@@ -127,7 +154,7 @@ The size rules (`large-patch-lines`, `large-patch-files`) judge components, whos
 
 ## Materialization
 
-A workspace is an engine checkout with its build, kept under `~/.fireforge/workspaces/`. Every command that works in a workspace (the ones with a `--workspace` option, and `gate`) leases one and first materializes the checkout into it: the engine becomes exactly the pristine commit plus your owned files. It then deploys the Furnace components, so the engine holds what this checkout builds whichever checkout leased it before.
+A workspace is an engine checkout with its build, kept under `~/.fireforge/workspaces/`. Every command that works in a workspace (the ones with a `--workspace` option, and `gate`) leases one and first materializes the checkout into it: the engine becomes exactly the pristine commit plus your owned files. It then deploys the Furnace components, so the engine holds what this checkout builds whichever checkout leased it before. `furnace apply`, `status`, `diff` and `override` are the exception: they make or report the deployment themselves ([furnace.md](furnace.md#deploying)).
 
 - Only paths that differ are written. A ledger in the workspace remembers what was written for each owned file and the file's size, modification time, change time and inode, so an unchanged run reads no file content.
 - A path the ledger records and the checkout does not own gets its upstream bytes back, or is removed when upstream has none.
@@ -156,15 +183,15 @@ npx fireforge export
 npx fireforge export --out ../mybrowser-patches
 ```
 
-`export` writes the owned changes as a patch queue that `fireforge import` in a patch-mode project replays byte for byte, for a public mirror, for CI that consumes patches, or to go back to patch mode. It writes into `patches/` by default or into `--out`, which must be empty or hold nothing but a queue FireForge generated: a directory with other files in it (notes, assets) is refused, naming them. Before anything is written, the queue is replayed onto the pristine commit and must produce exactly the tree this checkout builds. The previous queue is kept until the new one is in place and is put back if the replacement fails.
+`export` writes the owned changes as a patch queue that `fireforge import` in a patch-mode project replays byte for byte, for a public mirror, for CI that consumes patches, or to go back to patch mode. It writes into `patches/` by default or into `--out`, which must be empty or hold nothing but a queue FireForge generated: a directory with other files in it (notes, assets) is refused, naming them. Before anything is written, the queue is replayed onto the pristine commit and must produce exactly the tree this checkout builds. The previous queue is kept until the new one is in place and is put back if the replacement fails. `--out` is the one option `export` takes in source mode: the options of a patch-mode export (paths, `--all`, `--name`, `--description`, `--order`, `--before`, `--after`, `--tier`) are refused, each named.
 
 The patches are the [groups](#groups) of the owned paths under `src/`, one patch each:
 
 1. Every component is one patch: all modified and deleted upstream files with that component.
 2. Created files follow, because a created file can take the place of an upstream file a component deletes. A created file joins the first `exportQueue.groups` entry one of whose globs matches it.
-3. The remaining created files group by directory: the deepest directory whose files together fit `exportQueue.maxGroupBytes` (1 MiB by default) is one patch.
+3. The remaining created files group by directory, from the top: a directory whose created files together fit `exportQueue.maxGroupBytes` (1 MiB by default) is one patch, and one that does not is split into the files directly in it and each of its subdirectories, judged the same way.
 
-Within each of the two, patches apply in ID order, and are numbered from 1. A patch is named after its group's ID in lowercase with other characters as hyphens; an ID spelled like a patch file (`012-ui-sidebar.patch`) gives that name (`ui-sidebar`). Nothing is put in front of a name: its first word is the patch's category. An ID that leaves no name starting with a letter cannot be exported (`source-group-unexportable`), and two IDs that give one name collide. Each path is in exactly one patch, so no patch depends on another's context, and an edit to one file changes only that file's patch.
+Within each of the two, patches apply in ID order, and are numbered from 1. A patch is named after its group's ID in lowercase with other characters as hyphens; an ID spelled like a patch file (`012-ui-sidebar.patch`) gives that name (`ui-sidebar`). Nothing is put in front of a name: its first word is the patch's category. An ID that leaves no name starting with a letter cannot be exported (`source-group-unexportable`), and two IDs that give one name collide. Each path is in exactly one patch, so no patch depends on another's context, and an edit to one file changes only that file's patch while the groups stay as they are: a created file that grows can push its directory past the budget and split its patch into several.
 
 The files Furnace deploys are not in the queue: a consumer gets them from `components/` and `furnace.json`, which deploy at its build.
 
@@ -188,6 +215,10 @@ npx fireforge merge-driver install
 ```
 
 The driver needs Git 2.44 or later, which tells it which commit the ancestor came from. It uses the pristine blob only when that commit lacks the path. With an older Git, or when no single merge base exists (several merge bases, `git am -3`, a stash), it merges the empty ancestor as given, which is git's own add/add conflict.
+
+The configured command finds FireForge where the project installs it: `node_modules/.bin/fireforge` of the worktree the merge runs in, else of the main checkout, else `fireforge` on `PATH`. It names no absolute path, so removing a worktree or upgrading FireForge leaves nothing stale behind. When the FireForge it finds cannot merge the file at all (it does not start, or it is a version without this driver, as in a worktree whose `node_modules` is old), git's own text merge decides instead: a clean merge stays clean, and only a real conflict is reported. A conflict FireForge itself found stays a conflict.
+
+`fireforge doctor` judges what git would run, not only that a setting exists. Its `merge-driver` check fails when the driver is not configured, when the configured command names a program that does not exist, and when the repository's configuration holds another FireForge driver whose program is gone, such as one an earlier format wrote with the path of a worktree that was since removed. Git runs such a driver for every file whose `.gitattributes` still names it, the run fails, and each of those files reads as a conflict. The check names the setting, the missing program and the `.gitattributes` files that still use it, and warns about a FireForge driver of another name that still runs. `merge-driver install` writes the current driver and removes each of those other FireForge drivers whose program is gone or that no worktree's `.gitattributes` names; a file that names a removed driver merges as plain text. One that still runs and is still named stays until the checkouts using it are upgraded. Drivers of other tools are never touched.
 
 ## Moving to another Firefox version: `rebase`
 

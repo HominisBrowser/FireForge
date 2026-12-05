@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { arg, defineCommand } from '../cli/command.js';
+import { arg, defineCommand, lockOptions, lockWaitMs } from '../cli/command.js';
 import { getConfigValue, setConfigValue } from '../config/index.js';
 import type { JsonValue } from '../kernel/json.js';
 import { findProjectRoot } from '../project/index.js';
@@ -43,9 +43,11 @@ const set = defineCommand({
     key: arg.string('Key path, such as build.jobs'),
     value: arg.string('The new value'),
   },
+  options: { ...lockOptions },
   json: true,
-  run: async (ctx, { key, value }) => {
-    const edit = await setConfigValue(await findProjectRoot(ctx.cwd), key, value);
+  run: async (ctx, { key, value }, opts) => {
+    const root = await findProjectRoot(ctx.cwd);
+    const edit = await setConfigValue(root, key, value, lockWaitMs(opts.waitLock));
     ctx.out.line(`${key} = ${shown(edit.value)}${edit.changed ? '' : ' (unchanged)'}`);
     ctx.out.json({ key, value: edit.value, changed: edit.changed });
   },

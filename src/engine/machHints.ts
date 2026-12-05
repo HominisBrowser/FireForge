@@ -11,7 +11,37 @@ interface MachHint {
   pattern: RegExp;
   /** What to do, in one paragraph. */
   hint: string;
+  /** The remedy is `fireforge bootstrap`, which a mozconfig that disables bootstrap makes useless. */
+  bootstrap?: true;
 }
+
+/** What is known about the build a failed `mach` command ran. */
+export interface MachHintContext {
+  /** The mozconfig sets `--disable-bootstrap`. */
+  bootstrapDisabled?: boolean;
+}
+
+const BOOTSTRAP_OPTION =
+  /^\s*(?:ac_add_options\s+)?--(enable|disable)-bootstrap(?:=\S*)?\s*(?:#.*)?$/gm;
+
+/**
+ * Whether a mozconfig turns bootstrap off: the last `--enable-bootstrap` or
+ * `--disable-bootstrap` wins, as in any shell-evaluated mozconfig.
+ *
+ * @param mozconfig - The mozconfig text
+ */
+export function disablesBootstrap(mozconfig: string): boolean {
+  return [...mozconfig.matchAll(BOOTSTRAP_OPTION)].at(-1)?.[1] === 'disable';
+}
+
+/** Said instead of every remedy that sends to `fireforge bootstrap` while the mozconfig disables it. */
+const BOOTSTRAP_OFF =
+  'The mozconfig sets --disable-bootstrap, so configure looks for every tool on PATH only and ' +
+  'never uses the toolchain "fireforge bootstrap" installs under ~/.mozbuild: running ' +
+  'bootstrap changes nothing this build reads. Either remove --disable-bootstrap from the ' +
+  'mozconfig templates in configs/ (configure then finds and updates the toolchain under ' +
+  '~/.mozbuild by itself), or put a new enough version of the tool the error above names ' +
+  'first on PATH.';
 
 const HINTS: readonly MachHint[] = [
   {
@@ -65,6 +95,7 @@ const HINTS: readonly MachHint[] = [
       'A toolchain component is older than the minimum this Firefox source declares, which is ' +
       'typical after moving to a new Firefox version. Run "fireforge bootstrap" (not mach\'s ' +
       'suggested "./mach bootstrap") to update the toolchain, then build again.',
+    bootstrap: true,
   },
   {
     // rust.configure names the minimum only further down its message.
@@ -73,6 +104,7 @@ const HINTS: readonly MachHint[] = [
       'The Rust toolchain is older than the minimum this Firefox source declares, which is ' +
       'typical after moving to a new Firefox version. Run "fireforge bootstrap" to update the ' +
       'toolchain, then build again.',
+    bootstrap: true,
   },
   {
     // A failed `mach build` still prints its configure summary on the way
@@ -86,13 +118,28 @@ const HINTS: readonly MachHint[] = [
 ];
 
 /**
+ * Configure's own advice to run `mach bootstrap` for a tool it could not
+ * find or accept. It is a remedy only while bootstrap is on, so it counts
+ * only for a mozconfig that turned bootstrap off.
+ */
+const SUGGESTS_BOOTSTRAP = /\bmach bootstrap\b/;
+
+/**
  * The known remedies for what a failed `mach` command wrote, in a stable
  * order and without repeats. Pass both streams: mach's wrapper writes a
- * subcommand's errors to either.
+ * subcommand's errors to either. With bootstrap disabled in the mozconfig,
+ * every remedy that would send to `fireforge bootstrap`, and configure's own
+ * advice to run `mach bootstrap`, is replaced by one paragraph saying why
+ * bootstrap cannot help and what does.
  *
  * @param output - Everything mach wrote
+ * @param context - See {@link MachHintContext}
  * @returns One paragraph per recognised failure; empty when none is recognised
  */
-export function machErrorHints(output: string): string[] {
-  return HINTS.filter(({ pattern }) => pattern.test(output)).map(({ hint }) => hint);
+export function machErrorHints(output: string, context: MachHintContext = {}): string[] {
+  const matched = HINTS.filter(({ pattern }) => pattern.test(output));
+  if (context.bootstrapDisabled !== true) return matched.map(({ hint }) => hint);
+  const hints = matched.filter((entry) => entry.bootstrap !== true).map(({ hint }) => hint);
+  const off = matched.some((entry) => entry.bootstrap === true) || SUGGESTS_BOOTSTRAP.test(output);
+  return off ? [BOOTSTRAP_OFF, ...hints] : hints;
 }

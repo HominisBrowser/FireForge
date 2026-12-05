@@ -21,10 +21,17 @@
 // Running git
 export { git, gitBytes, gitResult, withPrivateIndex } from './run.js';
 
+// How fast the host runs git, which the gate reads before it starts work
+export { speedReader } from './speed.js';
+
 // Repositories, revisions, configuration, worktrees
 export {
+  branchesInOperation,
   cloneRepository,
-  currentBranch,
+  countAhead,
+  defaultBranch,
+  deleteBranch,
+  describeOperation,
   fetchCommit,
   getConfig,
   gitDir,
@@ -32,41 +39,54 @@ export {
   isAncestor,
   isRepository,
   listWorktrees,
-  mergeBase,
+  matchConfig,
   objectFormat,
+  operationInProgress,
+  removeConfigSection,
+  removeWorktree,
   resolveRevision,
   setConfig,
+  stagedAgainst,
+  userName,
 } from './repo.js';
 
 // The working tree
 export {
   checkAttributes,
-  checkIgnore,
   cleanPaths,
-  isTracked,
   listFiles,
   reset,
   restorePaths,
   status,
+  userExcludesFile,
 } from './status.js';
+
+// Capture
+export { captureWorktree } from './capture.js';
 
 // Objects
 export {
-  captureWorktree,
   commitTree,
   emptyTree,
   listTree,
   readBlobs,
+  storeFiles,
   type TreeEntry,
   writeBlobs,
   writeTree,
 } from './objects.js';
 
 // Refs and recovery snapshots
-export { listRefs, RECOVERY_REF_PREFIX, saveRecoverySnapshot, updateRef } from './refs.js';
+export {
+  listRefs,
+  RECOVERY_REF_PREFIX,
+  saveRecoverySnapshot,
+  updateRef,
+  updateRefs,
+} from './refs.js';
 
 // Patch bodies
-export { changedPaths, diffTrees, diffWorktree } from './diff.js';
+export { changedPaths, diffTrees } from './diff.js';
 
 // Applying and merging
 export { apply, type ApplyConflict, mergeFile } from './apply.js';

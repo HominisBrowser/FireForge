@@ -79,6 +79,13 @@ describe('the allowlist', () => {
     expect(() => parseAllowlistFile('# max-hits: 0\nx\n', 'a.txt')).toThrow(/positive integer/);
     expect(() => parseAllowlistFile('# max-hits: 2\n\nx\n', 'a.txt')).toThrow(/a\.txt:1/);
     expect(() => parseAllowlistFile('x\n# max-hits: 2\n', 'a.txt')).toThrow(/not followed/);
+    expect(() => parseAllowlistFile('# max-hits:\nx\n', 'a.txt')).toThrow(/positive integer/);
+    expect(() => parseAllowlistFile('# max-hits: 1\n# max-hits: 9\nx\n', 'a.txt')).toThrow(
+      /followed by another at a\.txt:2/
+    );
+    expect(() => parseAllowlistFile('# max-hits: 99999999999999999999\nx\n', 'a.txt')).toThrow(
+      /positive integer/
+    );
   });
 });
 

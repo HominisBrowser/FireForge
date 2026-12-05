@@ -22,7 +22,10 @@ export const packageCommand = defineCommand({
     }),
     ...workspaceOptions,
   },
-  constraints: { exclusive: [['release', 'build']], requires: { out: ['release'] } },
+  constraints: {
+    exclusive: [['release', 'build']],
+    requires: { out: ['release'], jobs: ['release'] },
+  },
   json: true,
   run: async (ctx, _args, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
@@ -42,11 +45,15 @@ export const packageCommand = defineCommand({
       }
     );
     for (const output of result.outputs) ctx.out.line(output);
+    for (const link of result.materialized ?? []) {
+      ctx.out.line(`${link.path}: a copy of ${link.target}, which it linked to`);
+    }
     if (result.outputs.length === 0) ctx.out.line('Packaging produced no output file.');
     ctx.out.json({
       objDir: result.objDir,
       outputs: result.outputs,
       outputDir: result.outputDir ?? null,
+      materialized: (result.materialized ?? []).map(({ path, target }) => ({ path, target })),
     });
   },
 });

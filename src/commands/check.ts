@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { checkJson, renderCheck, runCheck } from '../check/index.js';
 import { defineCommand, lockWaitMs, opt } from '../cli/command.js';
-import { FireForgeError } from '../kernel/errors.js';
+import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { loadProject } from '../project/index.js';
 import { workspaceOptions } from './workspace.js';
 
@@ -34,12 +34,28 @@ export const check = defineCommand({
     ctx.out.json(checkJson(report));
     const count = (status: string): number =>
       report.steps.filter((step) => step.status === status).length;
+    // Only a check with no red step is inconclusive: a real red stays the verdict.
+    const unjudged = report.failed.length === 0 ? report.inconclusive : [];
     ctx.out.verdict(report.pass, {
-      ...(report.pass ? {} : { reason: 'check-failed', failed: report.failed.join(',') }),
+      ...(report.pass
+        ? {}
+        : unjudged.length > 0
+          ? { reason: 'check-inconclusive', inconclusive: unjudged.join(',') }
+          : { reason: 'check-failed', failed: report.failed.join(',') }),
       steps: report.steps.length,
       passed: count('pass'),
       skipped: count('skipped'),
     });
+    if (unjudged.length > 0) {
+      throw new FireForgeError(
+        'check-inconclusive',
+        `The check could not judge ${unjudged.join(', ')}: each ended on its timeout while the host was overloaded.`,
+        {
+          exitCode: ExitCode.INCONCLUSIVE,
+          hint: `Run them again when the load is lower: "fireforge check ${unjudged.map((name) => `--only ${name}`).join(' ')}".`,
+        }
+      );
+    }
     if (!report.pass) {
       throw new FireForgeError('check-failed', `Check failed: ${report.failed.join(', ')}.`, {
         hint: 'Fix what each failed step reports above; "fireforge check --only <step>" runs one step.',

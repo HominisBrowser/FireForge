@@ -4,14 +4,25 @@
  * lock in patch mode, a pool workspace leased and brought to the checkout's
  * owned files in source mode.
  */
+import { join } from 'node:path';
+
 import {
+  build,
+  type BuildResult,
   engineLockPath,
   leaseWorkspace,
-  listWorkspaces,
+  type OldWorkspace,
+  oldWorkspaces,
   type PoolWorkspace,
+  type QueuedWaiter,
+  readPool,
+  readPoolWaiters,
+  setUpWorkspace,
+  type UnreadableWorkspace,
   withEngineLock,
   withProjectWorkspace,
   type Workspace,
+  type WorkspaceNeed,
 } from '../engine/index.js';
 import {
   applyComponents,
@@ -20,10 +31,12 @@ import {
   hasDeployment,
   loadFurnaceConfig,
   typingDrift,
+  undoInterruptedDeployment,
 } from '../furnace/index.js';
-import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { exists } from '../kernel/fs.js';
-import { readLockStatus } from '../kernel/lock.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { exists, listDir } from '../kernel/fs.js';
+import { recoverJournal } from '../kernel/journal.js';
+import { type LockStatus, readLockStatus } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import type { HostPaths, Project } from '../project/index.js';
 import { materialize, recordDeployment } from '../source/index.js';
@@ -39,6 +52,12 @@ export interface WorkspaceOptions {
   /** Source mode: lease this pool workspace rather than the best free one. */
   workspace?: string | undefined;
   /**
+   * Source mode: what the command does in the workspace. `build` (default)
+   * for one that builds, runs or tests; `source` for one that only reads the
+   * engine's source, which then prefers a workspace that holds no build.
+   */
+  needs?: WorkspaceNeed | undefined;
+  /**
    * False for a command that only reads the engine: in patch mode it then
    * shares the engine with other readers. A pool lease is always exclusive.
    */
@@ -49,19 +68,28 @@ export interface WorkspaceOptions {
    * deployment and must find the workspace as it stands (default true).
    */
   deploy?: boolean | undefined;
+  /**
+   * Runs right before the workspace is prepared from the checkout, once the
+   * lease is held: a command that judges one commit checks here that the
+   * checkout is still at it, so a checkout switched away and back while the
+   * preparation reads it is caught from both sides.
+   */
+  before?: (() => Promise<void>) | undefined;
 }
 
 /**
- * Runs `body` in the project's workspace, holding it for the duration.
- * Whatever else must be current before the body's work (deployed
- * components, the build) is the body's business.
+ * Runs `body` in the project's workspace, holding it for the duration, with
+ * the setup steps the project declares for its workspaces done. Whatever
+ * else must be current before the body's work (deployed components, the
+ * build) is the body's business.
  *
  * @param project - The project
  * @param options - See {@link WorkspaceOptions}
  * @param body - The command's work
  * @throws `engine-missing` or `pristine-missing` before `download`,
  *   `lock-timeout` (exit code 15), `materialize-drift` when the leased
- *   engine was changed by something other than FireForge
+ *   engine was changed by something other than FireForge,
+ *   `workspace-setup-failed` (exit code 14) when a setup step failed
  */
 export async function withWorkspace<T>(
   project: Project,
@@ -80,7 +108,12 @@ export async function withWorkspace<T>(
     return withProjectWorkspace(
       project,
       { ...wait, mode: options.write === false ? 'shared' : 'exclusive' },
-      body
+      async (workspace) => {
+        await options.before?.();
+        if (options.write !== false) await undoInterrupted(workspace);
+        await setUpWorkspace(workspace);
+        return body(workspace);
+      }
     );
   }
   return leaseWorkspace(
@@ -88,20 +121,128 @@ export async function withWorkspace<T>(
     {
       ...wait,
       name: options.workspace,
-      prepare: options.deploy === false ? materializeIn : bringToCheckout,
+      needs: options.needs,
+      prepare: async (workspace) => {
+        await options.before?.();
+        await (options.deploy === false ? materializeAndSetUp : bringToCheckout)(workspace);
+      },
     },
     body
   );
 }
 
+/** What {@link withSpareWorkspace} came to. */
+type Spare<T> =
+  | { taken: true; result: T }
+  /** None was free, `why` saying who holds them; or `name` could not be brought to the checkout, for the reason in `why`. */
+  | { taken: false; name?: string; why?: string };
+
+/**
+ * Runs `body` in one more built workspace, beside the one the command
+ * already holds, when one is free right now: leased as any command leases,
+ * without waiting unless `waitMs` says how long, and brought to the
+ * checkout's source. A patch-mode project has its one engine and no spare.
+ *
+ * @param project - The project
+ * @param options - `command` names the lease; `except` are workspaces not to take;
+ *   `waitMs` is how long to wait in the line for one (default: not at all);
+ *   `before` checks the checkout right before the workspace is brought to it and
+ *   `prepared` checks the workspace once it is
+ * @param body - The work in the spare workspace
+ * @returns What `body` returned, or that no workspace was taken and why
+ * @throws What `body` throws, and an interrupt while the workspace is prepared
+ */
+export async function withSpareWorkspace<T>(
+  project: Project,
+  options: {
+    command: string;
+    except: readonly string[];
+    waitMs?: number | undefined;
+    /** Runs right before the workspace is brought to the checkout; a workspace it throws for is one the command works without. */
+    before?: () => Promise<void>;
+    /** Runs once the workspace is prepared; a workspace it throws for is one the command works without. */
+    prepared?: (workspace: Workspace) => Promise<void>;
+  },
+  body: (workspace: Workspace) => Promise<T>
+): Promise<Spare<T>> {
+  if (project.mode === 'patches') return { taken: false };
+  // What the lease came to, as far as it got: a body that started owns its own failure.
+  const lease: { name?: string; entered: boolean } = { entered: false };
+  try {
+    const result = await leaseWorkspace(
+      project,
+      {
+        command: options.command,
+        waitMs: options.waitMs ?? 0,
+        built: true,
+        accept: (workspace) => workspace.built && !options.except.includes(workspace.name),
+        prepare: async (workspace) => {
+          lease.name = workspace.name;
+          await options.before?.();
+          await bringToCheckout(workspace);
+          await options.prepared?.(workspace);
+        },
+      },
+      (workspace) => {
+        lease.entered = true;
+        return body(workspace);
+      }
+    );
+    return { taken: true, result };
+  } catch (error: unknown) {
+    const interrupt =
+      error instanceof FireForgeError &&
+      (error.exitCode === ExitCode.USER_CANCELLED || error.exitCode === ExitCode.TERMINATED);
+    if (lease.entered || interrupt) throw error;
+    // A workspace that could not be prepared is one the command works without.
+    if (lease.name !== undefined) {
+      return {
+        taken: false,
+        name: lease.name,
+        why: toError(error).message.split('\n')[0] ?? '',
+      };
+    }
+    // No lease came of it: nothing the command can use is free.
+    if (error instanceof FireForgeError && error.exitCode === ExitCode.LOCK_TIMEOUT) {
+      return { taken: false, why: error.message };
+    }
+    throw error;
+  }
+}
+
+/** Brings a leased pool workspace to the checkout's owned files and runs the setup steps it owes. */
+async function materializeAndSetUp(workspace: Workspace): Promise<void> {
+  await materializeIn(workspace);
+  await setUpWorkspace(workspace);
+}
+
 /**
  * Makes a leased pool workspace hold what the checkout builds: its owned
- * files, then the files its components deploy. A pool workspace serves any
+ * files, what its setup steps install, then the files its components deploy. A pool workspace serves any
  * checkout, so what an earlier lessee deployed says nothing about this one.
  */
 async function bringToCheckout(workspace: Workspace): Promise<void> {
-  await materializeIn(workspace);
+  await materializeAndSetUp(workspace);
   await deployComponents(workspace);
+}
+
+/**
+ * Undoes what a command that died left applied in the workspace's engine: a
+ * journal under `journals/` is a change whose owner promised to take it back
+ * (a negative control's mutation), and a component deployment cut short left
+ * some of its files written. The caller holds the workspace, so no live
+ * command owns either. It runs before anything judges the engine, so what
+ * was left behind is put back instead of being read as drift or built.
+ *
+ * @param workspace - The workspace, held for writing by the caller
+ * @throws `journal-conflict` when a file the change wrote was edited since
+ */
+async function undoInterrupted(workspace: Workspace): Promise<void> {
+  const directory = join(workspace.stateDir, 'journals');
+  for (const entry of await listDir(directory)) {
+    if (entry.kind === 'file') await recoverJournal(join(directory, entry.name));
+  }
+  await undoInterruptedDeployment(workspace);
 }
 
 /** States of a leased engine that only putting it back to pristine resolves. */
@@ -120,17 +261,21 @@ export async function materializeIn(workspace: Workspace): Promise<number> {
   const { project } = workspace;
   if (project.mode !== 'source') return 0;
   try {
+    await undoInterrupted(workspace);
     const result = await materialize(project, await pinnedPristine(project), workspace);
     const changed = result.written.length + result.restored.length + result.removed.length;
     verbose(`Workspace "${workspace.name}": ${changed} file(s) brought to this checkout.`);
     return changed;
   } catch (error: unknown) {
     if (!(error instanceof FireForgeError) || !NEEDS_REPAIR.has(error.code)) throw error;
+    const repair =
+      `Save anything you need from ${workspace.engineDir}, then run ` +
+      `"fireforge workspace repair ${workspace.name}" and retry.`;
+    // A conflict's own hint names the journal and the undo that keeps the workspace.
+    const undo = error.code === 'journal-conflict' ? error.hint : undefined;
     throw new FireForgeError(error.code, error.message, {
       exitCode: error.exitCode,
-      hint:
-        `Save anything you need from ${workspace.engineDir}, then run ` +
-        `"fireforge workspace repair ${workspace.name}" and retry.`,
+      hint: undo === undefined ? repair : `${undo} To put the whole engine back instead: ${repair}`,
       cause: error,
     });
   }
@@ -138,10 +283,19 @@ export async function materializeIn(workspace: Workspace): Promise<number> {
 
 /** The workspaces a command can build in, as `workspace list` shows them. */
 export interface WorkspaceListing {
-  /** A patch-mode project's own `engine/`, and the PIDs holding its lock. */
-  engine?: { path: string; holders: number[] };
+  /** A patch-mode project's own `engine/`, and who holds its lock. */
+  engine?: { path: string; lock: LockStatus };
   /** The host pool. */
   pool: PoolWorkspace[];
+  /** Pool workspaces whose record this FireForge cannot read, each with the reason. */
+  unreadable: UnreadableWorkspace[];
+  /** The commands waiting for a pool workspace, in arrival order per Firefox. */
+  waiters: QueuedWaiter[];
+  /**
+   * The pool workspaces on a Firefox the source-mode project left, each with
+   * whether "workspace renew" removes it; empty outside such a project.
+   */
+  old: OldWorkspace[];
 }
 
 /**
@@ -155,13 +309,58 @@ export async function listAllWorkspaces(
   host: HostPaths,
   project: Project | undefined
 ): Promise<WorkspaceListing> {
-  const pool = await listWorkspaces(host);
-  if (project?.mode !== 'patches' || !(await exists(project.paths.engine))) return { pool };
-  const { holders } = await readLockStatus(engineLockPath(project));
+  const { workspaces: pool, unreadable } = await readPool(host);
+  const waiters = await readPoolWaiters(host);
+  // A listing still lists when the repository's worktrees cannot be read.
+  const old =
+    project?.mode === 'source'
+      ? await oldWorkspaces(project, pool).catch((error: unknown) => {
+          verbose(`The old workspaces were not judged: ${toError(error).message}`);
+          return [];
+        })
+      : [];
+  if (project?.mode !== 'patches' || !(await exists(project.paths.engine))) {
+    return { pool, unreadable, waiters, old };
+  }
   return {
-    engine: { path: project.paths.engine, holders: holders.map((holder) => holder.pid) },
+    engine: { path: project.paths.engine, lock: await readLockStatus(engineLockPath(project)) },
     pool,
+    unreadable,
+    waiters,
+    old,
   };
+}
+
+/**
+ * Runs the full build of a workspace that was just created, leasing it by
+ * name: the components first, then `mach build`. A failure keeps the
+ * workspace, unbuilt, and names the commands that build it later or remove
+ * it.
+ *
+ * @param project - The project whose source the workspace is built from
+ * @param name - The new workspace
+ * @param options - `command` names the lease; `waitMs` is for the build slot; `after` is appended to a failure's hint
+ * @returns The build that ran
+ */
+export function buildNewWorkspace(
+  project: Project,
+  name: string,
+  options: { command: string; waitMs?: number | undefined; after?: string | undefined }
+): Promise<BuildResult> {
+  const { command, waitMs } = options;
+  return withWorkspace(project, { command, workspace: name, waitMs }, async (leased) => {
+    await deployComponents(leased, { waitMs });
+    return build(leased, { waitMs });
+  }).catch((error: unknown) => {
+    if (!(error instanceof FireForgeError)) throw error;
+    throw new FireForgeError(error.code, error.message, {
+      exitCode: error.exitCode,
+      hint:
+        `Workspace "${name}" was created and is not built. Run "fireforge build --workspace ${name}" once the cause is fixed, or remove it with "fireforge workspace remove ${name}".` +
+        (options.after === undefined ? '' : ` ${options.after}`),
+      cause: error,
+    });
+  });
 }
 
 /**

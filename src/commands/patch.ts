@@ -269,7 +269,12 @@ const set = defineCommand({
       lintIgnore: (entry.lintIgnore ?? []).map((waiver) =>
         typeof waiver === 'string'
           ? waiver
-          : { rule: waiver.rule, max: waiver.max, reason: waiver.reason }
+          : {
+              rule: waiver.rule,
+              max: waiver.max ?? null,
+              reason: waiver.reason,
+              ...(waiver.files === undefined ? {} : { files: waiver.files }),
+            }
       ),
       stagedDependencies: (entry.stagedDependencies ?? []).map((declared) => ({ ...declared })),
     });

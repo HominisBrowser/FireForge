@@ -393,8 +393,10 @@ class Planner {
    */
   async manifest(target: ManifestTarget): Promise<Outcome> {
     const owners: { path: string; text: string }[] = [];
-    for (let dir = posix.dirname(target.path); dir !== '.'; dir = posix.dirname(dir)) {
-      const path = `${dir}/moz.build`;
+    let dir = posix.dirname(target.path);
+    for (let last = false; !last; dir = posix.dirname(dir)) {
+      last = dir === '.';
+      const path = posix.join(dir, 'moz.build');
       const text = await this.session.read(path);
       if (text === undefined) continue;
       const listed = mozBuildTestManifests(path, text).find((entry) => entry.path === target.path);

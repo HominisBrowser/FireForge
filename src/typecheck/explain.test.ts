@@ -6,7 +6,12 @@ import { describe, expect, it } from 'vitest';
 import { engineFiles, textChangeSet } from '../testing/changes.js';
 import { testConfig } from '../testing/config.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { explainTypecheck, explanationJson, renderExplanation } from './explain.js';
+import {
+  explainTypecheck,
+  type Explanation,
+  explanationJson,
+  renderExplanation,
+} from './explain.js';
 import type { TypecheckRequest } from './typecheck.js';
 
 const dir = useTempDir();
@@ -74,6 +79,31 @@ describe('explainTypecheck', () => {
         shim: null,
       },
     });
+  });
+
+  it('lists only created head helpers, and says when the rule is off', async () => {
+    const explain = (patchLint: Record<string, unknown>): Promise<Explanation> =>
+      explainTypecheck(
+        {
+          ...request([]),
+          config: testConfig({
+            patchLint: { checkJs: true, checkJsTestFiles: true, ...patchLint },
+          }),
+          changes: textChangeSet([
+            { path: 'browser/tests/browser_a.js', after: 'ok(true);\n' },
+            { path: 'browser/tests/head.js', before: 'a();\n', after: 'b();\n' },
+            { path: 'browser/tests/head_new.js', after: 'c();\n' },
+          ]),
+        },
+        'engine/browser/tests/browser_a.js'
+      );
+    expect((await explain({})).owned).toMatchObject({
+      program: 'test',
+      heads: ['browser/tests/head_new.js'],
+    });
+    expect((await explain({ rules: { 'checkjs-type-error': 'off' } })).owned.reason).toBe(
+      'rules.checkjs-type-error is off'
+    );
   });
 
   it('renders a project view with its settings', () => {

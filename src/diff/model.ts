@@ -51,11 +51,6 @@ export interface FileDiff {
   /** The path the section is about: `oldPath` for a deletion, `newPath` otherwise. */
   readonly path: string;
   readonly status: FileStatus;
-  readonly oldMode?: string;
-  readonly newMode?: string;
-  /** Blob ids from the `index` line, as written (abbreviated or full). */
-  readonly oldHash?: string;
-  readonly newHash?: string;
   /**
    * `patch` for a `GIT binary patch`, whose payload recreates the bytes;
    * `stub` for `Binary files … differ`, which records a change and carries none
@@ -149,45 +144,22 @@ interface SectionFields {
   oldPath: string;
   newPath: string;
   status: FileStatus;
-  oldMode?: string;
-  newMode?: string;
-  oldHash?: string;
-  newHash?: string;
   binary?: 'patch' | 'stub';
 }
 
 /** Reads one extended header line into `fields`. Unknown lines are ignored. */
 function readHeaderLine(line: string, fields: SectionFields, encoding: PatchEncoding): void {
   const match =
-    /^(new file mode|deleted file mode|old mode|new mode|rename from|rename to|copy from|copy to) (.+)$/.exec(
-      line
-    );
+    /^(new file mode|deleted file mode|rename from|rename to|copy from|copy to) (.+)$/.exec(line);
   const [, key, value = ''] = match ?? [];
-  if (key === 'new file mode') {
-    fields.status = 'added';
-    fields.newMode = value;
-  } else if (key === 'deleted file mode') {
-    fields.status = 'deleted';
-    fields.oldMode = value;
-  } else if (key === 'old mode') fields.oldMode = value;
-  else if (key === 'new mode') fields.newMode = value;
+  if (key === 'new file mode') fields.status = 'added';
+  else if (key === 'deleted file mode') fields.status = 'deleted';
   else if (key !== undefined) {
     fields.status = key.startsWith('rename') ? 'renamed' : 'copied';
     const path = headerPath(value, value.startsWith('"'), encoding);
     if (key.endsWith('from')) fields.oldPath = path;
     else fields.newPath = path;
   } else if (/^Binary files .* differ$/.test(line)) fields.binary = 'stub';
-  else {
-    const index = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: (\d+))?$/.exec(line);
-    if (index?.[1] !== undefined && index[2] !== undefined) {
-      fields.oldHash = index[1];
-      fields.newHash = index[2];
-      if (index[3] !== undefined) {
-        fields.oldMode ??= index[3];
-        fields.newMode ??= index[3];
-      }
-    }
-  }
 }
 
 /** A parsed hunk header, or undefined. */

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { arg, defineCommand, opt } from '../cli/command.js';
+import { arg, defineCommand, lockOptions, lockWaitMs, opt } from '../cli/command.js';
 import { pinnedPristine } from '../mode/index.js';
 import { loadProject } from '../project/index.js';
-import { override as declareOverride, requireSourceMode } from '../source/index.js';
+import { override as declareOverride, requireSourceMode, updateOverride } from '../source/index.js';
 
 export const override = defineCommand({
   name: 'override',
@@ -12,7 +12,9 @@ export const override = defineCommand({
     'owned copy under the source root (src/<path> by default; source.root in fireforge.json) ' +
     'with the pristine bytes to edit. An existing undeclared edit is refused: move it aside, ' +
     "declare, then reapply it. The first override also configures FireForge's merge driver in " +
-    "the repository's git config.",
+    "the repository's git config. With --update the record of an already declared file gets a " +
+    'new component, classification or decision record; its upstream identity and the owned ' +
+    'file stay as they are.',
   group: 'Source',
   args: { path: arg.string('Engine path of the upstream file, such as browser/base/jar.mn') },
   options: {
@@ -22,23 +24,45 @@ export const override = defineCommand({
     }),
     classification: opt.enum(
       ['registration', 'exception'],
-      'registration wires an addition in; exception is a reviewed upstream change',
-      { default: 'registration' }
+      'registration (the default) wires an addition in; exception is a reviewed upstream change'
     ),
     adr: opt.string('Decision record approving an exception, relative to the project', {
       valueName: 'path',
     }),
+    update: opt.flag(
+      'Change the component, classification or decision record of an existing record'
+    ),
+    ...lockOptions,
   },
+  constraints: { exclusive: [['update', 'delete']] },
   json: true,
   run: async (ctx, { path }, opts) => {
     const project = requireSourceMode(await loadProject(ctx.cwd, ctx.env));
+    const waitMs = lockWaitMs(opts.waitLock);
+    if (opts.update) {
+      const { previous, record } = await updateOverride(project, path, {
+        waitMs,
+        ...(opts.component === undefined ? {} : { component: opts.component }),
+        ...(opts.classification === undefined ? {} : { classification: opts.classification }),
+        ...(opts.adr === undefined ? {} : { adr: opts.adr }),
+      });
+      const shown = (value: typeof record): string =>
+        `component ${value.component}, ${value.classification}` +
+        (value.adr === undefined ? '' : `, decision record ${value.adr}`);
+      ctx.out.line(`Updated the override record of ${path}.`);
+      ctx.out.line(`  was: ${shown(previous)}`);
+      ctx.out.line(`  is:  ${shown(record)}`);
+      ctx.out.json({ path, record, previous, updated: true });
+      return;
+    }
     const { record, driverInstalled } = await declareOverride(
       project,
       await pinnedPristine(project),
       path,
       {
+        waitMs,
         delete: opts.delete,
-        classification: opts.classification,
+        ...(opts.classification === undefined ? {} : { classification: opts.classification }),
         ...(opts.component === undefined ? {} : { component: opts.component }),
         ...(opts.adr === undefined ? {} : { adr: opts.adr }),
       }

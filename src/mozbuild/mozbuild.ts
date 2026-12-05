@@ -3,7 +3,7 @@
  * `moz.build`: the list assignments (`EXTRA_JS_MODULES += [...]`,
  * `EXTRA_JS_MODULES.ns += [...]`, `FOO["x"] = [...]`) and the edits that keep
  * them valid. moz.build is Python; this reads only list literals of strings
- * at statement level and tells whether each sits inside an `if` block.
+ * at statement level and tells whether each sits inside a block.
  */
 import {
   type ManifestReference,
@@ -41,7 +41,7 @@ export interface MozBuildList {
   endColumn: number;
   /** The statement's indentation. */
   indent: string;
-  /** Inside an `if`, `elif` or `else` block. */
+  /** Indented, so inside a block that a build may skip. */
   conditional: boolean;
   items: ListItem[];
   /**
@@ -60,7 +60,7 @@ export interface MozBuildFile {
 }
 
 const LIST_START = /^(\s*)([A-Z_][A-Z_0-9]*)((?:\.[A-Za-z_]\w*)|(?:\[[^\]]+\]))?\s*(\+=|=)\s*\[/;
-const BLOCK_KEYWORD = /^\s*(if|elif|else|for|with|while|try|except|finally|def|class)\b/;
+const BLOCK_KEYWORD = /^\s*(?:if|elif|else|for|with|while|try|except|finally|def|class)\b/;
 
 /** A line without its trailing `#` comment; strings are not modelled, which moz.build headers do not need. */
 function code(line: string): string {
@@ -89,21 +89,19 @@ function headerEnd(lines: readonly SourceLine[], index: number): number | undefi
 /**
  * Parses a moz.build. Never throws: statements it does not recognise are
  * skipped, so partial text (the added lines of a diff) parses as well. A
- * list is conditional inside an `if`/`elif`/`else` block, and whenever it is
- * indented: an indented statement belongs to some block, and an edit must
- * not treat a list a block may skip as the file's own.
+ * list is conditional whenever it is indented: an indented statement belongs
+ * to some block, and an edit must not treat a list a block may skip as the
+ * file's own.
  *
  * @param text - moz.build text
  */
 export function parseMozBuild(text: string): MozBuildFile {
   const lines = splitSource(text);
   const lists: MozBuildList[] = [];
-  const blocks: { indent: number; conditional: boolean }[] = [];
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]?.text ?? '';
     if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
     const indent = line.length - line.trimStart().length;
-    while ((blocks.at(-1)?.indent ?? -1) >= indent) blocks.pop();
     const start = LIST_START.exec(line);
     if (start !== null) {
       const scan = scanStringList(lines, index, start[0].length);
@@ -116,7 +114,7 @@ export function parseMozBuild(text: string): MozBuildFile {
           endLine: scan.endLine,
           endColumn: scan.endColumn,
           indent: start[1] ?? '',
-          conditional: indent > 0 || blocks.some((block) => block.conditional),
+          conditional: indent > 0,
           items: scan.items,
           ...(scan.unrecognised === undefined ? {} : { unrecognised: scan.unrecognised }),
         });
@@ -124,12 +122,8 @@ export function parseMozBuild(text: string): MozBuildFile {
       }
       continue;
     }
-    const keyword = BLOCK_KEYWORD.exec(line)?.[1];
-    const end = keyword === undefined ? undefined : headerEnd(lines, index);
-    if (keyword !== undefined && end !== undefined) {
-      blocks.push({ indent, conditional: ['if', 'elif', 'else'].includes(keyword) });
-      index = end;
-    }
+    const end = BLOCK_KEYWORD.test(line) ? headerEnd(lines, index) : undefined;
+    if (end !== undefined) index = end;
   }
   return { lines, lists };
 }
@@ -202,8 +196,8 @@ function requireUnderstood(list: MozBuildList): void {
   if (list.unrecognised === undefined) return;
   const { line, text } = list.unrecognised;
   throw manifestError(
-    `${list.variable} at line ${line + 1} holds ${JSON.stringify(text)}, which is not a plain quoted string, so FireForge cannot add to it without risking that element.`,
-    'Add the entry to the list by hand.'
+    `${list.variable} at line ${line + 1} holds ${JSON.stringify(text)}, which is not a plain quoted string, so FireForge cannot edit it without risking that element.`,
+    'Edit the list by hand.'
   );
 }
 
@@ -215,7 +209,7 @@ function blockStart(lines: readonly SourceLine[], line: number, floor: number): 
 }
 
 /** Rewrites a one-line list as the multi-line shape, with its items on their own lines. */
-function expandList(file: MozBuildFile, list: MozBuildList, extra: string): SourceLine[] {
+function expandList(file: MozBuildFile, list: MozBuildList, extra: string): Placement {
   const text = file.lines[list.startLine]?.text ?? '';
   const quote = list.items[0]?.quote ?? '"';
   const open = text.slice(0, LIST_START.exec(text)?.[0].length ?? 0);
@@ -227,9 +221,15 @@ function expandList(file: MozBuildFile, list: MozBuildList, extra: string): Sour
   );
   // Existing literals keep their bytes; only the new one is written.
   const all = list.items.map((item) => text.slice(item.start, item.end));
-  all.splice(sorted ? sortedInsertIndex(values, extra) : values.length, 0, quoted(extra, quote));
+  const at = sorted ? sortedInsertIndex(values, extra) : values.length;
+  all.splice(at, 0, quoted(extra, quote));
   const body = all.map((literal) => `${itemIndent}${literal},`);
-  return spliceLines(file.lines, list.startLine, 1, [open, ...body, `${list.indent}${close}`]);
+  const lines = spliceLines(file.lines, list.startLine, 1, [
+    open,
+    ...body,
+    `${list.indent}${close}`,
+  ]);
+  return { text: joinSource(lines), changed: true, line: list.startLine + 1 + at };
 }
 
 /**
@@ -258,42 +258,38 @@ export function addToMozBuildList(
   const present = list.items.find((item) => item.value === value);
   if (present !== undefined) return { text, changed: false, line: present.line };
   requireUnderstood(list);
-  if (list.startLine === list.endLine) {
-    return {
-      text: joinSource(expandList(file, list, value)),
-      changed: true,
-      line: list.startLine + 1,
-    };
-  }
-  return insertItemLine(file, list, value);
+  return list.startLine === list.endLine
+    ? expandList(file, list, value)
+    : insertItemLine(file, list, value);
 }
 
 /** Adds a new `variable += [...]` statement at the end of the file. */
 function appendList(file: MozBuildFile, variable: string, value: string): Placement {
-  const kept = [...file.lines];
-  while (kept.length > 0 && (kept.at(-1)?.text ?? '').trim() === '') kept.pop();
-  const block = [
-    ...(kept.length > 0 ? [''] : []),
-    `${variable} += [`,
-    `    ${quoted(value, '"')},`,
-    ']',
-  ];
+  // After the last line with content; blank lines and an unterminated last line stay as they are.
+  const end = file.lines.findLastIndex((line) => line.text.trim() !== '') + 1;
+  const block = [...(end > 0 ? [''] : []), `${variable} += [`, `    ${quoted(value, '"')},`, ']'];
   return {
-    text: joinSource(spliceLines(kept, kept.length, 0, block)),
+    text: joinSource(spliceLines(file.lines, end, 0, block)),
     changed: true,
-    line: kept.length + (kept.length > 0 ? 1 : 0),
+    line: end + (end > 0 ? 2 : 1),
   };
 }
 
 /** Puts a new item on its own line of a multi-line list, copying a neighbour's indentation and quotes. */
 function insertItemLine(file: MozBuildFile, list: MozBuildList, value: string): Placement {
-  const slots = list.items.filter((item) => item.ownLine);
+  const shared = list.items.find((item) => !item.ownLine);
+  if (shared !== undefined) {
+    throw manifestError(
+      `${list.variable} at line ${shared.line + 1} has "${shared.value}" sharing its line with other code, so FireForge cannot place a new line beside it.`,
+      'Add the entry to the list by hand.'
+    );
+  }
   const index = sortedInsertIndex(
-    slots.map((slot) => slot.value),
+    list.items.map((item) => item.value),
     value
   );
-  const next = slots[index];
-  const previous = slots[index - 1];
+  const next = list.items[index];
+  const previous = list.items[index - 1];
   const at =
     next === undefined
       ? (previous?.line ?? list.startLine) + 1
@@ -336,8 +332,9 @@ export function removeFromMozBuildList(
   const file = parseMozBuild(text);
   const list = single(file, variable, selector);
   const item = list?.items.find((candidate) => candidate.value === value);
-  if (item === undefined) return { text, changed: false };
-  if (item.ownLine && (list?.startLine ?? item.line) !== item.line) {
+  if (list === undefined || item === undefined) return { text, changed: false };
+  requireUnderstood(list);
+  if (item.ownLine && list.startLine !== item.line) {
     return { text: joinSource(spliceLines(file.lines, item.line, 1, [])), changed: true };
   }
   const line = file.lines[item.line];

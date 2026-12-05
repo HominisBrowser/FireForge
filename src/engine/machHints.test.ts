@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { machErrorHints } from './machHints.js';
+import { disablesBootstrap, machErrorHints } from './machHints.js';
 
 const lines = (...text: string[]): string => text.join('\n');
 
@@ -143,5 +143,43 @@ describe('machErrorHints', () => {
     expect(machErrorHints('mozbuild.util.ReadOnlyDict: cannot mutate').join('\n')).not.toContain(
       'CASE-INSENSITIVELY'
     );
+  });
+
+  it('says bootstrap cannot help when the mozconfig disables it, once', () => {
+    const off = { bootstrapDisabled: true };
+    const tooOld = lines(
+      'ERROR: cbindgen version 0.26.0 is too old. At least version 0.27.0 is required.',
+      'ERROR: Rust compiler 1.80.0 is too old.'
+    );
+    const hints = machErrorHints(tooOld, off);
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toContain('--disable-bootstrap');
+    expect(hints[0]).toContain('PATH');
+    expect(hints[0]).toContain('configs/');
+    expect(hints[0]).not.toContain('Run "fireforge bootstrap"');
+    // Configure's own advice to bootstrap gets the same answer, and only while bootstrap is off.
+    const advised = 'ERROR: Cannot find cbindgen. Please run `mach bootstrap`,';
+    expect(machErrorHints(advised, off)).toEqual(hints);
+    expect(machErrorHints(advised)).toEqual([]);
+    expect(machErrorHints('some unrelated build output', off)).toEqual([]);
+    // Other remedies stay beside it.
+    const mixed = machErrorHints(lines(tooOld, 'mozbuild.util.UnsortedError: x'), off);
+    expect(mixed).toHaveLength(2);
+    expect(mixed[1]).toContain('CASE-INSENSITIVELY');
+  });
+});
+
+describe('disablesBootstrap', () => {
+  it('takes the last bootstrap option, ignoring comments', () => {
+    expect(disablesBootstrap('ac_add_options --disable-bootstrap\n')).toBe(true);
+    expect(disablesBootstrap('ac_add_options --enable-bootstrap=no-update\n')).toBe(false);
+    expect(
+      disablesBootstrap('ac_add_options --disable-bootstrap\nac_add_options --enable-bootstrap\n')
+    ).toBe(false);
+    expect(
+      disablesBootstrap('ac_add_options --enable-bootstrap\n  --disable-bootstrap # host tools\n')
+    ).toBe(true);
+    expect(disablesBootstrap('# ac_add_options --disable-bootstrap\n')).toBe(false);
+    expect(disablesBootstrap('ac_add_options --enable-application=browser\n')).toBe(false);
   });
 });

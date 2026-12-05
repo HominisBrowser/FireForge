@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   addTest,
   defaultValue,
+  installedPaths,
   listTests,
   newTestManifest,
   parseTestManifest,
@@ -376,5 +377,46 @@ describe('newTestManifest', () => {
     expect(listTests(MANIFEST, newTestManifest(MANIFEST, 'test_a.js'))).toEqual([
       'browser/modules/test/unit/test_a.js',
     ]);
+  });
+});
+
+describe('installedPaths', () => {
+  it('lists what every table installs, as written', () => {
+    expect(
+      installedPaths(
+        MANIFEST,
+        lines(
+          '[DEFAULT]',
+          'support-files = ["head.js", "../shared/file_x.html"]',
+          '["test_a.js"]',
+          'head = "head_a.js"',
+          'tail = ["tail_a.js"]',
+          '["test_b.js"]',
+          'skip-if = ["debug"]'
+        )
+      )
+    ).toEqual({
+      paths: ['head.js', '../shared/file_x.html', 'head_a.js', 'tail_a.js'],
+      unread: false,
+    });
+  });
+
+  it('reads an .ini manifest, and an empty value as nothing to install', () => {
+    expect(
+      installedPaths(
+        'browser/modules/test/unit/xpcshell.ini',
+        'support-files =\n  head.js\n  data/*\n[test_a.js]\nhead =\n'
+      )
+    ).toEqual({ paths: ['head.js', 'data/*'], unread: false });
+    expect(installedPaths(MANIFEST, lines('support-files = []', 'head = ""'))).toEqual({
+      paths: [''],
+      unread: false,
+    });
+  });
+
+  it('says when a value holds something it could not read', () => {
+    expect(installedPaths(MANIFEST, lines('head = [', '  "head.js",')).unread).toBe(true);
+    expect(installedPaths(MANIFEST, lines('support-files = [  # none', ']')).unread).toBe(true);
+    expect(installedPaths(MANIFEST, lines('["include:more.toml"]', 'head = [')).unread).toBe(false);
   });
 });

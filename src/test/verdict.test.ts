@@ -9,8 +9,15 @@ import { useTempDir } from '../testing/temp.js';
 import type { HarnessVerdict } from './classify.js';
 import type { ControlResult } from './control.js';
 import type { TestPlan } from './plan.js';
-import type { DispatchResult, TestRunResult } from './run.js';
-import { controlReport, refusalLines, refusalVerdict, runReport, writeResults } from './verdict.js';
+import { type DispatchResult, lastFailure, type TestRunResult } from './run.js';
+import {
+  controlReport,
+  heldReport,
+  refusalLines,
+  refusalVerdict,
+  runReport,
+  writeResults,
+} from './verdict.js';
 
 const dir = useTempDir();
 const A = 'browser/base/content/test/fork/browser_a.js';
@@ -72,6 +79,41 @@ function result(
   };
 }
 
+describe('lastFailure', () => {
+  const FAILED: HarnessVerdict = { kind: 'test-failures' };
+  /** A red dispatch of A and B in which `ends` gives when each red file ended; a file not named passed. */
+  const red = (ends: Record<string, number | undefined>): DispatchResult => {
+    const base = dispatch([A, B], FAILED);
+    return {
+      ...base,
+      files: base.files.map((file) => {
+        const endedAt = ends[file.test];
+        return {
+          ...file,
+          unexpected: file.test in ends,
+          ...(endedAt === undefined ? {} : { endedAt }),
+        };
+      }),
+    };
+  };
+
+  it('names the files a red run failed in and when the last of them ended', () => {
+    expect(lastFailure(result([red({ [A]: 5000 })]))).toEqual({ what: A, endedAt: 5000 });
+    expect(lastFailure(result([red({ [A]: 9000, [B]: 7000 })]))).toEqual({
+      what: `${A} and 1 more`,
+      endedAt: 9000,
+    });
+  });
+
+  it('says nothing for a red that gives no time for all that failed', () => {
+    // A file that never ended, a red dispatch with no red file, a green run and no run.
+    expect(lastFailure(result([red({ [A]: 5000, [B]: undefined })]))).toBeUndefined();
+    expect(lastFailure(result([red({ [A]: 5000 }), red({})]))).toBeUndefined();
+    expect(lastFailure(result([dispatch([A], { kind: 'pass' })]))).toBeUndefined();
+    expect(lastFailure(undefined)).toBeUndefined();
+  });
+});
+
 describe('runReport', () => {
   it('passes one dispatch with its counts, its noise note and the log', () => {
     const report = runReport(
@@ -94,6 +136,30 @@ describe('runReport', () => {
       verdict: 'pass',
       summary: { files: 1, passed: 1, failed: 0, unfinished: 0, neverStarted: 0 },
     });
+  });
+
+  it('reports files= and says so when xpcshell ran several files in parallel and counted no assertion', () => {
+    const X = ['u/test_a.js', 'u/test_b.js'];
+    const counted: HarnessVerdict = { kind: 'pass', checks: 2, unexpected: 0 };
+    const parallel = runReport(result([dispatch(X, counted, { suite: 'xpcshell' })]));
+    expect(parallel.fields).toMatchObject({ files: 2, unexpected: 0 });
+    expect(parallel.fields['checks']).toBeUndefined();
+    expect(parallel.lines).toEqual([
+      'PASS files=2 unexpected=0  2 xpcshell files',
+      expect.stringContaining('kept no per-assertion output for files it ran in parallel'),
+    ]);
+    // The results document keeps the harness's count where it was.
+    expect(parallel.document).toMatchObject({ dispatches: [{ verdict: { checks: 2 } }] });
+    // A summary that counted assertions, and another harness, keep checks=.
+    for (const other of [
+      dispatch(X, { ...counted, checks: 40 }, { suite: 'xpcshell' }),
+      dispatch(X, counted),
+    ]) {
+      const report = runReport(result([other]));
+      expect(report.fields).toMatchObject({ checks: other.verdict.checks });
+      expect(report.fields['files']).toBeUndefined();
+      expect(report.lines).toHaveLength(1);
+    }
   });
 
   it('counts shards and repetitions, and names the deciding dispatch of a red', () => {
@@ -198,6 +264,49 @@ describe('runReport', () => {
   });
 });
 
+describe('heldReport', () => {
+  it('passes a green run as held, fails a red one as not-held with its first red, and leaves an inconclusive one so', () => {
+    const green = result([dispatch([A], { kind: 'pass', checks: 3, unexpected: 0 })]);
+    const held = heldReport({ mutated: green, restoreBuild: 'done' });
+    expect(held).toMatchObject({
+      pass: true,
+      fields: { checks: 3, control: 'held', 'control-restore-build': 'done' },
+      document: { verdict: 'pass', control: 'held' },
+    });
+    expect(held.failure).toBeUndefined();
+
+    const failed = dispatch([A, B], { kind: 'test-failures', unexpected: 1 });
+    const [, second] = failed.files;
+    if (second !== undefined) {
+      second.failures = [
+        { assertion: 'test_wait', status: 'FAIL', expected: 'PASS', message: 'm' },
+      ];
+    }
+    const [first] = failed.files;
+    if (first !== undefined) first.unexpected = false;
+    const red = heldReport({ mutated: result([failed]) });
+    expect(red).toMatchObject({
+      pass: false,
+      fields: { reason: 'control-not-held', control: 'not-held', 'control-red': 'test_wait' },
+      failure: { code: 'control-not-held', exitCode: ExitCode.BUILD_ERROR },
+    });
+    expect(red.failure?.message).toBe(
+      `The tests did not stay green with the diff applied: the first red is ${B}, "test_wait" (assertion "m").`
+    );
+
+    const moved = result([dispatch([A], { kind: 'pass' })], {
+      pass: false,
+      reason: 'inconclusive',
+      engineMoved: ['browser/x.js'],
+    });
+    expect(heldReport({ mutated: moved })).toMatchObject({
+      pass: false,
+      fields: { reason: 'inconclusive', control: 'inconclusive' },
+      failure: { exitCode: ExitCode.INCONCLUSIVE },
+    });
+  });
+});
+
 describe('controlReport', () => {
   const green = result([dispatch([A], { kind: 'pass' })]);
   const red = result([dispatch([A], { kind: 'test-failures' })]);
@@ -218,7 +327,18 @@ describe('controlReport', () => {
     expect(report.lines.at(-1)).toBe(
       'Negative control caught: the tests went red at exactly the expected assertions.'
     );
-    expect(report.document).toMatchObject({ verdict: 'pass', control: 'caught' });
+    expect(report.document).toMatchObject({ verdict: 'pass', pass: true, control: 'caught' });
+  });
+
+  it('names the results document of a control that never ran its tests', () => {
+    const full = controlReport(
+      { outcome: 'inconclusive', why: 'no room', targets: [A] },
+      {
+        results: '/tmp/out.json',
+      }
+    );
+    expect(full.fields).toMatchObject({ results: '/tmp/out.json', control: 'inconclusive' });
+    expect(full.document).toMatchObject({ verdict: 'fail', pass: false });
   });
 
   it('fails a missed, wrong-red or baseline-red control with exit 5 and keeps 14 for a moved engine', () => {
@@ -292,6 +412,7 @@ describe('refusals and the results document', () => {
     expect(JSON.parse(await readFile(path, 'utf8'))).toMatchObject({
       schemaVersion: 1,
       verdict: 'pass',
+      pass: true,
       tree: 'abc',
     });
   });

@@ -7,7 +7,7 @@ This page takes you from an empty directory to a built, running fork, then shows
 - **Patch mode**: you edit Firefox in place under `engine/`, and FireForge stores your changes as a numbered queue of `.patch` files in `patches/`.
 - **Source mode**: your changes are ordinary files under `src/`, tracked by git. `src/<path>` supplies the Firefox file `<path>`. FireForge builds them in a workspace it keeps on the host, and can write a patch queue from them whenever you want one.
 
-Both modes use the same daily commands with the same flags. Pick source mode when several people or several checkouts work at once; pick patch mode for a small fork kept by one person. [migrating.md](migrating.md) covers the previous release; `fireforge migrate` converts a patch-mode project to source mode later.
+Both modes use the same daily commands with the same flags. Pick source mode when several people or several checkouts work at once; pick patch mode for a small fork kept by one person. `fireforge migrate --to-source` converts a patch-mode project to source mode later ([migrating.md](migrating.md)).
 
 ## Requirements
 
@@ -29,7 +29,7 @@ npm init -y
 npm install --save-dev @hominis/fireforge
 ```
 
-Then create the project. Every value can also be answered at a prompt when you leave the option out.
+Then create the project. `--name`, `--vendor` and `--firefox-version` are required; on a terminal, each one left out is asked for. `--app-id` (default `org.<name>.browser`), `--binary-name` (default the name in lowercase) and `--product` (default from the version's shape) are derived when left out. `--license` (default `EUPL-1.2`) and `--mode` (default `patches`) are asked for only when the name is answered at a prompt.
 
 Patch mode:
 
@@ -58,7 +58,7 @@ git add -A && git commit -m "Create MyBrowser"
 
 ## Download, bootstrap, build, run
 
-The same five commands work in both modes.
+The same four commands work in both modes.
 
 ```sh
 npx fireforge download
@@ -68,9 +68,9 @@ npx fireforge run
 ```
 
 - `download` fetches the Firefox source archive named in `fireforge.json`, checks its SHA-256, and imports it as one commit into a pristine repository under `~/.fireforge/pristine/`. In patch mode it then checks that commit out as `engine/`. A host that already has the pin downloads nothing.
-- `bootstrap` runs `mach bootstrap`, which installs the compilers and libraries Firefox needs. It may prompt and ask for elevated rights.
+- `bootstrap` runs `mach bootstrap`, which installs the compilers and libraries Firefox needs. It may prompt and ask for elevated rights. A mozconfig that sets `--disable-bootstrap` makes configure look for every tool on `PATH` only, so what `bootstrap` installed under `~/.mozbuild` is not used; when a build fails on a tool that is too old or missing there, the hint says so.
 - `build` runs a full `mach build`. The first one takes an hour or more.
-- `run` starts the browser you just built. Arguments after `--` go to the browser: `npx fireforge run -- --jsconsole`.
+- `run` starts the browser you just built. Arguments after `--` go to the browser: `npx fireforge run -- --jsconsole`. `--profile <dir>` launches with that profile and keeps it, `--temp-profile` with a fresh one removed afterwards (not both); `--capture-console <file>` writes everything the browser prints to the file. A smoke start (`--smoke-exit <seconds>`) accepts console lines matched by `--console-allow <regex>` or a `--console-allow-file` ([gate.md](gate.md#runs)).
 
 In patch mode, a project that already has a patch queue applies it before the first build:
 
@@ -78,7 +78,7 @@ In patch mode, a project that already has a patch queue applies it before the fi
 npx fireforge import
 ```
 
-In source mode there is no `engine/` in the project. `bootstrap`, `build`, `run` and `test` lease a workspace from the host pool, the first one called `w1`, and bring it to your checkout's `src/` before they start. [workspaces.md](workspaces.md) explains the pool.
+In source mode there is no `engine/` in the project. `bootstrap`, `build`, `run` and `test` lease a workspace from the host pool (the first free name `w1`, `w2`, ... on the host, `w1` on an empty one), and bring it to your checkout's `src/` before they start. [workspaces.md](workspaces.md) explains the pool.
 
 ## Make a first change
 
@@ -106,49 +106,36 @@ $EDITOR src/browser/base/content/mybrowser/panel.mjs
 
 The loop is the same in both modes. Only the step that records your work differs.
 
-| Step                   | Patch mode                                                        | Source mode                                                              |
-| ---------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Edit                   | files under `engine/`                                             | files under `src/` (`fireforge override <path>` first for upstream ones) |
-| See what you own       | `fireforge status`                                                | `fireforge status`                                                       |
-| Quality rules          | `fireforge lint`                                                  | `fireforge lint`                                                         |
-| Types                  | `fireforge typecheck`                                             | `fireforge typecheck`                                                    |
-| Rebuild the front end  | `fireforge build --ui`                                            | `fireforge build --ui`                                                   |
-| Run the tests          | `fireforge test <path>`                                           | `fireforge test <path>`                                                  |
-| Record the work        | `fireforge export <paths> --name <name>` or `fireforge re-export` | `git commit`                                                             |
-| Everything static once | `fireforge check`                                                 | `fireforge check`                                                        |
-
-As commands, patch mode:
-
 ```sh
 npx fireforge status
 npx fireforge lint
 npx fireforge typecheck
 npx fireforge build --ui
 npx fireforge test browser/base/content/test/mybrowser/browser_panel.js
+```
+
+Patch mode records the work as a patch, then checks and commits it:
+
+```sh
 npx fireforge export browser/base/content/mybrowser --name ui-panel -d "The MyBrowser panel"
 npx fireforge check
 git add patches && git commit -m "Add the panel"
 ```
 
-Source mode:
+Source mode: git is the record.
 
 ```sh
-npx fireforge status
-npx fireforge lint
-npx fireforge typecheck
-npx fireforge build --ui
-npx fireforge test browser/base/content/test/mybrowser/browser_panel.js
 npx fireforge check
 git add src .fireforge-sources && git commit -m "Add the panel"
 ```
 
 What each step does:
 
-- `status` lists the owned changes (every path the project adds, modifies or deletes relative to the pinned Firefox) and anything unaccounted for: in patch mode, edits no patch holds yet; in source mode, upstream files edited without an override. `status --check` exits 1 when anything is listed.
+- `status` counts the owned changes (every path the project adds, modifies or deletes relative to the pinned Firefox) and lists anything unaccounted for: in patch mode, edits no patch holds yet; in source mode, upstream files edited without an override. `status --groups` lists the groups by ID, and `status --json` names every owned path. `status --check` exits 1 when anything is unaccounted for.
 - `lint` runs the quality rules over the owned changes ([quality.md](quality.md)).
 - `typecheck` checks the `jsconfig` projects in `typecheck.projects` and the strict typing of owned files.
 - `build --ui` rebuilds only the front end (`mach build faster`). When a compiled source or a build definition changed since the last build, it runs a full build instead.
-- `test` runs mochitest, xpcshell and reftest files through mach and ends with one `FIREFORGE-VERDICT:` line ([testing.md](testing.md)). It refuses a build older than the source; `--build` builds first.
+- `test` runs mochitest, xpcshell and reftest files through mach and ends with one `FIREFORGE-VERDICT:` line ([testing.md](testing.md)). A build older than the source is built first; `--no-build` refuses it instead.
 - In patch mode, `export` captures edits into a new patch and `re-export` rewrites existing patches from what `engine/` holds ([patch-workflow.md](patch-workflow.md)). In source mode git is the record; `fireforge export` writes a patch queue from `src/` when you want one ([source-workflow.md](source-workflow.md)).
 - `check` runs status, verify, lint, typecheck, component validation, the token checks and your own extra steps as one judgement ([quality.md](quality.md)).
 
@@ -160,6 +147,6 @@ Before you push, `fireforge gate` runs `check`, a build and the test lanes `fire
 npx fireforge doctor
 ```
 
-`doctor` checks the configuration, git, the pinned source, the engine or the workspace pool, the stored changes, interrupted runs, locks, disk space, generated typing files and the tools `externalToolchains` declares, and says what to run for each problem. `doctor --recover` undoes changes an interrupted command left half-made, holding the lock that command would have held; a journal whose lock is taken, or that no known lock covers, is listed and left for the command that owns it.
+`doctor` checks the configuration, git, the pinned source, the engine or the workspace pool, the stored changes, interrupted runs, locks, disk space, host speed, generated typing files and the tools `externalToolchains` declares, and says what to run for each problem. `doctor --recover` undoes changes an interrupted command left half-made, holding the lock that command would have held; a journal whose lock is taken, or that no known lock covers, is listed and left for the command that owns it.
 
 Every failure prints `error[<code>]: <message>` with its stable code, and a `hint:` line saying what to do next. Scripts read the exit code ([exit-codes.md](exit-codes.md)) and `--json` ([machine-output.md](machine-output.md)).

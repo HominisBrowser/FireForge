@@ -58,10 +58,27 @@ export interface MachScript {
   noArtifacts?: boolean;
   /** Scripts used instead when an argument equals their key, such as one test file per call. */
   byArg?: Readonly<Record<string, MachScript>>;
-  /** Records written, one JSON object per line, to the file a `--log-raw=<path>` argument names. */
+  /**
+   * Records written, one JSON object per line, to the file a `--log-raw=<path>`
+   * argument names, or for `gtest` to the file `MOZ_GTEST_LOG_PATH` names.
+   */
   rawLog?: readonly unknown[];
   /** An argument vector started in a session of its own before the output, and left running. */
   detach?: readonly string[];
+  /**
+   * A file the command waits for after its output and before it exits, for
+   * a test that holds a command at work until a state is reached: an
+   * absolute path, or one relative to the tree. After two minutes without it
+   * the command exits 3.
+   */
+  waitFor?: string;
+  /**
+   * An absolute path of a file the command appends one JSON line to when it
+   * ends: `{ engine, args, started, ended }`, the tree it ran in and the
+   * seconds since the epoch at both ends, so a test can tell which calls
+   * overlapped. A command ended by a signal leaves no line.
+   */
+  timesLog?: string;
 }
 
 /**
@@ -69,8 +86,9 @@ export interface MachScript {
  * holds the `MOZ*` variables and those named in `.mach-state/record-env`),
  * follows `.mach-state/script-<command>.json` (a {@link MachScript}), and
  * fails when `.mach-state/fail-<command>` exists. A script can stand in for a
- * test harness: it writes a mozlog raw log where `--log-raw=` says and can
- * leave a helper running in a session of its own.
+ * test harness: it writes a mozlog raw log where `--log-raw=` says, can
+ * leave a helper running in a session of its own, can wait for a file and
+ * can record when it started and ended.
  *
  * It keeps an object directory the way the real one does: the directory the
  * active mozconfig (`$MOZCONFIG`, else `mozconfig`) declares with
@@ -142,6 +160,17 @@ def write_artifacts(engine: Path, state: Path, command: str, args: list) -> None
 
 
 def main() -> int:
+    started = time.time()
+    status, script = run()
+    if script and script.get("timesLog"):
+        engine = Path(__file__).resolve().parent
+        line = {"engine": str(engine), "args": sys.argv[1:], "started": started, "ended": time.time()}
+        with open(script["timesLog"], "a", encoding="utf-8", newline="\\n") as times:
+            times.write(json.dumps(line) + "\\n")
+    return status
+
+
+def run():
     engine = Path(__file__).resolve().parent
     state = engine / ".mach-state"
     # Lines end the same way on every host.
@@ -158,11 +187,11 @@ def main() -> int:
         log.write(json.dumps({"args": args, "env": env}) + "\\n")
     if not args:
         print("No mach command provided", file=sys.stderr)
-        return 2
+        return 2, None
     command = args[0]
     if (state / f"fail-{command}").exists():
         print(f"{command} failed", file=sys.stderr)
-        return 1
+        return 1, None
     script_file = state / f"script-{command}.json"
     script = json.loads(script_file.read_text(encoding="utf-8")) if script_file.exists() else None
     by_arg = (script or {}).get("byArg") or {}
@@ -171,8 +200,10 @@ def main() -> int:
         write_artifacts(engine, state, command, args)
     if script is None:
         print(f"{command} complete")
-        return 0
+        return 0, None
     raw_log = next((arg[len("--log-raw="):] for arg in args if arg.startswith("--log-raw=")), None)
+    if raw_log is None and command == "gtest":
+        raw_log = os.environ.get("MOZ_GTEST_LOG_PATH")
     if raw_log is not None and "rawLog" in script:
         with open(raw_log, "w", encoding="utf-8", newline="\\n") as raw:
             raw.write("".join(json.dumps(record) + "\\n" for record in script["rawLog"]))
@@ -188,8 +219,15 @@ def main() -> int:
         print(line, flush=True)
     for line in script.get("stderr", []):
         print(line, file=sys.stderr, flush=True)
+    if script.get("waitFor"):
+        waited = time.time()
+        while not (engine / script["waitFor"]).exists():
+            if time.time() - waited > 120:
+                print(f"{command} waited in vain for {script['waitFor']}", file=sys.stderr)
+                return 3, script
+            time.sleep(0.05)
     time.sleep(script.get("sleep", 0))
-    return script.get("exit", 0)
+    return script.get("exit", 0), script
 
 
 if __name__ == "__main__":
@@ -308,7 +346,7 @@ export async function scriptMach(
 }
 
 /** One call the stand-in `mach` received. */
-export interface MachCall {
+interface MachCall {
   args: string[];
   /** The `MOZ*` variables it ran with, and those named in `.mach-state/record-env`. */
   env: Record<string, string>;

@@ -12,10 +12,19 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { useTempDir } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { ExitCode } from './errors.js';
-import { acquireLock, type HeldLock, readLockStatus, tryAcquireLock, withLock } from './lock.js';
+import {
+  acquireLock,
+  type HeldLock,
+  readLockStatus,
+  tallyingWaits,
+  tryAcquireLock,
+  withLock,
+} from './lock.js';
 import * as log from './log.js';
-import { ownIdentity, processIdentity, run } from './process/index.js';
+import { processIdentity } from './process/identity.js';
+import { ownIdentity, run } from './process/index.js';
 import { resetShutdown, runShutdown } from './signals.js';
 import { sleep } from './time.js';
 
@@ -64,13 +73,8 @@ async function forgeGate(
 }
 
 /** Polls (bounded) until `condition` holds; for waiting on another acquisition's progress. */
-async function until(condition: () => Promise<boolean>): Promise<void> {
-  for (let attempt = 0; attempt < 500; attempt++) {
-    if (await condition()) return;
-    await sleep(10);
-  }
-  throw new Error('the condition never held');
-}
+const until = (condition: () => Promise<boolean>): Promise<void> =>
+  waitUntil(condition, 'the lock to reach the awaited state', 5_000, 10);
 
 const waiting = async (count: number): Promise<boolean> =>
   (await readLockStatus(lockPath())).waiting >= count;
@@ -164,6 +168,19 @@ describe('exclusive', () => {
     expect((await readLockStatus(lockPath())).holders).toHaveLength(1);
   });
 
+  it('tells the work that asked how long it waited for a lock that was not free, and nothing for a free one', async () => {
+    const free = await tallyingWaits(async () => (await take()).release());
+    expect(free.waitedMs).toBe(0);
+    const first = await take();
+    const second = tallyingWaits(() => acquireLock(lockPath(), { waitMs: 5_000 }));
+    await until(() => waiting(1));
+    await sleep(200);
+    await first.release();
+    const { value, waitedMs } = await second;
+    held.push(value);
+    expect(waitedMs).toBeGreaterThanOrEqual(200);
+  });
+
   it('releases only once, and a second holder is not disturbed by a repeated release', async () => {
     const first = await take();
     await first.release();
@@ -222,6 +239,31 @@ describe('a holder that is gone', () => {
     expect(await tryAcquireLock(lockPath())).toBeUndefined();
   });
 
+  it('is told alive from gone by a record that holds a field this version does not know', async () => {
+    const own = await ownIdentity();
+    const record = (pid: number, start?: string): string =>
+      JSON.stringify({
+        pid,
+        ...(start === undefined ? {} : { start }),
+        token: 'forged-token',
+        mode: 'exclusive',
+        requestedAt: '2026-01-01T00:00:00.000Z',
+        info: {},
+        leaseKind: 'written by another version',
+      });
+    await mkdir(lockPath(), { recursive: true });
+    await writeFile(join(lockPath(), 'gate.1'), record(process.pid, own?.start));
+    // A live holder is named, not counted as one nobody can identify.
+    expect(await readLockStatus(lockPath())).toMatchObject({
+      holders: [{ pid: process.pid }],
+      unidentified: 0,
+    });
+    expect(await tryAcquireLock(lockPath())).toBeUndefined();
+    // And one that is gone gives the lock up.
+    await writeFile(join(lockPath(), 'gate.1'), record(await deadPid()));
+    held.push(await acquireLock(lockPath(), { waitMs: 0 }));
+  });
+
   it('is never taken over on an unreadable or damaged record', async () => {
     await mkdir(lockPath(), { recursive: true });
     await writeFile(join(lockPath(), 'gate.1'), '{"pid": ');
@@ -258,6 +300,26 @@ describe('a holder that is gone', () => {
       await once(group, 'exit');
       await take({ waitMs: 2_000 });
       expect((await readdir(lockPath())).filter((name) => name.startsWith('group.'))).toEqual([]);
+    }
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'gives the new generation back when clearing old entries fails after taking it',
+    async () => {
+      // A dead acquisition's leftover that cannot be removed.
+      const stuck = join(lockPath(), `proposal.${await deadPid()}.stuck`, 'inner');
+      await mkdir(stuck, { recursive: true });
+      await writeFile(join(stuck, 'file'), '');
+      await chmod(stuck, 0o555);
+      try {
+        await expect(acquireLock(lockPath(), { waitMs: 0 })).rejects.toMatchObject({
+          code: 'EACCES',
+        });
+        expect(await readLockStatus(lockPath())).toMatchObject({ holders: [] });
+      } finally {
+        await chmod(stuck, 0o755);
+      }
+      await take({ waitMs: 0 });
     }
   );
 
@@ -477,6 +539,14 @@ describe('readLockStatus', () => {
     await take({ mode: 'shared' });
     const status = await readLockStatus(lockPath());
     expect(status.holders.map((holder) => holder.mode)).toEqual(['shared', 'shared']);
+  });
+
+  it('counts no dead waiter and removes nothing', async () => {
+    await mkdir(join(lockPath(), 'waiters'), { recursive: true });
+    const ticket = join(lockPath(), 'waiters', `1-${await deadPid()}-crashed`);
+    await writeFile(ticket, JSON.stringify({ pid: 1 }));
+    expect((await readLockStatus(lockPath())).waiting).toBe(0);
+    expect(await readFile(ticket, 'utf8')).toBe('{"pid":1}');
   });
 });
 

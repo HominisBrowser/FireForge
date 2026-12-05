@@ -11,15 +11,18 @@ import { posix } from 'node:path';
 
 import { matchesAnyGlob } from '../kernel/glob.js';
 import { manifestKind, parseJar, resolveManifestPath } from '../mozbuild/index.js';
+import { blankCssComments } from '../syntax/index.js';
 import type { OwnedFiles, TokenSettings } from './settings.js';
 
 const LINK_TAG = /<(?:html:)?link\b[^>]*>/gi;
 const STYLESHEET_PI = /<\?xml-stylesheet\b[^?]*?href\s*=\s*["']([^"']+)["']/gi;
-const CSS_IMPORT = /@import\s+(?:url\(\s*)?["']([^"']+)["']/gi;
+const CSS_IMPORT = /@import\s+(?:(?:url\(\s*)?["']([^"']+)["']|url\(\s*([^)\s"']+))/gi;
 
 /** The stylesheet URLs a document or sheet loads. */
 function stylesheetUrls(file: string, content: string): string[] {
-  if (file.endsWith('.css')) return [...content.matchAll(CSS_IMPORT)].map((m) => m[1] ?? '');
+  if (file.endsWith('.css')) {
+    return [...blankCssComments(content).matchAll(CSS_IMPORT)].map((m) => m[1] ?? m[2] ?? '');
+  }
   const urls: string[] = [];
   for (const [tag] of content.matchAll(LINK_TAG)) {
     if (!/\brel\s*=\s*["']stylesheet["']/i.test(tag)) continue;

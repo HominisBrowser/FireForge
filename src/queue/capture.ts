@@ -29,6 +29,7 @@ import { dirname } from 'node:path';
 import { affectedPaths, parsePatch } from '../diff/index.js';
 import { captureWorktree, writeTree } from '../git/index.js';
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
+import { transaction } from '../kernel/journal.js';
 import type { ChangeSet, PatchProject } from '../project/index.js';
 import {
   applyToTree,
@@ -41,10 +42,12 @@ import {
 import { attributeEdits } from './attribute.js';
 import {
   classifyEngine,
+  engineJournal,
   type EnginePath,
   type Projection,
   projectQueue,
   readApplied,
+  recordApplied,
   recoverInterrupted,
   regeneratePatchBody,
   sameState,
@@ -197,7 +200,11 @@ export async function exportPatch(
   const label = `the export of ${options.name}`;
   const done = await commit(project, label, options.dryRun === true, (draft) => {
     draft.patches.push({
-      order: nextOrder(project.config.patchPolicy, draft, categoryOf(options.name)),
+      // An explicit placement sets the order below.
+      order:
+        resolved === undefined
+          ? nextOrder(project.config.patchPolicy, draft, categoryOf(options.name))
+          : 0,
       name: options.name,
       description: options.description ?? '',
       firefox: stampOf(project),
@@ -462,5 +469,14 @@ export async function reExport(
       };
     })
   );
+  // After the queue: what the engine holds in a captured path is the queue's output.
+  const taken = [...takes.takers.keys()];
+  if (options.dryRun !== true && taken.length > 0) {
+    const states = new Map(taken.map((path) => [path, takes.expected.get(path) ?? null]));
+    const head = await statesIn(engine, start, taken);
+    await transaction(engineJournal(project), 'the re-export', (tx) =>
+      recordApplied(tx, project, { base: projection.base, states, head })
+    );
+  }
   return { patches: done.result, ...(done.changes === undefined ? {} : { changes: done.changes }) };
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** The furnace commands through the CLI, in a patch-mode project whose engine is `engine/`. */
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { runCli } from '../testing/cli.js';
 import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
 import { makeFurnaceFixture } from '../testing/furnace.js';
-import { useTempDir } from '../testing/temp.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -69,6 +69,10 @@ describe('fireforge furnace', () => {
       'raw-color-value',
       'deployment-stale',
     ]);
+    const text = await runCli(['furnace', 'validate'], { cwd: f.root });
+    expect(text.stdout).toMatch(
+      /\nFIREFORGE-VERDICT: FAIL reason=furnace-validation-failed errors=\d+ warnings=\d+\n$/
+    );
   });
 
   it('reports a stale typing file under --check', async () => {
@@ -124,4 +128,82 @@ describe('fireforge furnace', () => {
     expect(await held()).toBe(true);
     expect((await run(['status'])).stdout).toBe('moz-test-chip (custom) current\n');
   });
+  it('registers a file added to a component in the workspace of a source-mode project that owns jar.mn', async () => {
+    const element = (imports: string): string =>
+      'import { html } from "chrome://global/content/vendor/lit.all.mjs";\n' +
+      'import { MozLitElement } from "chrome://global/content/lit-utils.mjs";\n' +
+      imports +
+      'export default class MozTestChip extends MozLitElement {\n' +
+      '  render() {\n    return html`<span data-l10n-id="chip"></span>`;\n  }\n}\n' +
+      'customElements.define("moz-test-chip", MozTestChip);\n';
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': JSON.stringify({
+          version: 1,
+          componentPrefix: 'moz-',
+          custom: {
+            'moz-test-chip': {
+              description: 'A chip',
+              targetPath: 'toolkit/content/widgets/moz-test-chip',
+              register: true,
+              localized: false,
+            },
+          },
+        }),
+        'components/custom/moz-test-chip/moz-test-chip.mjs': element(''),
+        'components/custom/moz-test-chip/moz-test-chip.css': ':host { display: block; }\n',
+      },
+    });
+    const env = { FIREFORGE_HOME: project.host.root };
+    const run = (...args: string[]): ReturnType<typeof runCli> =>
+      runCli(args, { cwd: project.root, env });
+    const jar = 'toolkit/content/jar.mn';
+    const authored = join(project.root, 'src', jar);
+    const deployed = (): Promise<string> =>
+      readFile(join(project.host.workspaces, 'w1/engine', jar), 'utf8');
+    const part = (kind: string): string =>
+      `   content/global/elements/moz-test-chip-part.${kind}  (widgets/moz-test-chip/moz-test-chip-part.${kind})\n`;
+
+    // The checkout owns the registration file and writes no line for the component.
+    expect((await run('override', jar)).exitCode).toBe(0);
+    await writeFile(authored, `${await readFile(authored, 'utf8')}# The fork's own lines.\n`);
+    const owned = await readFile(authored, 'utf8');
+    expect((await run('furnace', 'apply')).exitCode).toBe(0);
+    expect(await deployed()).toContain(
+      '   content/global/elements/moz-test-chip.mjs  (widgets/moz-test-chip/moz-test-chip.mjs)\n'
+    );
+
+    // A module and a stylesheet join the component: the next deployment packages both.
+    const partUrl = 'chrome://global/content/elements/moz-test-chip-part.mjs';
+    await writeTree(project.root, {
+      'components/custom/moz-test-chip/moz-test-chip.mjs': element(`import "${partUrl}";\n`),
+      'components/custom/moz-test-chip/moz-test-chip-part.mjs': 'export const part = 1;\n',
+      'components/custom/moz-test-chip/moz-test-chip-part.css': ':host { display: block; }\n',
+    });
+    const status = await run('furnace', 'status');
+    expect(status.stdout).toContain('moz-test-chip (custom) outdated');
+    const applied = await run('furnace', 'apply');
+    expect(applied.stdout).toContain(
+      `${jar} lacks content/global/elements/moz-test-chip-part.css, content/global/elements/moz-test-chip-part.mjs`
+    );
+    expect(await deployed()).toContain(part('css') + part('mjs'));
+    expect(await deployed()).toContain("# The fork's own lines.\n");
+    // The owned file is the checkout's, and stays as it was written.
+    expect(await readFile(authored, 'utf8')).toBe(owned);
+    // Every later lease finds the workspace as the deployment left it.
+    expect((await run('furnace', 'status')).stdout).toBe('moz-test-chip (custom) current\n');
+    const validated = await run('furnace', 'validate', '--json');
+    expect(JSON.parse(validated.stdout)).toMatchObject({ pass: true, findings: [] });
+    expect((await run('verify')).exitCode).toBe(0);
+
+    // A file that leaves the component takes its line along, and a URL that still names it is refused.
+    await rm(join(project.root, 'components/custom/moz-test-chip/moz-test-chip-part.mjs'));
+    const broken = await run('furnace', 'validate', '--json');
+    expect(broken.exitCode).toBe(9);
+    const report = JSON.parse(broken.stdout) as { findings: { check: string; message: string }[] };
+    expect(report.findings.map((finding) => finding.check)).toEqual(['unpackaged-element-url']);
+    expect(report.findings[0]?.message).toContain(`moz-test-chip.mjs names ${partUrl}`);
+    expect(await deployed()).not.toContain(part('mjs'));
+    expect(await deployed()).toContain(part('css'));
+  }, 120_000);
 });

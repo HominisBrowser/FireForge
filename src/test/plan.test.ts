@@ -5,7 +5,16 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { checkMachArgument, planDispatches, planTests, resolveTests, shuffled } from './plan.js';
+import {
+  checkMachArgument,
+  globBase,
+  isGlob,
+  normalizeRequest,
+  planDispatches,
+  planTests,
+  resolveTests,
+  shuffled,
+} from './plan.js';
 
 const dir = useTempDir();
 const FORK = 'browser/base/content/test/fork';
@@ -42,6 +51,29 @@ async function engine(): Promise<string> {
   return dir();
 }
 
+describe('normalizeRequest, isGlob and globBase', () => {
+  it('reads a request as the planner does', () => {
+    expect(normalizeRequest('engine/browser/./tests//browser_a.js')).toBe(
+      'browser/tests/browser_a.js'
+    );
+    expect(normalizeRequest('browser\\tests\\')).toBe('browser/tests');
+    expect(() => normalizeRequest('browser/..')).toThrow('not an engine-relative path');
+  });
+
+  it('tells a glob from a path, and gives the directory it selects below', () => {
+    expect(['a/b/test_*.js', 'a/?/x.js', 'a/b/c.js', 'a/b'].map(isGlob)).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+    expect(globBase('a/b/test_*.js')).toBe('a/b');
+    expect(globBase('a/*/b/test_x.js')).toBe('a');
+    expect(globBase('**/test_x.js')).toBe('');
+    expect(globBase('a/b')).toBe('a/b');
+  });
+});
+
 describe('resolveTests', () => {
   it('resolves files, directories, manifests and globs to listed tests with their suite', async () => {
     const root = await engine();
@@ -63,6 +95,20 @@ describe('resolveTests', () => {
     ).toEqual([`${FORK}-two/browser_c.js`, `${FORK}/browser_a.js`, `${FORK}/browser_b.js`]);
     expect(await resolveTests(root, ['layout/reftests/fork'])).toEqual([
       { path: 'layout/reftests/fork/reftest.list', suite: 'generic' },
+    ]);
+  });
+
+  it('takes the tests a manifest above a directory lists inside it', async () => {
+    const root = await engine();
+    await writeTree(root, {
+      [`${FORK}/browser.toml`]: '["browser_a.js"]\n["sub/browser_d.js"]\n',
+      [`${FORK}/sub/browser_d.js`]: '',
+      [`${FORK}/sub/browser.toml`]: '["browser_e.js"]\n',
+      [`${FORK}/sub/browser_e.js`]: '',
+    });
+    expect((await resolveTests(root, [`${FORK}/sub`])).map((test) => test.path)).toEqual([
+      `${FORK}/sub/browser_d.js`,
+      `${FORK}/sub/browser_e.js`,
     ]);
   });
 
@@ -102,6 +148,14 @@ describe('resolveTests', () => {
     await expect(resolveTests(root, ['browser/absent.js'])).rejects.toMatchObject({
       code: 'test-path-missing',
     });
+    // A list the shell passed as one argument, short or longer than a file name can be.
+    const list = `browser/a/browser_a.js browser/b/browser_b.js`;
+    for (const joined of [list, Array.from({ length: 40 }, () => list).join(' ')]) {
+      await expect(resolveTests(root, [joined])).rejects.toMatchObject({
+        code: 'test-path-missing',
+        message: expect.stringContaining('the shell did not split') as string,
+      });
+    }
     await expect(resolveTests(root, ['../outside'])).rejects.toMatchObject({
       code: 'invalid-argument',
     });
@@ -189,14 +243,18 @@ describe('planDispatches', () => {
     ]);
   });
 
-  it('puts mochitest files in one browser, or one invocation restarting between them', () => {
+  it('puts mochitest files in one browser, or runs each standalone in an invocation of its own', () => {
     expect(planDispatches(tests, 'one-browser')[0]).toEqual({
       suite: 'mochitest',
       paths: ['a/browser_1.js', 'a/browser_2.js'],
       restart: false,
     });
-    expect(planDispatches(tests, 'standalone')[0]?.restart).toBe(true);
-    expect(planDispatches(tests, 'standalone')).toHaveLength(2);
+    // Standalone: an invocation per file, each telling the harness it runs standalone.
+    expect(planDispatches(tests, 'standalone').slice(0, 2)).toEqual([
+      { suite: 'mochitest', paths: ['a/browser_1.js'], restart: true },
+      { suite: 'mochitest', paths: ['a/browser_2.js'], restart: true },
+    ]);
+    expect(planDispatches(tests, 'standalone')).toHaveLength(3);
   });
 });
 

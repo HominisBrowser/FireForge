@@ -188,6 +188,13 @@ declare var gTestPath: string;
 declare var content: any;
 declare function add_task(task: (...args: any[]) => any): any;
 declare function add_setup(task: (...args: any[]) => any): any;
+// xpcshell's form: properties before the task (testing/xpcshell/head.js).
+interface XpcshellTaskPropertiesShim {
+  skip_if?: () => boolean;
+  pref_set?: [string, unknown][];
+}
+declare function add_task(properties: XpcshellTaskPropertiesShim, task: (...args: any[]) => any): any;
+declare function add_setup(properties: XpcshellTaskPropertiesShim, task: (...args: any[]) => any): any;
 declare function ok(condition: any, message?: string): void;
 declare function is(actual: any, expected: any, message?: string): void;
 declare function isnot(actual: any, expected: any, message?: string): void;
@@ -221,6 +228,8 @@ interface LitPropertyDeclarationShim {
   converter?: unknown;
   hasChanged?(value: unknown, oldValue: unknown): boolean;
   fluent?: boolean;
+  /** MozLitElement moves the host's attribute (aria-label, say) onto the rendered control. */
+  mapped?: boolean;
 }
 interface LitElementShimMembers {
   readonly renderRoot: HTMLElement | DocumentFragment;

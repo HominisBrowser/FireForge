@@ -5,12 +5,19 @@ import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing/engine.js';
-import { SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
+import { scriptMach, SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
 import { commitAll } from '../testing/git.js';
 import { type FileTree, useTempDir, writeTree } from '../testing/temp.js';
 import { build } from './build.js';
 import { deliveryOf, readInstallIndex } from './installManifests.js';
-import { buildInputClass, buildStaleness, isTestPath, readBuildBaseline } from './staleness.js';
+import {
+  buildInputClass,
+  buildStaleness,
+  interruptedBuild,
+  isTestPath,
+  markBuilding,
+  readBuildBaseline,
+} from './staleness.js';
 import type { Workspace } from './workspace.js';
 
 const dir = useTempDir();
@@ -314,5 +321,47 @@ describe('buildStaleness', () => {
     expect(ui).toMatchObject({ kind: 'ui', fullTree: full?.fullTree });
     expect(ui?.tree).not.toBe(full?.tree);
     expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+  });
+
+  describe('a build that did not end successfully', () => {
+    it('leaves the workspace stale after a failed UI build, though the tree equals the last baseline', async () => {
+      const workspace = await built();
+      expect(await interruptedBuild(workspace)).toBeUndefined();
+      await scriptMach(workspace.engineDir, 'build', { exit: 2 });
+      await expect(build(workspace, { ui: true })).rejects.toMatchObject({ code: 'build-failed' });
+      expect(await interruptedBuild(workspace)).toBe('ui');
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'stale', needs: 'ui' });
+      // A successful build records its baseline and clears the mark.
+      await scriptMach(workspace.engineDir, 'build', { exit: 0 });
+      await build(workspace, { ui: true });
+      expect(await interruptedBuild(workspace)).toBeUndefined();
+      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    });
+
+    it('needs a full build after a failed full build, whatever the tree says', async () => {
+      const workspace = await built();
+      await scriptMach(workspace.engineDir, 'build', { exit: 1 });
+      await expect(build(workspace)).rejects.toMatchObject({ code: 'build-failed' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'stale', needs: 'full' });
+      // A UI build is asked for and runs in full.
+      await scriptMach(workspace.engineDir, 'build', { exit: 0 });
+      expect(await build(workspace, { ui: true })).toMatchObject({ kind: 'full' });
+      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    });
+
+    it('takes the larger build when the tree needs more than the one that failed', async () => {
+      const workspace = await built();
+      await markBuilding(workspace, 'ui');
+      await edit(workspace, { 'dom/base/Thing.cpp': 'int thing;\n' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'stale', needs: 'full' });
+    });
+
+    it('stays stale when the build process was killed, which left no chance to record anything', async () => {
+      const workspace = await built();
+      // What a killed build leaves: the mark, and the baseline of the build before.
+      await markBuilding(workspace, 'ui');
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'stale', needs: 'ui' });
+      expect(await readBuildBaseline(workspace)).toMatchObject({ kind: 'full' });
+    });
   });
 });

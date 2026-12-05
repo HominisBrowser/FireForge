@@ -19,6 +19,8 @@ import { testSection } from './test.js';
 import { toolchainsSection } from './toolchains.js';
 import { typecheckSection } from './typecheck.js';
 import { wireSection } from './wire.js';
+import { workspaceSection } from './workspace.js';
+import { worktreeSection } from './worktree.js';
 
 /** A section that is filled with its own defaults when absent. */
 function filled<T>(section: Schema<T>): Schema<T> {
@@ -43,6 +45,8 @@ export const configSchema = s
     exportQueue: filled(exportQueueSection),
     externalToolchains: toolchainsSection.optional(),
     wire: filled(wireSection),
+    workspace: filled(workspaceSection),
+    worktree: filled(worktreeSection),
   })
   .refine(modeProblem);
 

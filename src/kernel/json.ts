@@ -114,26 +114,6 @@ export async function readJsonIfExists<T>(
 }
 
 /**
- * Reads and validates a JSON document that must exist.
- *
- * @param path - The document
- * @param schema - What it must look like
- * @param options - See {@link ReadJsonOptions}
- */
-export async function readJson<T>(
-  path: string,
-  schema: Schema<T>,
-  options: ReadJsonOptions = {}
-): Promise<T> {
-  const value = await readJsonIfExists(path, schema, options);
-  if (value === undefined) {
-    const { code, ...details } = options;
-    throw new FireForgeError(code ?? 'document-missing', `${path} does not exist`, details);
-  }
-  return value;
-}
-
-/**
  * Writes a JSON document atomically.
  *
  * @param path - The document

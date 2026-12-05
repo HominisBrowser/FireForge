@@ -305,21 +305,37 @@ const patchLintKeys = {
     .optional(),
   waivers: s
     .array(
-      s.object({
-        group: text.describe(
-          'Group the waiver applies to: a patch or component name such as "ui-sidebar", or the full group ID'
-        ),
-        rule: s.enum(LINT_RULE_IDS).describe('Rule waived for the group'),
-        max: s
-          .int({ min: 0 })
-          .describe('Largest measurement still waived; without it the rule is waived at any size')
-          .optional(),
-        reason: text.describe('Why the waiver exists'),
-        share: s
-          .enum(['product', 'test'])
-          .describe('Share of the group a large-patch-lines ceiling bounds; needs max')
-          .optional(),
-      })
+      s
+        .object({
+          group: text.describe(
+            'Group the waiver applies to: a patch or component name such as "ui-sidebar", or the full group ID'
+          ),
+          rule: s.enum(LINT_RULE_IDS).describe('Rule waived for the group'),
+          max: s
+            .int({ min: 0 })
+            .describe('Largest measurement still waived; without it the rule is waived at any size')
+            .optional(),
+          reason: text.describe('Why the waiver exists'),
+          share: s
+            .enum(['product', 'test'])
+            .describe('Share of the group a large-patch-lines ceiling bounds; needs max')
+            .optional(),
+          files: s
+            .array(text, { min: 1 })
+            .describe(
+              'Globs of engine paths: the waiver covers only findings in the files of the group they match; a glob without a slash matches a file name at any depth'
+            )
+            .optional(),
+        })
+        .refine((waiver) => {
+          if (waiver.share === undefined) return undefined;
+          if (waiver.files !== undefined) {
+            return 'sets both "files" and "share": a share bounds the whole group';
+          }
+          return waiver.max === undefined || waiver.rule !== 'large-patch-lines'
+            ? 'sets "share" without "max" or on a rule other than large-patch-lines'
+            : undefined;
+        })
     )
     .describe('Lint waivers per group of owned changes, beside those a patch manifest carries')
     .optional(),

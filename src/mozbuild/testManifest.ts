@@ -230,6 +230,35 @@ export function supportEntries(
   });
 }
 
+/** What a `support-files`, `head` or `tail` value may hold and still name no path: nothing, or an empty list. */
+const NO_PATHS = /^(?:\[\s*\])?\s*(?:#.*)?$/;
+
+/**
+ * The paths a manifest installs for its tests, as written, whichever table
+ * names them, and whether a `support-files`, `head` or `tail` value was
+ * left unread: one that holds something but yields no path (an unterminated
+ * list, say), so the manifest may install files this does not list.
+ *
+ * @param manifestPath - Engine-relative path of the manifest
+ * @param text - Manifest text
+ */
+export function installedPaths(
+  manifestPath: string,
+  text: string
+): { paths: string[]; unread: boolean } {
+  const unread = parseTestManifest(manifestPath, text).sections.some(
+    (section) =>
+      section.kind !== 'include' &&
+      section.keys.some(
+        (key) =>
+          FILE_KEYS.some((wanted) => wanted === key.name) &&
+          key.items.length === 0 &&
+          !NO_PATHS.test(key.raw.trim())
+      )
+  );
+  return { paths: supportEntries(manifestPath, text).map(({ entry }) => entry), unread };
+}
+
 /**
  * The tests whose manifests list `path` as a file they read, sorted. A
  * manifest's own tests are never counted as their own support.

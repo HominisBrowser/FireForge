@@ -163,4 +163,16 @@ describe('token scales', () => {
       ['token-scale-vacuous', 'error'],
     ]);
   });
+
+  it('counts a stylesheet only for the first scale that governs it', async () => {
+    const config = {
+      patchLint: { tokenScales: [space, { ...space, minFiles: 1, prefix: '--other-' }] },
+    };
+    const findings = await lintSteps(
+      ['token-scale-vacuous'],
+      [{ path: 'browser/a.css', after: '.a { gap: var(--mine-space-1); }\n' }],
+      { config }
+    );
+    expect(findings.map((f) => f.rule)).toEqual(['token-scale-vacuous']);
+  });
 });

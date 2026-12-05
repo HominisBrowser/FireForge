@@ -39,13 +39,25 @@ export const firefoxStamp = s.object({
   version: s.string({ min: 1 }),
 });
 
-const lintCeiling = s.object({
-  rule: s.string({ min: 1 }).describe('Size rule the waiver applies to'),
-  max: s.int({ min: 0 }).describe('Largest measurement the waiver still suppresses'),
-  reason: s.string({ min: 1 }).describe('Why the waiver exists'),
-  share: s.enum(['test', 'product']).optional(),
-  meta: s.record(s.unknown()).optional(),
-});
+const lintCeiling = s
+  .object({
+    rule: s.string({ min: 1 }).describe('Rule the waiver applies to'),
+    max: s.int({ min: 0 }).describe('Largest measurement the waiver still suppresses').optional(),
+    reason: s.string({ min: 1 }).describe('Why the waiver exists'),
+    share: s.enum(['test', 'product']).optional(),
+    files: s
+      .array(s.string({ min: 1 }), { min: 1 })
+      .describe('Globs of engine paths: the waiver covers only findings in matching files')
+      .optional(),
+    meta: s.record(s.unknown()).optional(),
+  })
+  .refine((entry) =>
+    entry.max === undefined && entry.files === undefined
+      ? 'needs "max" or "files"; a waiver of the whole rule is the rule ID alone'
+      : entry.files !== undefined && entry.share !== undefined
+        ? 'sets both "files" and "share": a share bounds the whole group'
+        : undefined
+  );
 
 const lintIgnoreEntry = s.union(s.string({ min: 1 }), lintCeiling);
 
@@ -86,7 +98,7 @@ const manifestSchema = s.object({
 /** The Firefox release a patch was last verified against. */
 export type FirefoxStamp = Infer<typeof firefoxStamp>;
 
-/** A `lintIgnore` entry: a bare rule ID, or a size waiver with a ceiling. */
+/** A `lintIgnore` entry: a bare rule ID, or a waiver narrowed by a ceiling, by files, or by both. */
 export type LintIgnoreEntry = Infer<typeof lintIgnoreEntry>;
 
 /**

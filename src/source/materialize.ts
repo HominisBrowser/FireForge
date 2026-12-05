@@ -27,6 +27,7 @@
  */
 import { join } from 'node:path';
 
+import type { Pristine } from '../engine/index.js';
 import { listTree, objectFormat, resolveRevision } from '../git/index.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, readBytes, walkFiles, writeFile } from '../kernel/fs.js';
@@ -35,7 +36,7 @@ import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { SourceProject } from '../project/index.js';
 import { blobId, type ObjectFormat, readPristineBlobs } from './objects.js';
-import { compareText, type Pristine, type RegularMode } from './records.js';
+import { compareText, type RegularMode } from './records.js';
 import { readSourceTree, type SourceEntry, type SourceTree } from './tree.js';
 
 const signatureSchema = s.object({
@@ -468,6 +469,35 @@ async function apply(
 }
 
 /**
+ * What the last materialization of an engine wrote for the checkout's owned
+ * files, from its ledger: for each engine path the blob it left there (the
+ * git object id of the bytes) and the mode, the paths it deleted, and the
+ * pristine commit it materialized.
+ *
+ * @param target - The engine and where its ledger lives
+ * @returns Undefined when there is no ledger
+ * @throws The refusal of a ledger that cannot be read
+ */
+export async function readMaterialized(target: MaterializeTarget): Promise<
+  | {
+      files: Map<string, { blob: string; mode: RegularMode }>;
+      deleted: string[];
+      pristineCommit: string;
+    }
+  | undefined
+> {
+  const ledger = await readJsonIfExists(join(target.stateDir, LEDGER), ledgerSchema);
+  if (ledger === undefined) return undefined;
+  const files = new Map<string, { blob: string; mode: RegularMode }>();
+  const deleted: string[] = [];
+  for (const [path, entry] of Object.entries(ledger.files)) {
+    if (entry.blob === null) deleted.push(path);
+    else files.set(path, { blob: entry.blob, mode: entry.mode });
+  }
+  return { files, deleted, pristineCommit: ledger.pristineCommit };
+}
+
+/**
  * Accepts what a step after materialization (a component deployment) wrote
  * at owned paths of an engine, so the next materialization counts those
  * bytes as accounted for rather than as drift. Paths the ledger does not
@@ -501,4 +531,43 @@ export async function recordDeployment(
   if (changed) {
     await writeFile(join(target.stateDir, LEDGER), stringifyJson(ledger, { sortKeys: true }));
   }
+}
+
+/**
+ * Which of the engine paths the ledger does not account for. A path is
+ * accounted for when the ledger records it and the engine holds what
+ * materialization wrote there or a deployment left on top of it (or nothing,
+ * where the ledger records a deletion), in the recorded executable mode. A
+ * ledger that cannot be read accounts for nothing.
+ *
+ * @param target - The engine and where its ledger lives
+ * @param paths - Engine paths that differ from the pinned commit
+ * @returns The paths the ledger does not account for
+ */
+export async function unaccountedByLedger(
+  target: MaterializeTarget,
+  paths: readonly string[]
+): Promise<string[]> {
+  let ledger: Ledger | undefined;
+  try {
+    ledger = await readJsonIfExists(join(target.stateDir, LEDGER), ledgerSchema);
+  } catch {
+    return [...paths];
+  }
+  if (ledger === undefined) return [...paths];
+  const format = await objectFormat(target.engineDir);
+  const unaccounted: string[] = [];
+  for (const path of paths) {
+    const entry = ledger.files[path];
+    const info = entry === undefined ? undefined : await pathInfo(join(target.engineDir, path));
+    let accounted = false;
+    if (entry !== undefined && entry.blob === null) accounted = info === undefined;
+    else if (entry?.blob !== undefined && info?.kind === 'file') {
+      const mode = (info.mode & 0o111) !== 0 ? '100755' : '100644';
+      const blob = blobId(await readBytes(join(target.engineDir, path)), format);
+      accounted = mode === entry.mode && (blob === entry.blob || blob === entry.deployed);
+    }
+    if (!accounted) unaccounted.push(path);
+  }
+  return unaccounted;
 }

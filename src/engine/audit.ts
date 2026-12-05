@@ -8,9 +8,9 @@
  */
 import { join, posix } from 'node:path';
 
-import { captureWorktree, changedPaths, resolveRevision } from '../git/index.js';
+import { changedPaths, resolveRevision } from '../git/index.js';
 import { exists, readTextIfExists } from '../kernel/fs.js';
-import { matchesGlob } from '../kernel/glob.js';
+import { matchesAnyGlob } from '../kernel/glob.js';
 import { manifestReferencesFile } from '../mozbuild/index.js';
 import { deliveryOf, readInstallIndex } from './installManifests.js';
 import { buildInputClass, isTestPath } from './staleness.js';
@@ -23,12 +23,18 @@ const NEVER_PACKAGED = /\.inc\.xhtml$|\.stories\.mjs$/;
  * The changed front-end files that no install manifest of the finished build
  * installs and no `jar.mn` or `moz.build` in their directory or above it
  * names, leaving out those the project declares in `buildAudit.unpackaged`.
+ * A `jar.mn` also names the en-US files its locale sources (`%...`) package.
  *
  * @param workspace - The workspace, after a successful build
+ * @param built - Tree-ish of the snapshot the build started from
  * @param since - Tree-ish of the previous build's snapshot; default the engine's HEAD
  * @returns Engine-relative paths, sorted
  */
-export async function unpackagedChanges(workspace: Workspace, since?: string): Promise<string[]> {
+export async function unpackagedChanges(
+  workspace: Workspace,
+  built: string,
+  since?: string
+): Promise<string[]> {
   const { engineDir, objDir, project } = workspace;
   const base =
     since !== undefined && (await resolveRevision(engineDir, since, 'commit')) !== undefined
@@ -52,9 +58,9 @@ export async function unpackagedChanges(workspace: Workspace, since?: string): P
     }
   };
   const unpackaged: string[] = [];
-  for (const path of await changedPaths(engineDir, base, await captureWorktree(engineDir))) {
+  for (const path of await changedPaths(engineDir, base, built)) {
     if (buildInputClass(path) !== 'ui' || isTestPath(path) || NEVER_PACKAGED.test(path)) continue;
-    if (declared.some((glob) => matchesGlob(path, glob))) continue;
+    if (matchesAnyGlob(path, declared)) continue;
     if (!(await exists(join(engineDir, path)))) continue;
     if (index !== undefined && (await deliveryOf(index, engineDir, path)) !== 'unlisted') continue;
     if (!(await named(path))) unpackaged.push(path);

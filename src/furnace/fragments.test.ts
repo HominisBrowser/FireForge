@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { expandFragments } from './fragments.js';
+import { expandFragments, reachedFragments } from './fragments.js';
 
 const dir = useTempDir();
 
@@ -37,9 +37,36 @@ describe('expandFragments', () => {
     expect(await expandFragments(stale, shared)).not.toContain('display: block');
   });
 
-  it('refuses a missing fragment and a fragment that includes another', async () => {
+  it('expands a nested include in place and each fragment once per sheet', async () => {
     const shared = dir();
-    await writeTree(shared, { 'outer.css': '/* @fireforge-include inner.css */\n' });
+    await writeTree(shared, {
+      'label.css': '.label {}\n',
+      'band.css': '/* @fireforge-include label.css */\n.band {}\n',
+    });
+    const source = '/* @fireforge-include band.css */\n/* @fireforge-include label.css */\n';
+    const once = await expandFragments(source, shared);
+    expect(once).toBe(
+      [
+        '/* @fireforge-include band.css */',
+        '/* @fireforge-include label.css */',
+        '.label {}',
+        '/* @fireforge-end-include label.css */',
+        '.band {}',
+        '/* @fireforge-end-include band.css */',
+        '/* @fireforge-include label.css */',
+        '',
+      ].join('\n')
+    );
+    expect(await expandFragments(once, shared)).toBe(once);
+    expect([...(await reachedFragments(source, shared)).keys()]).toEqual(['band.css', 'label.css']);
+  });
+
+  it('refuses a missing fragment and a cycle of includes, naming the chain', async () => {
+    const shared = dir();
+    await writeTree(shared, {
+      'outer.css': '/* @fireforge-include inner.css */\n',
+      'inner.css': '/* @fireforge-include outer.css */\n',
+    });
     await expect(
       expandFragments('/* @fireforge-include gone.css */\n', shared)
     ).rejects.toMatchObject({
@@ -47,7 +74,7 @@ describe('expandFragments', () => {
       message: /"gone\.css" does not exist/,
     });
     await expect(expandFragments('/* @fireforge-include outer.css */\n', shared)).rejects.toThrow(
-      /fragments do not nest/
+      'outer.css -> inner.css -> outer.css'
     );
   });
 });

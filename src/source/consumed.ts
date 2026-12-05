@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: EUPL-1.2
+/**
+ * Whether what a materialization wrote into an engine is what a commit holds.
+ * Materialization reads the checkout's working tree; a commit is judged by
+ * its own objects. When the checkout was switched to another commit and back
+ * while a workspace was prepared, the engine holds the other commit's owned
+ * files and nothing in the checkout shows it afterwards.
+ */
+import type { Pristine } from '../engine/index.js';
+import { listTree, readBlobs } from '../git/index.js';
+import { parseJson } from '../kernel/json.js';
+import type { SourceProject } from '../project/index.js';
+import { type MaterializeTarget, readMaterialized } from './materialize.js';
+import { compareText, overrideRecordSchema } from './records.js';
+import { filteredByAttributes, layoutOf, SOURCE_CONTROL_FILES } from './tree.js';
+
+/** How many paths a report names. */
+const NAMED = 5;
+
+/**
+ * The tombstones of `commit`: its delete records of files upstream at the
+ * pin. A record that cannot be read is added to `unreadable`.
+ */
+async function committedTombstones(
+  worktree: string,
+  metadata: string,
+  commit: string,
+  pristine: Pristine,
+  unreadable: Set<string>
+): Promise<Set<string>> {
+  const recordRoot = `${metadata}/overrides`;
+  const recordPrefix = `${recordRoot}/`;
+  const records = new Map<string, string>();
+  for (const entry of await listTree(worktree, commit, { paths: [recordRoot] })) {
+    if (entry.type !== 'blob' || !entry.path.endsWith('.json')) continue;
+    records.set(entry.path.slice(recordPrefix.length, -'.json'.length), entry.oid);
+  }
+  const blobs = await readBlobs(worktree, [...records.values()]);
+  const deletes: string[] = [];
+  for (const [path, oid] of records) {
+    try {
+      const raw = parseJson(blobs.get(oid)?.toString('utf8') ?? '', { source: path });
+      if (overrideRecordSchema.parse(raw, { source: path }).kind === 'delete') deletes.push(path);
+    } catch {
+      unreadable.add(path);
+    }
+  }
+  const upstream =
+    deletes.length === 0
+      ? []
+      : await listTree(pristine.repo, pristine.commit, {
+          paths: deletes,
+          recursive: false,
+        });
+  return new Set(upstream.filter((entry) => entry.type === 'blob').map((entry) => entry.path));
+}
+
+/**
+ * Compares the owned files the last materialization of an engine wrote, from
+ * its ledger, with the files `commit` holds under the source root, read from
+ * git's object store and not from the working tree: the same set of paths,
+ * each with the same blob and mode. A file git attributes could change when
+ * it is committed (its bytes in the working tree legitimately differ from
+ * its blob) is left out of the comparison, as are the contents of the
+ * override records. The paths the engine had deleted must be the commit's
+ * tombstones, its delete records of files upstream at the pin; a record the
+ * commit holds that cannot be read is named as differing.
+ *
+ * @param project - A source-mode project
+ * @param target - The engine and where its ledger lives
+ * @param commit - The commit the engine must hold the owned files of
+ * @returns What differs, as a sentence; undefined when the engine holds the commit's files
+ */
+export async function materializedFromCommit(
+  project: SourceProject,
+  target: MaterializeTarget,
+  commit: string
+): Promise<string | undefined> {
+  const written = await readMaterialized(target);
+  if (written === undefined) return 'the workspace has no record of what was written to it';
+  const layout = layoutOf(project);
+  const sourcePrefix = `${layout.source}/`;
+  const committed = new Map<string, { oid: string; mode: string }>();
+  for (const entry of await listTree(layout.worktree, commit, { paths: [layout.source] })) {
+    if (entry.type !== 'blob' || !entry.path.startsWith(sourcePrefix)) continue;
+    const path = entry.path.slice(sourcePrefix.length);
+    if (!SOURCE_CONTROL_FILES.has(path)) committed.set(path, { oid: entry.oid, mode: entry.mode });
+  }
+  const differing = new Set<string>();
+  for (const [path, now] of committed) {
+    const was = written.files.get(path);
+    if (was === undefined || was.blob !== now.oid || was.mode !== now.mode) differing.add(path);
+  }
+  for (const path of written.files.keys()) if (!committed.has(path)) differing.add(path);
+  if (differing.size > 0) {
+    const filtered = await filteredByAttributes(
+      layout.worktree,
+      [...differing].map((path) => `${sourcePrefix}${path}`)
+    );
+    for (const file of filtered) differing.delete(file.slice(sourcePrefix.length));
+  }
+  const tombstones = await committedTombstones(
+    layout.worktree,
+    layout.metadata,
+    commit,
+    {
+      repo: target.engineDir,
+      commit: written.pristineCommit,
+    },
+    differing
+  );
+  const deleted = new Set(written.deleted);
+  for (const path of deleted) if (!tombstones.has(path)) differing.add(path);
+  for (const path of tombstones) if (!deleted.has(path)) differing.add(path);
+  if (differing.size === 0) return undefined;
+  const named = [...differing].sort(compareText);
+  return (
+    `${named.slice(0, NAMED).join(', ')}${named.length > NAMED ? ` and ${named.length - NAMED} more` : ''} ` +
+    `${named.length === 1 ? 'is' : 'are'} not what the commit holds`
+  );
+}

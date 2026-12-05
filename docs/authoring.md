@@ -20,7 +20,7 @@ npx fireforge token list
 npx fireforge token show -- --mybrowser-gap
 npx fireforge token add --category Spacing --mode static -- --mybrowser-gap 8px
 npx fireforge token add --category Colors --mode override --dark-value '#1c1b22' -- --mybrowser-surface '#ffffff'
-npx fireforge token add --variant '[data-skin=compact]' -- --mybrowser-gap 4px
+npx fireforge token add --mode static --variant '[data-skin=compact]' -- --mybrowser-gap 4px
 ```
 
 Token names start with `--`, which the option parser would read as a flag, so put `--` before the name. A bare name (`gap`) takes the project prefix.
@@ -70,7 +70,7 @@ npx fireforge register browser/base/content/test/sidebar/browser.toml --create-m
 | a test manifest                      | the `moz.build` above it                  |
 | a test file                          | the test manifest of its directory        |
 
-A file that is already registered is left alone. A `moz.build` list that holds anything but quoted strings (a variable, a call, a concatenation, a conditional expression) is not edited: the command names the first such element and asks for the entry to be added by hand. A path, name or value containing a quote character, a backslash or a line break is refused rather than written with broken syntax.
+A file that is already registered is left alone. A `moz.build` list that holds anything but quoted strings (a variable, a call, a concatenation, a conditional expression) is not edited, for an addition or a removal: the command names the first such element and asks for the edit by hand. So is a multi-line list in which an item shares its line with other code, and a `jar.mn` entry whose only place is the head of a section whose header lies inside a preprocessor conditional. A path, name or value containing a quote character, a backslash or a line break is refused rather than written with broken syntax.
 
 - `--after <entry>` places the entry after an existing one (`jar.mn` and test manifests).
 - `--create-manifest` creates a missing `moz.build` or test manifest and wires it into its parents.

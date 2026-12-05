@@ -9,7 +9,7 @@
  */
 import { type ChildProcess, spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { access } from 'node:fs/promises';
+import { access, stat } from 'node:fs/promises';
 import { constants as osConstants } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -37,8 +37,6 @@ const DEFAULT_GRACE_MS = 1_500;
 const PIPE_DRAIN_MS = 1_000;
 /** Upper bound on a caller's `afterExit`. */
 const AFTER_EXIT_LIMIT_MS = 5_000;
-/** How long an interrupt waits for children at least, whatever their grace. */
-const SHUTDOWN_WAIT_MS = 12_000;
 
 /** How a child is run. */
 export interface RunOptions {
@@ -182,17 +180,16 @@ const tracked = new Set<TrackedChild>();
 let hooked = false;
 
 async function stopChildren(): Promise<void> {
-  let wait = SHUTDOWN_WAIT_MS;
   for (const child of tracked) {
     if (!child.forward) continue;
     child.signal('SIGTERM');
     setTimeout(() => {
       if (tracked.has(child)) child.signal('SIGKILL');
     }, child.graceMs).unref();
-    wait = Math.max(wait, child.graceMs + 2_000);
   }
-  // Holding the exit here is what lets the escalation above actually run.
-  await settlesWithin(Promise.allSettled([...tracked].map((child) => child.closed)), wait);
+  // Holding the exit here is what lets the escalation above actually run. A
+  // child still running at the phase's bound leaves undo and release skipped.
+  await Promise.allSettled([...tracked].map((child) => child.closed));
 }
 
 function track(child: Omit<TrackedChild, 'closed'>): () => void {
@@ -579,8 +576,9 @@ export async function findExecutable(name: string): Promise<string | undefined> 
     for (const extension of extensions) {
       const candidate = join(directory, `${name}${extension}`);
       try {
+        // A traversable directory passes the execute check too.
         await access(candidate, fsConstants.X_OK);
-        return candidate;
+        if ((await stat(candidate)).isFile()) return candidate;
       } catch {
         // Not here; keep looking.
       }

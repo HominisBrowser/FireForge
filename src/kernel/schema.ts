@@ -402,18 +402,18 @@ export function describeKeys(schema: Schema<unknown, boolean>, prefix = ''): Key
 }
 
 /**
- * The schema of the value at a dotted key path, following object keys,
- * dictionary keys and array indices, or undefined when the path names nothing.
+ * The schema of the value at a key path, following object keys, dictionary
+ * keys and array indices, or undefined when the path names nothing.
  *
  * @param schema - The document's schema
- * @param path - Dotted path such as `build.targets.0.name`
+ * @param segments - The path's segments, such as `['build', 'targets', '0', 'name']`
  */
 export function schemaAt(
   schema: Schema<unknown, boolean>,
-  path: string
+  segments: readonly string[]
 ): Schema<unknown, boolean> | undefined {
   let current: Schema<unknown, boolean> | undefined = schema;
-  for (const segment of path.split('.').filter((part) => part.length > 0)) {
+  for (const segment of segments) {
     if (current === undefined) return undefined;
     const { shape, element }: Structure = current.structure;
     current =

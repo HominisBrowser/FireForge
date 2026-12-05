@@ -12,7 +12,7 @@
  * do; everything rewritten or dropped is reported. A project already in the
  * current format is left untouched.
  */
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 
 import {
   CONFIG_FILE,
@@ -22,24 +22,11 @@ import {
   type UpgradeNote,
 } from '../config/index.js';
 import { withoutObjdir } from '../engine/index.js';
-import { getConfig, status as gitStatus } from '../git/index.js';
+import { getConfig } from '../git/index.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import {
-  exists,
-  listDir,
-  readText,
-  readTextIfExists,
-  toPosixPath,
-  walkFiles,
-} from '../kernel/fs.js';
+import { exists, listDir, readText, readTextIfExists, walkFiles } from '../kernel/fs.js';
 import { transaction } from '../kernel/journal.js';
-import {
-  isRecord,
-  type JsonObject,
-  type JsonValue,
-  omitKeys,
-  stringifyJson,
-} from '../kernel/json.js';
+import { type JsonObject, type JsonValue, omitKeys, stringifyJson } from '../kernel/json.js';
 import { editJsonText } from '../kernel/json-edit.js';
 import {
   type Environment,
@@ -62,6 +49,7 @@ import {
   upgradeRecord,
 } from '../source/index.js';
 import { componentGroups } from './changes.js';
+import { assertMigrationCommitted, section } from './migrate.js';
 import { placeWaivers, withWaivers } from './previousWaivers.js';
 import { download } from './pristine.js';
 import { verify, type VerifyReport } from './report.js';
@@ -100,11 +88,6 @@ type Plan = {
   blockers: UpgradeNote[];
   waivers: PreviousWaiver[];
 };
-
-function section(document: JsonObject, key: string): JsonObject {
-  const value = document[key];
-  return isRecord(value) ? value : {};
-}
 
 /** Drops the scope rules a reviewed `policy.json` retired; a retained one needs a person. */
 async function applyScopeDecisions(plan: Plan, root: string, previous: JsonObject): Promise<void> {
@@ -245,23 +228,6 @@ function blocked(blockers: readonly UpgradeNote[]): FireForgeError {
   );
 }
 
-async function assertCommitted(root: string): Promise<void> {
-  const { worktree } = await readCheckout(root);
-  const refuse = (message: string): FireForgeError =>
-    new FireForgeError('migrate-needs-clean-tree', message, {
-      exitCode: ExitCode.GIT_ERROR,
-      hint: 'Commit the project first: git is the undo of a migration.',
-    });
-  if (worktree === undefined) throw refuse('The project is not in a git repository.');
-  const inside = toPosixPath(relative(worktree, root));
-  const dirty = await gitStatus(worktree, inside === '' ? {} : { paths: [inside] });
-  if (dirty.length > 0) {
-    throw refuse(
-      `The project has ${dirty.length} uncommitted change(s), such as ${dirty[0]?.path ?? ''}.`
-    );
-  }
-}
-
 /** What {@link upgrade} can be told. */
 export interface UpgradeOptions {
   /** Receives one line per phase of a download the upgrade needs. */
@@ -302,7 +268,7 @@ export async function upgrade(
       verify: await verify(project),
     };
   }
-  await assertCommitted(root);
+  await assertMigrationCommitted(root, (await readCheckout(root)).worktree);
   const configPath = join(root, CONFIG_FILE);
   const configText = await readText(configPath);
   const render = (document: JsonObject): string =>

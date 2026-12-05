@@ -8,6 +8,7 @@ import {
   type CssBlock,
   type CssDeclaration,
   customProperties,
+  parseCss,
   type Stylesheet,
 } from '../syntax/index.js';
 
@@ -53,6 +54,19 @@ export function isolateClose(lines: string[], block: CssBlock): number {
 }
 
 /**
+ * Ends the declaration above line `at` with `;` when it has none, so lines
+ * spliced in at `at` do not become part of its value. Mutates `lines`.
+ */
+export function terminateBefore(lines: string[], at: number): void {
+  const code = parseCss(lines.join('\n')).code.slice(0, at);
+  const i = code.findLastIndex((line) => line.trim() !== '');
+  const end = (code[i] ?? '').trimEnd().length;
+  if (end > 0 && !/[;{}]$/.test((code[i] ?? '').slice(0, end))) {
+    lines[i] = `${(lines[i] ?? '').slice(0, end)};${(lines[i] ?? '').slice(end)}`;
+  }
+}
+
+/**
  * Adds lines at the end of a block's content, after its last non-blank line.
  * Mutates `lines`.
  */
@@ -65,5 +79,6 @@ export function appendToBlock(lines: string[], block: CssBlock, add: readonly st
       break;
     }
   }
+  terminateBefore(lines, at);
   lines.splice(at, 0, ...add);
 }

@@ -87,6 +87,27 @@ describe('addToken in a category', () => {
   });
 });
 
+describe('a preceding declaration without a semicolon', () => {
+  it('is terminated before a base token follows it', () => {
+    const { text } = add(
+      { category: 'A' },
+      ':root {\n  /* = A = */\n  --acme-a: 1 /* note */\n}\n'
+    );
+    expect(text).toBe(
+      ':root {\n  /* = A = */\n  --acme-a: 1; /* note */\n  --acme-new: 1px; /* static, fork-specific */\n}\n'
+    );
+    expect(tokenValues(text, '--acme-a').map((v) => v.value)).toEqual(['1']);
+  });
+
+  it('is terminated before a variant token follows it', () => {
+    const { text } = add(
+      { name: '--acme-b', value: '2px', variant: '[data-skin=x]' },
+      ':root { --acme-a: 1 }\n:root[data-skin="x"] {\n  --acme-a: 1\n}\n'
+    );
+    expect(text).toContain(':root[data-skin="x"] {\n  --acme-a: 1;\n  --acme-b: 2px;');
+  });
+});
+
 describe('addToken override', () => {
   const override = {
     name: '--acme-tint',

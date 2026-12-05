@@ -13,7 +13,7 @@ import {
   type SizeBands,
 } from '../../config/index.js';
 import type { FileDiff } from '../../diff/index.js';
-import { matchesGlob } from '../../kernel/glob.js';
+import { matchesAnyGlob } from '../../kernel/glob.js';
 import type { OwnedChange } from '../../project/index.js';
 import { textContent } from '../../project/index.js';
 import { blankCssComments, blankJsCommentsParsed, fragmentExpansions } from '../../syntax/index.js';
@@ -92,14 +92,12 @@ export function codeLines(path: string, text: string): { code: boolean[]; parsed
 const fileTooLarge: Rule = {
   id: 'file-too-large',
   severity: 'warning',
-  description: 'Created JavaScript files stay under the size bands of their class',
   check(context) {
     const thresholds = context.config.patchLint.fileSizeThresholds;
     const byCode = context.config.patchLint.fileSizeMetric === 'code';
     const drafts: Draft[] = [];
     for (const file of context.owned.all()) {
       if (!file.created || !isJsFile(file.path) || file.text === undefined) continue;
-      if (!context.selected(file.path)) continue;
       let count = lines(file.text).length;
       let unit = 'lines';
       if (byCode) {
@@ -225,9 +223,7 @@ async function addedCodeLines(context: RuleContext, step: OwnedChange): Promise<
 async function measureGroup(context: RuleContext, groupId: string): Promise<GroupSize> {
   const globs = context.config.patchLint.patchSizeRegistrationFiles ?? [];
   const steps = context.changes.inGroup(groupId);
-  const registration = (path: string): boolean =>
-    globs.some((glob) => matchesGlob(path, glob, { basename: true }));
-  const counted = steps.filter((step) => !registration(step.path));
+  const counted = steps.filter((step) => !matchesAnyGlob(step.path, globs, { basename: true }));
   const addedCode = context.config.patchLint.patchSizeMetric === 'addedCode';
   let lineCount = 0;
   let testLines = 0;
@@ -290,10 +286,6 @@ function patchSizeRule(id: 'large-patch-lines' | 'large-patch-files'): Rule {
   return {
     id,
     severity: 'warning',
-    description:
-      id === 'large-patch-lines'
-        ? "A group's own lines stay under the size bands of its tier"
-        : "A group's file count stays under the bands of its tier",
     async check(context) {
       const overrides = context.config.patchLint.patchSizeThresholds;
       const drafts: Draft[] = [];

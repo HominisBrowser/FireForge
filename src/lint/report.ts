@@ -89,6 +89,7 @@ export function lintReportJson(report: LintReport, verdict: LintVerdict): JsonOb
       max: waiver.max,
       reason: waiver.reason,
       share: waiver.share ?? null,
+      files: waiver.files === undefined ? null : [...waiver.files],
       measurement: waiver.measurement,
       state: waiver.state,
     })),

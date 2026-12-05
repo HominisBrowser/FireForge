@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { diskReader } from '../kernel/disk.js';
 import { ExitCode } from '../kernel/errors.js';
+import { supportsClone } from '../kernel/fs.js';
+import { transaction } from '../kernel/journal.js';
+import { acquireLock, readLockStatus } from '../kernel/lock.js';
+import { listProcesses } from '../kernel/process/index.js';
 import { s } from '../kernel/schema.js';
 import { sleep } from '../kernel/time.js';
 import { defineStateSection, type Project, readState, updateState } from '../project/index.js';
@@ -17,12 +22,21 @@ import { build } from './build.js';
 import { pinKey } from './pin.js';
 import {
   addWorkspace,
-  leaseWorkspace,
   listWorkspaces,
+  recoverInterrupted,
   removeWorkspace,
+  removeWorkspacesFor,
   repairWorkspace,
+  workspaceLockPath,
 } from './pool.js';
+import { leaseWorkspace } from './poolLease.js';
+import { joinPoolQueue, readPoolWaiters, withQueueTurn, type WorkspaceNeed } from './poolQueue.js';
 import { buildStaleness, readBuildBaseline } from './staleness.js';
+
+vi.mock('../kernel/process/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../kernel/process/index.js')>();
+  return { ...actual, listProcesses: vi.fn(actual.listProcesses) };
+});
 
 const dir = useTempDir();
 const logged = useMachSandbox();
@@ -38,8 +52,40 @@ async function seeded(): Promise<{ project: Project; commit: string }> {
 }
 
 const pin = (project: Project): Project['config']['firefox'] => project.config.firefox;
-const leasedName = (project: Project, name?: string): Promise<string> =>
-  leaseWorkspace(project, { name, waitMs: 0 }, (workspace) => Promise.resolve(workspace.name));
+const leasedName = (project: Project, name?: string, needs?: WorkspaceNeed): Promise<string> =>
+  leaseWorkspace(project, { name, needs, waitMs: 0 }, (workspace) =>
+    Promise.resolve(workspace.name)
+  );
+
+/** Writes the host's `host.json`. */
+const hostConfig = (project: Project, config: Record<string, unknown>): Promise<void> =>
+  writeFile(join(project.host.root, 'host.json'), JSON.stringify(config));
+
+/** Builds the named workspace, so it holds an object directory. */
+const built = (project: Project, name?: string): Promise<unknown> =>
+  leaseWorkspace(project, { name }, (workspace) => build(workspace));
+
+/**
+ * Mutates `path` in a workspace's engine inside the journal a negative
+ * control uses, then leaves the journal and the mutation as a process killed
+ * before its undo would have.
+ */
+async function leaveMutation(workspaceDir: string, path: string, mutated: string): Promise<void> {
+  const journal = join(workspaceDir, 'journals', 'negative-control');
+  const file = join(workspaceDir, 'engine', path);
+  let snapshot = '';
+  const copies = new Map<string, Buffer>();
+  await transaction(journal, 'a negative control', async (tx) => {
+    await tx.write(file, mutated);
+    snapshot = await readFile(journal, 'utf8');
+    for (const name of await readdir(`${journal}.d`).catch(() => [])) {
+      copies.set(name, await readFile(join(`${journal}.d`, name)));
+    }
+  });
+  for (const [name, bytes] of copies) await writeTree(`${journal}.d`, { [name]: bytes });
+  await writeFile(journal, snapshot);
+  await writeFile(file, mutated);
+}
 
 describe('addWorkspace', () => {
   it('checks the pristine commit out as a real git repository', async () => {
@@ -61,6 +107,19 @@ describe('addWorkspace', () => {
     expect((await listWorkspaces(project.host)).map((workspace) => workspace.name)).toEqual([
       'alpha',
     ]);
+  });
+
+  it('waits for another creation no longer than it is told to', async () => {
+    const { project } = await seeded();
+    const other = await acquireLock(join(project.host.locks, 'pool'));
+    try {
+      await expect(
+        addWorkspace(project.host, 'alpha', { pin: pin(project), waitMs: 0 })
+      ).rejects.toMatchObject({ code: 'lock-timeout', exitCode: ExitCode.LOCK_TIMEOUT });
+    } finally {
+      await other.release();
+    }
+    expect(await listWorkspaces(project.host)).toEqual([]);
   });
 
   it('refuses a bad name, a taken name, and a pin this host never downloaded', async () => {
@@ -199,6 +258,23 @@ describe('leaseWorkspace', () => {
     expect(await leasedName(project)).toBe('w1');
   });
 
+  it('releases the workspace when its check under the lease throws', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    let calls = 0;
+    const accept = (): boolean => {
+      calls += 1;
+      if (calls > 1) throw new Error('judged');
+      return true;
+    };
+    await expect(
+      leaseWorkspace(project, { accept, waitMs: 0 }, () => Promise.resolve())
+    ).rejects.toThrow('judged');
+    expect(await listWorkspaces(project.host)).toMatchObject([
+      { name: 'alpha', holders: [], unidentified: 0 },
+    ]);
+  });
+
   it('refuses a named workspace that is absent or on another Firefox', async () => {
     const { project } = await seeded();
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
@@ -229,13 +305,49 @@ describe('removeWorkspace and repairWorkspace', () => {
           code: 'workspace-busy',
           message: expect.stringContaining(`leased by PID ${process.pid}`) as string,
         });
+        // Another spelling of the same directory would name another lease.
+        await expect(act(project.host, './alpha')).rejects.toMatchObject({
+          code: 'invalid-argument',
+        });
       }
+      expect(await listWorkspaces(project.host)).toMatchObject([
+        { name: 'alpha', holders: [{ pid: process.pid }] },
+      ]);
     });
     await removeWorkspace(project.host, 'alpha');
     expect(await listWorkspaces(project.host)).toEqual([]);
     await expect(removeWorkspace(project.host, 'alpha')).rejects.toMatchObject({
       code: 'workspace-not-found',
     });
+  });
+
+  it('remove takes a workspace whose record is gone, as a cut-short removal leaves it', async () => {
+    const { project } = await seeded();
+    const added = await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    await rm(join(added.dir, 'workspace.json'));
+    await removeWorkspace(project.host, 'alpha');
+    expect(await readdir(project.host.workspaces)).toEqual([]);
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+  });
+
+  it('remove keeps the lease lock for whichever workspace takes the name next', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    expect(await leasedName(project, 'alpha')).toBe('alpha');
+    await removeWorkspace(project.host, 'alpha');
+    // The lock a holder of the next "alpha" stands on is not taken away under it.
+    const lock = workspaceLockPath(project.host, 'alpha');
+    expect((await lstat(lock)).isDirectory()).toBe(true);
+    expect(await readLockStatus(lock)).toMatchObject({ holders: [], unidentified: 0 });
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    expect(await listWorkspaces(project.host)).toMatchObject([{ name: 'alpha', holders: [] }]);
+    await leaseWorkspace(project, { name: 'alpha', command: 'test' }, async () => {
+      await expect(leasedName(project, 'alpha')).rejects.toMatchObject({ code: 'lock-timeout' });
+      expect(await listWorkspaces(project.host)).toMatchObject([
+        { name: 'alpha', holders: [{ pid: process.pid }] },
+      ]);
+    });
+    expect(await leasedName(project, 'alpha')).toBe('alpha');
   });
 
   it('repair resets the engine to pristine, keeps the build, and forgets what was materialized', async () => {
@@ -324,6 +436,40 @@ describe('a workspace cloned from a built one', () => {
     });
   });
 
+  it('is refused while the source holds an unfinished change, and never takes a journal along', async (test) => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    const alpha = join(project.host.workspaces, 'alpha');
+    const original = await readFile(join(alpha, 'engine', PATHS.browserScript), 'utf8');
+    await leaveMutation(alpha, PATHS.browserScript, '// mutated\n');
+    await expect(
+      addWorkspace(project.host, 'copy', { pin: pin(project), from: 'alpha' })
+    ).rejects.toMatchObject({
+      code: 'workspace-interrupted',
+      message: expect.stringContaining('journals/negative-control') as string,
+    });
+    expect((await listWorkspaces(project.host)).map((workspace) => workspace.name)).toEqual([
+      'alpha',
+    ]);
+
+    // Undone under the source's lease, the workspace can be cloned; what is left of journals stays behind.
+    await leaseWorkspace(project, { name: 'alpha' }, () => recoverInterrupted(alpha));
+    expect(await readFile(join(alpha, 'engine', PATHS.browserScript), 'utf8')).toBe(original);
+    await writeTree(alpha, {
+      'journals/negative-control.d/0': 'a before-image\n',
+      'source-materialize.journal.d/0': 'another\n',
+    });
+    try {
+      await addWorkspace(project.host, 'copy', { pin: pin(project), from: 'alpha' });
+    } catch (error: unknown) {
+      if ((error as { code?: string }).code === 'clone-unsupported') test.skip();
+      throw error;
+    }
+    const copied = await readdir(join(project.host.workspaces, 'copy'));
+    expect(copied).toContain('engine');
+    expect(copied.filter((name) => name === 'journals' || name.includes('.journal'))).toEqual([]);
+  });
+
   it('is refused while the source is leased or on another pin', async () => {
     const { project } = await seeded();
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
@@ -341,5 +487,351 @@ describe('a workspace cloned from a built one', () => {
     expect((await listWorkspaces(project.host)).map((workspace) => workspace.name)).toEqual([
       'alpha',
     ]);
+  });
+});
+
+describe('leasing by what a command needs', () => {
+  it('gives a build a built workspace before an unbuilt one, and never a static one', async () => {
+    const { project } = await seeded();
+    await hostConfig(project, { staticWorkspaces: 0 });
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    await addWorkspace(project.host, 'beta', { pin: pin(project) });
+    await addWorkspace(project.host, 'still', { pin: pin(project), static: true });
+    await built(project, 'beta');
+    // The checkout used "alpha" last, and a build still returns to the built one.
+    expect(await leasedName(project, 'alpha')).toBe('alpha');
+    expect(await leasedName(project, undefined, 'build')).toBe('beta');
+    await leaseWorkspace(project, { name: 'beta' }, async () => {
+      expect(await leasedName(project, undefined, 'build')).toBe('alpha');
+      await leaseWorkspace(project, { name: 'alpha' }, async () => {
+        await expect(leasedName(project, undefined, 'build')).rejects.toMatchObject({
+          code: 'lock-timeout',
+          message: expect.not.stringContaining('"still"') as string,
+        });
+      });
+    });
+    await expect(leasedName(project, 'still', 'build')).rejects.toMatchObject({
+      code: 'workspace-static',
+      exitCode: ExitCode.GENERAL_ERROR,
+    });
+  });
+
+  it('gives a command that reads the source a static workspace, then an unbuilt one, then a built one', async () => {
+    const { project } = await seeded();
+    await hostConfig(project, { staticWorkspaces: 0 });
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    await addWorkspace(project.host, 'beta', { pin: pin(project) });
+    await addWorkspace(project.host, 'still', { pin: pin(project), static: true });
+    await built(project, 'alpha');
+    expect(await listWorkspaces(project.host)).toMatchObject([
+      { name: 'alpha', built: true },
+      { name: 'beta', built: false },
+      { name: 'still', built: false, static: true },
+    ]);
+    expect(await leasedName(project, undefined, 'source')).toBe('still');
+    await leaseWorkspace(project, { name: 'still', needs: 'source' }, async () => {
+      expect(await leasedName(project, undefined, 'source')).toBe('beta');
+      await leaseWorkspace(project, { name: 'beta' }, async () => {
+        expect(await leasedName(project, undefined, 'source')).toBe('alpha');
+      });
+    });
+    // A pool that holds nothing but static workspaces still gets a workspace a build can use.
+    await removeWorkspace(project.host, 'alpha');
+    await removeWorkspace(project.host, 'beta');
+    expect(await leasedName(project, undefined, 'build')).toBe('w1');
+  });
+
+  it('clones a built workspace into a static one for a command that reads the source, up to the host limit', async (test) => {
+    const { project } = await seeded();
+    if (!(await supportsClone(dir()))) test.skip();
+    await hostConfig(project, { staticWorkspaces: 1 });
+    await built(project);
+    await writeTree(join(project.host.workspaces, 'w1', 'engine'), {
+      'browser/owned.js': '// materialized\n',
+    });
+    await leaseWorkspace(project, { needs: 'source' }, async (workspace) => {
+      expect(workspace.name).toBe('s1');
+      expect(await readFile(join(workspace.engineDir, 'browser/owned.js'), 'utf8')).toBe(
+        '// materialized\n'
+      );
+      await expect(lstat(workspace.objDir)).rejects.toThrow();
+      // The built workspace stayed free for a build, and a second reader takes it: one static is the limit.
+      expect(await leasedName(project, undefined, 'build')).toBe('w1');
+      expect(await leasedName(project, undefined, 'source')).toBe('w1');
+    });
+    expect(logged()).toContain('static workspace "s1"');
+    expect(await listWorkspaces(project.host)).toMatchObject([
+      { name: 's1', static: true, built: false, clonedFrom: 'w1' },
+      { name: 'w1', built: true },
+    ]);
+    expect(await leasedName(project, undefined, 'source')).toBe('s1');
+  });
+
+  it('undoes what a killed command left in the built workspace before it clones it', async (test) => {
+    const { project } = await seeded();
+    if (!(await supportsClone(dir()))) test.skip();
+    await built(project);
+    const w1 = join(project.host.workspaces, 'w1');
+    const original = await readFile(join(w1, 'engine', PATHS.browserScript), 'utf8');
+    await leaveMutation(w1, PATHS.browserScript, '// mutated\n');
+    await leaseWorkspace(project, { needs: 'source' }, async (workspace) => {
+      expect(workspace.name).toBe('s1');
+      // The clone holds neither the mutation nor the journal that would undo it in w1.
+      expect(await readFile(join(workspace.engineDir, PATHS.browserScript), 'utf8')).toBe(original);
+      expect(await readdir(workspace.stateDir)).not.toContain('journals');
+    });
+    expect(await readFile(join(w1, 'engine', PATHS.browserScript), 'utf8')).toBe(original);
+    await expect(lstat(join(w1, 'journals', 'negative-control'))).rejects.toThrow();
+  });
+
+  it('clones no workspace whose unfinished change cannot be undone, and works in it instead', async (test) => {
+    const { project } = await seeded();
+    if (!(await supportsClone(dir()))) test.skip();
+    await built(project);
+    const w1 = join(project.host.workspaces, 'w1');
+    await leaveMutation(w1, PATHS.browserScript, '// mutated\n');
+    // Edited since: neither what the change found nor what it wrote.
+    await writeFile(join(w1, 'engine', PATHS.browserScript), '// edited by hand\n');
+    expect(await leasedName(project, undefined, 'source')).toBe('w1');
+    expect((await listWorkspaces(project.host)).map((workspace) => workspace.name)).toEqual(['w1']);
+    expect((await lstat(join(w1, 'journals', 'negative-control'))).isFile()).toBe(true);
+  });
+
+  it('makes no static workspace when the host turns that off, a workspace was named, or space is short', async (test) => {
+    const { project } = await seeded();
+    if (!(await supportsClone(dir()))) test.skip();
+    await built(project);
+    await hostConfig(project, { staticWorkspaces: 0 });
+    expect(await leasedName(project, undefined, 'source')).toBe('w1');
+    await hostConfig(project, { staticWorkspaces: 2 });
+    diskReader.free = () => Promise.resolve(9 * 1024 ** 3);
+    expect(await leasedName(project, undefined, 'source')).toBe('w1');
+    diskReader.free = () => Promise.resolve(1024 ** 4);
+    expect(await leasedName(project, 'w1', 'source')).toBe('w1');
+    expect((await listWorkspaces(project.host)).map((workspace) => workspace.name)).toEqual(['w1']);
+  });
+});
+
+describe('waiting for a workspace', () => {
+  it('grants it in arrival order, and shows who waits', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    const order: string[] = [];
+    let release = (): void => undefined;
+    const holding = leaseWorkspace(
+      project,
+      { command: 'gate' },
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        })
+    );
+    await sleep(50);
+    const waiter = (name: string, command: string): Promise<void> =>
+      leaseWorkspace(project, { waitMs: 20_000, command }, async () => {
+        order.push(name);
+        await sleep(20);
+      });
+    const first = waiter('first', 'test');
+    await sleep(150);
+    const second = waiter('second', 'check');
+    await sleep(150);
+    const third = waiter('third', 'typecheck');
+    await sleep(400);
+    expect(await readPoolWaiters(project.host)).toMatchObject([
+      { pid: process.pid, pin: TEST_PIN_KEY, checkout: project.root, command: 'test' },
+      { command: 'check', needs: 'build' },
+      { command: 'typecheck' },
+    ]);
+    // A latecomer that does not wait is refused while others are in line, with its place.
+    await expect(leasedName(project)).rejects.toMatchObject({
+      code: 'lock-timeout',
+      message: expect.stringContaining('4th of 4 waiting') as string,
+    });
+    release();
+    await Promise.all([holding, first, second, third]);
+    expect(order).toEqual(['first', 'second', 'third']);
+    expect(await readPoolWaiters(project.host)).toEqual([]);
+  });
+
+  it('does not let a newcomer decide on a line an earlier command is joining in the same moment', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    let took = false;
+    let newcomer: Promise<void> = Promise.resolve();
+    // An earlier command holds the turn: it found nothing it may take and lines up before it lets go.
+    const earlier = await withQueueTurn(project.host, TEST_PIN_KEY, 15_000, async () => {
+      newcomer = leaseWorkspace(project, { waitMs: 1_500, command: 'test' }, () => {
+        took = true;
+        return Promise.resolve();
+      });
+      newcomer.catch(() => undefined);
+      await sleep(300);
+      // The workspace is free, and the newcomer has not taken it past the turn.
+      expect(took).toBe(false);
+      return joinPoolQueue(project.host, TEST_PIN_KEY, {
+        startedAt: Date.now() - 60_000,
+        checkout: '/work/earlier',
+        needs: 'build',
+        command: 'gate',
+      });
+    });
+    await expect(newcomer).rejects.toMatchObject({
+      code: 'lock-timeout',
+      message: expect.stringMatching(
+        /"alpha" free for a command that asked earlier, 2nd of 2 waiting/
+      ) as string,
+    });
+    expect(took).toBe(false);
+    await earlier?.leave();
+    expect(await leasedName(project)).toBe('alpha');
+  });
+
+  it('waits no longer for the turn at the line than the command may wait', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    await withQueueTurn(project.host, TEST_PIN_KEY, 15_000, async () => {
+      const startedAt = Date.now();
+      expect(await leasedName(project)).toBe('alpha');
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+    });
+  });
+
+  it('lets a later command take a workspace an earlier waiter cannot use', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    await addWorkspace(project.host, 'beta', { pin: pin(project) });
+    let releaseAlpha = (): void => undefined;
+    let releaseBeta = (): void => undefined;
+    const hold = (name: string, keep: (release: () => void) => void): Promise<void> =>
+      leaseWorkspace(project, { name }, () => new Promise<void>(keep));
+    const alpha = hold('alpha', (resolve) => (releaseAlpha = resolve));
+    const beta = hold('beta', (resolve) => (releaseBeta = resolve));
+    await sleep(50);
+    const order: string[] = [];
+    const named = leaseWorkspace(project, { name: 'alpha', waitMs: 20_000 }, () => {
+      order.push('named alpha');
+      return Promise.resolve();
+    });
+    await sleep(150);
+    const any = leaseWorkspace(project, { waitMs: 20_000 }, (workspace) => {
+      order.push(`any ${workspace.name}`);
+      return Promise.resolve();
+    });
+    await sleep(150);
+    releaseBeta();
+    await any;
+    expect(order).toEqual(['any beta']);
+    releaseAlpha();
+    await Promise.all([alpha, beta, named]);
+    expect(order).toEqual(['any beta', 'named alpha']);
+  });
+});
+
+describe('the limits of the host', () => {
+  it('refuse a further workspace that can be built, and never a static one', async () => {
+    const { project } = await seeded();
+    await hostConfig(project, { maxWorkspaces: 1 });
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    await expect(addWorkspace(project.host, 'beta', { pin: pin(project) })).rejects.toMatchObject({
+      code: 'workspace-limit',
+      message: expect.stringContaining('alpha') as string,
+      hint: expect.stringContaining('maxWorkspaces') as string,
+    });
+    await addWorkspace(project.host, 'still', { pin: pin(project), static: true });
+    expect((await listWorkspaces(project.host)).map((workspace) => workspace.name)).toEqual([
+      'alpha',
+      'still',
+    ]);
+  });
+
+  it('refuse a workspace that is to be built when a build would leave too little free space', async () => {
+    const { project } = await seeded();
+    // No workspace of the pin holds a build to measure, so a build is taken to need 20 GB.
+    diskReader.free = () => Promise.resolve(29 * 1024 ** 3);
+    await expect(
+      addWorkspace(project.host, 'alpha', { pin: pin(project), build: true })
+    ).rejects.toMatchObject({
+      code: 'disk-low',
+      message: expect.stringContaining('about 20.0 GB and 29.0 GB are free') as string,
+      hint: expect.stringContaining('minFreeGb') as string,
+    });
+    expect(await listWorkspaces(project.host)).toEqual([]);
+    // Without a build to come, the space a build takes is not asked for.
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    await removeWorkspace(project.host, 'alpha');
+    diskReader.free = () => Promise.resolve(31 * 1024 ** 3);
+    await addWorkspace(project.host, 'alpha', { pin: pin(project), build: true });
+    // A built workspace is the measure from then on: the stand-in's build is tiny.
+    await built(project, 'alpha');
+    diskReader.free = () => Promise.resolve(11 * 1024 ** 3);
+    await addWorkspace(project.host, 'beta', { pin: pin(project), build: true });
+  });
+});
+
+describe('what a workspace was added for, and what it was built from', () => {
+  it('removes the free workspaces of a label and names the ones still in use', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project), for: 'round-7' });
+    await addWorkspace(project.host, 'beta', { pin: pin(project), for: 'round-7' });
+    await addWorkspace(project.host, 'gamma', { pin: pin(project) });
+    expect(await listWorkspaces(project.host)).toMatchObject([
+      { name: 'alpha', for: 'round-7' },
+      { name: 'beta', for: 'round-7' },
+      { name: 'gamma' },
+    ]);
+    await leaseWorkspace(project, { name: 'beta' }, async () => {
+      expect(await removeWorkspacesFor(project.host, 'round-7')).toEqual({
+        removed: ['alpha'],
+        busy: ['beta'],
+      });
+    });
+    expect(await removeWorkspacesFor(project.host, 'round-7')).toEqual({
+      removed: ['beta'],
+      busy: [],
+    });
+    expect(await removeWorkspacesFor(project.host, 'round-7')).toEqual({ removed: [], busy: [] });
+    expect((await listWorkspaces(project.host)).map((workspace) => workspace.name)).toEqual([
+      'gamma',
+    ]);
+  });
+
+  it('keeps a workspace that was added again for another label since the listing', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project), for: 'round-7' });
+    const beta = await addWorkspace(project.host, 'beta', { pin: pin(project), for: 'round-7' });
+    // While alpha is removed, beta is replaced by one added for another round.
+    vi.mocked(listProcesses).mockImplementationOnce(async () => {
+      const state = join(beta.dir, 'workspace.json');
+      const document = JSON.parse(await readFile(state, 'utf8')) as {
+        workspace: Record<string, unknown>;
+      };
+      await writeFile(
+        state,
+        JSON.stringify({ workspace: { ...document.workspace, for: 'round-8' } })
+      );
+      return [];
+    });
+    expect(await removeWorkspacesFor(project.host, 'round-7')).toEqual({
+      removed: ['alpha'],
+      busy: [],
+    });
+    expect(await listWorkspaces(project.host)).toMatchObject([{ name: 'beta', for: 'round-8' }]);
+  });
+
+  it('lists the checkout, tree, kind and time of the last build of a built workspace', async () => {
+    const { project } = await seeded();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    expect((await listWorkspaces(project.host))[0]?.build).toBeUndefined();
+    const baseline = await leaseWorkspace(project, { name: 'alpha' }, async (workspace) => {
+      await build(workspace);
+      return readBuildBaseline(workspace);
+    });
+    expect((await listWorkspaces(project.host))[0]?.build).toEqual({
+      kind: 'full',
+      builtAt: baseline?.builtAt,
+      tree: baseline?.tree,
+      checkout: project.root,
+    });
   });
 });

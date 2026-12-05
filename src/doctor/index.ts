@@ -8,11 +8,18 @@
  */
 import { join, resolve } from 'node:path';
 
+import { readCallMs } from '../check/index.js';
 import type { FireForgeConfig } from '../config/index.js';
-import { engineLockPath, listWorkspaces, workspaceLockPath } from '../engine/index.js';
+import {
+  engineLockPath,
+  listWorkspaces,
+  readHostConfig,
+  workspaceLockPath,
+} from '../engine/index.js';
 import { loadFurnaceConfig, typingDrift } from '../furnace/index.js';
+import { diskReader, GIB, gib } from '../kernel/disk.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
-import { exists, freeDiskSpace, listDir } from '../kernel/fs.js';
+import { exists, listDir } from '../kernel/fs.js';
 import { inspectJournal, recoverJournal } from '../kernel/journal.js';
 import { readLockStatus, tryAcquireLock } from '../kernel/lock.js';
 import { findExecutable, run } from '../kernel/process/index.js';
@@ -58,8 +65,7 @@ interface Check {
 }
 
 /** A full build writes about 20 GiB; below this a build is likely to run out. */
-const LOW_DISK_BYTES = 25 * 1024 ** 3;
-const GIB = 1024 ** 3;
+const LOW_DISK_BYTES = 25 * GIB;
 
 const failed = (error: unknown): Answer => ({
   status: 'fail',
@@ -237,15 +243,30 @@ async function locks({ host, project }: Context): Promise<Answer> {
 
 async function disk({ host, project }: Context): Promise<Answer | undefined> {
   const where = (await exists(host.root)) ? host.root : project?.root;
-  const free = where === undefined ? undefined : await freeDiskSpace(where);
+  const free = where === undefined ? undefined : await diskReader.free(where);
   if (free === undefined) return undefined;
-  const detail = `${(free / GIB).toFixed(1)} GiB free at ${where ?? ''}`;
+  const detail = `${gib(free)} GiB free at ${where ?? ''}`;
   return free >= LOW_DISK_BYTES
     ? { status: 'ok', detail }
     : {
         status: 'warn',
         detail: `${detail}; a full build writes about 20 GiB`,
         fix: 'Free space, or remove workspaces you no longer use with "fireforge workspace remove <name>".',
+      };
+}
+
+async function speed({ host }: Context): Promise<Answer | undefined> {
+  const { slowCallMs } = await readHostConfig(host);
+  if (slowCallMs === 0) return undefined;
+  const callMs = await readCallMs(host);
+  if (callMs === undefined) return undefined;
+  const detail = `A git call takes ${callMs} ms (limit ${slowCallMs} ms, usual about 10 ms)`;
+  return callMs <= slowCallMs
+    ? { status: 'ok', detail }
+    : {
+        status: 'warn',
+        detail: `${detail}; "fireforge gate" starts no work on a host this slow`,
+        fix: 'Restart the host or close what loads it. "slowCallMs" in host.json changes the limit; 0 turns the check off.',
       };
 }
 
@@ -323,6 +344,7 @@ const HOST_CHECKS: readonly Check[] = [
   { id: 'journals', title: 'Interrupted runs', run: journals },
   { id: 'locks', title: 'Locks', run: locks },
   { id: 'disk', title: 'Disk space', run: disk },
+  { id: 'speed', title: 'Host speed', run: speed },
   { id: 'typing', title: 'Component typing files', run: typing },
 ];
 

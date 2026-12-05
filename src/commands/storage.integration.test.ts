@@ -13,7 +13,7 @@ import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { type HostPaths, hostPaths } from '../project/index.js';
 import { readQueue, replayQueue } from '../queue/index.js';
-import { type CliResult, runCli } from '../testing/cli.js';
+import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { TEST_PIN, TEST_PIN_KEY } from '../testing/config.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
@@ -34,9 +34,6 @@ const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') })
 
 const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
   runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const json = (result: CliResult): Record<string, unknown> =>
-  JSON.parse(result.stdout) as Record<string, unknown>;
 
 const config = async (root: string): Promise<Record<string, unknown>> =>
   JSON.parse(await readFile(join(root, 'fireforge.json'), 'utf8')) as Record<string, unknown>;

@@ -3,12 +3,19 @@
 import { cp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { runProgram } from '../cli/program.js';
 import { runCli } from '../testing/cli.js';
 import { git } from '../testing/git.js';
 import { createPatchProject, type PatchFixture } from '../testing/patch-project.js';
 import { useTempDir } from '../testing/temp.js';
+import { program } from './index.js';
+
+vi.mock('../kernel/tty.js', async (original) => ({
+  ...(await original<typeof import('../kernel/tty.js')>()),
+  confirm: () => Promise.resolve(false),
+}));
 
 const dir = useTempDir();
 const BROWSER = 'browser/base/content/browser.js';
@@ -124,6 +131,23 @@ describe('fireforge reset', () => {
       snapshot: expect.stringContaining('refs/fireforge/recovery/') as string,
     });
     expect((await git(fixture.engine, ['status', '--porcelain'])).trim()).toBe('');
+  });
+
+  it('writes its document when the answer at the prompt is no', async () => {
+    const fixture = await queue();
+    await runCli(['import'], { cwd: fixture.root });
+    let stdout = '';
+    const exitCode = await runProgram(program, {
+      argv: ['reset', '--json'],
+      cwd: fixture.root,
+      env: process.env,
+      stdout: (text) => (stdout += text),
+      stderr: () => undefined,
+      interactive: true,
+    });
+    expect(exitCode).toBe(0);
+    expect(json(stdout)).toEqual({ schemaVersion: 1, changed: false, snapshot: null });
+    expect((await git(fixture.engine, ['status', '--porcelain'])).trim()).not.toBe('');
   });
 });
 

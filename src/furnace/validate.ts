@@ -24,7 +24,6 @@ import {
   blankCssComments,
   cssVarReferences,
   foreignVariables,
-  fragmentIncludes,
   jsTokens,
   parseCss,
   rawColors,
@@ -36,6 +35,7 @@ import {
   type ComponentKind,
   components,
   type CustomComponent,
+  ELEMENTS_URL,
   findComponent,
   fragmentsDir,
   type FurnaceConfig,
@@ -43,8 +43,11 @@ import {
   loadFurnaceConfig,
   type OverrideComponent,
   type ValidationException,
+  WIDGETS_JAR,
 } from './config.js';
-import { deploymentStatus, type FurnaceWorkspace, upstreamFiles } from './deploy.js';
+import { customDeploys, deploymentStatus, type FurnaceWorkspace, upstreamFiles } from './deploy.js';
+import { reachedFragments } from './fragments.js';
+import { elementUrlFiles, packagedElements, undeployedEntries } from './packaging.js';
 import { typingDrift } from './typing.js';
 
 /** How much a finding counts. */
@@ -87,6 +90,8 @@ interface Facts {
   override: OverrideComponent | undefined;
   /** Text of each `.mjs`, `.css` and `.ftl` file, by name. */
   files: Map<string, string>;
+  /** Entries of the component's directory that deployment does not copy into the engine. */
+  undeployed: string[];
   /** The host module and its companions; empty when the host is missing. */
   modules: { name: string; content: string }[];
   /** The modules joined. */
@@ -97,6 +102,8 @@ interface Facts {
   sheet: Stylesheet | undefined;
   /** Fragments a stylesheet includes that do not exist, by stylesheet. */
   missingFragments: Map<string, string[]>;
+  /** The class names a component may extend as a MozLitElement. */
+  litBases: Set<string>;
   /** Variables the upstream stylesheet of an override references; undefined when unknown. */
   inherited: Set<string> | undefined;
   config: FurnaceConfig;
@@ -237,16 +244,23 @@ export function hasHardcodedText(content: string): boolean {
 
 function hasUnlabelledInput(content: string): boolean {
   const markup = litTemplates(content).join('\n');
-  const labels = [...markup.matchAll(/<label\b[^>]*>([\s\S]*?)<\/label>/gi)]
-    .filter((match) => /\S/.test((match[1] ?? '').replace(/<[^>]*>/g, ' ')))
-    .map((match) => [match.index, match.index + match[0].length] as const);
+  const labels = [...markup.matchAll(/<label\b([^>]*)>([\s\S]*?)<\/label\s*>/gi)]
+    .filter((match) => /\S/.test((match[2] ?? '').replace(/<[^>]*>/g, ' ')))
+    .map((match) => ({
+      start: match.index,
+      end: match.index + match[0].length,
+      target: attributes(match[1] ?? '').get('for'),
+    }));
   for (const match of markup.matchAll(
     /<(input|select|textarea)\b((?:"[^"]*"|'[^']*'|[^'">])*)>/gi
   )) {
     const attrs = attributes(match[2] ?? '');
-    const named = ['aria-label', 'aria-labelledby', 'id'].some((name) => attrs.has(name));
+    const id = attrs.get('id');
+    const named =
+      ['aria-label', 'aria-labelledby'].some((name) => attrs.has(name)) ||
+      (id !== undefined && labels.some((label) => label.target === id));
     if (named || attrs.get('type')?.toLowerCase() === 'hidden') continue;
-    if (labels.some(([start, end]) => match.index >= start && match.index < end)) continue;
+    if (labels.some((label) => match.index >= label.start && match.index < label.end)) continue;
     return true;
   }
   return false;
@@ -272,7 +286,7 @@ function unlabelledIconButtons(content: string): number {
   let count = 0;
   for (const region of litTemplates(content)) {
     for (const match of region.matchAll(
-      /<moz-button\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/moz-button>/gi
+      /<moz-button\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/moz-button\s*>/gi
     )) {
       const attrs = attributes(match[1] ?? '');
       if (['label', '.label'].some((name) => attrs.has(name)) || hasVisibleText(match[2] ?? ''))
@@ -288,10 +302,37 @@ function unlabelledIconButtons(content: string): number {
   return count;
 }
 
-/** The class extends MozLitElement, or is a customized built-in defined with `extends:`. */
-function extendsMozLitElement(content: string): boolean {
+const LIT_UTILS = 'toolkit/content/widgets/lit-utils.mjs';
+
+/**
+ * MozLitElement and every class the engine's `lit-utils.mjs` exports that
+ * extends it, directly or through another class of that module.
+ */
+async function litBases(workspace: FurnaceWorkspace | undefined): Promise<Set<string>> {
+  const bases = new Set(['MozLitElement']);
+  const text =
+    workspace === undefined
+      ? undefined
+      : await readTextIfExists(join(workspace.engineDir, LIT_UTILS));
+  const classes = [...(text ?? '').matchAll(/^export\s+class\s+(\w+)\s+extends\s+(\w+)/gm)];
+  for (let grown = true; grown;) {
+    grown = false;
+    for (const [, name = '', base = ''] of classes) {
+      if (bases.has(base) && !bases.has(name)) {
+        bases.add(name);
+        grown = true;
+      }
+    }
+  }
+  return bases;
+}
+
+/** The class extends a MozLitElement base, or is a customized built-in defined with `extends:`. */
+function extendsMozLitElement(content: string, bases: ReadonlySet<string>): boolean {
   if (!/class\s+\w+\s+extends\s+/.test(content)) return true;
-  if (/class\s+\w+\s+extends\s+MozLitElement\b/.test(content)) return true;
+  for (const [, base = ''] of content.matchAll(/class\s+\w+\s+extends\s+(\w+)/g)) {
+    if (bases.has(base)) return true;
+  }
   return (
     /class\s+\w+\s+extends\s+HTML[A-Z]\w*Element\b/.test(content) &&
     /customElements\.define\s*\([^)]*\bextends\s*:\s*["'`]/.test(content)
@@ -347,6 +388,25 @@ const RULES: readonly Rule[] = [
         ? undefined
         : [{ message: `Unresolved merge conflict markers in ${files.join(', ')}.`, files }];
     },
+  },
+  {
+    check: 'undeployed-file',
+    severity: 'warning',
+    test: (f) =>
+      f.undeployed.length === 0
+        ? undefined
+        : [
+            {
+              message:
+                `Deployment does not copy ${f.undeployed.join(', ')} into the engine, so nothing packages ${f.undeployed.length === 1 ? 'it' : 'them'}: ` +
+                (f.kind === 'custom'
+                  ? 'a custom component deploys its .mjs and .css files and its own .ftl, from its directory and not from a subdirectory.'
+                  : 'an override deploys its .mjs, .css and .ftl files (a css-only one its .css files), from its directory and not from a subdirectory.') +
+                ' Keep what the browser loads in a deployed file, and anything else outside components/.',
+              // A validation exception names an entry without the slash that marks a directory.
+              files: f.undeployed.map((entry) => entry.replace(/\/$/, '')),
+            },
+          ],
   },
   {
     check: 'filename-mismatch',
@@ -480,7 +540,7 @@ const RULES: readonly Rule[] = [
     severity: 'error',
     test: (f) => {
       const mjs = hostMjs(f);
-      return mjs !== undefined && !isLibrary(f) && !extendsMozLitElement(mjs)
+      return mjs !== undefined && !isLibrary(f) && !extendsMozLitElement(mjs, f.litBases)
         ? 'The component class must extend MozLitElement.'
         : undefined;
     },
@@ -530,7 +590,7 @@ const RULES: readonly Rule[] = [
     test: (f) =>
       f.css !== undefined &&
       /(?:animation|transition)\s*:/m.test(f.css) &&
-      !/@media\s*\(\s*prefers-reduced-motion/m.test(f.rawCss ?? '')
+      !/@media\s*\(\s*prefers-reduced-motion/m.test(f.css)
         ? 'Animation or transition without a prefers-reduced-motion media query.'
         : undefined,
   },
@@ -538,7 +598,7 @@ const RULES: readonly Rule[] = [
     check: 'prefers-color-scheme',
     severity: 'warning',
     test: (f) =>
-      /@media\s*\(\s*prefers-color-scheme/m.test(f.rawCss ?? '')
+      /@media\s*\(\s*prefers-color-scheme/m.test(f.css ?? '')
         ? 'A prefers-color-scheme media query; theme through design tokens instead.'
         : undefined,
   },
@@ -600,14 +660,18 @@ async function gatherFacts(
   const missingFragments = new Map<string, string[]>();
   for (const [file, text] of files) {
     if (!file.endsWith('.css')) continue;
-    const missing: string[] = [];
-    for (const fragment of fragmentIncludes(text)) {
-      if ((await readTextIfExists(join(fragmentsDir(project), fragment))) === undefined)
-        missing.push(fragment);
-    }
+    const reached = await reachedFragments(text, fragmentsDir(project));
+    const missing = [...reached].filter(([, found]) => found === undefined).map(([at]) => at);
     if (missing.length > 0) missingFragments.set(file, missing);
   }
   const override = config.overrides[name];
+  const custom = config.custom[name];
+  const undeployed =
+    custom !== undefined
+      ? undeployedEntries(entries, name, { custom })
+      : override !== undefined
+        ? undeployedEntries(entries, name, { override })
+        : [];
   let inherited: Set<string> | undefined;
   if (override !== undefined && workspace !== undefined) {
     const path = `${override.basePath}/${name}.css`;
@@ -617,15 +681,17 @@ async function gatherFacts(
   return {
     name,
     kind,
-    custom: config.custom[name],
+    custom,
     override,
     files,
+    undeployed,
     modules,
     composed: modules.map((module) => module.content).join('\n'),
     css: rawCss === undefined ? undefined : blankCssComments(rawCss),
     rawCss,
     sheet: rawCss === undefined ? undefined : parseCss(rawCss),
     missingFragments,
+    litBases: await litBases(workspace),
     inherited,
     config,
     firefoxVersion: project.config.firefox.version,
@@ -725,14 +791,68 @@ function applyExceptions(
   return { findings: counted, excepted };
 }
 
+/** The files every custom component of the project deploys as elements, by name. */
+async function deployedElements(project: FurnaceProject, config: FurnaceConfig): Promise<string[]> {
+  const names: string[] = [];
+  for (const [name, entry] of Object.entries(config.custom)) {
+    for (const file of await listDir(componentDir(project, 'custom', name))) {
+      if (
+        file.kind === 'file' &&
+        !file.name.endsWith('.ftl') &&
+        customDeploys(name, entry, file.name)
+      )
+        names.push(file.name);
+    }
+  }
+  return names;
+}
+
+/**
+ * The element URLs of the judged components that name a file nothing
+ * packages: no custom component deploys it, and the engine's
+ * `toolkit/content/jar.mn` has no line for it.
+ */
+async function unpackagedElementUrls(
+  project: FurnaceProject,
+  config: FurnaceConfig,
+  workspace: FurnaceWorkspace,
+  judged: readonly Facts[]
+): Promise<Finding[]> {
+  const jar = await readTextIfExists(join(workspace.engineDir, WIDGETS_JAR));
+  if (jar === undefined) return [];
+  const packaged = new Set([
+    ...packagedElements(jar),
+    ...(await deployedElements(project, config)),
+  ]);
+  const findings: Finding[] = [];
+  for (const facts of judged) {
+    for (const [file, text] of facts.files) {
+      if (file.endsWith('.ftl')) continue;
+      const missing = elementUrlFiles(file, text).filter((named) => !packaged.has(named));
+      if (missing.length === 0) continue;
+      findings.push({
+        component: facts.name,
+        severity: 'error',
+        check: 'unpackaged-element-url',
+        message:
+          `${file} names ${missing.map((named) => `${ELEMENTS_URL}${named}`).join(', ')}, which nothing packages: ` +
+          `no custom component deploys ${missing.length === 1 ? 'that file' : 'those files'} and ${WIDGETS_JAR} has no line for ${missing.length === 1 ? 'it' : 'them'}. ` +
+          'A browser that loads such a URL stops at startup. Correct the URL, or make the file a .mjs or .css file of a custom component, which deployment registers.',
+        files: [file],
+      });
+    }
+  }
+  return findings;
+}
+
 /** What {@link validateComponents} judges. */
 export interface ValidateOptions {
   /** Judge only this component (the component floor and project checks are skipped). */
   component?: string;
   /**
    * The engine the project deploys into. With it, overrides inherit the
-   * token exemptions of their upstream stylesheet and the deployment is
-   * judged; without it, both are skipped.
+   * token exemptions of their upstream stylesheet, and the deployment and
+   * the element URLs are judged; without it, all three are skipped.
    */
   workspace?: FurnaceWorkspace;
 }
@@ -755,8 +875,10 @@ export async function validateComponents(
       ? components(config)
       : [findComponent(config, options.component)];
   const findings: Finding[] = [];
+  const gathered: Facts[] = [];
   for (const { name, kind } of selected) {
     const facts = await gatherFacts(project, config, name, kind, options.workspace);
+    if (facts !== undefined) gathered.push(facts);
     if (facts === undefined) {
       findings.push({
         component: name,
@@ -787,6 +909,7 @@ export async function validateComponents(
     }
   }
   if (options.workspace !== undefined) {
+    findings.push(...(await unpackagedElementUrls(project, config, options.workspace, gathered)));
     const status = await deploymentStatus(project, options.workspace);
     const judged = new Set(selected.map((component) => component.name));
     for (const component of status.components) {

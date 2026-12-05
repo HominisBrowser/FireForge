@@ -230,13 +230,13 @@ export interface CssVarReference {
  * @param sheet - A parsed stylesheet
  */
 export function cssVarReferences(sheet: Stylesheet): CssVarReference[] {
-  const found: CssVarReference[] = [];
-  for (const [line, text] of sheet.code.entries()) {
-    for (const match of text.matchAll(/var\(\s*(--[\w-]+)\s*(,)?/g)) {
-      found.push({ name: match[1] ?? '', line, fallback: match[2] !== undefined });
-    }
-  }
-  return found;
+  return [...sheet.code.join('\n').matchAll(/(?<![\w-])var\(\s*(--[\w-]+)\s*(,)?/g)].map(
+    (match) => ({
+      name: match[1] ?? '',
+      line: sheet.lineOf(match.index + match[0].indexOf('--')),
+      fallback: match[2] !== undefined,
+    })
+  );
 }
 
 /**

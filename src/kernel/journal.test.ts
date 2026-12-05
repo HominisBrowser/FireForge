@@ -23,9 +23,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
 import { exists } from './fs.js';
-import { inspectJournal, recoverJournal, type Transaction, transaction } from './journal.js';
+import {
+  inspectJournal,
+  recoverJournal,
+  temporaryTransaction,
+  type Transaction,
+  transaction,
+} from './journal.js';
 import * as log from './log.js';
-import { resetShutdown, runShutdown } from './signals.js';
+import { onShutdown, resetShutdown, runShutdown } from './signals.js';
 
 const dir = useTempDir();
 const work = (path = ''): string => join(dir(), 'work', path);
@@ -110,6 +116,24 @@ describe('commit', () => {
     await expect(
       transaction(journal(), 'the update', (tx) => tx.write('relative.txt', 'x'))
     ).rejects.toMatchObject({ code: 'internal' });
+  });
+});
+
+describe('temporaryTransaction', () => {
+  it('undoes every change once the body succeeds, modes and created directories included', async () => {
+    await chmod(work('sub/b.txt'), 0o750);
+    const result = await temporaryTransaction(journal(), 'the trial', async (tx) => {
+      await tx.remove(work('sub/b.txt'));
+      await tx.write(work('new/dir/n.txt'), 'n1');
+      return 'ran';
+    });
+    expect(result).toBe('ran');
+    expect(await readTree(work())).toEqual(BEFORE);
+    // Windows has no POSIX permission bits.
+    if (process.platform !== 'win32')
+      expect((await stat(work('sub/b.txt'))).mode & 0o777).toBe(0o750);
+    expect(await exists(work('new'))).toBe(false);
+    expect(await exists(journal())).toBe(false);
   });
 });
 
@@ -325,6 +349,53 @@ describe('interrupts', () => {
     expect(await readFile(work('a.txt'), 'utf8')).toBe('a1');
   });
 
+  it('releases nothing until every undo has settled, also when one of them fails', async () => {
+    let started: () => void = () => undefined;
+    let proceed: () => void = () => undefined;
+    const inStep = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const mayFinish = new Promise<void>((resolve) => {
+      proceed = resolve;
+    });
+    // The first undo fails at once: its directory no longer takes a write.
+    const failing = transaction(
+      join(dir(), 'state', 'other.journal'),
+      'the failing update',
+      async (tx) => {
+        await tx.write(work('a.txt'), 'a2');
+        await chmod(work(), 0o555);
+        await mayFinish;
+      }
+    ).catch((error: unknown) => error);
+    const slow = transaction(journal(), 'the slow update', async (tx) => {
+      await tx.change([work('sub/b.txt')], async () => {
+        started();
+        await mayFinish;
+        await writeFile(work('sub/b.txt'), 'written late');
+      });
+    }).catch((error: unknown) => error);
+    await inStep;
+    let finished = false;
+    let releasedAfterUndo = false;
+    const unregister = onShutdown('release', () => {
+      releasedAfterUndo = finished;
+    });
+    try {
+      const shutdown = runShutdown('SIGINT');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      finished = true;
+      proceed();
+      await shutdown;
+    } finally {
+      unregister();
+      await chmod(work(), 0o755);
+    }
+    expect(releasedAfterUndo).toBe(true);
+    expect(await readFile(work('sub/b.txt'), 'utf8')).toBe('b1');
+    await Promise.all([failing, slow]);
+  });
+
   it('does not undo a transaction that committed before the signal', async () => {
     await transaction(journal(), 'the update', (tx) => tx.write(work('a.txt'), 'a2'));
     await runShutdown('SIGTERM');
@@ -464,6 +535,23 @@ describe('recovery after a crash', () => {
       expect((await inspectJournal(journal()))?.ownerAlive).toBe(true);
       await expect(recoverJournal(journal())).rejects.toMatchObject({ code: 'journal-busy' });
       expect(await readFile(work('a.txt'), 'utf8')).toBe('a2');
+    } finally {
+      other.kill('SIGKILL');
+    }
+  });
+
+  it('recovers a journal whose writer pid now belongs to another process', async () => {
+    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      stdio: 'ignore',
+    });
+    try {
+      await crashedJournal((tx) => tx.write(work('a.txt'), 'a2'));
+      const [header = '', ...rest] = (await readFile(journal(), 'utf8')).split('\n');
+      const reused = { ...(JSON.parse(header) as object), pid: other.pid, start: 'the writer' };
+      await writeFile(journal(), [JSON.stringify(reused), ...rest].join('\n'));
+      expect((await inspectJournal(journal()))?.ownerAlive).toBe(false);
+      expect(await recoverJournal(journal())).toBe(true);
+      expect(await readFile(work('a.txt'), 'utf8')).toBe('a1');
     } finally {
       other.kill('SIGKILL');
     }

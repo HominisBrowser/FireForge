@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** Refs: moving them safely, listing them, and the recovery snapshots kept under them. */
 import { randomId } from '../kernel/hash.js';
-import { captureWorktree, commitTree } from './objects.js';
+import { sleep } from '../kernel/time.js';
+import { captureWorktree } from './capture.js';
+import { commitTree } from './objects.js';
 import { resolveRevision } from './repo.js';
 import { git, gitFailure, gitResult } from './run.js';
+
+/** Times a ref update is tried while another git process holds the ref's lock file. */
+const LOCKED_ATTEMPTS = 20;
+
+/** Whether git failed because another process held the lock file of the ref, or of the refs it packs. */
+const refWasLocked = (stderr: string): boolean =>
+  /Unable to create '[^']*\.lock': File exists/i.test(stderr);
 
 /**
  * Points a ref at an object, or deletes it. With `expect`, the change is a
  * compare-and-swap: it happens only if the ref still holds `expect` (`null`:
- * only if the ref does not exist yet), so two writers cannot both win.
+ * only if the ref does not exist yet), so two writers cannot both win. A
+ * writer that finds the ref's lock file held by another git process waits for
+ * it and tries again, so the loser of a race reads the winner's value and not
+ * the one from before it.
  *
  * @param cwd - The repository
  * @param ref - The full ref name (`refs/fireforge/verified`)
@@ -22,17 +34,78 @@ export async function updateRef(
   value: string | null,
   options: { expect?: string | null } = {}
 ): Promise<boolean> {
-  const { expect } = options;
-  const zero = '0'.repeat(value?.length ?? expect?.length ?? 40);
-  const old = expect === undefined ? [] : [expect ?? zero];
-  const args =
-    value === null ? ['update-ref', '-d', ref, ...old] : ['update-ref', ref, value, ...old];
-  const result = await gitResult(args, { cwd });
-  if (result.exitCode === 0) return true;
-  if (expect !== undefined && (await resolveRevision(cwd, ref)) !== (expect ?? undefined)) {
-    return false;
+  return updateRefs(cwd, [{ ref, value, ...options }]);
+}
+
+/** One ref moved by {@link updateRefs}. */
+export interface RefMove {
+  /** The full ref name. */
+  ref: string;
+  /** The object id the ref is set to, or null to delete it. */
+  value: string | null;
+  /** The value the ref must hold for the move to happen (`null`: it must not exist). */
+  expect?: string | null;
+}
+
+/** A ref that must hold a value for {@link updateRefs} to go through, and is not moved. */
+export interface RefCheck {
+  ref: string;
+  /** The value it must hold (`null`: it must not exist). */
+  expect: string | null;
+}
+
+/**
+ * Moves several refs in one transaction, `git update-ref --stdin` with
+ * `start`, the moves and checks, `prepare` and `commit`: either every ref
+ * moves or none does, and a ref that holds something other than what a move
+ * or a check expects stops the whole transaction. A writer that finds a
+ * ref's lock file held by another git process waits for it and tries again.
+ *
+ * @param cwd - The repository
+ * @param moves - The refs to move, each with the value it must hold
+ * @param checks - Refs that must hold a value for the moves to happen
+ * @returns False when an expectation did not hold and nothing changed
+ */
+export async function updateRefs(
+  cwd: string,
+  moves: readonly RefMove[],
+  checks: readonly RefCheck[] = []
+): Promise<boolean> {
+  const sample = [
+    ...moves.flatMap((move) => [move.value, move.expect]),
+    ...checks.map((check) => check.expect),
+  ].find((id): id is string => typeof id === 'string');
+  const zero = '0'.repeat(sample?.length ?? 40);
+  const lines = [
+    'start',
+    ...moves.map(({ ref, value, expect }) => {
+      const old = expect === undefined ? '' : ` ${expect ?? zero}`;
+      return value === null ? `delete ${ref}${old}` : `update ${ref} ${value}${old}`;
+    }),
+    ...checks.map(({ ref, expect }) => `verify ${ref} ${expect ?? zero}`),
+    'prepare',
+    'commit',
+    '',
+  ];
+  const args = ['update-ref', '--stdin'];
+  const expected: Array<[string, string | null]> = [
+    ...moves.flatMap((move): Array<[string, string | null]> =>
+      move.expect === undefined ? [] : [[move.ref, move.expect]]
+    ),
+    ...checks.map((check): [string, string | null] => [check.ref, check.expect]),
+  ];
+  for (let attempt = 1; ; attempt += 1) {
+    const result = await gitResult(args, { cwd, input: lines.join('\n') });
+    if (result.exitCode === 0) return true;
+    if (refWasLocked(result.stderr) && attempt < LOCKED_ATTEMPTS) {
+      await sleep(10 * attempt);
+      continue;
+    }
+    for (const [ref, expect] of expected) {
+      if ((await resolveRevision(cwd, ref)) !== (expect ?? undefined)) return false;
+    }
+    throw gitFailure(args, result, cwd);
   }
-  throw gitFailure(args, result, cwd);
 }
 
 /**

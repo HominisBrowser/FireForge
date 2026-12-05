@@ -38,8 +38,12 @@ export interface CrashSignature {
   reason: string;
   /** The output line the recognition rests on. */
   line: string;
-  /** `server-startup` when a mochitest server never came up; otherwise the verdict reads `crash`. */
-  verdictReason?: 'server-startup';
+  /**
+   * `server-startup` when a mochitest server never came up, `harness-startup`
+   * when the browser could not start for the harness; otherwise the verdict
+   * reads `crash`.
+   */
+  verdictReason?: 'server-startup' | 'harness-startup';
   /** The harness's port and browser-wait lines before a startup timeout. */
   harnessLines?: string[];
 }
@@ -88,8 +92,6 @@ export interface HarnessVerdict extends SummaryCounts {
   failureLine?: string;
   /** The first unexpected lines, each with the assertion context under it. */
   failureBlocks?: string[];
-  /** Harness noise seen beside a real failure. */
-  secondary?: CrashSignature;
   /** A non-zero exit was overruled by a completed green summary that recognized noise explains. */
   greenSummaryOverride?: boolean;
   /** A green-looking summary was refused on crash or truncation evidence. */
@@ -191,6 +193,8 @@ function recordMarker(line: string, into: StartMarkers): void {
 export function createMarkerTracker(): {
   line: (line: string) => void;
   markers: () => StartMarkers;
+  /** Whether any test has started or been skipped: the harness is up. */
+  any: () => boolean;
 } {
   const collected: StartMarkers = { started: [], skipped: [] };
   return {
@@ -198,6 +202,7 @@ export function createMarkerTracker(): {
       recordMarker(line, collected);
     },
     markers: () => ({ started: [...collected.started], skipped: [...collected.skipped] }),
+    any: () => collected.started.length > 0 || collected.skipped.length > 0,
   };
 }
 
@@ -327,7 +332,7 @@ const RECOGNIZED_EXIT_NOISE = [...STARTUP_TRACEBACK, ...NOISE_LINES];
 /** A traceback mach caught and printed while submitting telemetry never aborts a run. */
 const BENIGN_TRACEBACK_CONTEXT = /telemetry|glean/i;
 const TRACEBACK = /Traceback \(most recent call last\)/;
-const NO_OUTPUT_TIMEOUT = /timed out after \d+ seconds with no output/i;
+const NO_OUTPUT_TIMEOUT = /timed out after \d+(?:\.\d+)? seconds with no output/i;
 const FOCUS_STALL = /must wait for focus/i;
 const SHUTDOWN_REENTRY = /Application shut down \(without crashing\) in the middle of a test/i;
 
@@ -417,6 +422,43 @@ const SERVER_STARTUP_FAILURE = [
   /could not start server on port \d+/,
   /Timed out while waiting for server startup/,
 ];
+
+/**
+ * A browser that could not start for the harness: its control port was
+ * taken, or the harness's add-on could not be read by the browser the
+ * harness reached. Either says who else used the host, not how a test went.
+ */
+const BROWSER_STARTUP_FAILURE = [
+  /Could not bind to port \d+/,
+  /Marionette server failed to start/,
+  /Could not install Add-on: ERROR_FILE_ACCESS/,
+];
+
+/** The name the harness reports its own failures under, which is no test. */
+const HARNESS_PSEUDO_TEST = /(?:^|[\\/])automation\.py$/;
+
+/** Whether the structured log or the complete stream holds a test that started or ended. */
+function ranOnRecord({ raw, started }: DispatchEvidence): boolean {
+  return [
+    ...(raw?.started ?? []),
+    ...(raw?.results ?? []).map((entry) => entry.test),
+    ...(started ?? []),
+  ].some((name) => !HARNESS_PSEUDO_TEST.test(name));
+}
+
+/**
+ * Whether any test started or ended, by the output, the structured log or
+ * the complete stream: a failure after that is never one before any test.
+ *
+ * @param output - Captured harness output
+ * @param evidence - The raw log and the streamed start names
+ */
+export function testsStarted(output: string, evidence: DispatchEvidence): boolean {
+  return ranOnRecord(evidence) || hasExecutionSignal(output);
+}
+
+/** The reason of the signature a browser that could not start leaves. */
+const BROWSER_STARTUP_REASON = 'the browser could not start for the harness (harness-startup)';
 
 /**
  * The first crash-marker line, or undefined when the run shows no crash.
@@ -560,6 +602,12 @@ const SIGNATURE_RULES: readonly SignatureRule[] = [
     line: (e) => findLine(e.stripped, DEGRADED_READING),
   },
   {
+    // Before the timeout it ends in: that is only how the harness gave up waiting.
+    reason: BROWSER_STARTUP_REASON,
+    applies: (e) => !e.ranTests,
+    line: (e) => findLine(e.output, BROWSER_STARTUP_FAILURE),
+  },
+  {
     // A trailing `Passed: 0` summary is part of this shape.
     reason: 'no-output timeout before any test started',
     applies: (e) => !e.ranTests,
@@ -584,16 +632,18 @@ const SIGNATURE_RULES: readonly SignatureRule[] = [
  *
  * @param output - Captured harness output
  * @param failurePatterns - Lines that mean the browser never came up (`test.harnessFailurePatterns`)
+ * @param ran - A test started or ended by evidence the output does not hold (the structured log, the complete stream)
  */
 export function detectCrashSignature(
   output: string,
-  failurePatterns: readonly RegExp[] = []
+  failurePatterns: readonly RegExp[] = [],
+  ran = false
 ): CrashSignature | undefined {
   if (findCrashMarkerLine(output) !== undefined) return undefined;
   const evidence: Evidence = {
     output,
     stripped: stripNonSignalNoise(output),
-    ranTests: hasExecutionSignal(output),
+    ranTests: ran || hasExecutionSignal(output),
     realFailures: realFailureLines(output),
     greenVeto: hasCompletedGreenSummary(output),
     failurePatterns,
@@ -603,6 +653,7 @@ export function detectCrashSignature(
     const line = rule.line(evidence);
     if (line === undefined) continue;
     const signature: CrashSignature = { reason: rule.reason, line };
+    if (rule.reason === BROWSER_STARTUP_REASON) signature.verdictReason = 'harness-startup';
     if (rule.reason.startsWith('no-output timeout')) {
       const context = lines(evidence.stripped)
         .filter((candidate) => STARTUP_CONTEXT.test(candidate))
@@ -613,18 +664,6 @@ export function detectCrashSignature(
     return signature;
   }
   return undefined;
-}
-
-function secondaryNoise(output: string): CrashSignature | undefined {
-  const evidence = stripNonSignalNoise(output);
-  const traceback = TRACEBACK.test(evidence) ? findLine(evidence, STARTUP_TRACEBACK) : undefined;
-  if (traceback !== undefined) {
-    return { reason: 'harness traceback also present (resource monitor/psutil)', line: traceback };
-  }
-  const timeout = findLine(evidence, [NO_OUTPUT_TIMEOUT]);
-  return timeout === undefined
-    ? undefined
-    : { reason: 'harness no-output timeout also present', line: timeout };
 }
 
 /** Exit values meaning the harness was killed: `128 + n`, a negated signal, a relayed SIGKILL or SIGTERM. */
@@ -638,6 +677,22 @@ function truncateEvidence(line: string): string {
 }
 
 /**
+ * The exception line of the first traceback that no pattern of `known`
+ * explains, each traceback read from its header to its exception line.
+ */
+function unknownTraceback(output: string, known: readonly RegExp[]): string | undefined {
+  for (const part of output.split(TRACEBACK).slice(1)) {
+    const rest = lines(part);
+    const end = rest.findIndex(
+      (line, index) => index > 0 && line.trim() !== '' && !/^\s/.test(line)
+    );
+    const block = (end < 0 ? rest : rest.slice(0, end + 1)).join('\n');
+    if (!known.some((pattern) => pattern.test(block))) return rest[end] ?? part;
+  }
+  return undefined;
+}
+
+/**
  * Why a non-zero exit cannot be blamed on harness noise: a signal death, a
  * traceback after the last suite that no recognized signature explains, or
  * no recognized noise at all.
@@ -647,12 +702,9 @@ function unexplainedExit(exitCode: number, output: string): string | undefined {
   if (isSignalExit(exitCode)) return `the harness died on a signal (exit ${exitCode})`;
   const lastSuiteEnd = lastSuiteEndOffset(output);
   const afterSuite = stripNonSignalNoise(lastSuiteEnd < 0 ? '' : output.slice(lastSuiteEnd));
-  const traceback = /Traceback \(most recent call last\)[\s\S]*/.exec(afterSuite)?.[0];
-  if (traceback !== undefined && findLine(traceback, RECOGNIZED_EXIT_NOISE) === undefined) {
-    const exception = lines(traceback).find(
-      (line, index) => index > 0 && line.length > 0 && !/^\s/.test(line)
-    );
-    return `a traceback followed the last suite summary: ${truncateEvidence(exception ?? traceback)}`;
+  const unknown = unknownTraceback(afterSuite, RECOGNIZED_EXIT_NOISE);
+  if (unknown !== undefined) {
+    return `a traceback followed the last suite summary: ${truncateEvidence(unknown)}`;
   }
   return hasRecognizedExitNoise(output)
     ? undefined
@@ -673,6 +725,10 @@ function judgeTeardownNoise(
   started: readonly string[] | undefined
 ): { accepted: boolean; rejectedBy?: string } {
   if (!hasMonitorTeardownNoise(output)) return { accepted: false };
+  const other = unknownTraceback(stripNonSignalNoise(output), [
+    MONITOR_TEARDOWN_ERROR,
+    ...RECOGNIZED_EXIT_NOISE,
+  ]);
   const completeness = analyzeTestCompleteness(output, requested, started);
   const checks: [boolean, () => string][] = [
     [hasExecutionSignal(output), () => 'no execution signal (no TEST-START/TEST_START)'],
@@ -701,6 +757,7 @@ function judgeTeardownNoise(
       () => `crash marker present: ${truncateEvidence(findCrashMarkerLine(output) ?? '')}`,
     ],
     [!SHUTDOWN_REENTRY.test(output), () => 'post-green shutdown re-entry shape present'],
+    [other === undefined, () => `another traceback is present: ${truncateEvidence(other ?? '')}`],
     [
       completeness.neverStarted.length === 0,
       () => `requested file(s) never started: ${completeness.neverStarted.join(', ')}`,
@@ -714,25 +771,17 @@ function judgeTeardownNoise(
   return failed === undefined ? { accepted: true } : { accepted: false, rejectedBy: failed[1]() };
 }
 
-/** The verdict of an exit-0 run with no failure evidence: a pass only when it shows it completed. */
+/**
+ * The verdict of an exit-0 run with no failure evidence: a pass only when it
+ * shows it completed. A raw log here is one whose suite completed.
+ */
 function judgeExitZero(
   output: string,
   counts: SummaryCounts,
   requested: readonly string[],
   raw: RawTestLog | undefined
 ): HarnessVerdict {
-  if (raw !== undefined) {
-    return raw.suiteCompleted
-      ? { kind: 'pass', ...counts }
-      : {
-          kind: 'crash',
-          signature: {
-            reason: 'the raw log has no completed suite',
-            line: 'exit 0, with no suite_end for the last suite_start',
-          },
-          ...counts,
-        };
-  }
+  if (raw !== undefined) return { kind: 'pass', ...counts };
   const positive = (counts.checks ?? 0) > 0 || POSITIVE_PASSED.test(output);
   if (!positive && ZERO_PASSED.test(output)) return { kind: 'no-tests', ...counts };
   const completed = SUITE_END.test(output) || counts.unexpected !== undefined;
@@ -765,18 +814,21 @@ export interface DispatchEvidence {
 /**
  * Classifies a finished dispatch, in this order:
  *
- *  1. A clean suite whose only residue is mozsystemmonitor's teardown failure passes.
+ *  1. A clean suite whose only residue is mozsystemmonitor's teardown failure
+ *     passes, unless its raw log never ended its suite.
  *  2. A recognized harness failure is a crash, whatever the exit code.
  *  3. No execution signal for requested paths: a server that failed to start
  *     is a crash (`server-startup`), anything else `no-tests`. A summary that
  *     counted zero checks is `no-tests` too.
- *  4. Exit 0 without failure evidence passes only when the run shows it
+ *  4. A raw log whose last suite never ended is a crash, with the failures
+ *     the output shows.
+ *  5. Exit 0 without failure evidence passes only when the run shows it
  *     completed.
- *  5. A non-zero exit whose summary completed green passes when recognized
+ *  6. A non-zero exit whose summary completed green passes when recognized
  *     noise explains the exit and no file was cut off; any crash marker,
  *     unstarted or unfinished file, signal death or unexplained traceback
  *     rejects that summary.
- *  6. Anything else is `test-failures`.
+ *  7. Anything else is `test-failures`.
  *
  * @param exitCode - The harness exit status
  * @param output - Its output, both streams
@@ -798,17 +850,24 @@ export function classifyHarnessRun(
     realFailures[0] ??
     findCrashMarkerLine(output) ??
     findLine(output, [NONZERO_UNEXPECTED, NONZERO_FAILED]);
+  // A structured log whose last suite never ended says the harness did not
+  // finish, whatever went red or green before.
+  const cut = rawCut(raw, counts, failureKeys(output, firstFailure));
   const teardown = isSignalExit(exitCode)
     ? { accepted: false }
     : judgeTeardownNoise(output, counts, realFailures, requested, started);
-  if (teardown.accepted) return { kind: 'pass', note: 'teardown-noise-ignored', ...counts };
+  if (teardown.accepted) return cut ?? { kind: 'pass', note: 'teardown-noise-ignored', ...counts };
   const withNote = noter(teardown.rejectedBy);
 
-  const signature = detectCrashSignature(output, evidence.failurePatterns);
+  // A failure "before any test" is one only when nothing says a test ran: a
+  // structured log that holds a started or ended test is judged as a result.
+  const ranByRecord = ranOnRecord(evidence);
+  const signature = detectCrashSignature(output, evidence.failurePatterns, ranByRecord);
   if (signature !== undefined) return withNote({ kind: 'crash', signature, ...counts });
 
-  const ranTests = hasExecutionSignal(output) || (raw?.results.length ?? 0) > 0;
+  const ranTests = testsStarted(output, evidence) || (raw?.results.length ?? 0) > 0;
   if (!ranTests && requested.length > 0) return nothingRan(output, counts);
+  if (cut !== undefined) return withNote(cut);
   if (counts.checks === 0 && firstFailure === undefined) {
     return withNote({ kind: 'no-tests', ...counts });
   }
@@ -834,6 +893,20 @@ export function classifyHarnessRun(
   return withNote({ kind: 'test-failures', ...failure }, unmarked);
 }
 
+/** The crash a raw log whose last suite never ended makes of a dispatch, with the failures the output shows. */
+function rawCut(
+  raw: RawTestLog | undefined,
+  counts: SummaryCounts,
+  failure: Partial<HarnessVerdict>
+): HarnessVerdict | undefined {
+  if (raw === undefined || raw.suiteCompleted) return undefined;
+  const signature = {
+    reason: 'the raw log has no completed suite',
+    line: 'no suite_end for the last suite_start',
+  };
+  return { kind: 'crash', signature, ...counts, ...failure };
+}
+
 /** Adds the rejected teardown override, and any further note, to a failing verdict. */
 function noter(
   rejectedBy: string | undefined
@@ -850,11 +923,9 @@ function noter(
 /** The evidence a failing verdict carries. */
 function failureKeys(output: string, firstFailure: string | undefined): Partial<HarnessVerdict> {
   const blocks = collectFailureBlocks(output);
-  const secondary = firstFailure === undefined ? undefined : secondaryNoise(output);
   return {
     ...(firstFailure === undefined ? {} : { failureLine: firstFailure }),
     ...(blocks.length > 0 ? { failureBlocks: blocks } : {}),
-    ...(secondary === undefined ? {} : { secondary }),
   };
 }
 
@@ -986,11 +1057,13 @@ function countStartedFiles(
   };
 }
 
-/** Start lines about other test files altogether, none sharing a basename with a request. */
+/** Start lines about other test files altogether: none names a request, by its path or its basename alone. */
 function namesOnlyOtherFiles(markers: StartMarkers, requested: readonly string[]): boolean {
-  const bases = new Set(requested.map(basenameOf));
+  const forms = requested.map(normalized);
   const files = markers.started.filter((name) => TEST_FILE_BASENAME.test(basenameOf(name)));
-  return files.length > 0 && !files.some((name) => bases.has(basenameOf(name)));
+  return (
+    files.length > 0 && !files.some((name) => forms.some((r) => namesSameFile(normalized(name), r)))
+  );
 }
 
 /** Requested directories and manifests a raw log ran nothing under. */
@@ -1070,9 +1143,8 @@ function gatherCompleteness(
  * Re-examines a passing verdict against what the run recorded, and fails it
  * when a requested file never started, a test never finished, the browser
  * shut down mid-test or died on a signal, or an unexpected result was
- * reported. A raw log decides when there is one: its last suite must have
- * ended, or the pass becomes a crash, and every requested file and directory
- * must have run. A failing verdict keeps its kind and gains the evidence.
+ * reported. A raw log decides when there is one: every requested file and
+ * directory must have run. A failing verdict keeps its kind and gains the evidence.
  *
  * @param verdict - The classifier's verdict
  * @param output - Captured harness output
@@ -1088,20 +1160,6 @@ export function vetoIncompletePass(
   raw?: RawTestLog
 ): HarnessVerdict {
   const passed = verdict.kind === 'pass';
-  // Whatever let the run pass (a clean exit, recognised teardown noise, a
-  // green summary beside a non-zero exit), a structured log whose last suite
-  // never ended says the harness did not finish.
-  if (passed && raw !== undefined && !raw.suiteCompleted) {
-    return {
-      kind: 'crash',
-      signature: {
-        reason: 'the raw log has no completed suite',
-        line: 'no suite_end for the last suite_start',
-      },
-      ...(verdict.checks === undefined ? {} : { checks: verdict.checks }),
-      ...(verdict.unexpected === undefined ? {} : { unexpected: verdict.unexpected }),
-    };
-  }
   const evidence = gatherCompleteness(verdict, output, requested, streamed, raw);
   const stopped =
     evidence.firstUnstarted !== undefined ||

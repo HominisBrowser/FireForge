@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { access, readFile, rm } from 'node:fs/promises';
+import { access, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -8,14 +8,13 @@ import { git as testGit, initRepo } from '../testing/git.js';
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
 import {
   checkAttributes,
-  checkIgnore,
   cleanPaths,
-  isTracked,
   listFiles,
   reset,
   resolveRevision,
   restorePaths,
   status,
+  userExcludesFile,
 } from './index.js';
 
 const dir = useTempDir();
@@ -82,16 +81,9 @@ describe('status', () => {
     expect(await listFiles(repo, { paths: ['*.txt'] })).toEqual([]);
   });
 
-  it('answers whether a path is tracked, ignored, and what attributes it has', async () => {
+  it('answers what attributes a path has', async () => {
     const repo = await changedRepo();
     await writeTree(repo, { '.gitattributes': '*.txt text eol=lf\n' });
-    expect(await isTracked(repo, 'tracked.txt')).toBe(true);
-    expect(await isTracked(repo, 'dir')).toBe(false);
-    expect(await isTracked(repo, 'new dir/a b.txt')).toBe(false);
-    expect(await checkIgnore(repo, ['debug.log', 'obj/out.o', 'tracked.txt', 'new.txt'])).toEqual(
-      new Set(['debug.log', 'obj/out.o'])
-    );
-    expect(await checkIgnore(repo, ['tracked.txt'])).toEqual(new Set());
     const attributes = await checkAttributes(repo, ['tracked.txt', 'debug.log'], ['text', 'eol']);
     expect(attributes.get('tracked.txt')).toEqual({ text: 'set', eol: 'lf' });
     expect(attributes.get('debug.log')).toEqual({ text: 'unspecified', eol: 'unspecified' });
@@ -132,12 +124,45 @@ describe('putting paths back', () => {
   it('resets hard or only the index', async () => {
     const repo = await changedRepo();
     await reset(repo, 'HEAD', 'mixed');
-    expect(await isTracked(repo, 'staged.txt')).toBe(false);
+    expect(await listFiles(repo)).not.toContain('staged.txt');
     expect(await readFile(join(repo, 'tracked.txt'), 'utf8')).toBe('two\n');
     await reset(repo);
     expect(await readFile(join(repo, 'tracked.txt'), 'utf8')).toBe('one\n');
     const tree = await readTree(repo);
     expect(tree['gone.txt']).toBe('bye\n');
     expect(await resolveRevision(repo, 'HEAD')).toBeDefined();
+  });
+});
+
+describe('the ignore file a person keeps for every repository', () => {
+  it('is the one their global configuration names, else the default place, and nothing when there is none', async () => {
+    const repo = join(dir(), 'repo');
+    await initRepo(repo, { 'tracked.txt': 'one\n' });
+    const home = join(dir(), 'home');
+    const named = join(dir(), 'named-ignore');
+    await writeTree(dir(), { 'named-ignore': '*.mine\n' });
+    await writeTree(home, {
+      gitconfig: `[core]\n\texcludesFile = ${named}\n`,
+      'xdg/git/ignore': '*.default\n',
+    });
+
+    const none = { HOME: home, XDG_CONFIG_HOME: join(home, 'empty') };
+    expect(await userExcludesFile(repo, none)).toBeUndefined();
+    const byDefault = { HOME: home, XDG_CONFIG_HOME: join(home, 'xdg') };
+    expect(await userExcludesFile(repo, byDefault)).toBe(join(home, 'xdg', 'git', 'ignore'));
+    const configured = { ...none, GIT_CONFIG_GLOBAL: join(home, 'gitconfig') };
+    expect(await userExcludesFile(repo, configured)).toBe(named);
+  });
+
+  it('is read by status only when it is passed', async () => {
+    const repo = join(dir(), 'repo');
+    await initRepo(repo, { 'tracked.txt': 'one\n' });
+    const ignore = join(dir(), 'ignore');
+    await writeFile(ignore, '*.mine\n');
+    await writeTree(repo, { 'notes.mine': 'x\n', 'other.txt': 'y\n' });
+    expect((await status(repo)).map((entry) => entry.path)).toEqual(['notes.mine', 'other.txt']);
+    expect((await status(repo, { excludesFile: ignore })).map((entry) => entry.path)).toEqual([
+      'other.txt',
+    ]);
   });
 });

@@ -3,10 +3,16 @@ import { dirname, resolve } from 'node:path';
 
 import { arg, defineCommand } from '../cli/command.js';
 import { FireForgeError } from '../kernel/errors.js';
+import { writeFile } from '../kernel/fs.js';
 import { warn } from '../kernel/log.js';
 import { pinnedPristine } from '../mode/index.js';
 import { loadProject } from '../project/index.js';
-import { installMergeDriver, requireSourceMode, runMergeDriver } from '../source/index.js';
+import {
+  installMergeDriver,
+  JUDGED_MARKER,
+  requireSourceMode,
+  runMergeDriver,
+} from '../source/index.js';
 
 const run = defineCommand({
   name: 'run',
@@ -31,6 +37,11 @@ const run = defineCommand({
       ...(args.label === undefined ? {} : { label: args.label }),
     });
     if (!clean) {
+      // Tells the shell program around this command that the conflict is a judgement, not a failure to run.
+      const marker = ctx.env[JUDGED_MARKER];
+      if (marker !== undefined && marker !== '') {
+        await writeFile(marker, '', { durable: false }).catch(() => undefined);
+      }
       throw new FireForgeError('merge-conflict', `Conflicts left in ${args.path}.`, {
         hint: 'Resolve the conflict markers in the file, then "git add" it.',
       });
@@ -52,7 +63,10 @@ const install = defineCommand({
       );
     }
     ctx.out.line(`merge.fireforge.driver = ${installed.driver}`);
-    ctx.out.json({ ...installed });
+    for (const name of installed.removed) {
+      ctx.out.line(`Removed the stale driver merge.${name} from the repository's configuration.`);
+    }
+    ctx.out.json({ ...installed, removed: [...installed.removed] });
   },
 });
 

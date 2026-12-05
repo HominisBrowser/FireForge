@@ -64,6 +64,18 @@ describe('runMach', () => {
     expect(logged().slice(before)).not.toContain('Hint:');
   });
 
+  it('says that bootstrap cannot help when the engine mozconfig disables it', async () => {
+    const ws = await workspace();
+    await scriptMach(ws.engineDir, 'build', {
+      stderr: ['ERROR: cbindgen version 0.29.1 is too old. At least version 0.29.4 is required.'],
+      exit: 1,
+    });
+    await writeTree(ws.engineDir, { mozconfig: 'ac_add_options --disable-bootstrap\n' });
+    await runMach(ws, ['build']);
+    expect(logged()).toContain('The mozconfig sets --disable-bootstrap');
+    expect(logged()).not.toContain('Run "fireforge bootstrap"');
+  });
+
   it('terminates mach at the deadline and reports it as a result', async () => {
     const ws = await workspace();
     await scriptMach(ws.engineDir, 'run', { stdout: ['started'], sleep: 30 });

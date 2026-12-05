@@ -21,12 +21,9 @@ import { basename, type Draft, isJsFile, type Rule, type RuleContext } from '../
 const sortedLists: Rule = {
   id: 'mozbuild-unsorted-list',
   severity: 'error',
-  description: 'Strict-ordered moz.build lists in owned files are sorted, as configure requires',
   check(context) {
     return context.owned.all().flatMap((file) =>
-      manifestKind(file.path) !== 'moz-build' ||
-      file.text === undefined ||
-      !context.selected(file.path)
+      manifestKind(file.path) !== 'moz-build' || file.text === undefined
         ? []
         : mozBuildSortViolations(file.text).map((violation) => ({
             path: file.path,
@@ -61,8 +58,6 @@ async function introducedText(
 const unregisteredModule: Rule = {
   id: 'unregistered-system-module',
   severity: 'error',
-  description:
-    'A created module that owned code imports by resource URL is installed by a moz.build list',
   async check(context) {
     const imported = new Set<string>();
     for (const file of context.owned.all()) {
@@ -78,8 +73,7 @@ const unregisteredModule: Rule = {
       .filter((file) => manifestKind(file.path) === 'moz-build')
       .flatMap((file) => manifestReferences(file.path, file.text ?? ''));
     return context.owned.all().flatMap((file): Draft[] => {
-      if (!file.created || !file.path.endsWith('.sys.mjs') || !context.selected(file.path))
-        return [];
+      if (!file.created || !file.path.endsWith('.sys.mjs')) return [];
       if (![...imported].some((suffix) => file.path.endsWith(suffix))) return [];
       if (listed.some((reference) => reference.matcher.matches(file.path))) return [];
       const leaf = basename(file.path);
@@ -103,11 +97,10 @@ const FILE_REFERENCES = new Set(['jar-source', 'test', 'head', 'tail']);
 const danglingRegistration: Rule = {
   id: 'dangling-registration',
   severity: 'error',
-  description: 'Manifest entries the owned changes add name files that exist',
   async check(context) {
     const drafts: Draft[] = [];
     for (const file of context.owned.all()) {
-      if (manifestKind(file.path) === undefined || !context.selected(file.path)) continue;
+      if (manifestKind(file.path) === undefined) continue;
       const added = file.created
         ? undefined
         : new Set((await context.owned.added(file.change)).map((entry) => entry.line));
@@ -156,8 +149,6 @@ interface ForwardEdge {
   readonly creator: string;
 }
 
-const IMPORTABLE = /\.(?:m?js|jsm)$/;
-
 /** Every forward edge of a sequential change set, in group order. */
 function forwardEdges(context: RuleContext): Promise<ForwardEdge[]> {
   let edges = edgesByRun.get(context);
@@ -189,10 +180,10 @@ async function collectForwardEdges(context: RuleContext): Promise<ForwardEdge[]>
       if (text === undefined) continue;
       const lineOf =
         step.kind === 'create' ? (line: number) => line : await addedLineMap(context, step);
-      if (IMPORTABLE.test(step.path)) {
+      if (isJsFile(step.path)) {
         for (const { specifier, line } of importSpecifiers(text)) {
           const leaf = basename(specifier.split(/[?#]/)[0] ?? specifier);
-          if (!IMPORTABLE.test(leaf)) continue;
+          if (!isJsFile(leaf)) continue;
           for (const creation of later.filter((candidate) => basename(candidate.path) === leaf)) {
             edges.push({
               kind: 'import',
@@ -252,10 +243,6 @@ function forwardRule(
   return {
     id,
     severity: 'error',
-    description:
-      kind === 'import'
-        ? 'In sequential groups, no import names a module only a later group creates'
-        : 'In sequential groups, no manifest entry names a file only a later group creates',
     async check(context) {
       if (!context.sequential) return [];
       return (await forwardEdges(context))
@@ -277,7 +264,6 @@ function forwardRule(
 const unusedStaged: Rule = {
   id: 'staged-dependency-unused',
   severity: 'warning',
-  description: 'Every declared staged dependency matches a forward reference',
   async check(context) {
     if (!context.sequential) return [];
     const edges = await forwardEdges(context);

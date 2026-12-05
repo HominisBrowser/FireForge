@@ -2,7 +2,7 @@
 import { mkdir, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { MINIMAL_CONFIG } from '../testing/config.js';
 import { createPatchProject, type PatchFixture } from '../testing/patch-project.js';
@@ -11,6 +11,7 @@ import {
   compactQueue,
   deletePatch,
   exportPatch,
+  importQueue,
   moveFiles,
   queueStatus,
   renamePatch,
@@ -23,6 +24,18 @@ import {
 } from './index.js';
 import type { LintIgnoreEntry } from './manifest.js';
 import { loadQueue } from './queue.js';
+
+const failRecord = vi.hoisted(() => ({ on: false }));
+vi.mock('./baseline.js', async (original) => {
+  const actual = await original<typeof import('./baseline.js')>();
+  return {
+    ...actual,
+    forgetApplied: (...args: Parameters<typeof actual.forgetApplied>) =>
+      failRecord.on
+        ? Promise.reject(new Error('state write failed'))
+        : actual.forgetApplied(...args),
+  };
+});
 
 const dir = useTempDir();
 const A = 'browser/components/a/a.mjs';
@@ -290,6 +303,22 @@ describe('deletePatch and retirePatch', () => {
     expect(status.paths.find((path) => path.path === B)?.state).toBe('unmanaged');
   });
 
+  it('keeps the patch and its file when the applied record cannot be written', async () => {
+    const fixture = await queue();
+    await fixture.resetEngine();
+    const project = await fixture.project();
+    await importQueue(project);
+    failRecord.on = true;
+    try {
+      await expect(deletePatch(project, 'ui-b')).rejects.toThrow('state write failed');
+    } finally {
+      failRecord.on = false;
+    }
+    expect(await filenames(fixture)).toContain('002-ui-b.patch');
+    await importQueue(project);
+    expect(await fixture.read(B)).toBe('export const b = 1;\n');
+  });
+
   it('refuses to remove a patch a later one needs', async () => {
     const fixture = await queue();
     await expect(deletePatch(await fixture.project(), 'ui-a')).rejects.toMatchObject({
@@ -408,6 +437,19 @@ describe('setPatchMeta', () => {
     expect(await waivers()).toEqual([ceiling('product', 300), ceiling('test', 800)]);
     await setPatchMeta(project, 'ui-b', { lintIgnore: { add: [ceiling('product', 350)] } });
     expect(await waivers()).toEqual([ceiling('test', 800), ceiling('product', 350)]);
+    // A waiver of some files is a scope of its own: it replaces only one naming the same files.
+    const vendored = (reason: string): LintIgnoreEntry => ({
+      rule: 'large-patch-lines',
+      reason,
+      files: ['vendor-*.js'],
+    });
+    await setPatchMeta(project, 'ui-b', { lintIgnore: { add: [vendored('first')] } });
+    await setPatchMeta(project, 'ui-b', { lintIgnore: { add: [vendored('second')] } });
+    expect(await waivers()).toEqual([
+      ceiling('test', 800),
+      ceiling('product', 350),
+      vendored('second'),
+    ]);
     // A rule ID waives the whole rule and replaces every ceiling of it; a removal drops them all.
     await setPatchMeta(project, 'ui-b', { lintIgnore: { add: ['large-patch-lines'] } });
     expect(await waivers()).toEqual(['large-patch-lines']);

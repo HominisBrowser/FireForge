@@ -35,26 +35,25 @@
  * whatever lock makes that true. Paths are absolute.
  */
 import type { FileHandle } from 'node:fs/promises';
-import { chmod, mkdir, open, readlink, rm, rmdir, symlink } from 'node:fs/promises';
+import { chmod, mkdir, open, readlink, rm, rmdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 
 import { errnoCode, FireForgeError, invariant, toError } from './errors.js';
 import {
   copyFile,
   listDir,
-  move,
   pathInfo,
   readTextIfExists,
   remove,
   syncToDisk,
-  tempPathFor,
   walkFiles,
   writeFile,
+  writeLink,
 } from './fs.js';
 import { hash, hashFile } from './hash.js';
 import { parseJson } from './json.js';
 import { verbose, warn } from './log.js';
-import { isIdentityAlive, ownIdentity } from './process/index.js';
+import { ownIdentity, processHasExited } from './process/index.js';
 import { type Infer, s } from './schema.js';
 import { isShuttingDown, onShutdown } from './signals.js';
 
@@ -226,10 +225,7 @@ async function restore(
     await chmod(path, before.mode);
     context.touched.directories.add(path);
   } else if (before.kind === 'symlink') {
-    await mkdir(dirname(path), { recursive: true });
-    const temp = tempPathFor(path);
-    await symlink(before.target, temp);
-    await move(temp, path);
+    await writeLink(path, before.target);
   } else {
     await copyFile(join(context.copies, before.copy), path, { mode: before.mode });
   }
@@ -519,8 +515,9 @@ async function parse(journalPath: string): Promise<Parsed | undefined> {
   };
 }
 
-function ownerAlive(header: Header): boolean {
-  return header.pid > 0 && isIdentityAlive({ pid: header.pid, start: header.start });
+/** Alive unless provably gone: a reused pid with another start time is gone. */
+async function ownerAlive(header: Header): Promise<boolean> {
+  return header.pid > 0 && !(await processHasExited({ pid: header.pid, start: header.start }));
 }
 
 /**
@@ -538,7 +535,7 @@ export async function inspectJournal(journalPath: string): Promise<PendingJourna
     label: header.label,
     pid: header.pid,
     startedAt: header.startedAt,
-    ownerAlive: ownerAlive(header),
+    ownerAlive: await ownerAlive(header),
     paths: entries.flatMap((entry) => (entry.op === 'save' ? [entry.path] : [])),
   };
 }
@@ -595,7 +592,7 @@ export async function recoverJournal(journalPath: string): Promise<boolean> {
     ![...active].some((journal) => journal.isAt(journalPath)),
     () => `one transaction at a time uses ${journalPath}`
   );
-  if (header.pid !== process.pid && ownerAlive(header)) {
+  if (header.pid !== process.pid && (await ownerAlive(header))) {
     throw new FireForgeError(
       'journal-busy',
       `PID ${header.pid} is still running ${header.label}; its changes are not complete.`,
@@ -635,10 +632,38 @@ export async function recoverJournal(journalPath: string): Promise<boolean> {
  * @param body - Makes its changes through the {@link Transaction} it is given
  * @returns What `body` returned, once its changes are committed
  */
-export async function transaction<T>(
+export function transaction<T>(
   journalPath: string,
   label: string,
   body: (tx: Transaction) => Promise<T>
+): Promise<T> {
+  return journaled(journalPath, label, body, true);
+}
+
+/**
+ * Runs `body` as one transaction whose changes are undone however it ends:
+ * on success as on a failure or an interrupt, every path it changed gets its
+ * bytes, mode, link and absence back, and directories it created go again.
+ *
+ * @param journalPath - As for {@link transaction}
+ * @param label - As for {@link transaction}
+ * @param body - Makes its changes through the {@link Transaction} it is given
+ * @returns What `body` returned, once its changes are undone
+ * @throws `rollback-failed` when the undo after a success fails; the journal stays for the next run
+ */
+export function temporaryTransaction<T>(
+  journalPath: string,
+  label: string,
+  body: (tx: Transaction) => Promise<T>
+): Promise<T> {
+  return journaled(journalPath, label, body, false);
+}
+
+async function journaled<T>(
+  journalPath: string,
+  label: string,
+  body: (tx: Transaction) => Promise<T>,
+  keep: boolean
 ): Promise<T> {
   await recoverJournal(journalPath);
   if (!hooked) {
@@ -646,7 +671,13 @@ export async function transaction<T>(
     onShutdown(
       'rollback',
       async () => {
-        await Promise.all([...active].map((journal) => journal.rollback()));
+        // Every undo settles before the phase ends: one failing must not let
+        // the locks go while another is still restoring.
+        const results = await Promise.allSettled([...active].map((journal) => journal.rollback()));
+        const failures = results.flatMap((result) =>
+          result.status === 'rejected' ? [toError(result.reason).message] : []
+        );
+        if (failures.length > 0) throw new FireForgeError('rollback-failed', failures.join('\n'));
       },
       { timeoutMs: ROLLBACK_TIMEOUT_MS }
     );
@@ -666,10 +697,10 @@ export async function transaction<T>(
   await syncToDisk([], [dirname(journalPath)]);
   const journal = new Journal(journalPath, label, handle);
   active.add(journal);
+  let result: T;
   try {
-    const result = await body(journal);
-    await journal.commit();
-    return result;
+    result = await body(journal);
+    if (keep) await journal.commit();
   } catch (error: unknown) {
     try {
       await journal.rollback();
@@ -681,4 +712,6 @@ export async function transaction<T>(
     }
     throw error;
   }
+  if (!keep) await journal.rollback();
+  return result;
 }

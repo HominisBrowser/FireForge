@@ -34,6 +34,17 @@ describe('parseProcessListing', () => {
     ).toEqual([{ pid: 9, etime: '00:01', command: '/bin/a b  c' }]);
   });
 
+  it('reads the CPU share and the executable name, which may hold spaces', () => {
+    expect(
+      parseProcessListing(' 100 1 2.0 /Applications/Some App\n', [
+        'pid',
+        'ppid',
+        'pcpu',
+        'comm',
+      ] as const)
+    ).toEqual([{ pid: 100, ppid: 1, pcpu: '2.0', comm: '/Applications/Some App' }]);
+  });
+
   it('skips a row whose numeric column is not a number or whose command is empty', () => {
     expect(parseProcessListing('abc /bin/a\n12 \n', ['pid', 'command'] as const)).toEqual([]);
   });

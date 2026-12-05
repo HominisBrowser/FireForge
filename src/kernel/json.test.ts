@@ -10,7 +10,6 @@ import {
   isRecord,
   omitKeys,
   parseJson,
-  readJson,
   readJsonIfExists,
   stringifyJson,
   writeJson,
@@ -71,18 +70,11 @@ describe('documents', () => {
     const path = join(dir(), '.fireforge/state.json');
     await writeJson(path, { version: 1, files: ['a'] });
     expect(await readText(path)).toBe('{\n  "version": 1,\n  "files": [\n    "a"\n  ]\n}\n');
-    expect(await readJson(path, State)).toEqual({ version: 1, files: ['a'] });
+    expect(await readJsonIfExists(path, State)).toEqual({ version: 1, files: ['a'] });
   });
 
-  it('reads a missing document as undefined, or refuses when it must exist', async () => {
-    const path = join(dir(), 'missing.json');
-    expect(await readJsonIfExists(path, State)).toBeUndefined();
-    await expect(
-      readJson(path, State, { code: 'not-a-project', hint: 'Run setup' })
-    ).rejects.toMatchObject({
-      code: 'not-a-project',
-      hint: 'Run setup',
-    });
+  it('reads a missing document as undefined', async () => {
+    expect(await readJsonIfExists(join(dir(), 'missing.json'), State)).toBeUndefined();
   });
 
   it('never resets a document that fails its schema: it names the file, the key and the repair', async () => {
@@ -95,11 +87,13 @@ describe('documents', () => {
       exitCode: ExitCode.CONFIG_ERROR,
       hint: 'Run fireforge doctor',
     };
-    await expect(readJson(join(dir(), 'state.json'), State, options)).rejects.toMatchObject({
-      ...options,
-      message: `${join(dir(), 'state.json')}: "version" must be 1 (got 2)`,
-    });
-    await expect(readJson(join(dir(), 'torn.json'), State, options)).rejects.toMatchObject({
+    await expect(readJsonIfExists(join(dir(), 'state.json'), State, options)).rejects.toMatchObject(
+      {
+        ...options,
+        message: `${join(dir(), 'state.json')}: "version" must be 1 (got 2)`,
+      }
+    );
+    await expect(readJsonIfExists(join(dir(), 'torn.json'), State, options)).rejects.toMatchObject({
       code: 'json-invalid',
       exitCode: ExitCode.CONFIG_ERROR,
       hint: 'Run fireforge doctor',

@@ -340,6 +340,28 @@ describe('addToMozBuildList', () => {
     const text = 'X += [\r\n    "a",\r\n]\r\n';
     expect(addToMozBuildList(text, 'X', 'b').text).toBe('X += [\r\n    "a",\r\n    "b",\r\n]\r\n');
   });
+
+  it('reports the line of the entry it wrote, in a long, expanded and created list alike', () => {
+    const cases: [string, Parameters<typeof addToMozBuildList>[3]][] = [
+      [lines('X += [', '    "b.js",', ']'), {}],
+      ['X += ["b.js"]\n', {}],
+      ['Y += ["b.js"]\n', { create: true }],
+    ];
+    for (const [text, options] of cases) {
+      const placed = addToMozBuildList(text, 'X', 'c.js', options);
+      expect(placed.text.split('\n')[placed.line]?.trim()).toBe('"c.js",');
+    }
+  });
+
+  it('refuses a list with an item sharing its line with other code', () => {
+    expect(() => addToMozBuildList('X += ["A.js"\n]\n', 'X', 'B.js')).toThrow(/sharing its line/);
+  });
+
+  it('keeps the bytes after the last statement when it creates a list', () => {
+    expect(addToMozBuildList('Y += []\r\n  ', 'X', 'a', { create: true }).text).toBe(
+      'Y += []\r\n\r\nX += [\r\n    "a",\r\n]\r\n  '
+    );
+  });
 });
 
 describe('removeFromMozBuildList', () => {
@@ -359,6 +381,13 @@ describe('removeFromMozBuildList', () => {
 
   it('is a no-op for an absent item', () => {
     expect(removeFromMozBuildList(text, 'X', 'zzz')).toEqual({ text, changed: false });
+  });
+
+  it('refuses a list that holds an expression, which removing an item would break', () => {
+    const conditional = 'X += ["a.toml" if enabled else "b.toml"]\n';
+    expect(() => removeFromMozBuildList(conditional, 'X', 'a.toml')).toThrow(
+      /not a plain quoted string/
+    );
   });
 });
 

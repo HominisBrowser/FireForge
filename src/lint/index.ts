@@ -11,9 +11,10 @@
  */
 export type { OwnedTypesView } from './checkjs.js';
 export { type LintReport, lintReportJson, lintVerdict, renderLintReport } from './report.js';
-export type { EngineReader, Finding, Severity, TokenPolicy } from './rule.js';
+export type { EngineReader, Finding, TokenPolicy } from './rule.js';
 export { checkOwnedTypes, explainOwnedTypes, RULES, runLint } from './run.js';
 export {
+  compilerFailure,
   composeShim,
   judgeDiagnostic,
   loadTypeScript,

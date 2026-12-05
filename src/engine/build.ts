@@ -7,18 +7,20 @@
  */
 import { constants as osConstants } from 'node:os';
 
+import { diskReader, GIB } from '../kernel/disk.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { exists, freeDiskSpace } from '../kernel/fs.js';
+import { exists } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { formatDuration } from '../kernel/time.js';
 import { unpackagedChanges } from './audit.js';
-import { withBuildSlot } from './hostLocks.js';
+import { withBuildSlot, withQuiet } from './hostLocks.js';
 import { machFailure, type MachResult, runMach } from './mach.js';
 import { writeMozconfig } from './mozconfig.js';
 import { discardMovedObjdir } from './objdir.js';
 import {
   type BuildKind,
   buildStaleness,
+  markBuilding,
   readBuildBaseline,
   recordBuild,
   snapshotEngine,
@@ -26,7 +28,7 @@ import {
 import type { Workspace } from './workspace.js';
 
 /** A first full build writes about this much. */
-const FULL_BUILD_BYTES = 20 * 1024 ** 3;
+const FULL_BUILD_BYTES = 20 * GIB;
 
 /** How {@link build} builds. */
 export interface BuildOptions {
@@ -122,10 +124,10 @@ export async function build(
   const previous = await readBuildBaseline(workspace);
 
   if (kind === 'full' && !(await exists(workspace.objDir))) {
-    const free = await freeDiskSpace(workspace.engineDir);
+    const free = await diskReader.free(workspace.engineDir);
     if (free !== undefined && free < FULL_BUILD_BYTES) {
       warn(
-        `Only ${Math.floor(free / 1024 ** 3)} GB are free at ${workspace.engineDir}; a first full build needs about 20 GB.`
+        `Only ${Math.floor(free / GIB)} GB are free at ${workspace.engineDir}; a first full build needs about 20 GB.`
       );
     }
   }
@@ -135,17 +137,30 @@ export async function build(
       ? ['build', 'faster']
       : ['build', ...(jobs === undefined ? [] : ['-j', String(jobs)])];
   const startedAt = Date.now();
-  const { result, snapshot } = await withBuildSlot(project.host, options.waitMs, async () => {
-    const taken = await snapshotEngine(workspace);
-    info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
-    return { result: await runMach(workspace, args), snapshot: taken };
-  });
+  // A compile holds the quiet lock shared, inside its slot, so a quiet gate entry never runs beside one.
+  const { result, snapshot } = await withBuildSlot(project.host, options.waitMs, () =>
+    withQuiet(
+      project.host,
+      {
+        mode: 'shared',
+        waitMs: options.waitMs,
+        info: { command: 'build', checkout: project.root },
+      },
+      async () => {
+        const taken = await snapshotEngine(workspace);
+        // Left in place by a build that fails or is killed: the output it replaced is no build any record vouches for.
+        await markBuilding(workspace, kind);
+        info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
+        return { result: await runMach(workspace, args), snapshot: taken };
+      }
+    )
+  );
   const durationMs = Date.now() - startedAt;
   if (result.exitCode !== 0) throw buildFailure(`mach ${args.join(' ')}`, result, durationMs);
 
   let unpackaged: string[] = [];
   try {
-    unpackaged = await unpackagedChanges(workspace, previous?.tree);
+    unpackaged = await unpackagedChanges(workspace, snapshot.tree, previous?.tree);
   } catch (error: unknown) {
     verbose(`The packaging audit did not run: ${toError(error).message}`);
   }
@@ -213,7 +228,50 @@ export async function ensureBuilt(
     `The build of workspace "${workspace.name}" is older than its engine: ${why}.`,
     {
       exitCode: ExitCode.GENERAL_ERROR,
-      hint: `Run "fireforge build${ui ? ' --ui' : ''}", or pass --build to build first.`,
+      hint: `Run "fireforge build${ui ? ' --ui' : ''}" first. "run" and "package" build first with --build; "test" builds first unless --no-build is passed.`,
     }
   );
+}
+
+/**
+ * Builds the gtest variant of the engine's library, which `mach gtest` links
+ * lazily: the make target `recurse_gtest`, run as a compile of its own under
+ * a host build slot so the tests that follow hold none. Make decides what is
+ * out of date, so a variant that is current costs only that check. The
+ * variant lives beside the library the browser loads and is no part of what
+ * {@link build} records: staleness is judged without it.
+ *
+ * @param workspace - A workspace whose build matches its engine ({@link ensureBuilt})
+ * @param options - `waitMs` is for the host build slot
+ * @throws `build-failed` (exit code 5) when mach fails, `lock-timeout` (exit
+ *   code 15) when no build slot came free
+ */
+export async function buildGtestVariant(
+  workspace: Workspace,
+  options: { waitMs?: number | undefined } = {}
+): Promise<void> {
+  const { project } = workspace;
+  const jobs = project.config.build?.jobs;
+  const args = ['build', ...(jobs === undefined ? [] : ['-j', String(jobs)]), 'recurse_gtest'];
+  const startedAt = Date.now();
+  const result = await withBuildSlot(project.host, options.waitMs, () =>
+    withQuiet(
+      project.host,
+      {
+        mode: 'shared',
+        waitMs: options.waitMs,
+        info: { command: 'build', checkout: project.root },
+      },
+      () => {
+        info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
+        return runMach(workspace, args);
+      }
+    )
+  );
+  if (result.exitCode === 0) return;
+  const failure = buildFailure(`mach ${args.join(' ')}`, result, Date.now() - startedAt);
+  throw new FireForgeError(failure.code, failure.message, {
+    exitCode: ExitCode.BUILD_ERROR,
+    hint: 'The first error in the output above is the cause. A build configured with --disable-tests has no gtest variant.',
+  });
 }

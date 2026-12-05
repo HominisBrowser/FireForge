@@ -8,6 +8,7 @@
 import { chmod, mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
+import { type Pristine } from '../engine/index.js';
 import { hostPaths, loadProject, type SourceProject } from '../project/index.js';
 import { MINIMAL_CONFIG } from './config.js';
 import { storePristine } from './engine.js';
@@ -26,18 +27,12 @@ const PRISTINE_FILES: FileTree = {
 /** Upstream files that are executable. */
 const EXECUTABLE = ['browser/run.sh'];
 
-/** The pristine repository and pinned commit, as source-mode functions take them. */
-export interface FixturePristine {
-  readonly repo: string;
-  readonly commit: string;
-}
-
 /** A source-mode project and its pristine repository. */
 export interface SourceFixture {
   /** The project directory, a git repository's top level. */
   readonly root: string;
   /** The pristine repository at the pinned commit. */
-  readonly pristine: FixturePristine;
+  readonly pristine: Pristine;
   /** Loads the project as commands do. */
   load(): Promise<SourceProject>;
   /** Writes project files (relative to the project root); `executable` sets the x bits. */
@@ -50,7 +45,7 @@ export interface SourceFixture {
    * Commits a new upstream version in the pristine repository: `files`
    * written over the current ones, `removed` deleted. The pin is unchanged.
    */
-  advance(files: FileTree, removed?: readonly string[]): Promise<FixturePristine>;
+  advance(files: FileTree, removed?: readonly string[]): Promise<Pristine>;
   /** A git checkout of a pristine commit (default: the pinned one), as an engine to materialize. */
   engine(directory: string, commit?: string): Promise<string>;
   /**

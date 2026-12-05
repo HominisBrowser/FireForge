@@ -32,7 +32,7 @@ export { replay, replayQueue, sparseTree } from './apply.js';
 export { type EnginePath, regeneratePatchBody } from './baseline.js';
 export { exportPatch, reExport } from './capture.js';
 export { engineChanges, queueChanges } from './changes.js';
-export { type LintIgnoreEntry, type PatchEntry } from './manifest.js';
+export { type LintIgnoreEntry, MANIFEST_FILE, type PatchEntry } from './manifest.js';
 export {
   compactQueue,
   deletePatch,

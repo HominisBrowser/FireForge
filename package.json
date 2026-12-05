@@ -1,6 +1,6 @@
 {
   "name": "@hominis/fireforge",
-  "version": "0.61.0",
+  "version": "0.62.0",
   "description": "FireForge — a build tool for customizing Firefox",
   "type": "module",
   "exports": {
@@ -29,7 +29,7 @@
     "format": "prettier --write --ignore-unknown \"src/**/*.ts\" \"bin/**/*.ts\" \"scripts/**/*.mjs\" \"eslint-rules/**/*.js\" \"package.json\" \"eslint.config.js\" \"vitest.config.ts\" \"vitest.pack.config.ts\" \"tsconfig.json\" \"tsconfig.build.json\" \".lintstagedrc.json\" \".prettierignore\" \".prettierrc\" \".gitignore\" \"README.md\" \"CHANGELOG.md\" \"docs/**/*.md\" \"contributing/**/*.md\" \"knip.json\"",
     "format:check": "prettier --check --ignore-unknown \"src/**/*.ts\" \"bin/**/*.ts\" \"scripts/**/*.mjs\" \"eslint-rules/**/*.js\" \"package.json\" \"eslint.config.js\" \"vitest.config.ts\" \"vitest.pack.config.ts\" \"tsconfig.json\" \"tsconfig.build.json\" \".lintstagedrc.json\" \".prettierignore\" \".prettierrc\" \".gitignore\" \"README.md\" \"CHANGELOG.md\" \"docs/**/*.md\" \"contributing/**/*.md\" \"knip.json\"",
     "prepare": "node -e \"import('./scripts/prepare.mjs').catch((error) => { if (error && typeof error === 'object' && 'code' in error && error.code === 'ERR_MODULE_NOT_FOUND') process.exit(0); throw error; })\"",
-    "prepack": "npm run build && node ./scripts/generate-build-info.mjs --loud",
+    "prepack": "npm run build -- --loud",
     "release:check": "npm run toolchain:check && npm run format:check && npm run whitespace:check && npm run lint:ci && npm run typecheck && npm run deadcode:check && npm run cycles:check && npm run test:coverage && npm run build && npm run pack:verify",
     "prepublishOnly": "node ./scripts/prepublish-gate.mjs",
     "toolchain:check": "node ./scripts/check-release-toolchain.mjs"
@@ -68,9 +68,9 @@
     "eslint-plugin-simple-import-sort": "^14.0.0",
     "fast-check": "^4.6.0",
     "husky": "^9.1.7",
-    "knip": "6.44.1",
+    "knip": "6.45.1",
     "lint-staged": "^17.0.4",
-    "prettier": "3.9.10",
+    "prettier": "3.10.1",
     "tsx": "^4.7.0",
     "typescript": "npm:@typescript/typescript6@~6.0.2",
     "typescript-eslint": "^8.72.1",

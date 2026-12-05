@@ -4,7 +4,7 @@
  * refuses, what a pass and a red record, when the verified ref moves, the
  * decisions people record, documents-only commits and feedback runs.
  */
-import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
@@ -13,15 +13,21 @@ import { DEFAULT_LICENSE } from '../config/index.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
+import { isProcessAlive } from '../kernel/process/index.js';
 import { type HostPaths, hostPaths, licenseHeader } from '../project/index.js';
-import { type CliResult, runCli } from '../testing/cli.js';
+import { cliJson as json, type CliResult, runCli, spawnCli } from '../testing/cli.js';
 import {
   makeEngineProject,
   makeSourceProject,
   seedPristine,
   useMachSandbox,
 } from '../testing/engine.js';
-import { type MachScript, readMachLog, SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
+import {
+  type MachScript,
+  readMachLog,
+  scriptMach,
+  SYNTHETIC_FIREFOX_PATHS,
+} from '../testing/firefox.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
 import {
   harnessScript,
@@ -30,12 +36,41 @@ import {
   writeScriptMutation,
 } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 
 // A loaded host, whatever this one is doing: the note on a red entry is then deterministic.
 vi.mock('../check/hostLoad.js', () => ({
   sampleLoad: () => ({ load: 60, cpus: 4 }),
   busiestOutsider: () => Promise.resolve({ pid: 4242, name: 'clang', cpu: 310 }),
 }));
+
+/** Runs once as a gate enters its commit's run slot: what changed in the checkout while it waited. */
+const inSlot = vi.hoisted(() => ({ hook: undefined as (() => Promise<void>) | undefined }));
+/** Set: a lane's scene comparison is lost before it is saved. */
+const scenesLost = vi.hoisted(() => ({ on: false }));
+
+vi.mock('../check/gateScenes.js', async (original) => {
+  const real = await original<typeof import('../check/gateScenes.js')>();
+  return {
+    ...real,
+    compareLaneScenes: (...args: Parameters<typeof real.compareLaneScenes>) =>
+      scenesLost.on ? Promise.resolve(undefined) : real.compareLaneScenes(...args),
+  };
+});
+
+vi.mock('../check/record.js', async (original) => {
+  const real = await original<typeof import('../check/record.js')>();
+  return {
+    ...real,
+    withGateRun: (...[project, commit, waitMs, body]: Parameters<typeof real.withGateRun>) =>
+      real.withGateRun(project, commit, waitMs, async () => {
+        const hook = inSlot.hook;
+        inSlot.hook = undefined;
+        await hook?.();
+        return body();
+      }),
+  };
+});
 
 const dir = useTempDir();
 useMachSandbox();
@@ -50,9 +85,6 @@ const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') })
 
 const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
   runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const json = (result: CliResult): Record<string, unknown> =>
-  JSON.parse(result.stdout) as Record<string, unknown>;
 
 const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
 
@@ -102,20 +134,7 @@ async function writeControl(
   script: MachScript,
   title?: string
 ): Promise<void> {
-  await writeScriptMutation(project.engine, 'mochitest', script, join(project.root, path));
-  if (title === undefined) return;
-  await appendFile(
-    join(project.root, path),
-    [
-      'diff --git a/browser/base/content/browser.js b/browser/base/content/browser.js',
-      '--- a/browser/base/content/browser.js',
-      '+++ b/browser/base/content/browser.js',
-      '@@ -1 +1 @@',
-      '-export const browserTitle = "baseline";',
-      `+export const browserTitle = "${title}";`,
-      '',
-    ].join('\n')
-  );
+  await writeScriptMutation(project.engine, 'mochitest', script, join(project.root, path), title);
 }
 
 const buildCalls = async (engine: string): Promise<number> =>
@@ -402,7 +421,8 @@ describe('fireforge gate in patch mode', () => {
     expect(green.exitCode).toBe(ExitCode.SUCCESS);
     expect(verdict(green)).toBe('FIREFORGE-VERDICT: PASS result=feedback');
     expect(green.stdout).not.toMatch(/^check /m);
-    const red = await cli(project, 'gate', '--lane', 'lane:b', '--json');
+    // A glob over the entry IDs names the entries it matches.
+    const red = await cli(project, 'gate', '--lane', 'lane:b*', '--json');
     expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
     expect(json(red)).toMatchObject({
       outcome: 'feedback',
@@ -410,10 +430,40 @@ describe('fireforge gate in patch mode', () => {
     });
     expect(await refAt(project)).toBe('');
     expect(await exists(join(project.root, '.fireforge', 'gate', await head(project)))).toBe(false);
-    const unknown = await cli(project, 'gate', '--lane', 'nope');
+    // On a tree with uncommitted changes too, a run replaces only the directories of its own entries.
+    const feedback = join(project.root, '.fireforge', 'gate', 'feedback');
+    expect(await exists(join(feedback, 'lane-a'))).toBe(true);
+    const unknown = await cli(project, 'gate', '--lane', 'nope', '--lane', 'lane:c?');
     expect(unknown.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(unknown.stderr).toContain('The gate declares no "nope"');
     expect(unknown.stderr).toContain('Declared: lane:a, lane:b.');
+    const noMatch = await cli(project, 'gate', '--lane', 'lane:c?');
+    expect(noMatch.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(noMatch.stderr).toContain('The gate declares no "lane:c?"');
   }, 120_000);
+
+  it('keeps an acceptance owed when the comparison of its lane was not saved', async () => {
+    const project = await patchProject({
+      lanes: [{ ...LANE_A, scenes: { dir: '{artifacts}/captures', acceptance: 'visual' } }],
+      acceptance: [{ id: 'visual', reason: 'Look', evidence: ['lane:a'], paths: ['shots/**'] }],
+    });
+    expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ outcome: 'pending' });
+    await cli(project, 'gate', 'accept', 'visual', '--note', 'fine');
+    expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+    const verified = await refAt(project);
+    await writeTree(project.root, { 'tools/script.mjs': 'export {};\n' });
+    await commitAll(project.root, 'product code outside the paths of the acceptance');
+    scenesLost.on = true;
+    try {
+      expect(json(await cli(project, 'gate', '--json'))).toMatchObject({
+        outcome: 'pending',
+        pending: ['visual'],
+      });
+    } finally {
+      scenesLost.on = false;
+    }
+    expect(await refAt(project)).toBe(verified);
+  }, 240_000);
 });
 
 describe('fireforge gate in source mode', () => {
@@ -450,6 +500,10 @@ describe('fireforge gate in source mode', () => {
     expect(await refAt(project)).toBe('');
     expect(await tests(engine)).toEqual([A]);
 
+    // With no name of its own, the repository records the one the person set for every repository.
+    await git(project.root, ['config', '--unset', 'user.name']);
+    await writeFile(join(dir(), 'user-gitconfig'), '[user]\n\tname = A Person\n');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', join(dir(), 'user-gitconfig'));
     const accepted = await cli(
       project,
       'gate',
@@ -462,7 +516,7 @@ describe('fireforge gate in source mode', () => {
     expect(json(accepted)).toMatchObject({
       id: 'visual',
       commit,
-      acceptance: { by: 'FireForge Tests', note: 'looks right' },
+      acceptance: { by: 'A Person', note: 'looks right' },
       pending: ['wording'],
     });
     expect(json(await cli(project, 'gate', '--json'))).toMatchObject({
@@ -475,7 +529,7 @@ describe('fireforge gate in source mode', () => {
     expect(status).toMatchObject({
       relation: 'unverified',
       pending: [],
-      accepted: { visual: { by: 'FireForge Tests' }, wording: { by: 'An Editor' } },
+      accepted: { visual: { by: 'A Person' }, wording: { by: 'An Editor' } },
     });
 
     const verified = await cli(project, 'gate', '--json');
@@ -532,6 +586,60 @@ describe('fireforge gate in source mode', () => {
   }, 120_000);
 });
 
+describe('fireforge gate and native tests', () => {
+  const record = (action: string, fields: Record<string, unknown> = {}): unknown => ({
+    action,
+    ...fields,
+  });
+  const native = (failing: boolean): MachScript => ({
+    rawLog: [
+      record('suite_start', { source: 'gtest', name: 'gtest', tests: {} }),
+      record('test_start', { test: 'Layers.Clip' }),
+      ...(failing
+        ? [
+            record('test_status', {
+              test: 'Layers.Clip',
+              subtest: '',
+              status: 'FAIL',
+              expected: 'PASS',
+              message: 'Value of: radius',
+            }),
+            record('test_end', { test: 'Layers.Clip', status: 'FAIL', expected: 'PASS' }),
+          ]
+        : [record('test_end', { test: 'Layers.Clip', status: 'PASS' })]),
+      record('suite_end', { source: 'gtest' }),
+    ],
+    exit: failing ? 1 : 0,
+  });
+
+  it('runs a declared gtest entry and reads a failed native test as red', async () => {
+    const project = await patchProject({
+      lanes: [LANE_A],
+      gtest: [{ id: 'layers', filters: ['Layers.*'] }],
+    });
+    await commitAll(project.root, 'native tests');
+    await scriptMach(project.engine, 'gtest', native(false));
+    const green = await cli(project, 'gate', '--lane', 'gtest:layers', '--json');
+    expect(green.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(green)['entries']).toMatchObject([
+      { id: 'build', status: 'pass' },
+      { id: 'gtest:layers', status: 'pass', detail: '1 native test(s) of gtest:layers' },
+    ]);
+
+    await scriptMach(project.engine, 'gtest', native(true));
+    const red = await cli(project, 'gate', '--lane', 'gtest:layers', '--json');
+    expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(json(red)['entries']).toMatchObject([
+      { id: 'build', status: 'pass' },
+      {
+        id: 'gtest:layers',
+        status: 'fail',
+        detail: '1 native test(s) of gtest:layers, reason=test-failures',
+      },
+    ]);
+  }, 120_000);
+});
+
 describe('fireforge gate and its checkout', () => {
   const STRAY = [
     process.execPath,
@@ -554,6 +662,20 @@ describe('fireforge gate and its checkout', () => {
     expect(moved.stderr).toContain('gate-tree-moved');
     expect(verdict(moved)).toBe('FIREFORGE-VERDICT: FAIL reason=gate-tree-moved');
     expect(await refAt(project)).toBe(verified);
+  }, 120_000);
+
+  it('publishes no recorded pass for a checkout that changed while the gate waited for its run slot', async () => {
+    const project = await patchProject({
+      lanes: [LANE_A],
+      acceptance: [{ id: 'wording', reason: 'A person reads the strings.' }],
+    });
+    expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ outcome: 'pending' });
+    await cli(project, 'gate', 'accept', 'wording', '--note', 'fine');
+    inSlot.hook = () => writeFile(join(project.root, 'stray.txt'), 'x');
+    const moved = await cli(project, 'gate');
+    expect(moved.exitCode).toBe(ExitCode.INCONCLUSIVE);
+    expect(moved.stderr).toContain('gate-tree-moved');
+    expect(await refAt(project)).toBe('');
   }, 120_000);
 
   it('reuses nothing of a run whose checkout moved under it', async () => {
@@ -699,6 +821,90 @@ describe('fireforge gate and negative controls', () => {
     expect(verdict(adHoc)).toMatch(/ control=caught /);
   }, 120_000);
 
+  it('accepts a red a declared control allows, and holds the same red against a control that does not', async () => {
+    const both = {
+      diff: 'tools/both.diff',
+      test: TEST_PATHS.browserDir,
+      assertions: ['one holds'],
+    };
+    const project = await controlProject({
+      controls: [
+        { id: 'lenient', ...both, allowed: ['two holds', 'never red'] },
+        { id: 'strict', ...both },
+      ],
+    });
+    await writeControl(
+      project,
+      'tools/both.diff',
+      harness({ [A]: 'one holds', [B]: 'two holds' }),
+      'both'
+    );
+    await commitAll(project.root, 'a mutation that reddens two files');
+
+    const ran = await cli(project, 'gate', '--lane', 'control:*', '--json');
+    expect(ran.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(entry(ran, 'control:lenient')).toMatchObject({ status: 'pass', control: 'caught' });
+    expect(entry(ran, 'control:strict')).toMatchObject({
+      status: 'fail',
+      control: 'wrong-red',
+      detail: expect.stringContaining('expected "one holds"; the run was red at') as string,
+    });
+    const recorded = JSON.parse(
+      await readFile(join(project.root, '.fireforge', 'gate', 'controls.json'), 'utf8')
+    ) as { runs: Record<string, unknown>[] };
+    expect(recorded.runs).toMatchObject([
+      { id: 'lenient', outcome: 'caught', allow: ['two holds', 'never red'], unexpected: [] },
+      { id: 'strict', outcome: 'wrong-red', unexpected: ['two holds'] },
+    ]);
+    expect(recorded.runs[1]).not.toHaveProperty('allow');
+    // Only the control that was caught has a standing proof.
+    const owed = json(await cli(project, 'gate', 'status', '--json'))['controls'] as {
+      id: string;
+      reason: string;
+    }[];
+    expect(owed.map((control) => `${control.id}:${control.reason}`)).toEqual(['strict:wrong-red']);
+  }, 180_000);
+
+  it('does not run a caught control again while its inputs are unchanged, and runs every one when asked', async () => {
+    const project = await controlProject({ controls: [ONE, TWO], lanes: [LANE_A] });
+    const first = await cli(project, 'gate', '--json');
+    expect(first.exitCode).toBe(ExitCode.SUCCESS);
+    expect(entry(first, 'control:one')).toMatchObject({ status: 'pass', control: 'caught' });
+    expect(entry(first, 'control:one')).not.toHaveProperty('carried');
+
+    // A change that is no document and no input of either control: the lane runs, the controls stand.
+    await writeTree(project.root, { 'tools/other.mjs': 'export {};\n' });
+    await commitAll(project.root, 'something else');
+    const testsBefore = (await tests(project.engine)).length;
+    const second = await cli(project, 'gate', '--json');
+    expect(second.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(second)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(entry(second, 'control:one')).toMatchObject({
+      status: 'pass',
+      control: 'caught',
+      carried: { source: 'shared' },
+    });
+    expect(entry(second, 'control:two')).toHaveProperty('carried');
+    expect(entry(second, 'lane:a')).not.toHaveProperty('carried');
+    // Only the lane's test ran.
+    expect((await tests(project.engine)).length - testsBefore).toBe(1);
+
+    await writeTree(project.root, { 'tools/more.mjs': 'export {};\n' });
+    await commitAll(project.root, 'one more');
+    const human = await cli(project, 'gate', '--all-controls');
+    expect(human.exitCode).toBe(ExitCode.SUCCESS);
+    expect(human.stdout).toMatch(/control:one\s+pass/);
+    expect(human.stdout).not.toContain('not run: each was caught before');
+    expect(verdict(human)).not.toContain('carried=');
+
+    await writeTree(project.root, { 'tools/last.mjs': 'export {};\n' });
+    await commitAll(project.root, 'the last');
+    const summary = await cli(project, 'gate');
+    expect(summary.stdout).toContain('2 control(s) not run: each was caught before');
+    expect(verdict(summary)).toMatch(/ carried=2( |$)/);
+    expect(summary.stdout).not.toMatch(/control:one\s+pass/);
+  }, 180_000);
+
   it('remembers what was seen red and lists the controls still owed, each with its reason', async () => {
     const project = await controlProject({ controls: [ONE, TWO, THREE], lanes: [LANE_A] });
     const status = async (): Promise<Record<string, string>> =>
@@ -719,6 +925,19 @@ describe('fireforge gate and negative controls', () => {
     await cli(project, 'gate', '--lane', 'control:one');
     await cli(project, 'test', B, '--control', 'tools/two.diff', '--expect', 'two holds');
     expect(await status()).toEqual({ three: 'never-run' });
+    // On a tree with uncommitted changes no proof is judged: the JSON lists those controls too, marked.
+    await writeTree(project.root, { 'notes.txt': 'uncommitted\n' });
+    expect(await status()).toEqual({ three: 'never-run', one: 'not-judged', two: 'not-judged' });
+    // The document's keys are the ones docs/machine-output.md lists.
+    expect(Object.keys(json(await cli(project, 'gate', 'status', '--json'))).sort()).toEqual(
+      [
+        ...['schemaVersion', 'head', 'clean', 'verified', 'relation', 'ahead', 'accepted'],
+        ...['pending', 'reopened', 'notOwed', 'controls', 'scenes', 'lanes', 'deep', 'running'],
+        ...['waitedMs', 'died', 'feedback', 'result'],
+      ].sort()
+    );
+    expect((await cli(project, 'gate', 'status')).stdout).toContain('Controls owed a run (1):');
+    await rm(join(project.root, 'notes.txt'));
     const recorded = JSON.parse(
       await readFile(join(project.root, '.fireforge', 'gate', 'controls.json'), 'utf8')
     ) as { runs: Record<string, unknown>[] };
@@ -736,6 +955,10 @@ describe('fireforge gate and negative controls', () => {
     expect(green.exitCode).toBe(ExitCode.SUCCESS);
     expect(green.stdout).toContain('control:three  never-run');
     expect(verdict(green)).toBe('FIREFORGE-VERDICT: PASS result=feedback controls-owed=three');
+    // A feedback run leaves what an earlier one wrote for another entry.
+    const feedback = join(project.root, '.fireforge', 'gate', 'feedback');
+    expect(await exists(join(feedback, 'control-one'))).toBe(true);
+    expect(await exists(join(feedback, 'lane-a'))).toBe(true);
 
     // Green with the mutation (missed), and red beyond the expectation (wrong-red).
     await writeControl(project, 'tools/three.diff', harness(), undefined);
@@ -840,6 +1063,9 @@ describe('fireforge gate and negative controls', () => {
       'one'
     );
     await commitAll(project.root, 'edit the control');
+    expect(json(await cli(project, 'gate', 'status', '--json'))['lanes']).toMatchObject([
+      { id: 'lane:a', state: 'owed' },
+    ]);
     expect(json(await cli(project, 'gate', '--json'))).toMatchObject({
       basis: 'run',
       outcome: 'pending',
@@ -874,14 +1100,6 @@ describe('fireforge gate that outlives its caller', () => {
     'const until = Date.now() + 90000;\n' +
     'while (!existsSync(go) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));\n';
 
-  const until = async (done: () => Promise<boolean>): Promise<void> => {
-    const deadline = Date.now() + 60_000;
-    while (!(await done())) {
-      if (Date.now() > deadline) throw new Error('timed out waiting');
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  };
-
   it('shows the running gate, its entry, and makes a second gate on the commit wait instead of duplicating', async () => {
     const hold = {
       ...LANE_A,
@@ -893,7 +1111,7 @@ describe('fireforge gate that outlives its caller', () => {
     const lane = join(project.root, '.fireforge', 'gate', commit, 'lane-a');
 
     const first = cli(project, 'gate', '--json');
-    await until(() => exists(join(lane, 'ready')));
+    await waitUntil(() => exists(join(lane, 'ready')), 'the lane to write its ready file');
 
     const status = json(await cli(project, 'gate', 'status', '--json'));
     expect(status['running']).toMatchObject([
@@ -927,7 +1145,89 @@ describe('fireforge gate that outlives its caller', () => {
     expect(await exists(join(project.root, '.fireforge', 'gate', commit, 'progress.json'))).toBe(
       false
     );
+
+    // A feedback run is waited for as well, and the status says how it ended.
+    const feedback = join(project.root, '.fireforge', 'gate', 'feedback');
+    const run = cli(project, 'gate', '--lane', 'a');
+    await waitUntil(() => exists(join(feedback, 'lane-a', 'ready')), 'the feedback lane');
+    const refused = await cli(project, 'gate', 'status', '--wait', '--wait-lock', '0');
+    expect(refused.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+    expect(refused.stderr).toContain(
+      `Not waiting for the running feedback run (PID ${process.pid}`
+    );
+    await writeFile(join(feedback, 'lane-a', 'go'), '');
+    expect((await run).exitCode).toBe(ExitCode.SUCCESS);
+    const ended = await cli(project, 'gate', 'status', '--wait', '--json');
+    expect(json(ended)).toMatchObject({
+      running: [],
+      feedback: [
+        {
+          dir: feedback,
+          pid: process.pid,
+          pass: true,
+          total: 2,
+          entries: [{ id: 'build' }, { id: 'lane:a', status: 'pass' }],
+        },
+      ],
+    });
+    expect((await cli(project, 'gate', 'status')).stdout).toMatch(
+      /^The last feedback run in \S+feedback \(PID \d+, started \S+\) passed at \S+, 2 of 2 entries ended\.$/m
+    );
   }, 120_000);
+
+  it('starts a detached gate that runs on after the command that started it, and is followed to its verdict', async () => {
+    const hold = {
+      ...LANE_A,
+      validate: { command: ['node', 'tools/hold.mjs', '{artifacts}/ready', '{artifacts}/go'] },
+    };
+    const project = await patchProject({ lanes: [hold] });
+    await writeTree(project.root, { 'tools/hold.mjs': HOLD });
+    const commit = await commitAll(project.root, 'a lane that waits');
+    const lane = join(project.root, '.fireforge', 'gate', commit, 'lane-a');
+    const output = join(project.root, '.fireforge', 'gate', 'detached.log');
+
+    const refused = await cli(project, 'gate', '--detach', '--json');
+    expect(refused.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(json(refused)).toMatchObject({ code: 'invalid-argument' });
+    expect(await exists(output)).toBe(false);
+
+    // The real entry point: the gate is another process, and the one that started it ends.
+    const started = await spawnCli(['gate', '--detach'], {
+      cwd: project.root,
+      env: { FIREFORGE_HOME: host().root },
+    });
+    expect(started.exitCode).toBe(ExitCode.SUCCESS);
+    const pid = Number(/^The gate runs detached as PID (\d+);/.exec(started.stdout)?.[1]);
+    try {
+      expect(started.stdout).toBe(
+        `The gate runs detached as PID ${pid}; its output is appended to ${output}.\n` +
+          'Follow it with: fireforge gate status --wait\n'
+      );
+      // It holds its run slot by the time the starting command has returned.
+      expect(json(await cli(project, 'gate', 'status', '--json'))['running']).toMatchObject([
+        { pid, kind: 'full', commit, onHead: true },
+      ]);
+      await waitUntil(() => exists(join(lane, 'ready')), 'the lane to write its ready file');
+      expect(isProcessAlive(pid)).toBe(true);
+
+      const waiting = cli(project, 'gate', 'status', '--wait', '--json');
+      await writeFile(join(lane, 'go'), '');
+      const waited = json(await waiting);
+      expect(waited).toMatchObject({
+        relation: 'verified',
+        running: [],
+        died: null,
+        result: { pass: true, durationMs: expect.any(Number) as number },
+      });
+      expect(waited['waitedMs']).toBeGreaterThan(0);
+    } finally {
+      await writeFile(join(lane, 'go'), '').catch(() => undefined);
+    }
+    await waitUntil(() => !isProcessAlive(pid), 'the detached gate to end');
+    expect(await readFile(output, 'utf8')).toContain(
+      `FIREFORGE-VERDICT: PASS result=verified commit=${commit}\n`
+    );
+  }, 180_000);
 });
 
 describe('fireforge gate --resume', () => {
@@ -1046,8 +1346,18 @@ describe('fireforge gate --resume', () => {
         entries: result.entries.filter((entry) => entry.id !== 'lane:b'),
       })
     );
-    const status = json(await cli(project, 'gate', 'status', '--json'));
+    // A run whose process is gone without a result: the status says so, and waits for nothing.
+    const status = json(await cli(project, 'gate', 'status', '--wait', '--json'));
     expect(status['running']).toEqual([]);
+    expect(status['died']).toMatchObject({
+      pid: 2 ** 22 - 1,
+      entries: ['lane:b'],
+      ended: 3,
+      total: 4,
+    });
+    expect((await cli(project, 'gate', 'status')).stdout).toMatch(
+      /^The gate of HEAD that PID 4194303 ran \(started \S+\) ended without a verdict, at lane:b: 3 of 4 entries had ended\. "fireforge gate --resume" runs what did not pass\.$/m
+    );
     await mend(project, 'b');
 
     const resumed = await cli(project, 'gate', '--resume', '--json');
@@ -1057,6 +1367,7 @@ describe('fireforge gate --resume', () => {
       outcome: 'verified',
       resume: { reused: ['lane:a'], why: null },
     });
+    expect(json(await cli(project, 'gate', 'status', '--json'))['died']).toBeNull();
     expect(await tests(project.engine)).toEqual([A, B, B]);
   }, 240_000);
 
@@ -1084,17 +1395,149 @@ describe('fireforge gate --resume', () => {
         { id: 'guard', diff: '.fireforge/guard.diff', test: A, assertions: ['the guard holds'] },
       ],
     });
-    await writeTree(project.root, { '.fireforge/guard.diff': 'one mutation\n' });
-    expect((await cli(project, 'gate')).exitCode).not.toBe(ExitCode.SUCCESS);
+    await writeControl(project, '.fireforge/guard.diff', harness(), 'one mutation');
+    expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.BUILD_ERROR);
     await mend(project, 'a');
     // The tree is the same commit, and the control now names another mutation.
-    await writeTree(project.root, { '.fireforge/guard.diff': 'another mutation\n' });
+    await writeControl(project, '.fireforge/guard.diff', harness(), 'another mutation');
 
     const resumed = await cli(project, 'gate', '--resume', '--json');
     expect(json(resumed)).toMatchObject({
       resume: { reused: [], why: expect.stringContaining('declaration') as string },
     });
   }, 120_000);
+
+  /** Appends to the checkout's control record a newer run of `id` that stayed green with the mutation. */
+  async function recordMissed(project: { root: string }, id: string): Promise<void> {
+    const path = join(project.root, '.fireforge', 'gate', 'controls.json');
+    const file = JSON.parse(await readFile(path, 'utf8')) as {
+      runs: (Record<string, unknown> & { id?: string })[];
+    };
+    const last = file.runs.findLast((run) => run.id === id);
+    file.runs.push({ ...last, at: new Date(Date.now() + 1000).toISOString(), outcome: 'missed' });
+    await writeFile(path, JSON.stringify(file));
+  }
+
+  /** A project whose lane a is red until mended, with one control on test b that was caught on the commit. */
+  async function carryingProject(
+    gate: Record<string, unknown> = {}
+  ): Promise<{ root: string; engine: string }> {
+    const project = await flakyProject(['a'], {
+      controls: [guard('guard', B, 'the guard holds')],
+      ...gate,
+    });
+    await writeControl(project, 'tools/guard.diff', harness({ [B]: 'the guard holds' }), 'guard');
+    await commitAll(project.root, 'a control');
+    const caught = await cli(project, 'gate', '--lane', 'control:guard');
+    expect(caught.exitCode).toBe(ExitCode.SUCCESS);
+    return project;
+  }
+
+  const entryOf = (result: CliResult, id: string): Record<string, unknown> | undefined =>
+    (json(result)['entries'] as Record<string, unknown>[]).find((entry) => entry['id'] === id);
+
+  it('never takes a carried control from the run it resumes: its proof is asked for again', async () => {
+    const project = await carryingProject();
+    const red = await cli(project, 'gate', '--json');
+    expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(entryOf(red, 'control:guard')).toHaveProperty('carried');
+
+    // The control was run here again since, and stayed green: the proof it was carried on is gone.
+    await recordMissed(project, 'guard');
+    await mend(project, 'a');
+    const resumed = await cli(project, 'gate', '--resume', '--json');
+    expect(resumed.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(resumed)).toMatchObject({ resume: { reused: ['lane:b'] } });
+    const control = entryOf(resumed, 'control:guard');
+    expect(control).toMatchObject({ status: 'pass', control: 'caught' });
+    expect(control).not.toHaveProperty('carried');
+    expect(control).not.toHaveProperty('reused');
+  }, 180_000);
+
+  it('lets a recorded pass stand only while the controls it carried still have their proof', async () => {
+    const project = await carryingProject({
+      acceptance: [{ id: 'visual', reason: 'Look at lane b', evidence: ['lane:b'] }],
+    });
+    await mend(project, 'a');
+    const pending = await cli(project, 'gate', '--json');
+    expect(json(pending)).toMatchObject({ outcome: 'pending' });
+    expect(entryOf(pending, 'control:guard')).toHaveProperty('carried');
+    expect((await cli(project, 'gate', 'accept', 'visual', '--note', 'ok')).exitCode).toBe(
+      ExitCode.SUCCESS
+    );
+
+    await recordMissed(project, 'guard');
+    const again = await cli(project, 'gate', '--json');
+    expect(again.stderr).toContain('does not answer this gate: control:guard was not run in it');
+    expect(json(again)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(entryOf(again, 'control:guard')).toMatchObject({ status: 'pass', control: 'caught' });
+    expect(entryOf(again, 'control:guard')).not.toHaveProperty('carried');
+  }, 180_000);
+
+  it('runs every control under --all-controls, whatever was recorded, carried or reused', async () => {
+    const project = await carryingProject({ documents: ['docs/**'] });
+    await mend(project, 'a');
+    const first = await cli(project, 'gate', '--json');
+    expect(json(first)).toMatchObject({ outcome: 'verified' });
+    expect(entryOf(first, 'control:guard')).toHaveProperty('carried');
+
+    // A documents-only commit needs the check alone, unless every control is asked for.
+    await writeTree(project.root, { 'docs/notes.txt': 'words\n' });
+    await commitAll(project.root, 'documents');
+    const before = (await tests(project.engine)).length;
+    const all = await cli(project, 'gate', '--all-controls', '--json');
+    expect(all.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(all)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(entryOf(all, 'control:guard')).toMatchObject({ status: 'pass', control: 'caught' });
+    expect(entryOf(all, 'control:guard')).not.toHaveProperty('carried');
+    expect((await tests(project.engine)).length).toBeGreaterThan(before);
+  }, 180_000);
+
+  it('takes a gate run as evidence only while the gate is declared as it was, with the files it names', async () => {
+    const project = await flakyProject([], {
+      controls: [
+        { id: 'guard', diff: '.fireforge/guard.diff', test: B, assertions: ['the guard holds'] },
+      ],
+      acceptance: [{ id: 'visual', reason: 'Look at lane b', evidence: ['lane:b'] }],
+    });
+    await writeControl(project, '.fireforge/guard.diff', harness({ [B]: 'the guard holds' }), 'x');
+    expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ outcome: 'pending' });
+    // A file git ignores holds another mutation now: the recorded run is of another gate.
+    await writeControl(project, '.fireforge/guard.diff', harness({ [B]: 'the guard holds' }), 'y');
+    const refused = await cli(project, 'gate', 'accept', 'visual', '--note', 'ok');
+    expect(refused.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(refused.stderr).toContain('gate-evidence-missing');
+    expect(refused.stderr).toContain('made under another "gate" declaration');
+  }, 180_000);
+
+  it('shares no proof of a control from a gate whose checkout moved', async () => {
+    const project = await patchProject(
+      { lanes: [LANE_A], controls: [guard('guard', B, 'the guard holds')] },
+      {
+        check: {
+          extraSteps: [
+            {
+              name: 'stray',
+              command: [
+                process.execPath,
+                '-e',
+                "if (require('fs').existsSync('.fireforge/arm')) require('fs').writeFileSync('stray.txt', 'x')",
+              ],
+            },
+          ],
+        },
+      }
+    );
+    await writeTree(project.root, { 'tools/.keep': '' });
+    await writeControl(project, 'tools/guard.diff', harness({ [B]: 'the guard holds' }), 'guard');
+    await commitAll(project.root, 'a control');
+    await writeTree(project.root, { '.fireforge/arm': '' });
+    const moved = await cli(project, 'gate');
+    expect(moved.exitCode).toBe(ExitCode.INCONCLUSIVE);
+    expect(moved.stderr).toContain('gate-tree-moved');
+    const shared = await git(project.root, ['for-each-ref', 'refs/fireforge/controls']);
+    expect(shared.trim()).toBe('');
+  }, 180_000);
 
   it('has nothing to resume on a commit no gate ran on', async () => {
     const project = await patchProject({ lanes: [LANE_A] });

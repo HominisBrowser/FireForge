@@ -21,7 +21,7 @@ import {
   replayQueue,
   writeQueue,
 } from '../queue/index.js';
-import { planQueueExport, requireSourceMode } from '../source/index.js';
+import { planQueueExport } from '../source/index.js';
 import { ownedChanges } from './changes.js';
 import { pinnedPristine } from './pristine.js';
 
@@ -127,6 +127,19 @@ export async function replaceDirectory(staging: string, target: string): Promise
   });
 }
 
+/**
+ * Writes the patch queue a source-mode checkout's owned changes export as:
+ * the planned patches with a manifest carrying each group's tier and
+ * waivers. The queue is first replayed onto the pristine commit and compared
+ * with the tree of pristine plus the owned files; a queue that would not
+ * reproduce them is refused and nothing is written. An earlier generated
+ * queue at `out` is replaced, and kept until the new one is in place.
+ *
+ * @param project - A source-mode project
+ * @param out - The queue directory
+ * @throws `export-queue-mismatch` (exit code 6), `export-target-not-generated`
+ *   or `export-target-has-other-files` (exit code 2)
+ */
 async function writeVerified(project: SourceProject, out: string): Promise<QueueExport> {
   const pristine = await pinnedPristine(project);
   const plan = await planQueueExport(project, pristine);
@@ -225,12 +238,25 @@ export async function exportChanges(
   request: ExportRequest
 ): Promise<ExportOutcome> {
   if (project.mode === 'source') {
-    if (request.paths.length > 0 || request.all || request.name !== undefined) {
-      throw usage(
-        'A source-mode export writes the whole queue; it takes no paths, --all or --name.'
-      );
+    const given = [
+      ...(request.paths.length > 0 ? ['paths'] : []),
+      ...Object.entries({
+        '--all': request.all,
+        '--name': request.name,
+        '--description': request.description,
+        '--order': request.order,
+        '--before': request.before,
+        '--after': request.after,
+        '--tier': request.tier,
+      }).flatMap(([flag, value]) => (value === undefined || value === false ? [] : [flag])),
+    ];
+    if (given.length > 0) {
+      throw usage(`A source-mode export writes the whole queue; it takes no ${given.join(', ')}.`);
     }
-    return { kind: 'queue', queue: await exportQueue(project, { out: request.out }) };
+    return {
+      kind: 'queue',
+      queue: await writeVerified(project, request.out ?? project.paths.patches),
+    };
   }
   if (request.out !== undefined) throw usage('--out applies to a source-mode project.');
   const { name } = request;
@@ -251,26 +277,4 @@ export async function exportChanges(
     })
   );
   return { kind: 'patch', patch: result.patch.filename, files: [...result.files] };
-}
-
-/**
- * Writes the patch queue a source-mode checkout's owned changes export as:
- * the planned patches with a manifest carrying each group's tier and
- * waivers. The queue is first replayed onto the pristine commit and compared
- * with the tree of pristine plus the owned files; a queue that would not
- * reproduce them is refused and nothing is written. An earlier generated
- * queue at `out` is replaced, and kept until the new one is in place.
- *
- * @param project - A source-mode project
- * @param options - `out`: the queue directory (default the project's `patches/`)
- * @throws `source-mode-required`, `source-invalid` while `verify` reports a
- *   problem, `export-queue-mismatch` (exit code 6), `export-target-not-generated`
- *   or `export-target-has-other-files` (exit code 2)
- */
-function exportQueue(
-  project: Project,
-  options: { out?: string | undefined } = {}
-): Promise<QueueExport> {
-  const source = requireSourceMode(project);
-  return writeVerified(source, options.out ?? source.paths.patches);
 }

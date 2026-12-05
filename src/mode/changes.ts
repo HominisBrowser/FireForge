@@ -8,10 +8,22 @@
 import { join, relative } from 'node:path';
 
 import type { FireForgeConfig, ProjectMode } from '../config/index.js';
-import { listPristineTree, readPristineFiles, type Workspace } from '../engine/index.js';
-import { componentFiles, componentHostFiles, loadFurnaceConfig } from '../furnace/index.js';
-import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
-import { exists, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
+import {
+  engineLockPath,
+  listPristineTree,
+  readPristineFiles,
+  type Workspace,
+} from '../engine/index.js';
+import {
+  componentFiles,
+  componentHostFiles,
+  type ComponentSources,
+  componentSources,
+  loadFurnaceConfig,
+} from '../furnace/index.js';
+import { defined, errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
+import { exists, listDir, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
+import { readLockStatus } from '../kernel/lock.js';
 import type { EngineReader, TokenPolicy } from '../lint/index.js';
 import {
   type ChangeGroup,
@@ -54,13 +66,14 @@ function configuredWaivers(project: Project, group: ChangeGroup): LintIgnoreEntr
   return (project.config.patchLint.waivers ?? [])
     .filter((waiver) => names.includes(waiver.group))
     .map((waiver) =>
-      waiver.max === undefined
+      waiver.max === undefined && waiver.files === undefined
         ? waiver.rule
         : {
             rule: waiver.rule,
-            max: waiver.max,
+            ...(waiver.max === undefined ? {} : { max: waiver.max }),
             reason: waiver.reason,
             ...(waiver.share === undefined ? {} : { share: waiver.share }),
+            ...(waiver.files === undefined ? {} : { files: waiver.files }),
           }
     );
 }
@@ -140,30 +153,41 @@ export async function componentGroups(project: SourceProject): Promise<Component
 }
 
 /**
+ * A checkout directory whose files an engine holds, for a mutation written
+ * against the checkout. A directory of component sources also says what a
+ * text of one of its files deploys as, since the engine holds a stylesheet
+ * with its fragments inlined and a shared fragment only inside its includers.
+ */
+export interface MutationSourceRoot {
+  /** Project-relative directory. */
+  directory: string;
+  /**
+   * Engine-relative directory the files are found in; empty for the engine's
+   * top. The shared fragments have none, and carry their own directory here.
+   */
+  engine: string;
+  component?: Pick<ComponentSources, 'read' | 'deploy' | 'unused'>;
+}
+
+/**
  * The checkout directories whose files an engine holds, for a mutation
- * written against the checkout: a source-mode project's source root, and
- * each Furnace component's directory, whose modules and stylesheets deploy
- * into the component's engine directory.
+ * written against the checkout: a source-mode project's source root, each
+ * Furnace component's directory, and the shared fragments.
  *
  * @param project - The project
  */
-export async function mutationRoots(
-  project: Project
-): Promise<{ directory: string; engine: string }[]> {
-  const roots =
+export async function mutationRoots(project: Project): Promise<MutationSourceRoot[]> {
+  const roots: MutationSourceRoot[] =
     project.mode === 'source' ? [{ directory: project.config.source.root, engine: '' }] : [];
   if (!(await exists(project.paths.furnace))) return roots;
   const furnace = await loadFurnaceConfig(project);
   const components = toPosixPath(relative(project.root, project.paths.components));
   return [
     ...roots,
-    ...Object.entries(furnace.custom).map(([name, entry]) => ({
-      directory: `${components}/custom/${name}`,
-      engine: entry.targetPath,
-    })),
-    ...Object.entries(furnace.overrides).map(([name, entry]) => ({
-      directory: `${components}/overrides/${name}`,
-      engine: entry.basePath,
+    ...componentSources(project, furnace).map(({ directory, engine, read, deploy, unused }) => ({
+      directory: `${components}/${directory}`,
+      engine: engine ?? `${components}/${directory}`,
+      component: { read, deploy, unused },
     })),
   ];
 }
@@ -261,6 +285,96 @@ async function engineReader(project: Project, workspace?: Workspace): Promise<En
   return {
     read: async (path) => (await readSourceFile(project, pristine, path)) ?? deployed.get(path),
   };
+}
+
+/**
+ * Whether a patch-mode project's `engine/` may hold bytes that are not the
+ * project's: a command holds it for writing (a negative control's mutation
+ * is applied while its tests run), or a command that died left a change it
+ * had promised to take back.
+ */
+async function engineInFlux(project: Project): Promise<boolean> {
+  const lease = await readLockStatus(engineLockPath(project));
+  if (lease.unidentified > 0 || lease.holders.some((holder) => holder.mode === 'exclusive')) {
+    return true;
+  }
+  const journals = await listDir(join(project.paths.stateDir, 'journals'));
+  return journals.some((entry) => entry.kind === 'file');
+}
+
+/**
+ * The engine files as this checkout builds them, read without a workspace:
+ * what a judgement made before a lease reads, such as whether a negative
+ * control's diff fits. A file a component deployment edits in place (a
+ * `jar.mn`, `customElements.js`) reads as the checkout holds it, without the
+ * deployment's lines.
+ *
+ * A patch-mode project's `engine/` is read only while nothing can have left
+ * another run's bytes in it: a read while a command holds the engine for
+ * writing, or beside an interrupted change, is refused, so the caller leaves
+ * that judgement to the command that will hold the engine itself.
+ *
+ * @param project - The project
+ * @returns Undefined when this host lacks what the reading takes: the
+ *   pristine source, a patch-mode project's downloaded engine, or an engine
+ *   nobody else is changing
+ */
+export async function checkoutEngine(project: Project): Promise<EngineReader | undefined> {
+  try {
+    if (project.mode !== 'patches') return await engineReader(project);
+    await requireEngine(project);
+    if (await engineInFlux(project)) return undefined;
+    const reader = await engineReader(project);
+    return {
+      read: async (path) => {
+        const bytes = await reader.read(path);
+        // A holder that came while the file was read may have changed it under the read.
+        if (await engineInFlux(project)) {
+          throw new FireForgeError('engine-busy', `${path} was read while the engine was changing`);
+        }
+        return bytes;
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The engine paths the engine this checkout builds does not hold, as far as
+ * that can be told without a workspace. A source-mode project's engine is
+ * the pristine tree with the source root's files and the files its
+ * components deploy over it; a path is held when it is one of those files
+ * or a directory of one. A path too long for the file system names no file
+ * in either mode: it is a list of paths the shell did not split.
+ *
+ * @param project - The project
+ * @param paths - Engine-relative paths
+ * @returns Beyond the paths that are too long, empty when nothing can be
+ *   told: a patch-mode project, whose engine is its own directory, or a host
+ *   without the pristine source
+ */
+export async function checkoutLacks(project: Project, paths: readonly string[]): Promise<string[]> {
+  const tooLong: string[] = [];
+  for (const path of paths) {
+    const failed = await exists(join(project.root, path)).then(() => undefined, errnoCode);
+    if (failed === 'ENAMETOOLONG') tooLong.push(path);
+  }
+  if (tooLong.length > 0 || project.mode === 'patches' || paths.length === 0) return tooLong;
+  try {
+    const files = [
+      ...(await listPristineTree(await pinnedPristine(project), paths)).map((entry) => entry.path),
+      ...(await deployedComponents(project)).flatMap((component) => [...component.files.keys()]),
+    ];
+    const lacking: string[] = [];
+    for (const path of paths) {
+      const held = files.some((file) => file === path || file.startsWith(`${path}/`));
+      if (!held && !(await exists(join(project.paths.source, path)))) lacking.push(path);
+    }
+    return lacking;
+  } catch {
+    return [];
+  }
 }
 
 /**

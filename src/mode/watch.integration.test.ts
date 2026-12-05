@@ -9,21 +9,13 @@ import { sleep } from '../kernel/time.js';
 import { hostPaths } from '../project/index.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { watch, withWorkspace } from './index.js';
 
 const dir = useTempDir();
 const logged = useMachSandbox();
 
 const PANEL = 'browser/base/content/panel.mjs';
-
-/** Waits until `check` holds, failing after eight seconds. */
-async function until(check: () => boolean | Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + 8_000;
-  while (!(await check())) {
-    if (Date.now() > deadline) throw new Error('the watcher did not get there in time');
-    await sleep(50);
-  }
-}
 
 describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
   it('brings owned files edited during the watch into the leased engine', async () => {
@@ -59,6 +51,32 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
     });
   }, 60_000);
 
+  it('brings in an edit made after the workspace was leased and before the watch began', async () => {
+    await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
+      '.mach-state/script-watch.json': JSON.stringify({ stdout: ['watching'], sleep: 2 }),
+    });
+    const project = await makeSourceProject(dir(), {
+      files: { [`src/${PANEL}`]: 'export const panel = "first";\n' },
+    });
+    const bin = join(dir(), 'watchman-bin');
+    await writeTree(bin, { watchman: '#!/bin/sh\necho 2026.01.01.00\n' });
+    await chmod(join(bin, 'watchman'), 0o755);
+    const env = { PATH: [bin, process.env['PATH'] ?? ''].join(delimiter) };
+
+    await withWorkspace(project, { command: 'watch' }, async (workspace) => {
+      await build(workspace);
+      await writeTree(project.root, { [`src/${PANEL}`]: 'export const panel = "early edit";\n' });
+      const watching = watch(workspace, { env, pollMs: 50 });
+      await waitUntil(
+        async () =>
+          (await readFile(join(workspace.engineDir, PANEL), 'utf8')).includes('early edit'),
+        'the early edit to reach the engine',
+        8_000
+      );
+      await watching;
+    });
+  }, 60_000);
+
   it('tries a refresh that failed again without another edit, and follows a mode change', async () => {
     await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
       '.mach-state/script-watch.json': JSON.stringify({ stdout: ['watching'], sleep: 12 }),
@@ -79,11 +97,19 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
       // Someone edits the engine file by hand, so the next refresh stops on it.
       await writeFile(enginePath, 'export const panel = "by hand";\n');
       await writeTree(project.root, { [`src/${PANEL}`]: 'export const panel = "second";\n' });
-      await until(() => logged().includes('The workspace was not updated'));
+      await waitUntil(
+        () => logged().includes('The workspace was not updated'),
+        'the failed refresh to be logged',
+        8_000
+      );
       expect(await readFile(enginePath, 'utf8')).toContain('by hand');
       // The engine file is as the last refresh left it: the same input now goes through.
       await writeFile(enginePath, 'export const panel = "first";\n');
-      await until(async () => (await readFile(enginePath, 'utf8')).includes('"second"'));
+      await waitUntil(
+        async () => (await readFile(enginePath, 'utf8')).includes('"second"'),
+        'the second edit to reach the engine',
+        8_000
+      );
       // One warning per failing state, not one per retry: the edit can be seen
       // half-written, which is a second state.
       const warnings = logged().match(/The workspace was not updated/g) ?? [];
@@ -92,7 +118,11 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
 
       if (process.platform !== 'win32') {
         await chmod(join(project.root, `src/${PANEL}`), 0o755);
-        await until(async () => ((await stat(enginePath)).mode & 0o111) !== 0);
+        await waitUntil(
+          async () => ((await stat(enginePath)).mode & 0o111) !== 0,
+          'the mode change to reach the engine',
+          8_000
+        );
       }
       await watching;
     });

@@ -9,6 +9,7 @@
  */
 import { join } from 'node:path';
 
+import type { Pristine } from '../engine/index.js';
 import { changedPaths, listTree, readBlobs, type TreeEntry } from '../git/index.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, writeFile } from '../kernel/fs.js';
@@ -18,7 +19,6 @@ import {
   COMPONENT_PATTERN,
   encodeRecord,
   type OverrideRecord,
-  type Pristine,
   unownableReason,
 } from './records.js';
 

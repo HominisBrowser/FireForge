@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { readTextIfExists } from '../kernel/fs.js';
 import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
+import { type FirefoxConfig, firefoxSection } from './schema/firefox.js';
 import { configSchema, type FireForgeConfig } from './schema/index.js';
 
 /** The configuration file's name at the project root. */
@@ -61,4 +62,23 @@ export async function loadConfig(projectRoot: string): Promise<FireForgeConfig> 
     code: 'config-invalid',
     exitCode: ExitCode.CONFIG_ERROR,
   });
+}
+
+/**
+ * The `firefox` section of a checkout's `fireforge.json` alone: which Firefox
+ * that checkout builds on, whatever the rest of the file holds. One checkout
+ * learns the pin of another this way, since the other may be on a commit
+ * whose configuration this FireForge does not accept as a whole.
+ *
+ * @param projectRoot - The directory holding the file
+ * @returns The pin, or undefined when the file is absent or its `firefox` section does not read
+ */
+export async function readFirefoxPin(projectRoot: string): Promise<FirefoxConfig | undefined> {
+  try {
+    const { document } = await readConfigDocument(projectRoot);
+    const pin = firefoxSection.validate(document['firefox']);
+    return pin.ok ? pin.value : undefined;
+  } catch {
+    return undefined;
+  }
 }

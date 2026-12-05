@@ -10,12 +10,14 @@
  *   component as the override records spell it.
  * - A created file joins the first `exportQueue.groups` entry one of whose
  *   globs it matches; the group's ID is the entry's name.
- * - The remaining created files group by directory: the deepest directory
- *   whose files fit `exportQueue.maxGroupBytes` together is one group,
- *   `created-<directory>`.
+ * - The remaining created files group by directory, from the top: a
+ *   directory whose files fit `exportQueue.maxGroupBytes` together is one
+ *   group, `created-<directory>`, and one that does not is split into its
+ *   own files and each subdirectory, judged the same way.
  *
- * An ID depends only on the group's own paths and names, so a change to one
- * file changes one group and adding a group renames nothing. Two groups may
+ * An ID depends only on the group's own paths and names, so a change that
+ * leaves the groups as they are changes one group, and adding a group
+ * renames nothing. Two groups may
  * not share an ID. What a group is called in an exported queue is derived
  * from its ID by {@link exportedPatchName} and is no part of its identity.
  */

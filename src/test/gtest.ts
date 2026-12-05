@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: EUPL-1.2
+/**
+ * Native tests: running the engine's googletest cases (`mach gtest`) in a
+ * workspace and judging them test by test.
+ *
+ * A gtest run needs two builds. The first is the workspace's own, which must
+ * match the engine as for any test. The second is the gtest variant of the
+ * engine's library, which holds the test code and is linked only on demand;
+ * it is built as a compile of its own under a host build slot, so the tests
+ * hold none.
+ *
+ * The tests then run in one process, which writes one record per test to a
+ * structured log of its own. The verdict comes from those records
+ * ({@link judgeGtest}): a process that dies takes every later test with it,
+ * and the run names the test it died in.
+ */
+import { join } from 'node:path';
+
+import { usageError } from '../cli/command.js';
+import {
+  buildGtestVariant,
+  type BuildKind,
+  ensureBuilt,
+  runMach,
+  type Workspace,
+} from '../engine/index.js';
+import { captureWorktree, changedPaths } from '../git/index.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { copyFile, readTextIfExists } from '../kernel/fs.js';
+import type { JsonObject } from '../kernel/json.js';
+import { info, warn } from '../kernel/log.js';
+import {
+  fullerGtestLog,
+  type GtestCase,
+  type GtestVerdict,
+  judgeGtest,
+  parseGtestOutput,
+} from './gtestLog.js';
+import { ENGINE_MARKER, reapLeftovers, RUN_MARKER, sweepRun } from './host.js';
+import { type FailureReason, logSink, openRunDirectory, type RunOptions } from './run.js';
+import type { TestReport, VerdictFields } from './verdict.js';
+
+/** How long one gtest process may run before it is ended, unless the caller says otherwise. */
+const DEFAULT_TIMEOUT_MS = 20 * 60_000;
+/** Most failed checks one test lists in the results document and the lines a person reads. */
+const MAX_FAILURES_PER_TEST = 10;
+/** Longest message kept in either, in characters. */
+const MAX_FAILURE_TEXT = 400;
+
+/** What a googletest filter may hold: test names, wildcards, `:` between patterns and `-` before the excluded ones. */
+const FILTER = /^[A-Za-z0-9_.*?/:-]+$/;
+/** Environment names mach or this run sets for the gtest process. */
+const OWNED_ENV = new Set([
+  'GTEST_FILTER',
+  'GTEST_TOTAL_SHARDS',
+  'GTEST_SHARD_INDEX',
+  'MOZ_GTEST_LOG_PATH',
+]);
+
+/** What a caller asks of a gtest run. */
+export interface GtestRequest {
+  /**
+   * googletest filters, each `Suite.Name` patterns with `*` and `?`, joined
+   * by `:`. One filter may exclude tests with a `-` part; several are joined
+   * and may not.
+   */
+  filters: readonly string[];
+  /** Run the tests this many times, each in a process of its own; every repetition must pass. */
+  repeat?: number;
+  /** `--timeout=<seconds>`, the deadline of one gtest process. Nothing else is accepted. */
+  machArgs?: readonly string[];
+  /** Environment of the gtest process. */
+  env?: Readonly<Record<string, string>>;
+}
+
+/** A validated gtest run. */
+export interface GtestPlan {
+  /** The one filter handed to googletest. */
+  filter: string;
+  repeat: number;
+  timeoutMs: number;
+  env: Readonly<Record<string, string>>;
+}
+
+/**
+ * Validates a request into a plan.
+ *
+ * @param request - See {@link GtestRequest}
+ * @throws `invalid-argument` for a filter googletest would not read as given,
+ *   a mach argument other than `--timeout=<seconds>`, or an environment name
+ *   the run sets itself
+ */
+export function planGtest(request: GtestRequest): GtestPlan {
+  if (request.filters.length === 0) throw usageError('A gtest run needs at least one filter');
+  for (const filter of request.filters) {
+    if (!FILTER.test(filter)) {
+      throw usageError(
+        `"${filter}" is not a gtest filter`,
+        'A filter is test names such as Suite.Name with * and ?, joined by ":", optionally followed by "-" and the names to leave out.'
+      );
+    }
+  }
+  if (request.filters.length > 1 && request.filters.some((filter) => filter.includes('-'))) {
+    throw usageError(
+      'A gtest filter that excludes tests with "-" cannot be combined with another',
+      'Give one filter: the patterns to run joined by ":", then "-" and the patterns to leave out.'
+    );
+  }
+  const joined = request.filters.join(':');
+  let timeoutMs = DEFAULT_TIMEOUT_MS;
+  for (const arg of request.machArgs ?? []) {
+    const seconds = /^--timeout=(\d+)$/.exec(arg)?.[1];
+    if (seconds === undefined || Number(seconds) < 1) {
+      throw usageError(
+        `--mach-arg ${arg} is not accepted for gtest`,
+        'A gtest run takes --timeout=<seconds>, the deadline of one gtest process.'
+      );
+    }
+    timeoutMs = Number(seconds) * 1000;
+  }
+  const env = { ...request.env };
+  for (const name of Object.keys(env)) {
+    if (OWNED_ENV.has(name)) throw usageError(`${name} is set by the gtest run itself`);
+  }
+  return {
+    // mach would read a filter that starts with "-" as an option.
+    filter: joined.startsWith('-') ? `*${joined}` : joined,
+    repeat: request.repeat ?? 1,
+    timeoutMs,
+    env,
+  };
+}
+
+/** One gtest process and its verdict. */
+export interface GtestRunResult {
+  /** The repetition, from 1. */
+  run: number;
+  exitCode: number;
+  /** The deadline passed and the process was ended for it. */
+  timedOut: boolean;
+  /** Where the records were read: the process's structured log, or its output. */
+  source: 'log' | 'output';
+  verdict: GtestVerdict;
+  /** The tests in the order they started. */
+  cases: GtestCase[];
+}
+
+/** How a gtest run ended. */
+export interface GtestResult {
+  pass: boolean;
+  reason?: FailureReason;
+  plan: GtestPlan;
+  runs: GtestRunResult[];
+  /** The run's complete output. */
+  log: string;
+  /** The engine state the run tested: a tree of its working tree. */
+  tree: string;
+  /** The build that ran first, when the run built. */
+  built?: BuildKind;
+  /** Processes of earlier or of this run that were terminated. */
+  reaped: number;
+  /** Engine paths that changed while the tests ran. */
+  engineMoved?: string[];
+}
+
+const REASON_ORDER = ['crash', 'no-tests', 'test-failures'] as const;
+
+/**
+ * Runs the engine's gtest cases a filter selects, in a workspace, and judges
+ * them. Call it while holding the workspace.
+ *
+ * @param workspace - The workspace
+ * @param request - See {@link GtestRequest}
+ * @param options - As for a test run: `build` builds a stale workspace first, `waitMs` is for the host build slot, `keepLog` keeps the output
+ * @returns The result; a red run is a result, not an exception
+ * @throws `invalid-argument` from {@link planGtest}, `build-stale` when the
+ *   build does not match and `build` is off, `build-failed` when the build or
+ *   the gtest variant does not build, `lock-timeout` from the build slot
+ */
+export async function runGtest(
+  workspace: Workspace,
+  request: GtestRequest,
+  options: RunOptions = {}
+): Promise<GtestResult> {
+  const plan = planGtest(request);
+  const built = (await ensureBuilt(workspace, options))?.kind;
+  info('Building the gtest variant of the engine library (make decides what is out of date).');
+  await buildGtestVariant(workspace, { waitMs: options.waitMs });
+  const { dir, id } = await openRunDirectory(workspace);
+  const log = join(dir, 'output.log');
+  const sink = logSink(log);
+  const host = { engineDir: workspace.engineDir, objDir: workspace.objDir };
+  try {
+    let reaped = await reapLeftovers(host);
+    const tree = await captureWorktree(workspace.engineDir);
+    const runs: GtestRunResult[] = [];
+    for (let run = 1; run <= plan.repeat; run += 1) {
+      const rawLog = join(dir, `run${run}.gtest.jsonl`);
+      const args = ['gtest', '--combine-suites', '--jobs=1', plan.filter];
+      info(`gtest ${plan.filter}${plan.repeat > 1 ? ` (run ${run}/${plan.repeat})` : ''}`);
+      sink.line(`$ mach ${args.join(' ')}`);
+      const output: string[] = [];
+      const result = await runMach(workspace, args, {
+        env: {
+          ...plan.env,
+          MOZ_GTEST_LOG_PATH: rawLog,
+          [RUN_MARKER]: id,
+          [ENGINE_MARKER]: workspace.engineDir,
+        },
+        hints: false,
+        timeoutMs: plan.timeoutMs,
+        onLine: (line) => {
+          output.push(line);
+          sink.line(line);
+        },
+        afterExit: async () => {
+          reaped += (await sweepRun(host, id)).reaped;
+        },
+      });
+      reaped += result.outlived;
+      const written = await readTextIfExists(rawLog);
+      const { log: records, source } = fullerGtestLog(
+        written === undefined ? undefined : parseGtestOutput(written),
+        parseGtestOutput(output.join('\n'))
+      );
+      runs.push({
+        run,
+        exitCode: result.exitCode,
+        timedOut: result.timedOut,
+        source,
+        verdict: judgeGtest(records, result),
+        cases: records.cases,
+      });
+    }
+    const after = await captureWorktree(workspace.engineDir);
+    const engineMoved =
+      after === tree ? undefined : await changedPaths(workspace.engineDir, tree, after);
+    const reasons = runs.map((entry) => entry.verdict.reason);
+    const reason: FailureReason | undefined =
+      engineMoved === undefined
+        ? REASON_ORDER.find((candidate) => reasons.includes(candidate))
+        : 'inconclusive';
+    return {
+      pass: reason === undefined,
+      ...(reason === undefined ? {} : { reason }),
+      plan,
+      runs,
+      log,
+      tree,
+      ...(built === undefined ? {} : { built }),
+      reaped,
+      ...(engineMoved === undefined ? {} : { engineMoved }),
+    };
+  } finally {
+    await sink.close();
+    if (options.keepLog !== undefined) {
+      await copyFile(log, options.keepLog).catch((error: unknown) => {
+        warn(
+          `Could not keep the run's output at ${options.keepLog ?? ''}: ${toError(error).message}`
+        );
+      });
+    }
+  }
+}
+
+function clip(text: string): string {
+  return text.length <= MAX_FAILURE_TEXT ? text : `${text.slice(0, MAX_FAILURE_TEXT)}…`;
+}
+
+const count = (cases: readonly GtestCase[], status: GtestCase['status']): number =>
+  cases.filter((entry) => entry.finished && entry.status === status).length;
+
+/** What a crash was, for a person. */
+function crashLine(run: GtestRunResult, plan: GtestPlan): string {
+  const { note, unfinished } = run.verdict;
+  const last = run.cases.at(-1)?.test;
+  switch (note) {
+    case 'timeout':
+      return (
+        `The gtest process was ended after ${plan.timeoutMs / 1000}s` +
+        `${unfinished === undefined ? '' : ` while ${unfinished} ran`}; --mach-arg --timeout=<seconds> allows longer.`
+      );
+    case 'died-in-test':
+      return `The gtest process died while ${unfinished ?? 'a test'} ran (exit ${run.exitCode}); no later test ran.`;
+    case 'never-started':
+      return (
+        `The gtest process exited ${run.exitCode} before googletest started a test. ` +
+        'The output above says why: the gtest variant did not build, or the browser failed to start it.'
+      );
+    case 'never-ended':
+      return (
+        `The gtest process exited ${run.exitCode} after ${last ?? 'its last test'} without ending the test program; ` +
+        'tests after it may not have run.'
+      );
+    default:
+      return `Every test ended and none failed, but the gtest process exited ${run.exitCode}.`;
+  }
+}
+
+function runLines(run: GtestRunResult, result: GtestResult): string[] {
+  const { reason } = run.verdict;
+  const failed = run.cases.filter((entry) => entry.unexpected);
+  const where = result.plan.repeat > 1 ? `run ${run.run}, ` : '';
+  const lines = [
+    `${reason === undefined ? 'PASS' : `FAIL ${reason}`} tests=${run.cases.length} unexpected=${failed.length}  ${where}gtest ${result.plan.filter}`,
+  ];
+  for (const entry of failed) {
+    if (entry.failures.length === 0) lines.push(`  ${entry.test}: FAIL`);
+    for (const failure of entry.failures.slice(0, MAX_FAILURES_PER_TEST)) {
+      lines.push(
+        `  ${entry.test}: FAIL ${clip(failure.message)}${failure.stack === undefined ? '' : ` (${failure.stack})`}`
+      );
+    }
+    const omitted = entry.failures.length - MAX_FAILURES_PER_TEST;
+    if (omitted > 0) {
+      lines.push(
+        `  ${entry.test}: ${omitted} more failure(s) not shown; the complete output has them`
+      );
+    }
+  }
+  if (reason === 'crash') lines.push(crashLine(run, result.plan));
+  if (reason === 'no-tests') {
+    lines.push(
+      `No test ran: the filter ${result.plan.filter} selects none, or only disabled ones (exit ${run.exitCode}).`
+    );
+  }
+  return lines;
+}
+
+function resultsDocument(result: GtestResult): JsonObject {
+  const cases = result.runs.flatMap((run) => run.cases.map((entry) => ({ run: run.run, entry })));
+  return {
+    verdict: result.pass ? 'pass' : 'fail',
+    pass: result.pass,
+    ...(result.reason === undefined ? {} : { reason: result.reason }),
+    suite: 'gtest',
+    filter: result.plan.filter,
+    log: result.log,
+    tree: result.tree,
+    runs: result.runs.map((run) => ({
+      run: run.run,
+      exitCode: run.exitCode,
+      timedOut: run.timedOut,
+      source: run.source,
+      ...(run.verdict.reason === undefined ? {} : { reason: run.verdict.reason }),
+      ...(run.verdict.note === undefined ? {} : { note: run.verdict.note }),
+      ...(run.verdict.unfinished === undefined ? {} : { unfinished: run.verdict.unfinished }),
+    })),
+    tests: cases.map(({ run, entry }) => ({
+      test: entry.test,
+      run,
+      finished: entry.finished,
+      ...(entry.status === undefined ? {} : { status: entry.status }),
+      unexpected: entry.unexpected,
+      ...(entry.durationMs === undefined ? {} : { durationMs: entry.durationMs }),
+      failures: entry.failures.slice(0, MAX_FAILURES_PER_TEST).map((failure) => ({
+        message: clip(failure.message),
+        ...(failure.stack === undefined ? {} : { stack: failure.stack }),
+      })),
+      ...(entry.failures.length > MAX_FAILURES_PER_TEST
+        ? { failuresOmitted: entry.failures.length - MAX_FAILURES_PER_TEST }
+        : {}),
+    })),
+    summary: {
+      tests: cases.length,
+      passed: cases.filter(({ entry }) => entry.finished && entry.status === 'PASS').length,
+      failed: cases.filter(({ entry }) => entry.unexpected).length,
+      skipped: cases.filter(({ entry }) => entry.finished && entry.status === 'SKIP').length,
+      unfinished: cases.filter(({ entry }) => !entry.finished).length,
+      reaped: result.reaped,
+    },
+    ...(result.built === undefined ? {} : { built: result.built }),
+    ...(result.engineMoved === undefined ? {} : { engineMoved: result.engineMoved }),
+  };
+}
+
+/**
+ * The report of a finished gtest run: the lines a person reads, the results
+ * document with one record per test, the verdict fields, and what the
+ * command ends with when the run did not pass (exit 5 for a red, 14 for an
+ * engine that changed under the tests).
+ *
+ * @param result - The run
+ * @param extra - Further verdict fields, such as `results=`
+ */
+export function gtestReport(result: GtestResult, extra: VerdictFields = {}): TestReport {
+  const deciding =
+    result.runs.find((run) => run.verdict.reason === result.reason) ?? result.runs[0];
+  const cases = deciding?.cases ?? [];
+  const skipped = count(cases, 'SKIP');
+  const fields: VerdictFields = {
+    reason: result.reason,
+    note: deciding?.verdict.note,
+    tests: cases.length,
+    unexpected: cases.filter((entry) => entry.unexpected).length,
+    skipped: skipped > 0 ? skipped : undefined,
+    unfinished: deciding?.verdict.unfinished,
+    runs:
+      result.plan.repeat > 1
+        ? `${result.runs.filter((run) => run.verdict.reason === undefined).length}/${result.plan.repeat}`
+        : undefined,
+    'orphans-reaped': result.reaped > 0 ? result.reaped : undefined,
+    log: result.log,
+    ...extra,
+  };
+  const lines = result.runs.flatMap((run) => runLines(run, result));
+  if (result.engineMoved !== undefined) {
+    lines.push(
+      `The engine changed while the tests ran, so the result was discarded: ${result.engineMoved.slice(0, 10).join(', ')}`
+    );
+  }
+  const failure =
+    result.reason === undefined
+      ? undefined
+      : result.reason === 'inconclusive'
+        ? new FireForgeError(
+            'test-inconclusive',
+            `The engine changed while the tests ran (${(result.engineMoved ?? []).slice(0, 5).join(', ')}); the result was discarded.`,
+            {
+              exitCode: ExitCode.INCONCLUSIVE,
+              hint: 'Run the tests again once the engine is quiet.',
+            }
+          )
+        : new FireForgeError('test-failure', `The tests did not pass (reason=${result.reason}).`, {
+            exitCode: ExitCode.BUILD_ERROR,
+            hint: `The lines above say what failed; the complete output is ${result.log}.`,
+          });
+  return {
+    lines,
+    document: resultsDocument(result),
+    pass: result.pass,
+    fields,
+    ...(failure === undefined ? {} : { failure }),
+  };
+}

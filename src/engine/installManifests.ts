@@ -191,3 +191,36 @@ export async function deliveryOf(
   }
   return 'live';
 }
+
+/**
+ * The planned test files the object directory does not install under
+ * `_tests`: the manifest `mach test` installs from names every test file one
+ * by one (or by a pattern), and a file added since the test backend was
+ * generated is in none of its entries.
+ *
+ * @param engineDir - The engine the object directory was built from
+ * @param objDir - The object directory
+ * @param tests - Engine-relative test files
+ * @returns The files no entry names; empty when the object directory has no such manifest, so nothing can be told
+ */
+export async function testsUnknownToBuild(
+  engineDir: string,
+  objDir: string,
+  tests: readonly string[]
+): Promise<string[]> {
+  const content = await readTextIfExists(
+    join(objDir, '_build_manifests', 'install', TEST_MANIFEST)
+  );
+  if (content === undefined || tests.length === 0) return [];
+  const roots = [...new Set([toPosixPath(engineDir), toPosixPath(await realPath(engineDir))])];
+  const index: InstallIndex = { files: new Map(), patterns: [] };
+  parse(index, content, roots, { base: join(objDir, '_tests'), atTest: true });
+  return tests.filter(
+    (test) =>
+      !index.files.has(test) &&
+      !index.patterns.some(
+        (entry) =>
+          test.startsWith(`${entry.base}/`) && entry.pattern.test(test.slice(entry.base.length + 1))
+      )
+  );
+}

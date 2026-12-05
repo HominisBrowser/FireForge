@@ -205,5 +205,17 @@ describe('compactOrders', () => {
       '132 ui-d',
     ]);
     expect(ranged.retired).toEqual([]);
+
+    const reserved = {
+      patches: rows([100, 'ui-a'], [105, 'ui-fixed'], [110, 'ui-b']),
+      retired: [],
+    };
+    compactOrders(
+      policy({
+        reservedRanges: [{ from: 105, to: 105, allowed: [{ filename: '105-ui-fixed.patch' }] }],
+      }),
+      reserved
+    );
+    expect(reserved.patches.map((row) => row.order)).toEqual([100, 105, 106]);
   });
 });

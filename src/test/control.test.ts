@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { describeLabels, judgeLabels, labelRefusal, matchesLabel } from './control.js';
+import {
+  describeLabels,
+  greenDispatches,
+  greenFor,
+  type GreenRun,
+  judgeLabels,
+  labelRefusal,
+  matchesLabel,
+  unaccounted,
+} from './control.js';
+import { labelOverlap } from './controlDiff.js';
+import type { TestPlan } from './plan.js';
 import type { AssertionFailure } from './rawLog.js';
 import type { TestRunResult } from './run.js';
 
@@ -15,6 +26,13 @@ const mochitest: AssertionFailure = {
   assertion: 'the guard holds',
   status: 'FAIL',
   expected: 'PASS',
+};
+
+const browserTask: AssertionFailure = {
+  assertion: 'test_the_overlay_reaches_the_edges',
+  status: 'FAIL',
+  expected: 'PASS',
+  message: 'the overlay reaches all three inner edges - Got 2, expected 3',
 };
 
 /** A mutated run whose repetitions produced these reds. */
@@ -38,6 +56,75 @@ describe('control labels', () => {
     expect(matchesLabel(mochitest, 'the guard')).toBe(false);
   });
 
+  it('matches a browser red by its test function or by its assertion message', () => {
+    expect(matchesLabel(browserTask, 'test_the_overlay_reaches_the_edges')).toBe(true);
+    expect(matchesLabel(browserTask, 'the overlay reaches all three inner edges')).toBe(true);
+    expect(
+      matchesLabel(browserTask, 'the overlay reaches all three inner edges - Got 2, expected 3')
+    ).toBe(true);
+    expect(matchesLabel(browserTask, 'the overlay')).toBe(false);
+    // A timed-out waitForCondition: its condition's message sits in the details of an uncaught exception.
+    const timedOut = {
+      ...browserTask,
+      message:
+        'Uncaught exception in test - the confirmation names the full address - timed out after 50 tries',
+    };
+    expect(matchesLabel(timedOut, 'the confirmation names the full address')).toBe(true);
+    expect(matchesLabel(timedOut, 'Uncaught exception in test')).toBe(true);
+    expect(matchesLabel(timedOut, 'the confirmation')).toBe(false);
+    // Two assertions of one task: a label for each names both reds, a label for one leaves the other unnamed.
+    const second = { ...browserTask, message: 'different pixels reach each edge' };
+    expect(
+      judgeLabels(
+        ['the overlay reaches all three inner edges', 'different pixels reach each edge'],
+        [browserTask, second]
+      ).matched
+    ).toBe(true);
+    expect(
+      judgeLabels(['the overlay reaches all three inner edges'], [browserTask, second])
+    ).toMatchObject({ matched: false, unrelated: [second] });
+  });
+
+  it('names the reds of each file, and says why a later xpcshell label cannot go red', () => {
+    const files = (suite: string): TestRunResult =>
+      ({
+        plan: { repeat: 1 },
+        dispatches: [
+          {
+            run: 1,
+            suite,
+            files: [
+              { test: 'u/test_x.js', failures: [xpcshell] },
+              { test: 'u/test_y.js', failures: [{ ...xpcshell, assertion: 'test_other' }] },
+            ],
+          },
+        ],
+      }) as unknown as TestRunResult;
+    expect(labelRefusal(['elsewhere'], files('xpcshell'))).toBe(
+      'expected "elsewhere"; the run was red at ' +
+        'u/test_x.js: "test_wire_three_streams" (assertion "the stream settled - false == true"); ' +
+        'u/test_y.js: "test_other" (assertion "the stream settled - false == true")'
+    );
+    const stopped = labelRefusal(
+      ['test_wire_three_streams', 'test_other', 'test_later'],
+      files('xpcshell')
+    );
+    expect(stopped).toMatch(/An xpcshell file ends at its first failing assertion/);
+    expect(stopped).toMatch(
+      /name the later one as allowed \(--allow, or "allowed" of a declared control\)/
+    );
+    // Naming the later one as allowed is what the note asks for.
+    expect(
+      labelRefusal(['test_wire_three_streams', 'test_other'], files('xpcshell'), ['test_later'])
+    ).toBeUndefined();
+    expect(
+      labelRefusal(['test_wire_three_streams', 'test_other', 'test_later'], files('mochitest'))
+    ).not.toMatch(/xpcshell/);
+    expect(describeLabels([{ ...browserTask, assertion: '' }])).toBe(
+      'assertion "the overlay reaches all three inner edges - Got 2, expected 3"'
+    );
+  });
+
   it('needs every label met and every red named', () => {
     expect(judgeLabels(['the stream settled'], [xpcshell]).matched).toBe(true);
     expect(judgeLabels(['the stream settled'], [xpcshell, mochitest])).toMatchObject({
@@ -49,6 +136,52 @@ describe('control labels', () => {
       missing: ['elsewhere'],
     });
     expect(judgeLabels([], []).matched).toBe(false);
+  });
+
+  it('accepts a red an allowed label names, and requires none of the allowed labels', () => {
+    // The second red is named by an allowed label: nothing is unrelated.
+    expect(judgeLabels(['the stream settled'], [xpcshell, mochitest], ['the guard holds'])).toEqual(
+      { matched: true, missing: [], unrelated: [] }
+    );
+    // An allowed label that did not go red changes nothing.
+    expect(judgeLabels(['the stream settled'], [xpcshell], ['the guard holds']).matched).toBe(true);
+    expect(labelRefusal(['the stream settled'], run([xpcshell]), ['test_later'])).toBeUndefined();
+    // An expected label stays required, whatever is allowed.
+    expect(judgeLabels(['the guard holds'], [xpcshell], ['the stream settled'])).toMatchObject({
+      matched: false,
+      missing: ['the guard holds'],
+      unrelated: [],
+    });
+    // Allowed labels alone prove nothing.
+    expect(judgeLabels([], [xpcshell], ['the stream settled']).matched).toBe(false);
+    // A red no list names is still held against the control.
+    expect(
+      judgeLabels(['the stream settled'], [xpcshell, mochitest, browserTask], ['the guard holds'])
+    ).toMatchObject({ matched: false, unrelated: [browserTask] });
+    expect(
+      labelRefusal(['the stream settled'], run([xpcshell, browserTask]), ['the guard holds'])
+    ).toBe(
+      'expected "the stream settled" (allowed besides: "the guard holds"); the run was red at ' +
+        '"test_wire_three_streams" (assertion "the stream settled - false == true"), ' +
+        '"test_the_overlay_reaches_the_edges" (assertion "the overlay reaches all three inner edges - Got 2, expected 3")'
+    );
+    // With repetitions, each one needs every expected label; an allowed one may come and go.
+    expect(
+      labelRefusal(['the stream settled'], run([xpcshell, mochitest], [xpcshell]), [
+        'the guard holds',
+      ])
+    ).toBeUndefined();
+    expect(
+      labelRefusal(['the stream settled'], run([xpcshell], [mochitest]), ['the guard holds'])
+    ).toMatch(/in every repetition; repetition 2/);
+  });
+
+  it('refuses a label that is both expected and allowed', () => {
+    expect(labelOverlap(['a', 'b'], ['c'])).toBeUndefined();
+    expect(labelOverlap(['a', 'b'], [])).toBeUndefined();
+    expect(labelOverlap(['a', 'b'], ['b', 'c', 'b'])).toBe(
+      'A label is either expected or allowed, not both: "b".'
+    );
   });
 
   it('names every label a red carried, so a refusal can be copied into --expect', () => {
@@ -67,5 +200,258 @@ describe('control labels', () => {
       /repetition 2/
     );
     expect(labelRefusal(['the stream settled'], run([xpcshell]))).toBeUndefined();
+  });
+});
+
+describe('what a mutated run holds beyond its failing assertions', () => {
+  const failing = { test: 'a/browser_focus.js', started: true, finished: true, status: 'OK' };
+  const mutatedRun = (files: Record<string, unknown>[], kind = 'test-failures'): TestRunResult =>
+    ({
+      plan: { repeat: 1 },
+      dispatches: [{ run: 1, paths: ['a'], verdict: { kind }, files }],
+    }) as unknown as TestRunResult;
+
+  it('is nothing when every file ran to its end and each red file shows an assertion', () => {
+    const run = mutatedRun([
+      { ...failing, expected: 'OK', failures: [mochitest] },
+      {
+        test: 'a/browser_other.js',
+        started: true,
+        finished: true,
+        status: 'OK',
+        expected: 'OK',
+        failures: [],
+      },
+      {
+        test: 'a/test_x.js',
+        started: true,
+        finished: true,
+        status: 'FAIL',
+        expected: 'PASS',
+        failures: [xpcshell],
+      },
+    ]);
+    expect(unaccounted(['the guard holds'], run)).toBeUndefined();
+  });
+
+  it('names a file that crashed beside the expected red, so the control is not caught', () => {
+    const run = mutatedRun([
+      { ...failing, expected: 'OK', failures: [mochitest] },
+      {
+        test: 'a/browser_crash.js',
+        started: true,
+        finished: true,
+        status: 'CRASH',
+        expected: 'OK',
+        failures: [],
+      },
+    ]);
+    // The labels alone are met, also with an allowed label beside them: a crash is no red a label names.
+    expect(labelRefusal(['the guard holds'], run)).toBeUndefined();
+    expect(labelRefusal(['the guard holds'], run, ['a later red'])).toBeUndefined();
+    expect(unaccounted(['the guard holds'], run)).toBe(
+      'expected "the guard holds" and nothing else; besides its failing assertions the run had a/browser_crash.js ended CRASH'
+    );
+  });
+
+  it('names a subtest that timed out beside the expected red of an ordinary file end', () => {
+    const timeout = { assertion: 'the wait', status: 'TIMEOUT', expected: 'PASS' };
+    const run = mutatedRun([{ ...failing, expected: 'OK', failures: [mochitest, timeout] }]);
+    expect(unaccounted(['the guard holds'], run)).toBe(
+      'expected "the guard holds" and nothing else; besides its failing assertions the run had a/browser_focus.js with "the wait" ending TIMEOUT'
+    );
+  });
+
+  it('names a timeout, a file that never started or never finished, a red with no assertion, and a dispatch that was no test failure', () => {
+    const run = mutatedRun([
+      {
+        test: 'a/t.js',
+        started: true,
+        finished: true,
+        status: 'TIMEOUT',
+        expected: 'OK',
+        failures: [],
+      },
+      { test: 'a/n.js', started: false, finished: false, failures: [] },
+      { test: 'a/u.js', started: true, finished: false, failures: [] },
+      {
+        test: 'a/e.js',
+        started: true,
+        finished: true,
+        status: 'ERROR',
+        expected: 'OK',
+        failures: [],
+        message: 'uncaught',
+      },
+    ]);
+    expect(unaccounted(['x'], run)).toContain(
+      'a/t.js ended TIMEOUT; a/n.js never started; a/u.js never finished; a/e.js ended ERROR with no failing assertion (uncaught)'
+    );
+    expect(unaccounted(['x'], mutatedRun([], 'crash'))).toContain('a ended as crash');
+  });
+
+  it('takes an allowed label that is what the harness said of a file that timed out, and no such label for a crash', () => {
+    const ended = (status: string, message: string): Record<string, unknown>[] => [
+      {
+        test: 'u/test_purge.js',
+        started: true,
+        finished: true,
+        status,
+        expected: 'PASS',
+        failures: [xpcshell],
+        message,
+      },
+    ];
+    const timedOut = mutatedRun(ended('TIMEOUT', 'Test timed out'));
+    expect(unaccounted(['x'], timedOut)).toContain('u/test_purge.js ended TIMEOUT');
+    expect(unaccounted(['x'], timedOut, ['Test timed out'])).toBeUndefined();
+    expect(
+      unaccounted(['x'], mutatedRun(ended('CRASH', 'Test crashed')), ['Test crashed'])
+    ).toContain('u/test_purge.js ended CRASH');
+  });
+});
+
+describe('greenDispatches', () => {
+  const A = 'browser/test/browser_a.js';
+  const B = 'browser/test/browser_b.js';
+  const file = (test: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    test,
+    planned: true,
+    started: true,
+    finished: true,
+    unexpected: false,
+    failures: [],
+    ...extra,
+  });
+  const ran = (
+    path: string,
+    repetition = 1,
+    extra: Record<string, unknown> = {}
+  ): Record<string, unknown> => ({
+    run: repetition,
+    suite: 'mochitest',
+    paths: [path],
+    exitCode: 0,
+    attempts: 1,
+    verdict: { kind: 'pass' },
+    silentSegfault: false,
+    files: [file(path)],
+    ...extra,
+  });
+  const planned = (path: string): Record<string, unknown> => ({
+    suite: 'mochitest',
+    paths: [path],
+    restart: false,
+  });
+  /** A passed run of A and B, one browser each, with `plan` and `rest` laid over it. */
+  const lane = (
+    dispatches: Record<string, unknown>[],
+    plan: Record<string, unknown> = {},
+    rest: Record<string, unknown> = {}
+  ): TestRunResult =>
+    ({
+      pass: true,
+      plan: { repeat: 1, headed: false, dispatches: [planned(A), planned(B)], ...plan },
+      dispatches,
+      ...rest,
+    }) as unknown as TestRunResult;
+
+  it('gives the invocations that passed with nothing unexpected; the window is recorded beside them, not in them', () => {
+    expect(greenDispatches(lane([ran(A), ran(B)]))).toEqual([planned(A), planned(B)]);
+    // What a headed run passed is told apart from a headless one where it is taken: see `greenFor`.
+    expect(greenDispatches(lane([ran(A), ran(B)], { headed: true }))).toEqual([
+      planned(A),
+      planned(B),
+    ]);
+  });
+
+  it.each([
+    ['was retried after a harness failure', { attempts: 2 }],
+    ['did not end as a pass', { verdict: { kind: 'test-failures' } }],
+    ['exited non-zero', { exitCode: 1 }],
+    ['died without a word', { silentSegfault: true }],
+    ['holds an unexpected result', { files: [file(A, { unexpected: true })] }],
+    ['holds a failed assertion', { files: [file(A, { failures: [mochitest] })] }],
+    ['holds a file that never finished', { files: [file(A, { finished: false })] }],
+    ['holds a file the harness skipped', { files: [file(A, { skipped: true })] }],
+    ['holds no record of its file', { files: [] }],
+    [
+      'holds an unexpected result the harness wrote beside its file',
+      { files: [file(A), file('automation.py', { planned: false, unexpected: true })] },
+    ],
+  ])('leaves out an invocation that %s', (_what, extra) => {
+    expect(greenDispatches(lane([ran(A, 1, extra), ran(B)]))).toEqual([planned(B)]);
+  });
+
+  it('takes nothing from a run that was red, moved under the harness, or ran its tests another way', () => {
+    const both = [ran(A), ran(B)];
+    expect(greenDispatches(lane(both, {}, { pass: false }))).toEqual([]);
+    expect(greenDispatches(lane(both, {}, { engineMoved: ['browser/base/x.js'] }))).toEqual([]);
+    expect(greenDispatches(lane(both, { env: { SUITE_SETTING: 'on' } }))).toEqual([]);
+    expect(greenDispatches(lane(both, { machArgs: ['--setpref=a=b'] }))).toEqual([]);
+    expect(greenDispatches(lane(both, { uploadDir: '/tmp/upload' }))).toEqual([]);
+    expect(greenDispatches(lane(both, { shuffle: 7 }))).toEqual([]);
+    expect(greenDispatches(lane(both, { throttle: true }))).toEqual([]);
+    expect(greenDispatches(lane(both, { profileFiles: ['/p/prefs.js'] }))).toEqual([]);
+    expect(greenDispatches(lane(both, { coverageDir: '/tmp/cov' }))).toEqual([]);
+  });
+
+  it('asks every repetition of a stress run to have passed', () => {
+    const twice = { repeat: 2 };
+    expect(greenDispatches(lane([ran(A, 1), ran(B, 1), ran(A, 2), ran(B, 2)], twice))).toHaveLength(
+      2
+    );
+    expect(
+      greenDispatches(
+        lane([ran(A, 1), ran(B, 1), ran(A, 2, { verdict: { kind: 'crash' } }), ran(B, 2)], twice)
+      )
+    ).toEqual([planned(B)]);
+    expect(greenDispatches(lane([ran(A, 1), ran(B, 1), ran(B, 2)], twice))).toEqual([planned(B)]);
+  });
+});
+
+describe('greenFor', () => {
+  const A = 'browser/test/browser_a.js';
+  const B = 'browser/test/browser_b.js';
+  const dispatch = (path: string): GreenRun['dispatches'][number] => ({
+    suite: 'mochitest',
+    paths: [path],
+    restart: false,
+  });
+  const green = (extra: Partial<GreenRun> = {}): GreenRun => ({
+    from: 'lane:a',
+    engineDir: '/e',
+    tree: 'tree-1',
+    headed: false,
+    build: 'built-1',
+    dispatches: [dispatch(A)],
+    ...extra,
+  });
+  const plan = (extra: Record<string, unknown> = {}): TestPlan =>
+    ({ repeat: 1, headed: false, dispatches: [dispatch(A)], ...extra }) as unknown as TestPlan;
+  const take = (run: GreenRun, wanted: TestPlan = plan()): string | undefined =>
+    greenFor(wanted, [run], 'tree-1', 'built-1')?.from;
+
+  it('takes a run of the same tree, build and window that passed every invocation of the plan', () => {
+    expect(take(green())).toBe('lane:a');
+    expect(take(green({ headed: true }), plan({ headed: true }))).toBe('lane:a');
+    expect(take(green({ dispatches: [dispatch(A), dispatch(B)] }))).toBe('lane:a');
+  });
+
+  it('takes no headed run for a headless control and no headless run for a headed one', () => {
+    expect(take(green({ headed: true }))).toBeUndefined();
+    expect(take(green({ headed: false }), plan({ headed: true }))).toBeUndefined();
+  });
+
+  it('takes no run of another build or tree', () => {
+    expect(take(green({ build: 'built-2' }))).toBeUndefined();
+    expect(take(green({ tree: 'tree-2' }))).toBeUndefined();
+  });
+
+  it('takes no run that left out an invocation of the plan, or a plan that is repeated or runs another way', () => {
+    expect(take(green({ dispatches: [dispatch(B)] }))).toBeUndefined();
+    expect(take(green(), plan({ dispatches: [dispatch(A), dispatch(B)] }))).toBeUndefined();
+    expect(take(green(), plan({ repeat: 2 }))).toBeUndefined();
+    expect(take(green(), plan({ env: { SUITE_SETTING: 'on' } }))).toBeUndefined();
   });
 });

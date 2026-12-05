@@ -7,7 +7,7 @@
  */
 import { dirname, relative, resolve } from 'node:path';
 
-import { ExitCode, FireForgeError } from '../kernel/errors.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { readTextIfExists, toPosixPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { FIREFOX_GLOBALS_SHIM, LIT_TYPES_SHIM, LOOSE_LIT_SHIM, TEST_HARNESS_SHIM } from './shim.js';
@@ -330,6 +330,21 @@ export function judgeDiagnostic(
   }
   const severity = diagnostic.category === ts.DiagnosticCategory.Error ? 'error' : 'warning';
   return { severity, message, code };
+}
+
+/**
+ * The finding for a compiler that threw instead of answering, a stack
+ * overflow on a type built from itself among the causes. It sits on the file
+ * that was being checked, or on the program when none was.
+ *
+ * @param error - What the compiler threw
+ * @param program - The program as the message names it
+ */
+export function compilerFailure(error: unknown, program: string): string {
+  return (
+    `The TypeScript compiler failed here (${toError(error).message}), so the rest of ${program} was not checked. ` +
+    'A type that is built from itself without end does this: look at the last type-level edit.'
+  );
 }
 
 /**

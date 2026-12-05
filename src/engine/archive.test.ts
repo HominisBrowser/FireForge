@@ -225,6 +225,25 @@ describe('ensureArchive', () => {
     expect(await readFile(path, 'utf8')).toBe(bytes);
   });
 
+  it('reports a body that fails after the headers as a download failure', async () => {
+    const reset: typeof fetch = () =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('partial'));
+              controller.error(new TypeError('terminated'));
+            },
+          })
+        )
+      );
+    await expect(ensureArchive(host(), pin, { fetch: reset })).rejects.toMatchObject({
+      code: 'download-failed',
+      exitCode: 3,
+      message: expect.stringContaining('terminated') as string,
+    });
+  });
+
   it('reports a release Mozilla does not publish', async () => {
     const missing: typeof fetch = () => Promise.resolve(new Response('', { status: 404 }));
     await expect(ensureArchive(host(), pin, { fetch: missing })).rejects.toMatchObject({

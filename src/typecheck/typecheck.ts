@@ -27,6 +27,7 @@ import { hash } from '../kernel/hash.js';
 import type { JsonObject } from '../kernel/json.js';
 import {
   checkOwnedTypes,
+  compilerFailure,
   composeShim,
   type EngineReader,
   type Finding,
@@ -295,9 +296,7 @@ function checkProject(run: ProjectRun, configFile: string): ProjectResult {
     noEmit: true,
     allowJs: parsed.options.allowJs ?? true,
     checkJs: parsed.options.checkJs ?? true,
-    incremental: false,
   };
-  delete options.tsBuildInfoFile;
   const base = withGeckoDomTypes(ts, ts.createCompilerHost(options));
   const host: import('typescript').CompilerHost = {
     ...base,
@@ -310,7 +309,6 @@ function checkProject(run: ProjectRun, configFile: string): ProjectResult {
     // Files keep the names the layout gives them, links included.
     realpath: (fileName) => fileName,
   };
-  const program = ts.createProgram([...parsed.fileNames, shimPath], options, host);
   const resolved = new Map<string, boolean>();
   const isResolved = (file: string, specifier: string): boolean => {
     const key = `${file}\0${specifier}`;
@@ -321,14 +319,27 @@ function checkProject(run: ProjectRun, configFile: string): ProjectResult {
     }
     return hit;
   };
-  for (const diagnostic of [
-    ...program.getOptionsDiagnostics(),
-    ...program.getGlobalDiagnostics(),
-    ...program.getSyntacticDiagnostics(),
-    ...program.getSemanticDiagnostics(),
-  ]) {
-    keep(diagnostic, isResolved);
+  // Semantic diagnostics are asked file by file, so a compiler that throws names the file it was on.
+  const semantic: import('typescript').Diagnostic[] = [];
+  let checking: string | undefined;
+  try {
+    const program = ts.createProgram([...parsed.fileNames, shimPath], options, host);
+    for (const diagnostic of [
+      ...program.getOptionsDiagnostics(),
+      ...program.getGlobalDiagnostics(),
+      ...program.getSyntacticDiagnostics(),
+    ]) {
+      keep(diagnostic, isResolved);
+    }
+    for (const file of program.getSourceFiles()) {
+      checking = file.fileName;
+      semantic.push(...program.getSemanticDiagnostics(file));
+    }
+  } catch (error: unknown) {
+    const where = checking === undefined ? project : displayPath(run.request, run.layout, checking);
+    issues.push(fileIssue(where, compilerFailure(error, `project ${project}`)));
   }
+  for (const diagnostic of ts.sortAndDeduplicateDiagnostics(semantic)) keep(diagnostic, isResolved);
   return { project, filesChecked: parsed.fileNames.length, issues };
 }
 

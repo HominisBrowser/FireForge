@@ -85,6 +85,16 @@ describe('runTypecheck', () => {
     );
   });
 
+  it('checks a composite project', async () => {
+    await writeTree(dir(), {
+      'project/lib/jsconfig.json': JSCONFIG.replace('"checkJs"', '"composite":true,"checkJs"'),
+      'project/lib/lib.js': 'export const n = 1;\n',
+    });
+    const report = await runTypecheck(request({ typecheck: { projects: ['lib/jsconfig.json'] } }));
+    expect(issues(report)).toEqual([]);
+    expect(report.projects.map((result) => result.filesChecked)).toEqual([1]);
+  });
+
   it('applies the shared shim, a per-project override, and undefinedIdentifiers', async () => {
     await writeTree(dir(), {
       'project/types/shim.d.ts': 'declare var gMine: number;\n',
@@ -172,6 +182,56 @@ describe('runTypecheck', () => {
     ]);
     expect(report.projects[0]?.issues[0]?.message).toContain('correct the path');
     expect(report.projects[0]?.issues[1]?.message).toContain('install it');
+  });
+
+  it('names the file the compiler failed on, and still checks the other programs', async () => {
+    // Each return type is inferred from the next function's, which overflows the checker's stack.
+    const overflow =
+      Array.from({ length: 4000 }, (_, at) => `function f${at}() { return f${at + 1}(); }\n`).join(
+        ''
+      ) + 'function f4000() { return 1; }\nexport { f0 };\n';
+    await writeTree(dir(), {
+      'project/one/jsconfig.json': JSCONFIG,
+      'project/one/a.mjs': '/** @type {number} */\nexport const n = "x";\n',
+      'project/one/deep.mjs': overflow,
+      'project/two/jsconfig.json': JSCONFIG,
+      'project/two/b.mjs': '/** @type {number} */\nexport const n = "x";\n',
+    });
+    const report = await runTypecheck(
+      request(
+        {
+          typecheck: { projects: ['one/jsconfig.json', 'two/jsconfig.json'] },
+          patchLint: { checkJs: true },
+        },
+        [
+          { path: 'browser/Deep.sys.mjs', after: overflow },
+          { path: 'browser/tests/browser_a.js', after: '/** @type {number} */\nconst n = "x";\n' },
+        ]
+      )
+    );
+    const failed = (program: string): string =>
+      `The TypeScript compiler failed here (Maximum call stack size exceeded), so the rest of ${program} was not checked. ` +
+      'A type that is built from itself without end does this: look at the last type-level edit.';
+    expect(issues(report)).toEqual([
+      ['one/jsconfig.json', 'one/deep.mjs', '1', 'error', failed('project one/jsconfig.json')],
+      [
+        'one/jsconfig.json',
+        'one/a.mjs',
+        '2',
+        'error',
+        "Type 'string' is not assignable to type 'number'.",
+      ],
+      [
+        'two/jsconfig.json',
+        'two/b.mjs',
+        '2',
+        'error',
+        "Type 'string' is not assignable to type 'number'.",
+      ],
+    ]);
+    expect(report.owned.map((finding) => [finding.path, finding.line, finding.message])).toEqual([
+      ['browser/Deep.sys.mjs', 1, failed('the program of browser/Deep.sys.mjs')],
+    ]);
   });
 
   it('skips a project that inherits checkJs false, reporting no files checked', async () => {

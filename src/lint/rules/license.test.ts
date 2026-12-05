@@ -13,7 +13,6 @@ describe('licenseHeader', () => {
   it.each([
     ['EUPL-1.2', 'js', '/* SPDX-License-Identifier: EUPL-1.2 */'],
     ['EUPL-1.2', 'hash', '# SPDX-License-Identifier: EUPL-1.2'],
-    ['MPL-2.0', 'js', licenseHeader('MPL-2.0', 'js')],
   ] as const)('%s in %s style', (license, style, expected) => {
     expect(licenseHeader(license, style)).toBe(expected);
   });

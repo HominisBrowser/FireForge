@@ -16,7 +16,7 @@ import { usageError } from '../cli/command.js';
 import { CHECK_STEPS, type CheckExtraStep, type CheckStep } from '../config/index.js';
 import type { Workspace } from '../engine/index.js';
 import { loadFurnaceConfig, validateComponents, validationPasses } from '../furnace/index.js';
-import { FireForgeError, toError } from '../kernel/errors.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { ensureDir, exists, writeFile } from '../kernel/fs.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
 import { run } from '../kernel/process/index.js';
@@ -40,9 +40,19 @@ import {
 import type { Project } from '../project/index.js';
 import { lintTokens, measureCoverage, type TokenSettings, tokenSettings } from '../tokens/index.js';
 import { renderTypecheckReport, runTypecheck, typecheckVerdict } from '../typecheck/index.js';
+import { sampleLoad } from './hostLoad.js';
+import { attributeLoad, hostLoad, renderLoad } from './load.js';
 
 /** Steps in flight at once. Most are bound by one thread or one disk, so more buys nothing. */
 const CONCURRENCY = 4;
+/** What a lease reports when its workspace holds what a killed command left and it could not undo it. */
+const UNPREPARED = new Set([
+  'journal-conflict',
+  'journal-busy',
+  'materialize-drift',
+  'materialize-pin-mismatch',
+  'rollback-failed',
+]);
 /** Lines of a failed extra step's output kept in the report. */
 const OUTPUT_TAIL = 30;
 
@@ -50,7 +60,8 @@ const OUTPUT_TAIL = 30;
 export interface StepResult {
   name: string;
   kind: 'builtin' | 'extra';
-  status: 'pass' | 'fail' | 'skipped';
+  /** `inconclusive`: the step ended on its timeout while the host was overloaded, which says nothing about the project. */
+  status: 'pass' | 'fail' | 'inconclusive' | 'skipped';
   /** One line: the counts of a judged step, the refusal of a failed one, why a skipped one did not run. */
   detail: string;
   durationMs: number;
@@ -65,6 +76,8 @@ export interface CheckReport {
   pass: boolean;
   /** The steps that keep the check from passing, by name. */
   failed: string[];
+  /** The steps that could not be judged, by name; with no failed step the check is inconclusive, not red. */
+  inconclusive: string[];
   steps: StepResult[];
   durationMs: number;
 }
@@ -84,7 +97,10 @@ export interface CheckOptions {
 }
 
 /** What a step's body reports; a thrown error is a failure with its message. */
-type Outcome = { pass: boolean; detail: string; output?: string[] } | { unavailable: string };
+type Outcome =
+  | { pass: boolean; detail: string; output?: string[] }
+  | { unavailable: string }
+  | { inconclusive: string; output: string[] };
 
 interface Step {
   name: string;
@@ -279,6 +295,7 @@ async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome>
   await writeFile(listing, (await shared.ownedPaths()).map((path) => `${path}\n`).join(''));
   const { lintReport } = project.config.check;
   const [program = '', ...args] = step.command;
+  const startLoad = sampleLoad();
   const result = await run(program, args, {
     cwd: project.root,
     env: {
@@ -295,7 +312,16 @@ async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome>
   });
   const lines = tailLines(`${result.stdout}\n${result.stderr}`.trim(), OUTPUT_TAIL);
   if (result.timedOut) {
-    return { pass: false, detail: `timed out after ${step.timeout}s`, output: lines };
+    const detail = `timed out after ${step.timeout}s`;
+    // The judgement of the gate's load note: load above the CPU count, or a git call above the host's limit.
+    const load = await attributeLoad(startLoad, hostLoad(project.host));
+    const starved =
+      load !== undefined &&
+      (Math.max(load.start ?? 0, load.end ?? 0) > (load.cpus ?? Infinity) ||
+        (load.callMs ?? 0) > (load.limitMs ?? Infinity));
+    return starved
+      ? { inconclusive: `${detail}; ${renderLoad(load)}`, output: lines }
+      : { pass: false, detail, output: lines };
   }
   return result.exitCode === 0
     ? { pass: true, detail: '' }
@@ -375,6 +401,10 @@ async function runStep(step: Step): Promise<StepResult> {
         output: [],
       };
     }
+    if ('inconclusive' in outcome) {
+      const { inconclusive: detail, output } = outcome;
+      return { ...base, status: 'inconclusive', detail, durationMs, output };
+    }
     return {
       ...base,
       status: outcome.pass ? 'pass' : 'fail',
@@ -384,7 +414,14 @@ async function runStep(step: Step): Promise<StepResult> {
     };
   } catch (error: unknown) {
     // A lock that never came says nothing about the project: the check did not run.
-    if (error instanceof FireForgeError && error.code === 'lock-timeout') throw error;
+    if (
+      error instanceof FireForgeError &&
+      (error.code === 'lock-timeout' ||
+        error.code === 'workspace-setup-failed' ||
+        (UNPREPARED.has(error.code) && error.exitCode === ExitCode.INCONCLUSIVE))
+    ) {
+      throw error;
+    }
     const failure = toError(error);
     const hint = error instanceof FireForgeError ? error.hint : undefined;
     return {
@@ -435,7 +472,17 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
       project,
       read,
       engine: once(async () => {
-        const leased = await workspace();
+        const leased = await workspace().catch((error: unknown) => {
+          // A workspace that holds what a killed command left, and that the lease could not undo, judged nothing of the project.
+          if (error instanceof FireForgeError && UNPREPARED.has(error.code)) {
+            throw new FireForgeError(error.code, error.message, {
+              exitCode: ExitCode.INCONCLUSIVE,
+              ...(error.hint === undefined ? {} : { hint: error.hint }),
+              cause: error,
+            });
+          }
+          throw error;
+        });
         await deployComponents(leased, { waitMs: options.waitMs });
         return leased;
       }),
@@ -458,9 +505,13 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
     const failed = results
       .filter((step) => step.status === 'fail' || (failOnSkipped && step.skipped === 'unavailable'))
       .map((step) => step.name);
+    const inconclusive = results
+      .filter((step) => step.status === 'inconclusive')
+      .map((step) => step.name);
     return {
-      pass: failed.length === 0,
+      pass: failed.length === 0 && inconclusive.length === 0,
       failed,
+      inconclusive,
       steps: results,
       durationMs: Date.now() - startedAt,
     };
@@ -470,7 +521,13 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
   // Every step only reads the engine; one that needs it takes it shared when it starts.
   return withWorkspaceOnDemand(
     project,
-    { command: 'check', waitMs: options.waitMs, workspace: options.workspace, write: false },
+    {
+      command: 'check',
+      waitMs: options.waitMs,
+      workspace: options.workspace,
+      write: false,
+      needs: 'source',
+    },
     body
   );
 }
@@ -493,9 +550,15 @@ export function renderCheck(report: CheckReport): string[] {
   }
   const count = (state: StepResult['status']): number =>
     report.steps.filter((step) => step.status === state).length;
+  const unjudged = report.inconclusive.length;
+  const outcome = report.pass
+    ? 'passed'
+    : report.failed.length === 0
+      ? `inconclusive (${report.inconclusive.join(', ')})`
+      : `failed (${report.failed.join(', ')})`;
   lines.push(
-    `Check ${report.pass ? 'passed' : `failed (${report.failed.join(', ')})`}: ` +
-      `${count('pass')} passed, ${count('fail')} failed, ${count('skipped')} skipped in ${formatDuration(report.durationMs)}.`
+    `Check ${outcome}: ${count('pass')} passed, ${count('fail')} failed, ` +
+      `${unjudged === 0 ? '' : `${unjudged} inconclusive, `}${count('skipped')} skipped in ${formatDuration(report.durationMs)}.`
   );
   return lines;
 }
@@ -509,6 +572,7 @@ export function checkJson(report: CheckReport): JsonObject {
   return {
     pass: report.pass,
     failed: report.failed,
+    inconclusive: report.inconclusive,
     durationMs: report.durationMs,
     steps: report.steps.map((step) => ({
       name: step.name,

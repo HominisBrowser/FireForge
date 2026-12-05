@@ -301,14 +301,14 @@ function parsed(next: string, file: string): string {
 export function addSubscript(content: string, name: string, marker: string): string | undefined {
   const file = 'browser-main.js';
   const program = parseScript(content, file);
-  const wanted = `/content/${name}.js`;
+  const wanted = `chrome://browser/content/${name}.js`;
   const urls: string[] = [];
   walkJs(program, (node) => {
     const url = loadedScript(node);
     if (url !== undefined) urls.push(url);
     return undefined;
   });
-  if (urls.some((url) => url.endsWith(wanted))) return undefined;
+  if (urls.includes(wanted)) return undefined;
   const loaders: { start: number; end: number }[] = [];
   walkJs(program, (node) => {
     if (node.type === 'TryStatement' && loadsScript(node.block)) loaders.push(node);
@@ -328,7 +328,7 @@ export function addSubscript(content: string, name: string, marker: string): str
     [
       `// ${marker} wire-subscript ${name}`,
       'try {',
-      `  Services.scriptloader.loadSubScript("chrome://browser/content/${name}.js", this);`,
+      `  Services.scriptloader.loadSubScript("${wanted}", this);`,
       '} catch (e) {',
       `  console.error("Failed to load ${name}.js:", e);`,
       '}',

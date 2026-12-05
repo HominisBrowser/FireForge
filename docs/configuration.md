@@ -2,7 +2,7 @@
 
 # Configuration
 
-A project is configured by `fireforge.json` at its root, and its components by `furnace.json` beside it. Both are checked against a schema on every command: a wrong type or value names the key path, and an unknown key is refused with the nearest known key. Invalid configuration exits 2.
+A project is configured by `fireforge.json` at its root, and its components by `furnace.json` beside it. Each is checked against a schema where a command reads it: `fireforge.json` by every command that loads the project (`config get` reads the document as written, `version` reads neither file), `furnace.json` by the commands that use the components. A wrong type or value names the key path, and an unknown key is refused with the nearest known key. Invalid configuration exits 2.
 
 Read and change `fireforge.json` through the schema:
 
@@ -15,7 +15,7 @@ npx fireforge config set patchLint.rules '{"jsdoc-class-method": "warning"}'
 
 `config set` reads the value as JSON when the key accepts that (`4`, `true`, `["a"]`) and as text otherwise, validates the whole file with the change, and rewrites only the changed value, keeping the rest of the file's layout.
 
-`config set` does not change `mode`, because the mode moves together with the `source` block and the files that hold the owned changes; it fails with the code `config-mode-switch` (exit 8) and names the route. `fireforge migrate` converts a patch-mode project to source mode. Going back is `fireforge export`, then a hand edit that sets `mode` to `patches` and removes `source` ([source-workflow.md](source-workflow.md#coming-from-patch-mode-going-back)).
+`config set` does not change `mode`, because the mode moves together with the `source` block and the files that hold the owned changes; it fails with the code `config-mode-switch` (exit 8) and names the route. `fireforge migrate --to-source` converts a patch-mode project to source mode; plain `fireforge migrate` upgrades the format ([migrating.md](migrating.md)). Going back is `fireforge export`, then a hand edit that sets `mode` to `patches` and removes `source` ([source-workflow.md](source-workflow.md#coming-from-patch-mode-going-back)).
 
 Paths are project-relative unless the table says engine-relative (a path inside Firefox, such as `browser/base/content/browser.js`). Neither kind may be absolute or climb out with `..`. Globs use `*` within one path segment and `**` across segments.
 
@@ -61,33 +61,38 @@ Change the pin with `fireforge rebase --to <version>`, which also moves the proj
 
 ## `build`
 
-| Key                              | Type        | Default  | Meaning                                                                     |
-| -------------------------------- | ----------- | -------- | --------------------------------------------------------------------------- |
-| `build.jobs`                     | integer ≥ 1 | mach's   | Parallel jobs for `mach build`; `build -j` overrides it                     |
-| `build.release.overlay`          | path        | required | Captured mozconfig fragment appended last for a release build               |
-| `build.release.secrets.variable` | string      | required | Environment variable the release build receives the secrets directory in    |
-| `build.release.secrets.files`    | array       | required | File names that must be in that directory; a release missing one is refused |
-| `build.release.outputs`          | array       |          | Paths in the release object directory to collect, such as `dist/*.dmg`      |
+| Key                              | Type        | Default  | Meaning                                                                                              |
+| -------------------------------- | ----------- | -------- | ---------------------------------------------------------------------------------------------------- |
+| `build.jobs`                     | integer ≥ 1 | mach's   | Parallel jobs for `mach build`; `build -j` overrides it                                              |
+| `build.release.overlay`          | path        | required | Captured mozconfig fragment appended last for a release build                                        |
+| `build.release.secrets`          | object      |          | Secret files the overlay reads; a release without the block reads none                               |
+| `build.release.secrets.variable` | string      | required | Environment variable the release build receives the secrets directory in                             |
+| `build.release.secrets.files`    | array       | required | File names that must be in that directory; a release missing one is refused                          |
+| `build.release.outputs`          | array       |          | Paths in the release object directory to collect, such as `dist/*.dmg`; `*` only in the last segment |
 
 `fireforge package --release` builds with `build.release` in an object directory of its own, emptied first, and leaves the development build alone. The secrets directory is set per host as `releaseSecrets` in `~/.fireforge/host.json`; the release build gets it in the environment variable `secrets.variable` names, and a release whose secrets are declared is refused while that directory is unset or lacks one of `secrets.files`.
 
-A release collects `build.release.outputs` and a `release.json` (the pin including its candidate, the overlay's digest, the build date, the secret file names, the collected paths) into `.fireforge/release-output` or the directory `--out` names. Every declared output must exist before anything in that directory is touched, the outputs and `release.json` are put in place together (the previous ones come back if that fails), and a directory that overlaps the release object directory is refused.
+A release collects `build.release.outputs` and a `release.json` (the pin including its candidate, the overlay's digest, the build date, the secret file names, the collected paths, the links that were replaced) into `.fireforge/release-output` or the directory `--out` names. Every declared output must exist before anything in that directory is touched, the outputs and `release.json` are put in place together (when that fails, the previous ones are put back, and when that fails too, a warning names the directory that holds them), and a directory that overlaps the release object directory is refused.
+
+The collected outputs do not depend on the host they were built on. A symbolic link among them whose target is not collected with it (an absolute link, or one that leaves the collected paths, such as a library the build links from the toolchain directory under `~/.mozbuild`) is replaced by a copy of the file or directory it points at, with the modes kept. A relative link stays a link when it leads, from where it lies among the collected outputs, to the collected copy of what it pointed at, as inside an application bundle; inside a directory that replaced a link, a link that reaches the directory's own files by way of its original name is replaced by a copy as well. The command prints each replaced link, `--json` lists them as `materialized` (`{ path, target }`), and so does `release.json`. A link whose target does not exist fails the release with `release-output-dangling-link` before the output directory is touched.
 
 ## `buildAudit`
 
 After a build, FireForge warns about front-end files that changed since the previous build and that nothing packages: such a file builds without complaint and is simply absent from the browser.
 
-| Key                              | Type   | Default  | Meaning                                                    |
-| -------------------------------- | ------ | -------- | ---------------------------------------------------------- |
-| `buildAudit.unpackaged[].path`   | path   | required | Engine-relative path, exact or with `*` inside one segment |
-| `buildAudit.unpackaged[].reason` | string | required | Why the file is never packaged                             |
+A file counts as packaged when an install manifest of the finished build installs it, or when a `jar.mn` or `moz.build` in its directory or above it names it. A `jar.mn` names a file by a path, by a glob, or through its locale tree: a source written with `%`, such as `browser (%browser/**/*.ftl)` under `[localization]`, names the en-US files beside the manifest (`browser/locales/en-US/browser/**/*.ftl` for `browser/locales/jar.mn`).
+
+| Key                              | Type   | Default  | Meaning                                                        |
+| -------------------------------- | ------ | -------- | -------------------------------------------------------------- |
+| `buildAudit.unpackaged[].path`   | path   | required | Engine-relative path, exact or with `*` inside one segment     |
+| `buildAudit.unpackaged[].reason` | string | required | Why the file is never packaged, for review; no report shows it |
 
 ## `test`
 
-| Key                           | Type              | Default | Meaning                                                                                                                      |
-| ----------------------------- | ----------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `test.mochitestPorts`         | `fixed` \| `auto` | `fixed` | `auto` lets a run proceed while another workspace holds the Marionette port or, where the harness can move, a server port    |
-| `test.harnessFailurePatterns` | array             |         | Regular expressions of output lines meaning the browser failed before any test ran; such a run reads `crash`, not `no-tests` |
+| Key                           | Type              | Default | Meaning                                                                                                                                                                                                                                    |
+| ----------------------------- | ----------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `test.mochitestPorts`         | `fixed` \| `auto` | `auto`  | `auto` lets a run use other mochitest server ports while the usual ones are taken, where the harness can move; `fixed` keeps the usual ports, and such a run runs beside no other browser run on the host ([testing.md](testing.md#ports)) |
+| `test.harnessFailurePatterns` | array             |         | Regular expressions of output lines meaning the browser failed before any test ran; such a run reads `crash`, not `no-tests`                                                                                                               |
 
 ## `patchLint`
 
@@ -100,8 +105,9 @@ The quality rules over owned changes ([quality.md](quality.md)).
 | `patchLint.waivers[].group`            | string                        | required  | The group: a patch or component name such as `ui-sidebar`, or the full group ID            |
 | `patchLint.waivers[].rule`             | rule ID                       | required  | The rule waived                                                                            |
 | `patchLint.waivers[].max`              | integer ≥ 0                   |           | Largest measurement still waived; without it the rule is waived at any size                |
-| `patchLint.waivers[].reason`           | string                        | required  | Why the waiver exists                                                                      |
+| `patchLint.waivers[].reason`           | string                        | required  | Why the waiver exists; lint output shows it for a waiver with `max` or `files`             |
 | `patchLint.waivers[].share`            | `product` \| `test`           |           | Share of the group a `large-patch-lines` ceiling bounds; needs `max`                       |
+| `patchLint.waivers[].files`            | array                         |           | Globs of engine paths: the waiver covers only findings in matching files; not with `share` |
 | `patchLint.checkJs`                    | boolean                       | `false`   | Type-check created modules (`checkjs-type-error`)                                          |
 | `patchLint.checkJsStrict`              | boolean                       | `false`   | Run checkJs with `strict` and `noImplicitAny`; needs `checkJs`                             |
 | `patchLint.checkJsCompilerOptions`     | object                        |           | Overrides after the strict preset; needs `checkJsStrict` (see below)                       |
@@ -135,38 +141,38 @@ The quality rules over owned changes ([quality.md](quality.md)).
 
 **`tokenScales[]`** entries:
 
-| Key             | Type                      | Meaning                                                                          |
-| --------------- | ------------------------- | -------------------------------------------------------------------------------- |
-| `properties`    | array, required           | CSS properties governed: exact names or `*`-suffixed prefixes such as `padding*` |
-| `prefix`        | string or array, required | Custom-property prefix of the scale tokens, such as `--mybrowser-space-`         |
-| `allowLiterals` | array                     | Literal values accepted without a token; `*` is a wildcard                       |
-| `allow`         | array                     | Further custom properties accepted: exact names or `*`-suffixed prefixes         |
-| `allowInCalc`   | array                     | Literal values accepted only inside `calc()`, `min()`, `max()` or `clamp()`      |
-| `offsetCap`     | number ≥ 0                | Largest total px a declaration may subtract from scale tokens in a math function |
-| `exclude`       | array                     | Engine-relative globs of files the scale skips                                   |
-| `minFiles`      | integer ≥ 1               | Fewest created stylesheets that must declare a governed property                 |
-| `allowValues`   | array                     | Reviewed declarations accepted as written: `{ "property", "value", "reason" }`   |
+| Key             | Type                      | Meaning                                                                                                       |
+| --------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `properties`    | array, required           | CSS properties governed: exact names or `*`-suffixed prefixes such as `padding*`                              |
+| `prefix`        | string or array, required | Custom-property prefix of the scale tokens, such as `--mybrowser-space-`                                      |
+| `allowLiterals` | array                     | Literal values accepted without a token; `*` is a wildcard                                                    |
+| `allow`         | array                     | Further custom properties accepted: exact names or `*`-suffixed prefixes                                      |
+| `allowInCalc`   | array                     | Literal values accepted only inside `calc()`, `min()`, `max()` or `clamp()`                                   |
+| `offsetCap`     | number ≥ 0                | Largest total px a declaration may subtract from scale tokens in a math function                              |
+| `exclude`       | array                     | Engine-relative globs of files the scale skips                                                                |
+| `minFiles`      | integer ≥ 1               | Fewest created stylesheets that must declare a governed property                                              |
+| `allowValues`   | array                     | Reviewed declarations accepted as written: `{ "property", "value", "reason" }`; the reason is for review only |
 
 ## `patchPolicy`
 
 Which upstream files owned changes may touch, and how the patch queue is ordered ([quality.md](quality.md#policy), [patch-workflow.md](patch-workflow.md#queue-operations-patch)).
 
-| Key                                                    | Type              | Default  | Meaning                                                                                                                                        |
-| ------------------------------------------------------ | ----------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `patchPolicy.ranges`                                   | array             | required | Order bands owned by categories: `{ "from", "to", "category" }`, inclusive, not overlapping                                                    |
-| `patchPolicy.reservedRanges`                           | array             |          | Order bands for listed exceptional patches: `{ "from", "to", "allowed" }`                                                                      |
-| `patchPolicy.reservedRanges[].allowed[].filename`      | string            | required | Group ID of the exception: the patch file name allowed in the range, or in source mode the component                                           |
-| `patchPolicy.reservedRanges[].allowed[].files`         | array             |          | Exact upstream files the exception may change outside the allowlist; any when absent                                                           |
-| `patchPolicy.reservedRanges[].allowed[].adr`           | path              |          | Decision record documenting the exception                                                                                                      |
-| `patchPolicy.reservedRanges[].allowed[].documentation` | path              |          | Documentation of the exception                                                                                                                 |
-| `patchPolicy.filenamePattern`                          | string            |          | Regular expression with named captures `order`, `category` and `slug` every patch file name must match                                         |
-| `patchPolicy.requireDescription`                       | boolean           | `false`  | An empty patch description is a violation                                                                                                      |
-| `patchPolicy.allowGaps`                                | boolean           | `true`   | Allow unoccupied orders within a category range                                                                                                |
-| `patchPolicy.mutationMode`                             | `error` \| `warn` | `error`  | How queue operations treat a policy problem they would add: `error` refuses it; `warn` reports it and lowers the policy lint rules to warnings |
-| `patchPolicy.upstreamAllowlist`                        | array             |          | Globs, or entries `{ "path", "addOnly", "marker", "retiredPaths" }`, naming the upstream files owned changes may modify                        |
-| `patchPolicy.addOnlyMarker`                            | string            |          | Marker for `addOnly` entries that set none                                                                                                     |
-| `patchPolicy.scopeRules`                               | array             |          | `{ "group", "files" }`: groups whose ID matches the `group` regular expression touch only files matching `files`                               |
-| `patchPolicy.verifyDocumentPaths`                      | boolean           | `false`  | Require the `adr` and `documentation` paths of reserved exceptions to exist                                                                    |
+| Key                                                    | Type              | Default  | Meaning                                                                                                                                                                                                        |
+| ------------------------------------------------------ | ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `patchPolicy.ranges`                                   | array             | required | Order bands owned by categories: `{ "from", "to", "category" }`, inclusive, not overlapping                                                                                                                    |
+| `patchPolicy.reservedRanges`                           | array             |          | Order bands for listed exceptional patches: `{ "from", "to", "allowed" }`                                                                                                                                      |
+| `patchPolicy.reservedRanges[].allowed[].filename`      | string            | required | Group ID of the exception: the patch file name allowed in the range, or in source mode the component                                                                                                           |
+| `patchPolicy.reservedRanges[].allowed[].files`         | array             |          | Exact upstream files the exception may change outside the allowlist; any when absent                                                                                                                           |
+| `patchPolicy.reservedRanges[].allowed[].adr`           | path              |          | Decision record documenting the exception                                                                                                                                                                      |
+| `patchPolicy.reservedRanges[].allowed[].documentation` | path              |          | Documentation of the exception                                                                                                                                                                                 |
+| `patchPolicy.filenamePattern`                          | string            |          | Regular expression with named captures `order`, `category` and `slug` every patch file name must match                                                                                                         |
+| `patchPolicy.requireDescription`                       | boolean           | `false`  | An empty patch description is a violation                                                                                                                                                                      |
+| `patchPolicy.allowGaps`                                | boolean           | `true`   | Allow unoccupied orders within a category range                                                                                                                                                                |
+| `patchPolicy.mutationMode`                             | `error` \| `warn` | `error`  | How queue operations treat a policy problem they would add: `error` refuses it; `warn` reports it and lowers the policy lint rules to warnings                                                                 |
+| `patchPolicy.upstreamAllowlist`                        | array             |          | Globs, or entries `{ "path", "addOnly", "marker", "retiredPaths" }`, naming the upstream files owned changes may modify; `addOnly` needs a marker (its own or `addOnlyMarker`), `retiredPaths` needs `addOnly` |
+| `patchPolicy.addOnlyMarker`                            | string            |          | Marker for `addOnly` entries that set none                                                                                                                                                                     |
+| `patchPolicy.scopeRules`                               | array             |          | `{ "group", "files" }`: groups whose ID matches the `group` regular expression touch only files matching `files`                                                                                               |
+| `patchPolicy.verifyDocumentPaths`                      | boolean           | `false`  | Require the `adr` and `documentation` paths of reserved exceptions to exist                                                                                                                                    |
 
 ## `typecheck`
 
@@ -202,35 +208,63 @@ The composed static check ([quality.md](quality.md#check)).
 
 What `fireforge gate` runs besides `check`. [gate.md](gate.md) explains each entry with an example.
 
-| Key                             | Type                                      | Default  | Meaning                                                                                                                   |
-| ------------------------------- | ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `gate.build`                    | `ui` \| `full`                            | `ui`     | The build the gate runs; a workspace that needs a full build gets one either way                                          |
-| `gate.documents`                | array                                     |          | Globs of paths that change nothing the gate tests; a pattern without a slash matches a file name at any depth             |
-| `gate.lanes[].id`               | string                                    | required | Lane ID: lowercase letters, digits, `.`, `_`, `-`                                                                         |
-| `gate.lanes[].files`            | array                                     | required | Engine-relative globs or literal paths of the tests                                                                       |
-| `gate.lanes[].exclude`          | array                                     |          | Tests left out of `files`                                                                                                 |
-| `gate.lanes[].dispatch`         | `shards` \| `one-browser` \| `standalone` | `shards` | A browser per file, one browser for all, or a restart between files                                                       |
-| `gate.lanes[].headed`           | boolean                                   | `false`  | Runs with a visible window, holding the display                                                                           |
-| `gate.lanes[].env`              | map                                       |          | Harness environment; a value starting `{artifacts}` names a path in the lane's output directory                           |
-| `gate.lanes[].uploadDir`        | boolean                                   | `false`  | Gives the harness a `MOZ_UPLOAD_DIR` in the lane's output directory                                                       |
-| `gate.lanes[].machArgs`         | array                                     |          | `--setpref=<name>=<value>` arguments whose value names no path                                                            |
-| `gate.lanes[].validate.command` | array                                     | required | Argument vector run after a clean harness exit: `node <script>` or a committed script; `{artifacts}` expands              |
-| `gate.stress[]`                 | lane keys, plus `repeat`                  |          | A lane run `repeat` (integer ≥ 1, required) times; every repetition must pass                                             |
-| `gate.controls[].id`            | string                                    | required | Control ID                                                                                                                |
-| `gate.controls[].diff`          | path                                      | required | Committed diff holding the mutation                                                                                       |
-| `gate.controls[].test`          | engine path                               | required | Test that must catch it                                                                                                   |
-| `gate.controls[].assertions`    | array                                     | required | Labels of the reds it must produce, every one and no other                                                                |
-| `gate.runs[].id`                | string                                    | required | Run ID                                                                                                                    |
-| `gate.runs[].smokeExit`         | integer ≥ 1                               | required | Seconds the console is watched before the browser is ended                                                                |
-| `gate.runs[].headless`          | boolean                                   | `false`  | Starts without a window                                                                                                   |
-| `gate.runs[].args`              | array                                     |          | Arguments for the browser                                                                                                 |
-| `gate.runs[].consoleAllowFile`  | path                                      |          | Committed file of console line patterns the smoke start accepts                                                           |
-| `gate.runs[].validate.command`  | array                                     | required | As on a lane                                                                                                              |
-| `gate.acceptance[].id`          | string                                    | required | Acceptance ID                                                                                                             |
-| `gate.acceptance[].reason`      | string                                    | required | What the person decides                                                                                                   |
-| `gate.acceptance[].evidence`    | array                                     |          | `lane:<id>`, `stress:<id>`, `control:<id>` or `run:<id>` entries whose outputs the person looks at; each must be declared |
+| Key                                     | Type                                      | Default  | Meaning                                                                                                                                                                                                                                           |
+| --------------------------------------- | ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gate.build`                            | `ui` \| `full`                            | `ui`     | The build the gate runs; a workspace that needs a full build gets one either way                                                                                                                                                                  |
+| `gate.documents`                        | array                                     |          | Globs of paths that change nothing the gate tests; a pattern without a slash matches a file name at any depth                                                                                                                                     |
+| `gate.lanes[].id`                       | string                                    | required | Lane ID: lowercase letters, digits, `.`, `_`, `-`                                                                                                                                                                                                 |
+| `gate.lanes[].files`                    | array                                     | required | Engine-relative globs or literal paths of the tests                                                                                                                                                                                               |
+| `gate.lanes[].exclude`                  | array                                     |          | Tests left out of `files`                                                                                                                                                                                                                         |
+| `gate.lanes[].dispatch`                 | `shards` \| `one-browser` \| `standalone` | `shards` | A browser per file, one browser for all, or a browser per file in the harness's standalone mode                                                                                                                                                   |
+| `gate.lanes[].headed`                   | boolean                                   | `false`  | Runs with a visible window, holding the display                                                                                                                                                                                                   |
+| `gate.lanes[].quiet`                    | boolean                                   | `false`  | Runs while no compile runs on the host: it waits for compiles, and compiles wait for it                                                                                                                                                           |
+| `gate.lanes[].env`                      | map                                       |          | Harness environment; a value starting `{artifacts}` names a path in the lane's output directory                                                                                                                                                   |
+| `gate.lanes[].uploadDir`                | boolean                                   | `false`  | Gives the harness a `MOZ_UPLOAD_DIR` in the lane's output directory                                                                                                                                                                               |
+| `gate.lanes[].machArgs`                 | array                                     |          | `--setpref=<name>=<value>` arguments whose value names no path                                                                                                                                                                                    |
+| `gate.lanes[].validate.command`         | array                                     | required | Argument vector run after a clean harness exit, and after tests that ran to their end red: `node <script>` or a committed script; `{artifacts}` expands                                                                                           |
+| `gate.lanes[].scenes.dir`               | string                                    | required | Where the lane writes its PNG scenes: `{artifacts}` or a path under it ([gate.md](gate.md#scenes))                                                                                                                                                |
+| `gate.lanes[].scenes.tolerance.channel` | integer 0 to 255                          | `24`     | A pixel differs when its red, green, blue or alpha differs by more than this                                                                                                                                                                      |
+| `gate.lanes[].scenes.tolerance.ratio`   | number 0 to 1                             | `0.0005` | A scene has changed when more than this share of its pixels differ                                                                                                                                                                                |
+| `gate.lanes[].scenes.masks[].scene`     | string                                    | required | Glob over scene names the mask applies to                                                                                                                                                                                                         |
+| `gate.lanes[].scenes.masks[].rect`      | array                                     | required | `[x, y, width, height]` in pixels: what lies inside never counts                                                                                                                                                                                  |
+| `gate.lanes[].scenes.volatile`          | array                                     |          | Globs of scenes that vary from run to run: compared and listed apart, never counted as changed                                                                                                                                                    |
+| `gate.lanes[].scenes.variants`          | array                                     |          | Name suffixes of the looks of a scene: on the page, a scene named `<scene>-<variant>` shares the row of `<scene>`, in this order                                                                                                                  |
+| `gate.lanes[].scenes.acceptance`        | string                                    |          | The `gate.acceptance` entry the comparison decides: owed exactly when a scene differs; it must be declared                                                                                                                                        |
+| `gate.lanes[].paths`                    | array                                     |          | Globs of repository paths that can affect the lane: it runs only when a path changed since the verified commit matches one ([gate.md](gate.md#lanes-owed))                                                                                        |
+| `gate.lanes[].deep`                     | boolean                                   | `false`  | Left out of a landing gate: only a deep run runs it ([gate.md](gate.md#the-deep-run))                                                                                                                                                             |
+| `gate.stress[]`                         | lane keys but `scenes`, plus `repeat`     |          | A lane run `repeat` (integer ≥ 1, required) times; every repetition must pass                                                                                                                                                                     |
+| `gate.gtest[].id`                       | string                                    | required | Native test entry ID                                                                                                                                                                                                                              |
+| `gate.gtest[].filters`                  | array                                     | required | googletest filters of the engine's native tests, joined into one run; a filter that excludes tests with `-` stands alone                                                                                                                          |
+| `gate.gtest[].repeat`                   | integer ≥ 1                               | `1`      | How many times the tests run; every repetition must pass                                                                                                                                                                                          |
+| `gate.gtest[].env`                      | map                                       |          | Environment of the test process, under the rules of a lane's `env`                                                                                                                                                                                |
+| `gate.gtest[].deep`                     | boolean                                   | `false`  | Left out of a landing gate: only a deep run runs it                                                                                                                                                                                               |
+| `gate.controls[].id`                    | string                                    | required | Control ID                                                                                                                                                                                                                                        |
+| `gate.controls[].diff`                  | path                                      | required | Committed diff holding the mutation                                                                                                                                                                                                               |
+| `gate.controls[].test`                  | engine path                               | required | Test that must catch it                                                                                                                                                                                                                           |
+| `gate.controls[].assertions`            | array                                     | required | Labels of the reds it must produce, every one, and no other but those in `allowed`: assertion messages or test function names, one per entry                                                                                                      |
+| `gate.controls[].allowed`               | array                                     |          | Labels of reds it may also produce and need not: a red they name is not held against it                                                                                                                                                           |
+| `gate.controls[].headed`                | boolean                                   | `false`  | Runs its test with a visible window, holding the display                                                                                                                                                                                          |
+| `gate.controls[].lane`                  | string                                    |          | The ID of a declared lane whose way of running a test the control takes: its `dispatch`, `env` (`{artifacts}` is the control's output directory), `machArgs`, `uploadDir` and window                                                              |
+| `gate.controls[].deep`                  | boolean                                   | `false`  | Left out of a landing gate: only a deep run runs it                                                                                                                                                                                               |
+| `gate.runs[].id`                        | string                                    | required | Run ID                                                                                                                                                                                                                                            |
+| `gate.runs[].smokeExit`                 | integer ≥ 1                               | required | Seconds the console is watched before the browser is ended                                                                                                                                                                                        |
+| `gate.runs[].headless`                  | boolean                                   | `false`  | Starts without a window                                                                                                                                                                                                                           |
+| `gate.runs[].args`                      | array                                     |          | Arguments for the browser                                                                                                                                                                                                                         |
+| `gate.runs[].consoleAllowFile`          | path                                      |          | Committed file of console line patterns the smoke start accepts                                                                                                                                                                                   |
+| `gate.runs[].validate.command`          | array                                     | required | As on a lane                                                                                                                                                                                                                                      |
+| `gate.acceptance[].id`                  | string                                    | required | Acceptance ID                                                                                                                                                                                                                                     |
+| `gate.acceptance[].reason`              | string                                    | required | What the person decides                                                                                                                                                                                                                           |
+| `gate.acceptance[].evidence`            | array                                     |          | `lane:<id>`, `stress:<id>`, `gtest:<id>`, `control:<id>` or `run:<id>` entries whose outputs the person looks at; each must be declared                                                                                                           |
+| `gate.acceptance[].paths`               | array                                     |          | Globs of repository paths: the acceptance is owed only when a path changed since the verified commit matches one; a scene comparison that names the acceptance decides instead                                                                    |
+| `gate.controlWorkers`                   | integer ≥ 1                               | `2`      | The most workspaces the controls of one gate run in at once: its own, and built ones of the pool that are free ([gate.md](gate.md#controls-in-several-workspaces))                                                                                |
+| `gate.laneWorkers`                      | integer ≥ 1                               | `1`      | The most workspaces the lanes, stress runs and native test entries of one gate run in at once: its own, and built ones of the pool that are free; one in source mode with `gate.build` at `full` ([gate.md](gate.md#lanes-in-several-workspaces)) |
+| `gate.budgetMinutes`                    | number > 0                                |          | Minutes a full gate may take: one that takes longer says so in one line, with its three longest entries; the verdict is unchanged ([gate.md](gate.md#budgetminutes))                                                                              |
+| `gate.deep.paths`                       | array                                     |          | Globs of repository paths: a deep run is owed once one changed since the last deep pass, as it is once a path a deep lane or stress run is about changed ([gate.md](gate.md#the-deep-run))                                                        |
+| `gate.deep.commits`                     | integer ≥ 0                               |          | A deep run is owed once HEAD is more than this many commits ahead of the last deep pass                                                                                                                                                           |
+| `gate.deep.days`                        | number ≥ 0                                |          | A deep run is owed once the last deep pass is older than this many days                                                                                                                                                                           |
+| `gate.deep.grace`                       | number ≥ 0                                |          | Days a deep run may stay owed: after them a landing gate runs the deep entries itself                                                                                                                                                             |
 
-IDs are unique within each list.
+IDs are unique within each list. Without `gate.deep` no deep run is ever owed, and a landing gate never runs a deep entry.
 
 ## `exportQueue`
 
@@ -250,6 +284,26 @@ How a source-mode `export` groups created files into patches ([source-workflow.m
 | ------------------- | ----------- | ------------------------------------ | -------------------------------------------------------------------- |
 | `wire.subscriptDir` | engine path | `browser/base/content`               | Directory of wired chrome subscripts                                 |
 | `wire.domTarget`    | engine path | `browser/base/content/browser.xhtml` | Top-level chrome document that wired DOM fragments are included into |
+
+## `workspace`
+
+What a workspace's engine needs before a command works in it ([workspaces.md](workspaces.md#workspace-setup)), and who replaces the workspaces left on a Firefox the project no longer builds on ([workspaces.md](workspaces.md#renewing-after-a-firefox-move)).
+
+| Key                         | Type               | Default  | Meaning                                                                                                                                                                                                    |
+| --------------------------- | ------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspace.setup[].name`    | string             | required | Step name: lowercase letters, digits and dashes; unique in the list                                                                                                                                        |
+| `workspace.setup[].command` | array              | required | Argument vector run in the engine directory, once per workspace; the step is done on exit 0                                                                                                                |
+| `workspace.setup[].inputs`  | array              |          | Engine-relative files, read as materialized; the step runs again when one's content changes                                                                                                                |
+| `workspace.setup[].timeout` | integer ≥ 1        | `1800`   | Seconds before the step is killed and fails the command with `workspace-setup-failed`                                                                                                                      |
+| `workspace.renew`           | `auto` \| `manual` | `auto`   | `auto`: a command that needs a build and finds no built workspace on the project's Firefox first removes the old workspaces no checkout builds on; `manual`: only `fireforge workspace renew` removes them |
+
+## `worktree`
+
+When the repository's landed worktrees and merged branches are removed ([workspaces.md](workspaces.md#clearing-landed-worktrees)).
+
+| Key              | Type                     | Default  | Meaning                                                                                                                                                                     |
+| ---------------- | ------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worktree.clear` | `manual` \| `after-gate` | `manual` | `manual`: only `fireforge worktree clear` removes them; `after-gate`: a full `fireforge gate` that ends verified also clears as its last step, without changing its verdict |
 
 ## `externalToolchains`
 
@@ -302,7 +356,7 @@ The component configuration ([furnace.md](furnace.md)). It is created with `vers
 | `tokenAllowlist`       | array         |                                                 | Custom properties from elsewhere that stylesheets may reference                                                 |
 | `platformPrefixes`     | array         | `["--moz-"]`                                    | Prefixes of platform-owned custom properties                                                                    |
 | `runtimeVariables`     | array         |                                                 | Runtime state channels set from script, accepted as references                                                  |
-| `tokenHostDocuments`   | array         |                                                 | Documents that load the token file                                                                              |
+| `tokenHostDocuments`   | array         |                                                 | Accepted and has no effect                                                                                      |
 | `tokenSiblingSheets`   | map           |                                                 | Sheet glob to the sheets that load beside it                                                                    |
 
 A `custom.<tag>` entry:
@@ -334,10 +388,17 @@ A name may appear once across `stock`, `overrides` and `custom`.
 
 `~/.fireforge/host.json` (under `$FIREFORGE_HOME` when set) configures the host, not a project ([workspaces.md](workspaces.md#host-locks)):
 
-| Key              | Type        | Default | Meaning                                                         |
-| ---------------- | ----------- | ------- | --------------------------------------------------------------- |
-| `buildSlots`     | integer ≥ 1 | `1`     | How many compiles may run at once on this host                  |
-| `releaseSecrets` | string      |         | Absolute directory holding the secret files release builds read |
+| Key                | Type        | Default | Meaning                                                                                                                                                                                                                         |
+| ------------------ | ----------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `buildSlots`       | integer ≥ 1 | `1`     | How many compiles may run at once on this host                                                                                                                                                                                  |
+| `releaseSecrets`   | string      |         | Absolute directory holding the secret files release builds read                                                                                                                                                                 |
+| `keepAwake`        | boolean     | `true`  | Whether `gate` and `test` hold the host awake while they work ([gate.md](gate.md#a-host-that-sleeps-or-loses-its-network))                                                                                                      |
+| `staticWorkspaces` | integer ≥ 0 | `2`     | How many static workspaces FireForge makes per pin by itself, for the commands that only read the source; `0` makes none ([workspaces.md](workspaces.md#static-workspaces))                                                     |
+| `maxWorkspaces`    | integer ≥ 1 |         | The most workspaces of one pin that can be built; `workspace add` refuses a further one. Static workspaces do not count ([workspaces.md](workspaces.md#limits))                                                                 |
+| `minFreeGb`        | number ≥ 0  | `10`    | Gigabytes of free space a volume keeps: below it `workspace add --build` is refused, no static workspace is made, and the gate and a negative control start no work                                                             |
+| `slowCallMs`       | integer ≥ 0 | `75`    | Milliseconds a `git status` in an empty repository may take: when two readings three seconds apart are both slower, the gate starts no work on the host (`host-slow`); `0` turns the check off ([gate.md](gate.md#a-slow-host)) |
+
+Every checkout on the host reads this file with the FireForge it pins. A key the reading version does not know is ignored, with one warning that names it; a key it knows must hold a valid value (`host-config-invalid`, exit 2).
 
 ## Environment variables
 

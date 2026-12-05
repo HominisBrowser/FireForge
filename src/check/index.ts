@@ -6,5 +6,20 @@
  * tests on a clean committed tree; a pass moves `refs/fireforge/verified`.
  */
 export { checkJson, renderCheck, runCheck } from './check.js';
-export { acceptGate, gateFailure, gateStatus, renderGate, renderOwed, runGate } from './gate.js';
-export { VERIFIED_REF } from './record.js';
+export { runGate } from './gate.js';
+export { acceptGate } from './gateAccept.js';
+export {
+  gateFailure,
+  gateVerdict,
+  owedJson,
+  renderDeep,
+  renderGate,
+  renderLanes,
+  renderOwed,
+} from './gateReport.js';
+export { diffScenes, renderScenes } from './gateScenes.js';
+export { detachGate, type GateStatus, gateStatus } from './gateStatus.js';
+export { readCallMs } from './hostSpeed.js';
+export { DEEP_REF, runningEntryJson, VERIFIED_REF } from './record.js';
+export { clearAfterGate, clearingJson, clearWorktrees, renderClearing } from './worktreeClear.js';
+export { listProjectWorktrees, type WorktreeCommand, type WorktreeRow } from './worktrees.js';

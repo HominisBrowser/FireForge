@@ -41,6 +41,7 @@ Feature modules do not register shutdown handlers of their own for files, childr
 
 - Every child process is started through `kernel/process` (`run`, `runBytes`), with an argument vector, never a shell string. That is how the interrupt pipeline knows it.
 - A child that runs in its own process group (`mach`) gets the signal forwarded and is escalated to SIGKILL after its grace; the process does not exit while a child's teardown is still running.
+- A captured child (one whose output FireForge reads, such as `git`) gets no signal. The `stop` phase waits for it up to its bound; one still running then skips undo and release, as an overrun does.
 - Process identity is the pid plus its start time from the kernel (`kernel/process/identity.ts`). A pid alone never grants authority to signal a process or to call a lock holder alive.
 - A descendant that left the process group is signalled only when its command line names a directory this run owns (`kernel/process/tree.ts`). `mach` runs hold the workspace until every process of the run is gone, and `test` sweeps helpers by the run marker in their environment.
 
@@ -52,7 +53,7 @@ All locks go through `kernel/lock.ts`: exclusive, shared, or shared with a holde
 - A holder is identified by pid and start time. It stays a holder while any process group it started under the lock still runs, so a build that outlives a killed FireForge does not overlap the next one.
 - Waiters queue and are served in arrival order. A waiter prints progress after 5 seconds and then every minute, and gives up after its wait (`--wait-lock`, `FIREFORGE_WAIT_LOCK`, default two hours) with `lock-timeout`, exit 15.
 - Locks are not reentrant. Take each lock once, at the outermost point that needs it.
-- The locks in use: the engine lock of a patch-mode project (`.fireforge/locks/engine`, exclusive for writers, shared for `check` and dry runs), one lease lock per pool workspace, the pool lock, the pristine import lock per pin, the host `display` lock, the host `build` lock (shared, limited by `buildSlots`), and the locks over the state document, the source tree, Furnace edits and `fireforge.json` edits.
+- The locks in use: the engine lock of a patch-mode project (`.fireforge/locks/engine`, exclusive for writers, shared for `check` and dry runs), one lease lock per pool workspace, the pool lock, the pristine import lock per pin, the host `display` lock, the host `build` lock (shared, limited by `buildSlots`), the host `quiet` lock (shared by compiles, exclusive for a quiet gate entry), the test port and harness-start locks, and the locks over the state document, the source tree, Furnace edits and `fireforge.json` edits.
 - A command that can wait on a lock takes `--wait-lock`; one that cannot wait does not.
 
 ## Multi-file changes
@@ -62,16 +63,18 @@ Anything that changes more than one file (the patch queue, the engine during imp
 - Before a path is touched, its before-image (a copy, or a copy-on-write clone) and a journal record reach stable storage.
 - The body returning flushes every changed path, then deletes the journal. That deletion is the commit.
 - The body throwing restores the before-images and rethrows. A signal rolls back the same way, after children have stopped.
-- A crash leaves the journal. The next transaction on the same journal path undoes it first, and `fireforge doctor --recover` undoes every one it finds.
+- A crash leaves the journal. The next transaction on the same journal path undoes it first. `fireforge doctor --recover` undoes each one it finds while holding the lock that covers it; one whose lock is held, or that no known lock covers, is listed and left.
 - One journal path serves one transaction at a time; the caller holds the lock that makes that true.
 - Journals live where `doctor` looks for them: as `*.journal` files, or under `journals/`, in the project's `.fireforge/` or a pool workspace's directory.
 - Paths are absolute.
 
-A single-file write uses the atomic replace in `kernel/fs.ts` and needs no journal.
+`temporaryTransaction` journals the same way and undoes the body's changes when it returns as well as when it fails: a negative control's mutation is one.
+
+A single-file write uses the atomic replace in `kernel/fs.ts` and needs no journal. Two commands write several files without one, and git is their undo: `setup` writes each file once, into a directory that holds no project; `migrate --to-source` puts `fireforge.json` back and removes the source roots it wrote when the conversion fails, and removes `patches/` and installs the merge driver only after it succeeded.
 
 ## State documents
 
-- Every state document has a schema and is read through it (`kernel/schema.ts`). One that fails its schema is reported with the command that repairs it, never silently reset.
+- Every state document has a schema and is read through it (`kernel/schema.ts`). A record other work relies on (a ledger, a lock record, the deep-run state) that fails its schema is reported with the command that repairs it, never silently reset. A result that is only reused when it can be read, and is made again otherwise (a recorded gate result, a build baseline), reads as missing.
 - `.fireforge/state.json` is one object of named sections (`project/state.ts`). A module declares its section with `defineStateSection`, reads and updates only that section, and carries the others through untouched. Updates are serialised by a lock and replace the file atomically.
 
 ## Where this is tested

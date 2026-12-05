@@ -62,6 +62,8 @@ export interface JarHeader {
   /** The bracketed prefix of `[localization] @AB_CD@.jar:`, without brackets. */
   base: string | undefined;
   section: number;
+  /** Inside `#if`/`#ifdef`/`#ifndef`. */
+  conditional: boolean;
 }
 
 /** A `%` line: `% content browser %content/browser/ contentaccessible=yes`. */
@@ -175,7 +177,13 @@ export function parseJar(text: string): JarManifest {
         kind = 'header';
         section++;
         jar = header[2];
-        manifest.headers.push({ line: index, jar: header[2] ?? '', base: header[1], section });
+        manifest.headers.push({
+          line: index,
+          jar: header[2] ?? '',
+          base: header[1],
+          section,
+          conditional: depth > 0,
+        });
       } else {
         const offset = inline?.[0].length ?? 0;
         const parsed = parseEntryText(line, offset);
@@ -226,30 +234,73 @@ export function findJarEntries(text: string, query: JarQuery): JarEntry[] {
   );
 }
 
+/** A `relativesrcdir <path>:` line, which moves the locale tree of the section it follows. */
+const RELATIVE_SRCDIR = /^relativesrcdir\s+(\S+?)\s*:\s*$/;
+
+/** The directory each section's `%` sources are read from, when a `relativesrcdir` line names one. */
+function localeRoots(manifest: JarManifest): Map<number, string> {
+  const roots = new Map<number, string>();
+  for (const [index, { text }] of manifest.lines.entries()) {
+    const written = RELATIVE_SRCDIR.exec(text.trim())?.[1];
+    if (written === undefined) continue;
+    const section = manifest.headers.findLast((header) => header.line < index)?.section ?? 0;
+    roots.set(section, written);
+  }
+  return roots;
+}
+
+/** How {@link jarReferences} reads a manifest. */
+export interface JarReferenceOptions {
+  /**
+   * Also list sources with `%`, as the en-US files they name: `%a/*.ftl` in
+   * `browser/locales/jar.mn` is `browser/locales/en-US/a/*.ftl`. Their kind
+   * is `jar-locale-source`.
+   */
+  locale?: boolean;
+}
+
 /**
  * The engine paths a jar manifest's sources name. An entry without
  * parentheses packages the file named by its target's last segment, found
  * beside the manifest, as Firefox's jar maker reads it. A source with `%`
- * lives in the locale tree and is not listed. An included manifest
+ * lives in the locale tree: an en-US build reads it from `en-US/` beside the
+ * manifest, or beside the directory a `relativesrcdir` line of its section
+ * names, and it is listed only with `locale`. An included manifest
  * (`*.inc.mn`) is read from the directory of the manifest that includes it,
  * which the file does not name, so only its root-relative (`/…`) sources
  * are listed.
  *
  * @param manifestPath - Engine-relative path of the manifest
  * @param text - Manifest text
+ * @param options - See {@link JarReferenceOptions}
  */
-export function jarReferences(manifestPath: string, text: string): ManifestReference[] {
+export function jarReferences(
+  manifestPath: string,
+  text: string,
+  options: JarReferenceOptions = {}
+): ManifestReference[] {
   const included = manifestPath.endsWith('.inc.mn');
   const references: ManifestReference[] = [];
-  for (const entry of parseJar(text).entries) {
-    if (entry.localized) continue;
+  const manifest = parseJar(text);
+  const roots = options.locale === true ? localeRoots(manifest) : new Map<number, string>();
+  for (const entry of manifest.entries) {
     const token = entry.source ?? posix.basename(entry.target);
-    if (included && !token.startsWith('/')) continue;
-    const matcher = resolveManifestPath(manifestPath, token);
+    let matcher;
+    if (entry.localized) {
+      if (options.locale !== true || included) continue;
+      const root = roots.get(entry.section);
+      matcher = resolveManifestPath(
+        manifestPath,
+        root === undefined ? `en-US/${token}` : `/${root}/en-US/${token}`
+      );
+    } else {
+      if (included && !token.startsWith('/')) continue;
+      matcher = resolveManifestPath(manifestPath, token);
+    }
     if (matcher !== undefined)
       references.push({
-        kind: 'jar-source',
-        token,
+        kind: entry.localized ? 'jar-locale-source' : 'jar-source',
+        token: entry.localized ? `%${token}` : token,
         line: entry.line,
         text: entry.text.trim(),
         matcher,
@@ -436,7 +487,15 @@ export function insertJarEntry(
     previous = slots[index - 1];
     if (next !== undefined) at = blockStart(manifest, next.line);
     else if (previous !== undefined) at = previous.line + 1;
-    else at = headOfSection(manifest, section);
+    else {
+      if (manifest.headers.find((header) => header.section === section)?.conditional === true) {
+        throw manifestError(
+          'The only place for the entry is inside a preprocessor conditional.',
+          'Add the entry by hand.'
+        );
+      }
+      at = headOfSection(manifest, section);
+    }
   }
 
   const around = previous ?? slots[0];

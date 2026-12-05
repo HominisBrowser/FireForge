@@ -6,7 +6,7 @@
  * is emptied first, so nothing an earlier build left reaches it and the
  * development build stays untouched.
  */
-import { dirname, join, posix, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
@@ -17,6 +17,7 @@ import {
   listDir,
   move,
   pathInfo,
+  readLink,
   readTextIfExists,
   realPath,
   remove,
@@ -27,7 +28,7 @@ import { hash } from '../kernel/hash.js';
 import { writeJson } from '../kernel/json.js';
 import { info, step, warn } from '../kernel/log.js';
 import { escapeRegExp } from '../kernel/text.js';
-import { readHostConfig, withBuildSlot } from './hostLocks.js';
+import { readHostConfig, withBuildSlot, withQuiet } from './hostLocks.js';
 import { machFailure, runMach } from './mach.js';
 import { renderMozconfig } from './mozconfig.js';
 import { requireBuilt } from './objdir.js';
@@ -59,6 +60,16 @@ export interface PackageResult {
   outputs: string[];
   /** A release's output directory, which also holds `release.json`. */
   outputDir?: string;
+  /** The links among a release's outputs that were replaced by what they pointed at. */
+  materialized?: MaterializedLink[];
+}
+
+/** A symbolic link of a release output that was replaced by a copy of its target. */
+export interface MaterializedLink {
+  /** The output path that was a link, relative to the output directory. */
+  path: string;
+  /** The file or directory it pointed at, whose content took its place. */
+  target: string;
 }
 
 /**
@@ -195,6 +206,99 @@ async function publishOutputs(
   }
 }
 
+/** Links followed from one output before the chain is taken for a loop. */
+const LINK_DEPTH = 16;
+
+/** Where a staged copy came from, and which link targets are exported with it. */
+export interface LinkScope {
+  /**
+   * Where an absolute path beside the original lies in the staged copy, or
+   * undefined when it is not part of what is exported.
+   */
+  stagedAt: (target: string) => string | undefined;
+  /** The staged path as the output directory will hold it. */
+  path: string;
+}
+
+/**
+ * Makes a staged output stand on its own: a symbolic link whose target is
+ * not exported with it (an absolute link, or one that leaves the collected
+ * outputs, such as a library linked from the host's toolchain directory) is
+ * replaced by a copy of the file or directory it points at, with modes kept.
+ * A relative link stays a link only when it leads, from where it lies in the
+ * export, to the exported copy of what it pointed at. Links inside a
+ * directory that took a link's place are judged against that directory as
+ * the export names it: one that reaches a file of the directory by way of
+ * the directory's original name would point at nothing there, and is
+ * replaced by a copy too.
+ *
+ * @param staged - The staged copy
+ * @param origin - Where it was copied from, which is what its relative links resolve against
+ * @param scope - See {@link LinkScope}
+ * @param materialized - Receives each replaced link
+ * @throws `release-output-dangling-link` for a link whose target does not
+ *   exist, `release-output-link-loop` for a chain of links that does not end
+ */
+export async function settleLinks(
+  staged: string,
+  origin: string,
+  scope: LinkScope,
+  materialized: MaterializedLink[],
+  depth = 0
+): Promise<void> {
+  const kind = (await pathInfo(staged))?.kind;
+  if (kind === 'directory') {
+    for (const entry of await listDir(staged)) {
+      await settleLinks(
+        join(staged, entry.name),
+        join(origin, entry.name),
+        { ...scope, path: `${scope.path}/${entry.name}` },
+        materialized,
+        depth
+      );
+    }
+    return;
+  }
+  if (kind !== 'symlink') return;
+  const written = await readLink(staged);
+  const target = resolve(dirname(origin), written);
+  let real: string;
+  try {
+    real = await realPath(target);
+  } catch {
+    throw refusal(
+      'release-output-dangling-link',
+      `The release output ${scope.path} is a symbolic link to ${written}, which does not exist`,
+      'Declare an output the release build really produces, or correct what creates the link.'
+    );
+  }
+  // Kept only when the same words, read from where the link will lie, name the exported copy of its target.
+  if (!isAbsolute(written) && resolve(dirname(staged), written) === scope.stagedAt(target)) return;
+  if (depth >= LINK_DEPTH) {
+    throw refusal(
+      'release-output-link-loop',
+      `The release output ${scope.path} leads through more than ${LINK_DEPTH} symbolic links to directories`
+    );
+  }
+  await remove(staged);
+  await cloneTree(real, staged, { allowCopy: true });
+  materialized.push({ path: scope.path, target: real });
+  if ((await pathInfo(staged))?.kind !== 'directory') return;
+  for (const entry of await listDir(staged)) {
+    await settleLinks(
+      join(staged, entry.name),
+      join(real, entry.name),
+      {
+        stagedAt: (inner) =>
+          isInside(real, inner) ? join(staged, relative(real, inner)) : undefined,
+        path: `${scope.path}/${entry.name}`,
+      },
+      materialized,
+      depth + 1
+    );
+  }
+}
+
 async function packageDevelopment(workspace: Workspace): Promise<PackageResult> {
   await requireBuilt(workspace);
   const dist = join(workspace.objDir, 'dist');
@@ -275,22 +379,39 @@ async function packageRelease(
   const env = { MOZCONFIG: mozconfig, MOZ_BUILD_DATE: buildDate, ...secrets };
   const jobs = options.jobs ?? project.config.build?.jobs;
 
-  await withBuildSlot(project.host, options.waitMs, async () => {
-    for (const args of [['build', ...(jobs === undefined ? [] : [`-j${jobs}`])], ['package']]) {
-      step(`Release: mach ${args.join(' ')}`);
-      const result = await runMach(workspace, args, { env });
-      if (result.exitCode !== 0) throw machFailure(`mach ${args.join(' ')}`, result);
-    }
-  });
+  // A compile holds the quiet lock shared, inside its slot, as every build does.
+  await withBuildSlot(project.host, options.waitMs, () =>
+    withQuiet(
+      project.host,
+      {
+        mode: 'shared',
+        waitMs: options.waitMs,
+        info: { command: 'package', checkout: project.root },
+      },
+      async () => {
+        for (const args of [['build', ...(jobs === undefined ? [] : [`-j${jobs}`])], ['package']]) {
+          step(`Release: mach ${args.join(' ')}`);
+          const result = await runMach(workspace, args, { env });
+          if (result.exitCode !== 0) throw machFailure(`mach ${args.join(' ')}`, result);
+        }
+      }
+    )
+  );
 
   // Resolved and staged first: the output directory is not touched until every output is ready.
   const collected = await resolveOutputs(objDir, release.outputs ?? []);
   const staging = tempPathFor(outputDir);
+  const materialized: MaterializedLink[] = [];
+  const stagedAt = (target: string): string | undefined =>
+    collected.some((path) => isInside(join(objDir, path), target))
+      ? join(staging, relative(objDir, target))
+      : undefined;
   try {
     for (const path of collected) {
       const target = join(staging, path);
       await ensureDir(dirname(target));
       await cloneTree(join(objDir, path), target, { allowCopy: true });
+      await settleLinks(target, join(objDir, path), { stagedAt, path }, materialized);
     }
     const { product, version, sha256, candidate } = project.config.firefox;
     await writeJson(join(staging, RELEASE_RECORD), {
@@ -299,6 +420,7 @@ async function packageRelease(
       buildDate,
       secrets: release.secrets?.files ?? [],
       outputs: collected,
+      materialized,
     });
     await publishOutputs(staging, outputDir, [...collected, RELEASE_RECORD]);
   } finally {
@@ -306,7 +428,10 @@ async function packageRelease(
   }
   const outputs = collected.map((path) => join(outputDir, path));
   for (const output of outputs) info(`Release output: ${output}`);
-  return { objDir, outputs, outputDir };
+  for (const link of materialized) {
+    info(`Release output ${link.path} was a symbolic link; it holds a copy of ${link.target}.`);
+  }
+  return { objDir, outputs, outputDir, materialized };
 }
 
 /**
@@ -317,7 +442,10 @@ async function packageRelease(
  * in the release object directory, with one build date across build and
  * package and the host's secrets directory in the declared variable, then
  * copies the declared outputs and a `release.json` (what decided the release;
- * secret file names, never their content) into the output directory. Every
+ * secret file names, never their content) into the output directory. A
+ * symbolic link among the outputs whose target is not exported with it is
+ * replaced by a copy of that target, so the outputs do not depend on the
+ * host they were built on. Every
  * declared output is resolved first and the copies are staged beside the
  * output directory, so a missing output leaves the directory as it was and a
  * failed replacement puts the previous files back. An output directory that
@@ -326,7 +454,8 @@ async function packageRelease(
  * @param workspace - The workspace
  * @param options - See {@link PackageOptions}
  * @throws `build-missing`, `mach-failed`, `release-secrets-missing`,
- *   `release-output-missing` (exit code 5); `release-not-configured`,
+ *   `release-output-missing`, `release-output-dangling-link`,
+ *   `release-output-link-loop` (exit code 5); `release-not-configured`,
  *   `release-overlay-missing`, `release-output-overlaps-build` (exit code 2)
  */
 export function packageBrowser(

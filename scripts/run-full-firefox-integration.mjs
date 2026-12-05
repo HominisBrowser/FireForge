@@ -15,8 +15,8 @@
  * download, bootstrap, `override` of one upstream file plus an edit of the
  * owned copy, build (which materializes the edit into a pool workspace, where
  * it must arrive), test, and `export --out`, whose generated queue must name
- * the file. The project is recreated each run; its build lives in the host
- * pool.
+ * the file. The project is created in the run's artifact directory, so
+ * nothing in the work directory is deleted; its build lives in the host pool.
  *
  * Covered: every step exits 0 against real Firefox, the edit reaches the
  * engine in both modes, and the exported patch or queue names the edited
@@ -40,7 +40,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
-import { access, appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, appendFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,6 +75,7 @@ const report = {
   modes: {},
 };
 
+if (modes.length === 0) throw new Error('FIREFORGE_FULL_MODES names no mode');
 for (const mode of modes) {
   if (mode !== 'patches' && mode !== 'source') {
     throw new Error(`FIREFORGE_FULL_MODES names an unknown mode: ${mode}`);
@@ -237,7 +238,6 @@ async function patchMode(run) {
 }
 
 async function sourceMode(run) {
-  await rm(run.root, { recursive: true, force: true });
   await mkdir(run.root, { recursive: true });
   await fireforge(run, 'setup', ['setup', ...identity, firefoxVersion, '--mode', 'source']);
   git(run.root, ['init', '--quiet']);
@@ -272,7 +272,13 @@ async function main() {
   await mkdir(artifactDir, { recursive: true });
   let failed = false;
   for (const mode of modes) {
-    const run = { mode, root: join(workDir, mode), steps: [], notes: [] };
+    // The source project is made fresh in the run's artifact directory; the patch project is reused.
+    const run = {
+      mode,
+      root: join(mode === 'source' ? artifactDir : workDir, mode),
+      steps: [],
+      notes: [],
+    };
     const record = { root: run.root, steps: run.steps, notes: run.notes };
     report.modes[mode] = record;
     try {

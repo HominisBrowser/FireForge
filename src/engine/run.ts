@@ -49,8 +49,9 @@ export interface RunOptions {
   headless?: boolean;
   /**
    * Smoke start: watch the console for this many seconds, then terminate the
-   * browser. Passes when no unallowed error appeared and the browser was
-   * still running.
+   * browser. Passes when no unallowed error appeared, no allowlist entry went
+   * over its cap, and the browser printed at least one line of its own: still
+   * running when the window elapsed, or a clean exit after printing.
    */
   smokeExit?: number;
   /** Regular expressions of console lines that do not count against a smoke start. */
@@ -249,15 +250,27 @@ async function launch(
   const kept = profile.kept === undefined ? {} : { profile: profile.kept };
   const shot = options.screenshot === undefined ? {} : { screenshot: options.screenshot };
 
-  if (options.smokeExit === undefined) {
-    // The browser's output is shown on stderr: stdout carries the command's result.
-    const capture = await openCapture(options.captureConsole);
-    let exitCode: number;
-    try {
-      ({ exitCode } = await runMach(workspace, machArgs, { onLine: capture.line, hints: false }));
-    } finally {
-      await capture.close();
-    }
+  const smokeExit = options.smokeExit;
+  const scan = smokeExit === undefined ? undefined : createSmokeScan(await readAllowlist(options));
+  // Without smoke, the browser's output is shown on stderr: stdout carries
+  // the command's result.
+  const capture = await openCapture(options.captureConsole);
+  const startedAt = Date.now();
+  let exit: { exitCode: number; timedOut: boolean };
+  try {
+    exit = await runMach(workspace, machArgs, {
+      ...(smokeExit === undefined ? {} : { timeoutMs: smokeExit * 1000 }),
+      hints: false,
+      onLine: (line) => {
+        scan?.line(line);
+        capture.line(line);
+      },
+    });
+  } finally {
+    await capture.close();
+  }
+  if (scan === undefined || smokeExit === undefined) {
+    const { exitCode } = exit;
     // 130 and 143: the operator closed it with Ctrl+C, or it was asked to stop.
     if (exitCode !== 0 && exitCode !== 130 && exitCode !== 143) {
       throw new FireForgeError('browser-exited', `The browser exited ${exitCode}`, {
@@ -268,24 +281,8 @@ async function launch(
     return { exitCode, ...kept, ...shot };
   }
 
-  const scan = createSmokeScan(await readAllowlist(options));
-  const capture = await openCapture(options.captureConsole);
-  const startedAt = Date.now();
-  let exit: { exitCode: number; timedOut: boolean };
-  try {
-    exit = await runMach(workspace, machArgs, {
-      timeoutMs: options.smokeExit * 1000,
-      hints: false,
-      onLine: (line) => {
-        scan.line(line);
-        capture.line(line);
-      },
-    });
-  } finally {
-    await capture.close();
-  }
   const smoke = { ...scan.report(), elapsedMs: Date.now() - startedAt, timedOut: exit.timedOut };
-  reportSmoke(smoke, options.smokeExit);
+  reportSmoke(smoke, smokeExit);
   const failure = smokeFailure(smoke, exit);
   if (failure !== undefined) throw failure;
   return { exitCode: exit.exitCode, smoke, ...kept, ...shot };

@@ -3,8 +3,8 @@
 import { join } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { makeTempDir, pathInfo, remove, writeFile } from '../kernel/fs.js';
-import { objectFormat, resolveRevision } from './repo.js';
+import { makeTempDir, remove, writeFile } from '../kernel/fs.js';
+import { objectFormat } from './repo.js';
 import { git, gitBytes, listPaths, withPrivateIndex } from './run.js';
 
 /** Git ended its answer before every requested object was accounted for. */
@@ -72,14 +72,26 @@ export async function writeBlobs(cwd: string, contents: readonly Uint8Array[]): 
     for (const [index, file] of files.entries()) {
       await writeFile(file, contents[index] ?? new Uint8Array(), { durable: false });
     }
-    const output = await git(['hash-object', '-w', '--no-filters', '--stdin-paths'], {
-      cwd,
-      input: `${files.join('\n')}\n`,
-    });
-    return output.trim().split('\n');
+    return await storeFiles(cwd, files);
   } finally {
     await remove(directory);
   }
+}
+
+/**
+ * Stores files from disk as blobs, byte for byte.
+ *
+ * @param cwd - The repository
+ * @param files - Absolute paths
+ * @returns Their blob ids, in input order
+ */
+export async function storeFiles(cwd: string, files: readonly string[]): Promise<string[]> {
+  if (files.length === 0) return [];
+  const output = await git(['hash-object', '-w', '--no-filters', '--stdin-paths'], {
+    cwd,
+    input: `${files.join('\n')}\n`,
+  });
+  return output.trim().split('\n');
 }
 
 /** One entry of a tree listing. */
@@ -149,76 +161,6 @@ export async function writeTree(
   return withPrivateIndex(cwd, base, async (index) => {
     if (records.length > 0) {
       await git(['update-index', '-z', '--index-info'], { cwd, index, input: records.join('') });
-    }
-    return (await git(['write-tree'], { cwd, index })).trim();
-  });
-}
-
-/** What {@link captureWorktree} captures. */
-export interface CaptureOptions {
-  /** Only these paths (files or directories); default everything. */
-  paths?: readonly string[];
-  /**
-   * Tree-ish whose content stands for everything not captured, and against
-   * which changes are found. Default `HEAD` (an empty tree when unborn);
-   * `null` for an empty tree.
-   */
-  base?: string | null;
-  /** Capture untracked files that ignore rules match, too. */
-  includeIgnored?: boolean;
-}
-
-/** The files whose working-tree state differs from `base` under `paths`. */
-async function changedFiles(
-  cwd: string,
-  base: string | undefined,
-  options: CaptureOptions
-): Promise<string[]> {
-  const found = new Set<string>();
-  const add = (paths: readonly string[]): void => {
-    for (const path of paths) found.add(path);
-  };
-  const scope = options.paths;
-  add(
-    base === undefined
-      ? await listPaths(['ls-files', '-z', '--cached'], scope, { cwd })
-      : await listPaths(['diff', '--name-only', '--no-renames', '-z', base], scope, { cwd })
-  );
-  const others =
-    options.includeIgnored === true ? ['--others'] : ['--others', '--exclude-standard'];
-  add(await listPaths(['ls-files', '-z', ...others], scope, { cwd }));
-  // A file named outright is captured even when ignore rules match it.
-  for (const path of scope ?? []) {
-    const kind = (await pathInfo(join(cwd, path)))?.kind;
-    if (kind === 'file' || kind === 'symlink') found.add(path);
-  }
-  return [...found];
-}
-
-/**
- * Writes a tree of the working tree's current state: `base` with every
- * changed, added and deleted file under `paths` taken from the working
- * tree. Untracked files are included, ignored ones only when asked or named
- * outright. Built in a private index; the repository's index, HEAD and
- * branches do not move.
- *
- * @param cwd - The repository
- * @param options - See {@link CaptureOptions}
- * @returns The tree's id
- */
-export async function captureWorktree(cwd: string, options: CaptureOptions = {}): Promise<string> {
-  const base =
-    options.base === undefined
-      ? await resolveRevision(cwd, 'HEAD', 'tree')
-      : (options.base ?? undefined);
-  const files = await changedFiles(cwd, base, options);
-  return withPrivateIndex(cwd, base, async (index) => {
-    if (files.length > 0) {
-      await git(['update-index', '--add', '--remove', '-z', '--stdin'], {
-        cwd,
-        index,
-        input: files.map((path) => `${path}\0`).join(''),
-      });
     }
     return (await git(['write-tree'], { cwd, index })).trim();
   });

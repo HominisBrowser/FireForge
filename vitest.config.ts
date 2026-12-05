@@ -11,6 +11,8 @@ export default defineConfig({
     include: ['src/**/*.test.ts', 'eslint-rules/**/*.test.js'],
     // The packaging smoke test builds the package; `npm run pack:verify` runs it.
     exclude: ['**/node_modules/**', '**/*.pack.test.ts'],
+    // Gives every volume free space, so no test depends on the disk it runs on.
+    setupFiles: ['src/testing/setup.ts'],
     testTimeout: TIMEOUT_MS,
     hookTimeout: TIMEOUT_MS,
     coverage: {

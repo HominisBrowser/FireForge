@@ -124,6 +124,21 @@ describe('manifestReferences', () => {
     ).toBe(true);
   });
 
+  it('counts a file a jar manifest packages from its locale tree', () => {
+    const manifest = '[localization] @AB_CD@.jar:\n  browser  (%browser/**/*.ftl)\n';
+    expect(
+      manifestReferencesFile(
+        'browser/locales/jar.mn',
+        manifest,
+        'browser/locales/en-US/browser/panel.ftl'
+      )
+    ).toBe(true);
+    expect(
+      manifestReferencesFile('browser/locales/jar.mn', manifest, 'browser/locales/panel.ftl')
+    ).toBe(false);
+    expect(manifestReferences('browser/locales/jar.mn', manifest)).toEqual([]);
+  });
+
   it('reads nothing from a file that is not a manifest', () => {
     expect(manifestReferences('a/Cargo.toml', '["x.js"]\nsupport-files = ["y"]\n')).toEqual([]);
   });

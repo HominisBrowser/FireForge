@@ -100,7 +100,10 @@ async function addDomInclude(
 ): Promise<string | undefined> {
   const text = await session.read(dom.target);
   if (text === undefined) {
-    throw missing(dom.target, 'Pass --target <path>, or set the chrome document in the project.');
+    throw missing(
+      dom.target,
+      'Set wire.domTarget to the chrome document in the project configuration.'
+    );
   }
   const directive = `#include ${posix.relative(posix.dirname(dom.target), dom.file)}`;
   if (new RegExp(`^${escapeRegExp(directive)}$`, 'm').test(text)) return undefined;
@@ -115,7 +118,7 @@ async function addDomInclude(
     throw new FireForgeError(
       'wire-no-anchor',
       `${dom.target} has neither "#include browser-sets.inc" nor <html:body> to insert before.`,
-      { hint: 'Add one of them, or target a chrome document that has one with --target.' }
+      { hint: 'Add one of them, or set wire.domTarget to a chrome document that has one.' }
     );
   }
   lines.splice(at, 0, directive);

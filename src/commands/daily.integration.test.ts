@@ -15,7 +15,7 @@ import { writeTree as writeGitTree } from '../git/index.js';
 import { ExitCode } from '../kernel/errors.js';
 import { type HostPaths, hostPaths, licenseHeader, type Project } from '../project/index.js';
 import { replayQueue } from '../queue/index.js';
-import { type CliResult, runCli, spawnCli } from '../testing/cli.js';
+import { cliJson as json, type CliResult, runCli, spawnCli } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
 import {
   makeEngineProject,
@@ -42,9 +42,6 @@ const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') })
 
 const cli = (project: Pick<Project, 'root'>, ...args: string[]): Promise<CliResult> =>
   runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const json = (result: CliResult): Record<string, unknown> =>
-  JSON.parse(result.stdout) as Record<string, unknown>;
 
 describe('the daily loop in patch mode', () => {
   // A smoke start ends the browser through its process group, which Windows does not have.
@@ -99,6 +96,18 @@ describe('the daily loop in patch mode', () => {
     },
     60_000
   );
+
+  it('takes --jobs and --out only with --release', async () => {
+    const project = await makeEngineProject(dir());
+    for (const flags of [
+      ['--jobs', '2'],
+      ['--out', 'somewhere'],
+    ]) {
+      const result = await cli(project, 'package', ...flags);
+      expect(result.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+      expect(result.stderr).toContain('requires --release');
+    }
+  });
 });
 
 describe('the daily loop in source mode', () => {

@@ -83,9 +83,11 @@ export async function watch(workspace: Workspace, options: WatchOptions = {}): P
   const state = { stopped: false };
   const stopped = (): boolean => state.stopped;
   const follow = async (): Promise<void> => {
-    // `applied` is the input state the engine was last brought to; `failed`
-    // the state a refresh last failed on, with when to try it again.
-    let applied = await signature(project);
+    // `applied` is the input state the engine was last brought to, unknown
+    // until the first refresh goes through: an input may have changed between
+    // the workspace's preparation and now. `failed` is the state a refresh
+    // last failed on, with when to try it again.
+    let applied: string | undefined;
     let failed:
       { signature: string; failures: number; retryAt: number; message: string } | undefined;
     for (;;) {

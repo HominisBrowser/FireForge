@@ -5,14 +5,9 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
+import { acquireLock } from '../kernel/lock.js';
 import { useTempDir } from '../testing/temp.js';
-import {
-  coerceConfigValue,
-  configKeys,
-  getConfigValue,
-  loadConfig,
-  setConfigValue,
-} from './index.js';
+import { coerceConfigValue, getConfigValue, loadConfig, setConfigValue } from './index.js';
 
 const dir = useTempDir();
 
@@ -96,7 +91,7 @@ describe('getConfigValue', () => {
     expect(version.doc).toContain('Firefox release');
     const ports = await getConfigValue(root, 'test.mochitestPorts');
     expect(ports.value).toBeUndefined();
-    expect(ports.defaultValue).toBe('fixed');
+    expect(ports.defaultValue).toBe('auto');
     expect((await getConfigValue(root, 'patchLint.rawColorAllowlist[1]')).value).toBe('b.css');
     expect((await getConfigValue(root, 'patchLint.rawColorAllowlist.0')).value).toBe('a.css');
   });
@@ -149,6 +144,19 @@ describe('coerceConfigValue', () => {
 });
 
 describe('setConfigValue', () => {
+  it('waits for another edit no longer than it is told to', async () => {
+    const root = await project();
+    const other = await acquireLock(join(root, '.fireforge', 'config.lock'));
+    try {
+      await expect(setConfigValue(root, 'build.jobs', '12', 0)).rejects.toMatchObject({
+        code: 'lock-timeout',
+      });
+    } finally {
+      await other.release();
+    }
+    expect(await read()).toBe(DOCUMENT);
+  });
+
   it('rewrites only the changed value, keeping one-line objects and key order', async () => {
     const root = await project();
     const edit = await setConfigValue(root, 'firefox.version', '153.5.0esr');
@@ -235,16 +243,5 @@ describe('setConfigValue', () => {
       'MPL-2.0',
       'MINE',
     ]);
-  });
-});
-
-describe('configKeys', () => {
-  it('lists every key with its type, documentation and default', () => {
-    const keys = new Map(configKeys().map((key) => [key.path, key]));
-    expect(keys.get('firefox')).toMatchObject({ container: true, required: true });
-    expect(keys.get('mode')).toMatchObject({ defaultValue: 'patches', required: false });
-    expect(keys.get('gate.lanes')?.type).toMatch(/^an array of/);
-    expect(keys.has('proof')).toBe(false);
-    expect(keys.has('slots')).toBe(false);
   });
 });

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -285,5 +285,21 @@ describe('a fresh rebase over engine edits', () => {
       'refs/fireforge/recovery/',
     ]);
     expect(refs).toContain('-rebase-');
+  });
+
+  it('refuses a deleted file the queue created', async () => {
+    const fixture = await createPatchProject(dir());
+    const created = 'browser/created.js';
+    await fixture.addPatch('ui-created', { [created]: '// created\n' });
+    await fixture.resetEngine();
+    const project = await fixture.project();
+    await importQueue(project);
+    await rm(join(fixture.engine, created));
+    expect((await queueStatus(project)).paths).toMatchObject([{ path: created, state: 'missing' }]);
+    await fixture.pin('141.0esr');
+    await expect(rebaseQueue(await fixture.project())).rejects.toMatchObject({
+      code: 'engine-unexported-edits',
+    });
+    expect(await fixture.read(created)).toBeUndefined();
   });
 });

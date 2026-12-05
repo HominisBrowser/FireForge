@@ -9,7 +9,9 @@ git commit -am "Sidebar: keyboard navigation"
 npx fireforge gate
 ```
 
-The gate works the same in both modes. It leases one workspace for the whole run ([workspaces.md](workspaces.md)).
+The gate works the same in both modes. It leases one workspace for the whole run ([workspaces.md](workspaces.md)), and further built workspaces that are free for its lanes, where the project asks for that ([Lanes in several workspaces](#lanes-in-several-workspaces)), and for its negative controls ([Controls in several workspaces](#controls-in-several-workspaces)).
+
+Not every declared entry runs in every gate. A lane that declares the paths that can affect it is left out while none of them changed ([Lanes owed](#lanes-owed)), a control whose proof stands is not run again ([Controls owed](#controls-owed)), and an entry declared `deep` runs only in a deep run ([The deep run](#the-deep-run)).
 
 ## Configuration
 
@@ -24,7 +26,8 @@ Everything the gate runs besides `check` is declared under `gate` in `fireforge.
       {
         "id": "sidebar",
         "files": ["browser/base/content/test/sidebar/browser.toml"],
-        "dispatch": "shards"
+        "dispatch": "shards",
+        "paths": ["src/browser/base/content/sidebar/**", "src/browser/base/content/test/sidebar/**"]
       },
       {
         "id": "captures",
@@ -33,7 +36,8 @@ Everything the gate runs besides `check` is declared under `gate` in `fireforge.
         "uploadDir": true,
         "env": { "CAPTURE_DIR": "{artifacts}/captures" },
         "machArgs": ["--setpref=layout.css.devPixelsPerPx=2"],
-        "validate": { "command": ["node", "scripts/check-captures.mjs", "{artifacts}/captures"] }
+        "validate": { "command": ["node", "scripts/check-captures.mjs", "{artifacts}/captures"] },
+        "scenes": { "dir": "{artifacts}/captures", "acceptance": "visual" }
       }
     ],
     "stress": [
@@ -41,8 +45,15 @@ Everything the gate runs besides `check` is declared under `gate` in `fireforge.
         "id": "sidebar-x5",
         "files": ["browser/base/content/test/sidebar/browser.toml"],
         "repeat": 5
+      },
+      {
+        "id": "sidebar-soak",
+        "files": ["browser/base/content/test/sidebar/browser.toml"],
+        "repeat": 200,
+        "deep": true
       }
     ],
+    "gtest": [{ "id": "layers", "filters": ["Layers.*"] }],
     "controls": [
       {
         "id": "sidebar-focus",
@@ -63,9 +74,18 @@ Everything the gate runs besides `check` is declared under `gate` in `fireforge.
       {
         "id": "visual",
         "reason": "The sidebar matches the design at 2x",
-        "evidence": ["lane:captures"]
+        "evidence": ["lane:captures"],
+        "paths": ["browser/base/content/sidebar/**", "browser/themes/**"]
       }
-    ]
+    ],
+    "controlWorkers": 2,
+    "laneWorkers": 2,
+    "deep": {
+      "paths": ["src/browser/base/content/sidebar/**"],
+      "commits": 30,
+      "days": 7,
+      "grace": 3
+    }
   }
 }
 ```
@@ -80,88 +100,239 @@ Globs of repository paths that change nothing the gate tests. A pattern without 
 
 ### `lanes`
 
-A lane is a group of tests run as declared. It is data, not a shell line.
-
-| Key         | Meaning                                                                                                                                     |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`        | Lowercase ID (`a-z`, `0-9`, `.`, `_`, `-`)                                                                                                  |
-| `files`     | Engine-relative globs or literal paths of test files, directories or manifests                                                              |
-| `exclude`   | Tests left out of `files`                                                                                                                   |
-| `dispatch`  | `shards` (a browser per mochitest file, the default), `one-browser`, or `standalone` (one invocation, restarting the browser between files) |
-| `headed`    | Run with a visible window, holding the display lock. Default `false`                                                                        |
-| `env`       | Harness environment. A value starting `{artifacts}` names a path in the lane's output directory                                             |
-| `uploadDir` | Give the harness a `MOZ_UPLOAD_DIR` in the lane's output directory. Default `false`                                                         |
-| `machArgs`  | `--setpref=<name>=<value>` arguments whose value names no path; `marionette.*` prefs are refused                                            |
-| `validate`  | `{ "command": [...] }`, run after the harness exits clean; a nonzero exit reads red                                                         |
+A lane is a group of tests run as declared. It is data, not a shell line; its keys are in [configuration.md](configuration.md#gate). `dispatch` is `shards` (a browser per mochitest file, the default), `one-browser`, or `standalone`, an invocation per file in the harness's restart-between-tests mode, which tests can ask for. `machArgs` refuses `marionette.*` prefs. `quiet` is explained under [Quiet lanes](#quiet-lanes), `scenes` under [Scenes](#scenes), `paths` under [Lanes owed](#lanes-owed) and `deep` under [The deep run](#the-deep-run). A lane whose files were all skipped, by a condition of their manifest or with every test task skipped, ran no test and is red (`reason=no-tests`), as that run of `fireforge test` is ([testing.md](testing.md#the-verdict)).
 
 `env` refuses names FireForge, the build or the toolchain owns: anything starting `FIREFORGE_`, `MOZ_`, `MACH`, `NODE_`, `GIT_`, `PYTHON`, `CARGO`, `RUST`, `LD_`, `DYLD_`, `XDG_`, `LC_` and similar, and names such as `PATH`, `HOME`, `TMPDIR`, `DISPLAY`, `CC`, `CFLAGS`. A value is one line of at most 4096 characters, and a path in it must stay inside the workspace or start with `{artifacts}`.
 
-`validate.command` is an argument vector run from the project root: `node <script> [arguments]`, or a committed script by its path. `{artifacts}` expands to the lane's output directory, and no argument may name a path outside the workspace. The validator's environment names the project directory (`FIREFORGE_PROJECT_ROOT`) and the engine of the workspace the gate runs in (`FIREFORGE_ENGINE`). With `uploadDir`, what the harness uploaded is in `{artifacts}/upload`.
+`validate.command` runs after the harness exits clean, and a nonzero exit reads red. It also runs when the lane's tests ran to their end and some were red (`reason=test-failures`), over what they wrote, so one run reports both kinds of red: the lane stays red whatever the validator says, and its line names the tests' red first and then the validator's verdict (`reason=test-failures; its validator exited 2`, or `its validator passed`). It does not run after a harness that crashed, could not start its servers or ran no test, nor after an inconclusive run. It is an argument vector run from the project root: `node <script> [arguments]`, or a committed script by its path. `{artifacts}` expands to the lane's output directory, and no argument may name a path outside the workspace. The validator's environment names the project directory (`FIREFORGE_PROJECT_ROOT`) and the engine of the workspace the gate runs in (`FIREFORGE_ENGINE`). With `uploadDir`, what the harness uploaded is in `{artifacts}/upload`.
+
+The validators of one gate never run at once, also while its lanes run in several workspaces ([Lanes in several workspaces](#lanes-in-several-workspaces)): each runs from its start to its end before the next starts, though the test runs of the lanes overlap. A validator reads its `{artifacts}` and the committed files of the project; a scratch path it writes outside `{artifacts}` is its own only while it runs, and it must not leave a file for another lane's validator to read.
 
 ### `stress`
 
 A lane with `repeat`: it runs that many times, and every repetition must pass.
 
+### `gtest`
+
+A native test entry runs googletest cases of the engine, as `fireforge test --gtest` does ([testing.md](testing.md#native-tests)): `filters` are joined into one run, `repeat` runs it that many times, `env` sets the environment of the test process under the rules of a lane's `env` (a value starting `{artifacts}` names a path in the entry's output directory), and `deep` leaves the entry to a deep run. The entry compiles the gtest variant of the engine library under a host build slot before its tests, and is judged per test. Its ID in reports and for `--lane` is `gtest:<id>`.
+
 ### `controls`
 
-A negative control proves a test catches what it claims to ([testing.md](testing.md#negative-controls)): `diff` is a committed diff (project-relative) holding a mutation, `test` the engine-relative test that must catch it, and `assertions` the labels of the reds it must produce, every one and no other. A control that goes red anywhere else fails its entry as `wrong-red`, naming the expected assertions and the ones seen.
+A negative control proves a test catches what it claims to ([testing.md](testing.md#negative-controls)): `diff` is a committed diff (project-relative) holding a mutation, `test` the engine-relative test that must catch it, and `assertions` the labels of the reds it must produce, every one and no other. A label is an assertion's message or the name of the test function it fails in ([testing.md](testing.md#expected-labels)), one per entry: an entry that lists two or more functions of the test file, separated by `;` or `,`, is refused before anything runs (`negative-control`), by the gate and by `test --control`. `allowed` lists labels of reds the mutation may also produce, for a later assertion it breaks that the run cannot be relied on to reach: a red they name is not held against the control and none of them has to go red, while every label of `assertions` still must and everything else is judged as without it. A control that goes red anywhere else fails its entry as `wrong-red`, naming the expected labels and the test functions and messages seen. The diff may be in any form `fireforge test --control` reads ([testing.md](testing.md#the-diff)). `headed` runs the control's test with a window, and `deep` leaves the control to a deep run. `lane` names a declared lane whose way of running a test the control's own test takes: its `dispatch`, `env` (with `{artifacts}` the control's own output directory), `machArgs`, `uploadDir` and window, as for a test that only runs in that lane.
 
 A control is judged the same however wide the change around it is and whether or not the change touches the file its diff mutates: it needs only that the diff applies to the engine the workspace holds.
 
-Several controls in one run share one workspace and run in turn: each applies its mutation, builds what that mutation needs, runs its test, and restores. A control that is red does not stop the next. The tests of the controls run unmutated before the first mutation, and the build of the restored engine is left to the next mutation's build, so a run of _n_ controls whose mutations need a build costs _n_ builds plus one for the engine put back, not two each.
+A full gate runs the controls that have no standing proof for the commit ([Controls owed](#controls-owed)). A control whose proof stands is not run: it is in the result as a pass with `carried` (the tree and time it was caught on, and whether the proof came from the shared ref or this checkout), counted in one line of the summary and as `carried=<n>` on the verdict line. Only a control this gate would otherwise run is carried or counted, so a landing gate carries none of the deep controls and counts against the landing controls alone (`28 of 28 declared control(s) stand as caught` for 28 landing controls whose proofs stand, whatever the deep ones are). A control that an acceptance names as `evidence` always runs, since a person is to look at what this run of it produced. Whether a proof stands is asked again by every gate: `--resume` and a continued run never take a carried control from the run they continue, and a recorded pass in which controls were carried stands only while each of those proofs still stands. `--all-controls` runs every control in the gate's scope, which is every landing control for a landing gate and every declared control together with `--deep`: it takes the full run also for a commit that would need only part of the gate, accepts no recorded result in which a control of that scope did not run (one that was carried, reused, skipped or is not in it), and reuses no control from an earlier run. A recorded result of a landing gate that lists a deep control as carried is not taken as it stands whatever the gate asks for: the gate runs. On a commit that is already verified the gate has nothing to decide and runs nothing, with or without the flag: there, `fireforge gate --lane 'control:*'` runs every control as feedback.
+
+Before a gate waits for a workspace (a full run, or the shorter run of a controls-only commit), every declared control is judged as far as that needs no workspace ([testing.md](testing.md#before-the-wait)), also the deep ones a landing gate leaves out and the ones whose proof stands: a diff that cannot be read, that names no file of the engine, whose hunks do not fit or that leaves a JavaScript file unparseable, and a test file that does not exist, stop the gate there instead of hours into the run, in one refusal that names every such control with what it reports. A landing that moves the lines a deep control's diff patches is therefore refused itself, instead of the deep run after it. A `--lane` feedback run judges every declared control the same way when it names a control, and none when it names none. The judging reads the diffs and the files they patch from the checkout, and takes no workspace.
+
+The controls of a run that share a workspace run in turn: each applies its mutation, builds what that mutation needs, runs its test, and restores. A control that is red does not stop the next. The tests of the controls run unmutated before the first mutation (a control whose tests were red there runs them again itself before it is judged), and the build of the restored engine is left to the next mutation's build, so _n_ controls whose mutations need a build cost _n_ builds plus one for the engine put back, not two each.
+
+#### The baseline of a control
+
+A control means something only when its test is green without the mutation. In a full gate, that green is taken from a lane or a stress run of the same gate instead of running the test file again, only when all of this holds:
+
+- the entry passed as a whole in this gate, or in the run of the commit this gate continues ([Resuming](#resuming)), and the engine did not move under it;
+- it ran in an invocation of exactly the control's test files: the same suite and the same paths, and nothing else in that invocation. The invocation passed in every repetition at the first attempt, with every file run to its end, none skipped and nothing unexpected. A lane that runs many files in one browser, or many xpcshell files in one call, therefore gives no baseline for any of them, since a control runs its own file by itself: for a mochitest file that is a browser of its own, the `shards` dispatch, and only a lane of exactly the control's xpcshell file gives one;
+- it ran the tests as a control does: no `env`, `machArgs` or `uploadDir` of its own, and with the same display mode, headed or headless, as the control, since a test can pass with a window and fail without one;
+- it ran in the workspace the control is about to mutate, on the engine tree and the build that workspace holds when the control is about to run. With the lanes of a gate spread over several workspaces, that is the workspace the lane ran in and no other. A build made after the lane ran replaces the build the lane tested and ends its baseline. A lane kept from the run being continued gives a baseline when its workspace is leased again with the same engine tree and the build the lane tested; the gate builds its own workspace in every run, so a lane that ran there in the run being continued gives none, whereas one that ran in a further workspace that is not built again does. A lane record that does not say which build it tested or whether it had a window is not eligible.
+
+Otherwise the control's test runs unmutated as described above. That is always so for a feedback run and for `fireforge test --control`, where no lane of a gate stands behind the control, and for a control that runs in another workspace than the lane ran in, whose build is another one than the lane tested. Where the green came from is in the control's entry as `baseline` and at the end of its line (`baseline=lane:<id>`, `baseline=stress:<id>`, `baseline=run`, or `baseline=recorded` when the workspace had recorded a green run of exactly these tests on this engine and build), in its results document as `baselineFrom`, and in the control record. A lane keeps what it passed as `green.json` in its output directory. A control never takes a baseline from an entry that was red: it runs its test itself, and a test that is red there ends the control as `baseline-red`.
+
+#### Controls in several workspaces
+
+A source-mode project builds in a pool of workspaces, and the controls of one gate use the built ones that are free. `gate.controlWorkers` (default 2) is the most workspaces the controls of a gate run in at once: the gate's own, and further ones it leases as any command leases a workspace, without waiting. A gate that finds no second built workspace free runs its controls in turn in its own; so does a patch-mode project, which has one engine. Other sessions keep their place: a workspace an earlier waiter could use is not taken. `--wait-workers` waits for the further workspaces instead, as it does for the lanes ([Lanes in several workspaces](#lanes-in-several-workspaces)).
+
+Each further workspace is brought to the checkout's tree. One whose build is behind that tree gets a UI build first when that catches up, and is left out with one line when it would take a full build. The gate's own workspace is the reference for every further one: its engine tree, captured after its build, is the tree a further workspace must hold once it is prepared and built, and one whose engine differs (an upstream file edited by hand, component output written for another commit) runs no control. A control records the engine tree it ran against: when a further workspace's engine changed after it was prepared, the control is `blocked` (`inconclusive`), and nothing of it is recorded or kept as a proof. The controls are dealt to the workspaces by test file before the first runs, so the controls of one test stay together: controls with the same tests go to the same workspace; a workspace takes first the groups whose baseline a lane gives it, which is a lane that ran in that workspace, and each remaining group goes, the largest first, to the workspace with the smallest share, every share keeping the order declared. A lane that ran in a workspace the controls do not run in gives no baseline. Each workspace runs the unmutated tests of its controls before its first mutation, and a workspace that has run its share takes the last group it has not started from the workspace with the most such groups, whole: a group a workspace has started stays with it, and a group taken this way runs its unmutated tests again in the workspace that took it. The gate checks that the checkout is on the commit it judges right before a workspace is prepared from it and again once it is, as it does at the end, and in source mode compares what the preparation wrote into the engine with the files of the commit, read from git's object store: the owned files by blob and mode, and the paths an override record deletes. For its own workspace a checkout that moved, or an engine that does not hold the commit's files, is `gate-tree-moved`, and a further workspace for which either fails runs no control of the gate, with one line saying so. A file whose git attributes could change its bytes when committed (`text`, `eol`, `filter`, `ident`, `working-tree-encoding`) is left out of the comparison, as are the contents of override records; a patch-mode engine is not prepared from the checkout's files, so only the checkout is checked.
+
+The host locks apply as they do to controls run in turn: a mutation's build takes the host build slot, so compiles stay one at a time unless `buildSlots` allows more, and a headed control holds the display. Every workspace has its engine restored and built before its lease ends, also after a red control, and a mutation a killed gate left applied is put back by the next command that takes that workspace. The verdict of each control, the control record, the proofs and what `--resume` takes are those of a run in turn.
+
+While more than one workspace runs controls, the output of each control is held back and printed whole when the control ends, so the controls appear in the order they ended; the summary lists them in the order declared.
 
 ### `runs`
 
-A smoke start of the built browser, as `fireforge run --smoke-exit` does it.
+A smoke start of the built browser, as `fireforge run --smoke-exit` does it; its keys are in [configuration.md](configuration.md#gate). Without `headless` it holds the display lock. `validate` judges what the run wrote, such as `{artifacts}/console.txt`.
 
-| Key                | Meaning                                                                    |
-| ------------------ | -------------------------------------------------------------------------- |
-| `id`               | Run ID                                                                     |
-| `smokeExit`        | Seconds the console is watched before the browser is ended                 |
-| `headless`         | Start without a window. Default `false`, which holds the display lock      |
-| `args`             | Arguments for the browser                                                  |
-| `consoleAllowFile` | Committed file of console line patterns the smoke start accepts            |
-| `validate`         | As on a lane; judges what the run wrote, such as `{artifacts}/console.txt` |
+The start passes only when no console error is left that the allowlist does not accept, and the browser printed a line of its own after mach logged starting it: output before that line, and Python warnings and tracebacks, are the launcher's and show nothing about the browser. A browser that exits cleanly and early passes when it printed such a line. A window that elapses without such a line fails with `smoke-launch-failed` (exit 13), as does an early exit that is not clean or printed nothing; an unaccepted console error fails with `smoke-console-errors` (exit 12).
 
-The start passes only when the browser printed a line of its own after mach logged starting it: output before that line, and Python warnings and tracebacks, are the launcher's and show nothing about the browser. A browser that exits cleanly and early passes when it printed such a line.
+The console allow file holds one regular expression per line; blank lines and `#` comments are skipped. A `# max-hits: <n>` comment caps the entry on the line right after it: that entry matching more than _n_ lines fails the start as an unaccepted error does (exit 12). A directive without a positive integer, or not followed directly by an entry, is refused (exit 8).
 
 ### `acceptance`
 
-Decisions only a person can make, such as a visual check. `reason` says what is decided; `evidence` lists the declared entries (`lane:<id>`, `stress:<id>`, `control:<id>`, `run:<id>`) whose outputs the person looks at.
+Decisions only a person can make, such as a visual check. `reason` says what is decided; `evidence` lists the declared entries (`lane:<id>`, `stress:<id>`, `gtest:<id>`, `control:<id>`, `run:<id>`) whose outputs the person looks at.
+
+`paths` limits when the decision is owed: globs of repository paths, matched as `gate.documents` is (a pattern without a slash matches a file name at any depth). An acceptance with `paths` is owed only when a path that changed since the verified commit matches one of them, so a change that touches nothing the person would look at moves the ref without waiting for them. Without `paths` it is owed by every commit that is not documents-only or controls-only. While no commit is verified there is nothing to compare against, and it is owed.
+
+An acceptance that a lane names in `scenes.acceptance` is decided by what that lane's screenshots show instead of by `paths`: it is owed exactly when a scene differs from the verified commit's ([Scenes](#scenes)).
+
+An acceptance that stands on a deep entry (its `evidence` names one, or a deep lane names it in `scenes.acceptance`) is owed only by a gate that ran the deep entries: a landing gate produced nothing of it to look at, and lists it as not owed. A landing gate that runs the deep entries because the grace has run out owes it for `refs/fireforge/deep` and not for the verified ref ([The deep run](#the-deep-run)). Its `paths` are matched against what changed since the last deep pass instead of since the verified commit, because the deep run is the first to show it: a landing gate that verifies a change to `src/ui.ts` leaves the acceptance with `"paths": ["src/**"]` to the deep run of that commit, which owes it. With no deep pass, or one that is not an ancestor of HEAD, it is owed.
+
+### `controlWorkers`
+
+The most workspaces the controls of one gate run in at once, an integer from 1 (default 2). `1` runs them in turn in the gate's own workspace ([Controls in several workspaces](#controls-in-several-workspaces)).
+
+### `laneWorkers`
+
+The most workspaces the lanes, stress runs and native test entries of one gate run in at once, an integer from 1 (default 1, which runs them in turn in the gate's own workspace). See [Lanes in several workspaces](#lanes-in-several-workspaces).
+
+### `budgetMinutes`
+
+The minutes a full gate may take, a number above 0. A full run that took longer says so in one line of its summary: its time by the clock, the budget, and the three entries that ran longest in it. Nothing else changes: not the verdict, not the exit code. With the key declared, the verdict line of a gate that ran ends with that time as `duration-ms`; the JSON documents carry it either way ([machine-output.md](machine-output.md#gate)).
+
+### `deep`
+
+When a deep run is owed ([The deep run](#the-deep-run)): `paths`, `commits`, `days` and `grace`, every one optional, are in [configuration.md](configuration.md#gate).
+
+Without `gate.deep` no deep run is ever owed and no landing gate runs a deep entry.
 
 ## What a gate run does
 
 `fireforge gate` decides, in this order:
 
-1. **Clean tree.** There must be a commit (`gate-no-commit`, exit 4), and the working tree must equal it (`gate-dirty-tree`, exit 1). Untracked files that are not ignored count.
-2. **Already verified.** When `refs/fireforge/verified` is at HEAD, the result is `verified` at once.
-3. **Fast-forward only.** When the verified commit is not an ancestor of HEAD, the gate refuses (`gate-not-fast-forward`, exit 4). `--allow-rewrite` moves the ref to a commit that does not descend from it.
-4. **Recorded pass.** When this checkout recorded a passing full run for this commit, with the same tree, the same FireForge version and the same `gate` declaration, that result stands and nothing runs again. The declaration is compared with the contents of the files it names (each control's diff, each `consoleAllowFile`), so a file git ignores cannot change under a recorded pass.
+1. **Clean tree.** There must be a commit (`gate-no-commit`, exit 4), and the working tree must equal it (`gate-dirty-tree`, exit 1). Untracked files that are not ignored count. Ignored means by the repository's ignore rules or by the ignore file you keep for every repository: the `core.excludesFile` of your global git configuration, else `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`. Nothing else of the global configuration is read. `gate status` judges cleanliness the same way.
+2. **Already verified.** When `refs/fireforge/verified` is at HEAD, the result is `verified` at once. A deep run (`--deep`) of such a commit still runs, until `refs/fireforge/deep` is at HEAD too.
+3. **Fast-forward only.** When the verified commit is not an ancestor of HEAD, the gate refuses (`gate-not-fast-forward`, exit 4). A verified commit that was rebased is a new commit the ref does not know: merge the verified commit, or the branch that holds it, into yours instead of rebasing, and the ref stays an ancestor. `--allow-rewrite` moves the ref to a commit that does not descend from it.
+4. **Recorded pass.** When this checkout recorded a passing full run for this commit, with the same tree, the same FireForge build and the same `gate` declaration, that result stands and nothing runs again. The declaration is compared with the contents of the files it names (each control's diff, each `consoleAllowFile`), so a file git ignores cannot change under a recorded pass. A pass that left a lane out as not owed stands only while that lane is still not owed, and a pass without the deep entries does not answer a gate that runs them. A pass in which a deep entry did not pass is that of a landing gate that ran the deep entries for the grace ([The deep run](#the-deep-run)), and answers only such a gate.
 5. **Documents only.** When every path changed since the verified commit matches `gate.documents`, only `check` runs.
 6. **Controls only.** When what changed since the verified commit is documents, the diff files of declared controls, and `fireforge.json` differing only inside `gate.controls`, the product code, the lanes and every control that did not change stand as the verified commit proved them. The gate leases a workspace and runs `check`, the build, and the controls whose diff file or declaration changed or that a commit added. A control diff that the build reads (a file under the source root, `components/`, `patches/` or `configs/`) or that another declared entry names, an acceptance whose `evidence` names a control that would run again, and anything else in the change take the full run instead. When no control changed, `check` alone runs, as for documents.
-7. **Full run.** Otherwise the gate leases a workspace and runs, in order: `check`, component deployment and the build, then every lane, stress run, control and smoke start. A red entry does not stop the ones after it, so one run reports everything. After a red build the rest is skipped. The result is recorded for the commit.
+7. **Full run.** Otherwise the gate leases a workspace and runs, in order: `check`, component deployment and the build, then every lane, stress run and native test entry the commit owes (in several workspaces at once where [`laneWorkers`](#lanes-in-several-workspaces) asks for it), the controls that have no standing proof once the last of those has ended, and every smoke start. A lane whose `paths` no change matches is left out as `not-owed` ([Lanes owed](#lanes-owed)), and a deep entry as `deep` unless this is a deep run ([The deep run](#the-deep-run)). A red entry does not stop the ones after it, so one run reports everything. After a red build the rest is skipped. The result is recorded for the commit.
+
+`--all-controls`, `--all-lanes` and `--deep` each ask for entries a shorter run would leave out, so a gate with one of them takes the full run also for a commit that would need only part of the gate (steps 5 and 6).
 
 Every run that did work ends the same way: HEAD and the working tree must be unchanged (`gate-tree-moved`, exit 14), checked before any result is recorded or the ref moves. A controls-only run records no result for the commit, since it proves only what it ran; the commit stands through the ref, like a documents-only one.
 
-One gate runs on a commit at a time in a checkout. A second gate on the same commit says it is waiting for a running gate of the same commit (`--wait-lock` bounds the wait), and then reads the result the first recorded, so it never deletes logs a running gate is writing and never starts the work twice. A gate of another commit whose hash shares the first two characters waits the same way.
+One gate runs on a commit at a time in a checkout. A second gate on the same commit says it is waiting for a running gate of the same commit (`--wait-lock` bounds the wait), and then reports the result the first recorded, whatever it was: `verified`, `pending`, or `failed` with the recorded entries and the exit code the first gate had. It says that it ran nothing itself, so it never deletes logs a running gate is writing and never starts the work twice. After such a wait only `--resume` or `--fresh` runs anything. A gate of another commit whose hash shares the first two characters waits the same way and then judges its own commit.
+
+Before a full run, a feedback run or the check of a documents-only commit starts work, and again before each entry, the gate reads the free disk space ([Disk space](#disk-space)); before such a run it also reads how fast the host runs git ([A slow host](#a-slow-host)).
 
 Then:
 
 - Anything red: the result is `failed`. Exit 5 when the build or a declared entry is red, exit 1 when only `check` is (`gate-check-failed`).
-- An entry that could not judge the commit is `blocked`, not red: a lock it needed did not come free (`lock-timeout`, exit 15), or the engine changed while it ran (`gate-inconclusive`, exit 14). When every failed entry is blocked the gate exits with that code and its hint, as `test` does, instead of reading the commit as bad; run it again. A red entry beside a blocked one keeps exit 5.
-- Everything passed, but declared acceptances are not recorded for this tree: the result is `pending`, exit 0, and the ref does not move. The next `gate` reuses the recorded pass. A documents-only or controls-only commit needs no acceptance.
-- Everything passed and every acceptance is recorded: the ref moves to the commit by compare-and-swap against the value it had when the gate started. If another gate moved it meanwhile, the gate leaves it there (`gate-ref-moved`, exit 4). The result is `verified`.
+- An entry that could not judge the commit is `blocked`, not red: a lock it needed did not come free (`lock-timeout`, exit 15), the engine changed while it ran (`gate-inconclusive`, exit 14), the host slept, lost its network or had no display awake during both of its runs (`gate-host-disturbed`, exit 14; [A host that sleeps or loses its network](#a-host-that-sleeps-or-loses-its-network)), or a volume had too little free space to start it (`disk-low`, exit 14; [Disk space](#disk-space)). When every failed entry is blocked the gate exits with that code and its hint, as `test` does, instead of reading the commit as bad; run it again, and what passed is not run again ([Resuming](#resuming)). A red entry beside a blocked one keeps exit 5.
+- Everything passed, but acceptances the commit owes are not recorded for this tree: the result is `pending`, exit 0, and the ref does not move. The next `gate` reuses the recorded pass. A documents-only or controls-only commit needs no acceptance, an acceptance with `paths` is owed only by a change that matches them, and one a scene comparison decides is owed only when a scene differs ([Scenes](#scenes)); the summary lists each acceptance that is not owed, with why.
+- Everything passed and every acceptance the commit owes is recorded: the ref moves to the commit by compare-and-swap against the value it had when the gate started. If another gate moved it meanwhile, the gate leaves it there (`gate-ref-moved`, exit 4). The result is `verified`. The scenes of each lane that declares them are then stored for the commits after this one. A gate that ran the deep entries then moves `refs/fireforge/deep` to the commit as well.
 
-A gate that exits 0 has not necessarily moved the ref: read `result=` on the verdict line ([machine-output.md](machine-output.md#gate)).
+In a landing gate that runs the deep entries because the grace has run out, all of this is decided by the landing entries and the acceptances a landing gate owes; the deep entries and the acceptances that stand on one decide the deep ref alone ([The deep run](#the-deep-run)).
+
+An entry that was left out (`not-owed` or `deep`) ran nothing, takes no time and counts for nothing in any of this: it is listed after the entries that ran, with why, and never keeps the ref from moving.
+
+A gate that exits 0 has not necessarily moved the ref: read `result=` on the verdict line, and `deep=` for what the deep entries of a gate that ran them came to ([machine-output.md](machine-output.md#gate)).
+
+With `"worktree": { "clear": "after-gate" }` in `fireforge.json`, a full gate that ends `verified` then clears the repository's landed worktrees and merged branches as its last step, exactly as `fireforge worktree clear` does with its default idle window ([workspaces.md](workspaces.md#clearing-landed-worktrees)). It prints what it removed before the verdict line, and the JSON document carries the clearing as `cleared`. The step never changes the verdict or the exit code: a clearing that cannot run is a warning on stderr. A `--lane` run, a `pending` gate and a failed one clear nothing.
+
+### Lanes owed
+
+A lane or a stress run that declares `paths` says which repository paths can affect it:
+
+```json
+{
+  "id": "sidebar",
+  "files": ["browser/base/content/test/sidebar/browser.toml"],
+  "paths": ["src/browser/base/content/sidebar/**", "src/browser/themes/**", "*.ftl"]
+}
+```
+
+The globs are matched as `gate.documents` and an acceptance's `paths` are: against the repository paths that differ between the verified commit and HEAD, and a pattern without a slash matches a file name at any depth. They are paths of the repository, not of the engine: a source-mode project names its owned files where they lie under the source root. The lane is **owed**, and runs, when at least one changed path matches. Otherwise it is listed as `not-owed` with the reason, runs nothing, and does not keep the ref from moving: the verified commit proved it, and nothing it names changed since. A lane without `paths` is always owed.
+
+The paths say nothing, and every lane is owed, when:
+
+- no commit is verified yet, or the verified commit is not an ancestor of HEAD;
+- `fireforge.json` changed outside `gate.controls` since the verified commit. That covers the gate's own declaration, the pinned Firefox, the patch policy and every other key; a change that only adds, edits or removes entries of `gate.controls` is an input of the controls alone and leaves the lanes as they are;
+- the FireForge the project pins changed: what a `package.json` in the repository asks for under FireForge's package name, or what `package-lock.json` or `npm-shrinkwrap.json` resolves it to. A `pnpm-lock.yaml`, `yarn.lock` or `bun.lock` is not read: it counts whenever it changed and names the package;
+- `--all-lanes` is passed.
+
+One lane is owed whatever its own paths name when:
+
+- a file in the directory of one of its `files` changed, where the checkout holds that directory as engine files: under the source root of a source-mode project, or in a component's directory. A lane's tests, head files and manifests therefore need no entry in `paths`. The directory is that of the declaration as the test planner reads it, so `engine/browser/...` names `browser/...`. A patch-mode project keeps its changes in the patch queue, where no path names one engine file, so its lanes name `patches/**`, or the patches that can affect them;
+- an acceptance the commit may owe stands on it (its `evidence` names the lane, or the lane names it in `scenes.acceptance`), since a person can only accept on what this gate produced. An acceptance that is recorded for the tree (and, for a scene acceptance, covers the scenes in force), or whose own `paths` no change matches, asks for nothing.
+
+A deep lane with `paths` is judged the same way against the commit of the last deep pass instead of the verified commit, since only a deep run ever proved it.
+
+`fireforge gate status` lists which lanes a gate of HEAD would run ([Status](#status)). A `--lane` feedback run runs the entries it names whatever their `paths` say. What this cannot see is a change outside the declared paths that reaches the lane anyway: `paths` is the project's promise, and `fireforge gate --all-lanes` runs every lane, for example before a release.
+
+### The deep run
+
+Some entries are too slow or too disruptive to run for every landing: performance and soak tests, many repetitions of a timing-sensitive file, headed captures that take over the screen, controls of lesser weight. `"deep": true` on a lane, a stress run, a native test entry or a control marks it as one:
+
+```sh
+npx fireforge gate          # a landing gate: deep entries are left out
+npx fireforge gate --deep   # a deep run: they run as well
+```
+
+- A **landing gate** leaves the deep entries out. Each is listed as `deep`, ran nothing, and does not keep `refs/fireforge/verified` from moving.
+- A **deep run** runs everything a landing gate of the commit runs and the deep entries. The rules for what a control and a lane with `paths` owe apply to both kinds of entry, and `--all-controls` and `--all-lanes` still force all of them. A deep run of a commit this checkout already gated takes the passes of that run instead of repeating them, as a continued run does ([Resuming](#resuming)); `--fresh` runs everything.
+- When a deep run ends `verified`, it also moves `refs/fireforge/deep` to the commit, after the verified ref and under the same rules: by compare-and-swap against the value it had when the gate started, and fast-forward only. A gate whose result would move the ref while the last deep pass is not an ancestor of HEAD refuses before the verified ref moves (`gate-deep-not-fast-forward`, exit 4): one that is about to run the deep entries refuses before it runs anything, and one that takes a recorded result of the commit that ran them refuses when it reads it. `--allow-rewrite` moves the ref there anyway. A deep ref another gate moved meanwhile is left where that gate put it, with a warning.
+
+A `--lane` feedback run runs a deep entry it names like any other.
+
+**When a deep run is owed** is for the project to say, under [`gate.deep`](#deep). With it, a deep run is owed for HEAD when any of this holds:
+
+| Reason      | Meaning                                                                                                |
+| ----------- | ------------------------------------------------------------------------------------------------------ |
+| `never-run` | No deep run has passed yet                                                                             |
+| `diverged`  | The commit of the last deep pass is not an ancestor of HEAD                                            |
+| `paths`     | A path `gate.deep.paths` names changed since the last deep pass                                        |
+| `entry`     | A path a deep lane or stress run is about changed since the last deep pass (below)                     |
+| `commits`   | HEAD is more than `gate.deep.commits` commits ahead of it                                              |
+| `days`      | The last deep pass is older than `gate.deep.days` days                                                 |
+| `pin`       | The pinned Firefox changed since the last deep pass                                                    |
+| `fireforge` | The FireForge the project pins changed since the last deep pass, read as for [Lanes owed](#lanes-owed) |
+
+A deep lane or stress run is about the repository paths its `paths` match and the test files its `files` select, as engine files under the source root or a component's directory; in a patch-mode project the tests are not files of the repository, so only `paths` count there. The reason names the first such entry and path. A deep control's diff or test does not owe the run: a control whose proof no longer stands is listed by itself ([Controls owed](#controls-owed)).
+
+Without `gate.deep` nothing is ever owed, and a deep run happens only when someone asks for one.
+
+Being owed changes nothing by itself: `gate status` reports it ([Status](#status)), for a person, a scheduled job or a release script to act on. With `gate.deep` declared, a gate or a status that cannot read where the deep run stands (a git error on the refs or on the comparison with the last deep pass) does not guess: the gate stops with that error before it does any work, and `gate status` shows the error where the state would be. `gate.deep.grace` makes it binding: once a deep run has been owed for that many days, a landing gate that has work to do runs the deep entries itself, says why in one line, and moves the deep ref when it ends verified. A commit that is already verified has no landing gate left to do that in.
+
+Such a gate judges the deep entries as a deep run of the commit does, so a deep entry cannot hold a landing back:
+
+- `refs/fireforge/verified` moves when the landing entries pass and the acceptances a landing gate owes are recorded, whatever the deep entries came to. What a landing gate without the deep entries would have verified, this gate verifies.
+- `refs/fireforge/deep` moves only when every deep entry passed as well and every acceptance that stands on a deep entry is recorded.
+- A deep entry that is red or blocked is on its line like any entry. The gate ends as its landing entries and acceptances decide, `verified` with exit 0 when they pass and are recorded; it says in one line that the commit is verified on its landing entries and which deep entries keep the deep run owed, and its verdict line carries `deep=failed deep-red=<ids>` (`deep.red` in the JSON document). The deep ref stays, the deep run stays owed since the time it already had, which `gate status` shows beside the verified commit, and the next landing gate runs the deep entries again.
+- With every deep entry green and an acceptance that stands on one not recorded, the line and the verdict name the acceptance instead (`deep=pending deep-accept=<ids>`, `deep.accept`). Once it is recorded, `fireforge gate --deep` of the commit takes the recorded run and moves the deep ref.
+- The scenes of a deep lane are stored as a baseline only when the deep entries passed and those acceptances are recorded ([The baseline](#the-baseline)). A deep control that was caught keeps its proof, and a deep control whose proof stands is carried and counted, as in a deep run.
+
+A script that needs the deep result reads `deep=`: `result=verified` with exit 0 says that the commit is verified, not that the deep entries passed. A gate started with `--deep` is a deep run in every respect: a red deep entry is a red gate, and the verified ref stays.
+
+The result such a gate records is a pass when its landing entries passed. One in which a deep entry did not pass answers only a landing gate of the commit that runs the deep entries for the grace: the gate after a `pending` one, say. `fireforge gate --deep` of the commit then runs only the deep entries that did not pass, with or without `--resume`: it takes the landing passes and the deep entries that passed from that run, as it takes the passes of any earlier gate of the commit ([Resuming](#resuming)).
+
+Two times are kept for the repository, as a JSON blob behind the ref `refs/fireforge/deep-state`, which every worktree reads as it reads the other refs: when the last deep pass was made, and since when a deep run has been owed for it. The second is written once for a given deep pass: by the first checkout that descends from that pass (or finds none) and, in a `gate status` or a gate, finds a deep run owed. Only a new deep pass clears it. A checkout that owes nothing, or does not descend from the last deep pass, reports its own state and writes nothing, so it neither starts nor ends the grace of another checkout. Where the first is missing (a deep ref fetched from another machine without it), the age of the last deep pass is taken from the commit's own date. A record that exists and cannot be read (the blob is missing or malformed, it is of another version, or a time in it is not a date) is an error with `gate.deep` declared, shown by `gate status` and stopping a gate before any work (`gate-deep-state-unreadable`, exit 4), so that an unreadable record never starts a new grace period; a deep pass replaces it, and `git update-ref -d refs/fireforge/deep-state` removes it. A ref that does not exist is no record. A deep pass moves `refs/fireforge/deep` and the record in one ref transaction, and the time a deep run became owed is written only while the deep ref is still at the commit it was computed against, so two deep passes at once leave the record of the one that moved the ref, and the time of one deep commit never lands beside another. A deep pass whose record cannot be written moves neither ref and is an error; the next `gate --deep` of the commit finishes it from the recorded run. With `gate.deep.grace` declared, a gate or `gate status` that cannot write the time a deep run became owed (a stale `refs/fireforge/deep-state.lock`, for example) stops with that git error, so a grace never starts afresh on every run.
+
+### Lanes in several workspaces
+
+A source-mode project builds in a pool of workspaces. With `"laneWorkers"` above 1 under `gate`, the lanes, stress runs and native test entries of one gate run in up to that many built workspaces at once: the gate's own, and further ones it leases as any command leases a workspace, without waiting. A workspace an earlier waiter could use is not taken. A gate that finds no second built workspace free runs the entries in turn in its own, as it does with `laneWorkers` at 1 (the default) and in a patch-mode project, which has one engine.
+
+```json
+{ "gate": { "laneWorkers": 2 } }
+```
+
+A gate that runs its lanes, or its controls, in fewer workspaces than the configuration allows says so in one line before they start: in how many of how many, and which commands hold the workspaces it could not take, or that the pool holds no further built one. A workspace it left out is named in a line of its own with the reason.
+
+`fireforge gate --wait-workers` waits for the further workspaces instead of taking only those free at that moment: it stands in the line for each as any command that needs a workspace does, in arrival order, and all its waits together are bounded by `--wait-lock`. A wait that expires runs the entries in the workspaces the gate has, and the line above says so. While it waits the gate holds its own workspace, built, and each further one it already has; a workspace that is not built and comes free goes to a command behind it in the line. It does not wait once a workspace was left out, since that one is free and a gate waiting in the line would keep it from the command that asks next, nor where the pool holds no further built workspace.
+
+**What a further workspace must be.** A gate ends verified only where a gate that runs every entry in turn in one workspace would, so a further workspace takes an entry only after it is prepared from the gate's commit, exactly as the further workspace of the controls is ([Controls in several workspaces](#controls-in-several-workspaces)): the checkout is checked to be on the commit right before the workspace is brought to it and again once it is, in source mode what the preparation wrote into the engine is compared with the files of the commit, and a workspace whose build is behind the tree gets a UI build first when that catches up. The gate's own workspace is the reference: its engine tree, captured after its build, is the tree a further workspace must hold once it is prepared and built, so an upstream file edited by hand in a further workspace, or component output written there for another commit, keeps it out, since a lane could pass there where it fails in the gate's own. A workspace that would take a full build, whose volume is short of space, whose build did not succeed, whose engine tree differs, for which a check fails or that cannot be checked at all runs nothing of the gate, which says so in one line; that is never a red. An entry that ran in a further workspace counts only when the engine tree its run recorded is the reference tree; otherwise the entry is `blocked` (`inconclusive`) with the reason, never a pass, and the next gate runs it again. Where `gate.build` is `full`, the gate's own workspace gets a full build that a further one is not given, so the entries run in turn in the gate's own.
+
+**Order.** The build of the gate's own workspace comes first, then the further workspaces are leased and made ready, before any entry runs. The entries stand in one queue, and each workspace takes the entry at the head when it is free: nothing is dealt in advance, so a slow lane holds back no other. In one workspace the queue is in the order declared. In several, the entries that took longest when they last ran come first, so the longest does not start last and run alone at the end: the time is that of the newest gate result this checkout keeps in which the entry ran to a judgement, and an entry with no such time keeps its declared place after the timed ones. A red entry does not stop the others. The controls of the gate start only after every lane, stress run and native test entry has ended in every workspace, since they compile and a quiet lane must have no compile beside it; the smoke starts follow the controls. The leases of the further workspaces end with the last of the entries, and the controls lease theirs anew.
+
+**Locks.** A `headed` entry holds the display, so headed entries follow each other whichever workspace runs them. Browser entries that need the harness's server ports as they are (`test.mochitestPorts: "fixed"`, [testing.md](testing.md#ports)) follow each other inside the gate, before the host's port locks are asked for, so a gate with `--wait-lock 0` runs them one after the other as a gate in turn would, and is not blocked by its own second entry. The validators of the lanes run one at a time ([`lanes`](#lanes)). The `quiet` entries of one gate share the quiet lock ([Quiet lanes](#quiet-lanes)): two of them run at once, and a compile waits for both. A native test entry compiles its gtest variant under a build slot and the quiet lock like any compile, so it waits while a quiet lane of the same gate runs.
+
+**Records.** Each entry is recorded when it ends, as in a run in turn, and `gate status` names every entry at work with the workspace it runs in ([A gate that outlives its session](#a-gate-that-outlives-its-session)). `--resume` and a continued run take the passes of the earlier run whichever workspace made them. A lane's `green.json` names the engine it ran in, and a control takes that lane's result as its baseline only when it runs in the same workspace ([The baseline of a control](#the-baseline-of-a-control)). A lane with `scenes` compares and stores its scenes the same wherever it ran. The host is watched and the host load noted for each entry by itself: what the host did while two entries ran is in the record of both, and each of them that was red then runs once more.
+
+**Output.** While more than one workspace runs entries, the gate says in one line which entry starts in which workspace, holds the output of each entry back and prints it whole when the entry ends, so the entries appear in the order they ended; the summary lists them in the order declared. What the harness and a build print is held only up to about half a megabyte for one entry: an entry that prints more shows the lines the gate itself wrote and one line that names `<entry>.printed.log` beside the entry's output directory (`lane-sidebar.printed.log` for `lane:sidebar`), which holds everything the entry printed since it began, both runs of an entry that ran twice included, and what its build and the set-up of the test backend printed before the harness log opens.
+
+An interrupt stops every workspace: no workspace takes another entry once the interrupt has arrived, even while an entry that ended is still being recorded, the entries at work end as interrupted, and each workspace is left as an interrupted gate leaves its one. The record of the run names each entry at work until its own end, and the first interrupt's note.
+
+A gate records its result only with a result for every entry it owed; a missing one is an error, never a pass.
 
 ### A gate that outlives its session
 
-A full gate takes as long as the build and every declared entry take. A session whose client has a time limit starts it detached with the shell's own tools, so the gate keeps running when the client is gone:
+A full gate takes as long as the build and every declared entry take. A session whose client has a time limit, or that ends the commands it started when it ends, starts the gate detached:
 
 ```sh
-nohup npx fireforge gate --json > .fireforge/gate.out 2>&1 &
-# or: setsid npx fireforge gate > .fireforge/gate.out 2>&1 &
+npx fireforge gate --detach
 ```
+
+`--detach`, with whatever other gate options are given, starts the same gate as a process of its own: the leader of a new session, with nothing to read on stdin and with its stdout and stderr appended to `.fireforge/gate/detached.log`. The starting command prints the gate's PID and that file and ends with exit 0, without a verdict line, as soon as the gate holds its run slot or has ended already: a few seconds, and fifteen at most, so a `gate status --wait` right after it finds the gate. The gate then has no parent and is no descendant of the shell that started it, so it runs on when that shell, its terminal or the session above it ends. It holds the host awake by itself, and its own verdict line ends what it appends to the file. `--detach` cannot be combined with `--json` (`invalid-argument`, exit 8).
 
 Any session in the checkout then reads whether it is still running, without taking or disturbing a lock:
 
@@ -169,9 +340,50 @@ Any session in the checkout then reads whether it is still running, without taki
 npx fireforge gate status --json
 ```
 
-`running` lists each gate in the checkout with its `pid`, the time it `since` asked for its run slot, `commit`, whether that is HEAD (`onHead`), and the `entry` it is on (`id`, `position` of `total`, and when it started). A gate writes that progress to `progress.json` in its commit's directory; the file is advisory, and a gate whose progress could not be written still runs and judges. When `running` no longer lists the gate, its result is the recorded one: `result` in `gate status`, or the document and the `result=` key of the verdict line the gate wrote ([machine-output.md](machine-output.md#gate)). Exit 0 alone does not mean verified: a `pending` gate and a `feedback` run exit 0 too, and only `result=verified` says the ref is at the commit.
+`running` lists each gate in the checkout with its `pid`, the time it `since` asked for its run slot, `commit`, whether that is HEAD (`onHead`), the `entry` it is on (`id`, `position` of `total`, and when it started) and, as `entries`, every entry at work with the `workspace` it runs in: a gate whose lanes or controls run in several workspaces is on several entries at once, and `entry` is the one that started first. A gate writes that progress to `progress.json` in its commit's directory; the file is advisory, and a gate whose progress could not be written still runs and judges. A `--lane` feedback run is listed the same way, with every entry at work and its workspace: its `progress.json` is in its feedback directory and stays there when the run ends, as how that run ended ([Status](#status)); it is the record of no commit, and no gate reads it. A gate that `running` does not list has ended, and its result is the recorded one: `result` in `gate status`, or the document and the `result=` key of the verdict line the gate wrote ([machine-output.md](machine-output.md#gate)). Exit 0 alone does not mean verified: a `pending` gate and a `feedback` run exit 0 too, and only `result=verified` says the ref is at the commit.
 
-A gate that was started again on the commit waits for the running one and reads its recorded result; no waiter that greps text is needed, and none can start a duplicate.
+A gate whose process is gone without a result is named too: when the record of the run of HEAD names a process that no longer exists and no result was written, `gate status` says which PID ended without a verdict, at which entries it was, and how many entries had ended. In `--json` that is `died`, `{ pid, startedAt, entries, ended, total }`, and `null` otherwise. `--wait` does not wait for such a run: it reports it.
+
+To wait for a running gate and read what it recorded, without starting anything:
+
+```sh
+npx fireforge gate status --wait --json
+```
+
+`--wait` waits while a gate of the checked-out commit, or a `--lane` feedback run, runs in this checkout (`--wait-lock <seconds>` bounds the wait; one that expires exits 15), then prints the status. It takes no lock a gate needs and never starts a gate, so it cannot repeat a run that ended red. The recorded result is `result` in the output, and how a feedback run ended is `feedback`.
+
+A gate that was started again on the commit also waits for the running one and then reports its recorded result, red included, instead of running; no waiter that greps text is needed, and none can start a duplicate. A gate that was killed is continued by the next `fireforge gate` on the commit when nothing in it was red ([Resuming](#resuming)).
+
+### A host that sleeps or loses its network
+
+A host that sleeps freezes the browser under test and drops the network, and a display that sleeps stalls painting, also for a headless lane. Each makes tests red for reasons the commit did not cause.
+
+**The host is held awake.** While a gate works (a full run, a `--lane` run, or the check of a documents-only commit), from its start, through every wait (for another gate of the commit, for a workspace, for a host lock), the display, the system and the disk do not sleep, and a display that was asleep is woken at the start. `fireforge test` holds the host the same way. The hold ends with the command, also when the command is killed. It is held on macOS, through `caffeinate`; on other systems the host's own power settings decide. `"keepAwake": false` in `~/.fireforge/host.json` turns it off ([configuration.md](configuration.md#host-configuration)). A closed lid, a display put to sleep by hand and a battery that runs out still get past the hold, which is what the watch is for.
+
+**Each entry is watched.** While `check`, the build or a declared entry runs, the gate notes three things:
+
+- **Suspension**: the clock moved on by more than half a minute between two of the watch's two-second ticks. That is a host that slept or a process that was stopped; a clock that was set forward by that much reads the same, and disturbs tests that time themselves by it.
+- **Network**: the host lost its network. No interface other than loopback or a tunnel had an address beyond link-local, after one had.
+- **Display**: no display was awake, after one was. On macOS the gate reads every ten seconds, and once more when an entry ends red, whether graphics are on, whether the lid is closed, and which online displays sleep; a closed lid takes out only the built-in panel, so a docked laptop keeps its external display. On other systems, and on a host whose displays cannot be read, the display is unknown and never counts.
+
+A run that started without a network, or with every display asleep, is not excused by it.
+
+**A red on a disturbed host runs once more.** When an entry ends red and the watch saw any of the three, the red says nothing about the commit yet. The gate wakes a display that is asleep (when it holds the host awake), waits up to ten minutes for the network and a display to be back, then runs the entry again in the same invocation, and that second run decides:
+
+| First run               | Second run              | The entry is                                                                           |
+| ----------------------- | ----------------------- | -------------------------------------------------------------------------------------- |
+| pass                    | not run                 | `pass`, whatever the host did                                                          |
+| red on a quiet host     | not run                 | `fail`: a red is never excused without something seen on the host                      |
+| red on a disturbed host | pass                    | `pass`, marked as run twice                                                            |
+| red on a disturbed host | red on a quiet host     | `fail`: the commit is red                                                              |
+| red on a disturbed host | red on a disturbed host | `blocked` (`host`): no judgement, and no third run                                     |
+| red on a disturbed host | not run                 | `blocked` (`host`), when the network or a display did not come back within ten minutes |
+
+A second run cannot tell a red the host caused from a test that fails only sometimes: either passes the second time. That is why an entry runs again only when the watch saw something, only once, and stays marked.
+
+**A red the host cannot have caused stands.** A lane, a stress run and a control know from the harness's log when each test file ended. When every test file that failed had ended before the first thing the watch saw began (less the ten seconds between two readings of the display), the host was disturbed only after, and the entry counts as red on a quiet host: it is `fail`, it is not run again, and its line names the first failing file, when the last one ended and what the host did (`notExcused` in the JSON). A failing file that was running when the host was disturbed, or that began at any time after, runs again as the table says: what a sleep or a lost network leaves behind can reach a later file. The same holds for the second run, which is `blocked` only when the host can have caused its red. A red that gives no time for all that failed is judged by the table alone: a file that never ended, a crashed or cut-off harness, a validator's red, a native test entry, a smoke start, the build and `check`.
+
+An entry that ran twice says so in its line, in `rerun` in the JSON and in `rerun=<ids>` on the verdict line, with the first run's detail, when its failing test files ended where the run says, and what the host did. The first run's logs and outputs are kept in `disturbed/<entry>/` beside the entry's own directory, so a person can read what that red was. An entry that was blocked by a lock or by a changed engine is not run again. `check` is watched the same way, also when it is all a documents-only commit needs; the report of its first run is printed before the second starts. A gate that a signal ends while an entry runs records that entry as interrupted, not as red, and runs nothing again.
 
 ### Resuming
 
@@ -179,19 +391,58 @@ A gate that was started again on the commit waits for the running one and reads 
 npx fireforge gate --resume
 ```
 
-A clean committed tree cannot change without a new commit, so a second gate on the same commit is a retry of entries that were red, blocked, or never reached. `--resume` takes the passes of the last full run of this commit instead of running those entries again, when this checkout holds that run for the same commit, tree and FireForge version, made under the same `gate` declaration (compared by a hash of the section and of the control diffs and console allow files it names). The run may have ended red or been killed: a gate records each entry's result in `progress.json` as the entry ends, and writes `result.json` at the end.
+A clean committed tree cannot change without a new commit, so a second gate on the same commit is a retry of entries that were red, blocked, or never reached. `--resume` takes the passes of the last full run of this commit instead of running those entries again, when this checkout holds that run for the same commit, tree and FireForge build, made under the same `gate` declaration (compared by a hash of the section and of the control diffs and console allow files it names). The run may have ended red or been killed: a gate records each entry's result in `progress.json` as the entry ends, and writes `result.json` at the end.
+
+A run that judged nothing red is continued the same way without `--resume`: one that was killed (a closed session, a signal, a power cut) before any entry was red, or one that ended with every failed entry `blocked`. A plain `fireforge gate` then says which run it continues and runs only what did not pass. A run in which an entry was red is not continued unasked, since a second gate on such a commit asks whether the red repeats: without `--resume` it runs every entry. The run of a landing gate that ran the deep entries for the grace and passed with a deep entry red ([The deep run](#the-deep-run)) is continued all the same: that red was not held against the commit, and only the deep entries that did not pass run. A gate that was started while that run was still going is different: it waited for the run, so it reports the run's result and runs nothing. `--fresh` continues no earlier run, so a full run runs every entry; it does not undo a recorded pass, an already verified commit, or the shorter run a documents-only or controls-only commit needs.
 
 - `check` and the build always run again.
-- Every entry that was red, blocked, skipped or never reached runs; so does an entry whose output directory is gone.
+- Every entry that was red, blocked, skipped or never reached runs; so does an entry whose output directory is gone, and one the earlier run left out that this gate owes.
 - Every entry that passed is not run again. It is marked `reused` in the report, on the verdict line (`reused=<ids>`) and in the JSON, with `ranAt`, when it originally ran. A reused entry may have been built in another pool workspace than the one the rest of this run uses; the tree was the same. Its logs and outputs stay under `.fireforge/gate/<commit>/`, which a resumed run does not clear.
 - The result recorded at the end is an ordinary full result, so acceptances, `gate accept` evidence, the recorded pass and the move of the verified ref work as for any run; the reused entries keep their `reused` mark and `ranAt`.
-- When anything does not match (no recorded run, another tree, another FireForge version, a changed declaration), the gate says why on stderr and in `resume.why`, and runs everything.
+- When anything does not match (no recorded run, another tree, another FireForge build, a changed declaration), the gate says why on stderr and in `resume.why`, and runs everything.
 
-Without `--resume` a gate runs every entry. `--resume` has no effect on a commit that needs only part of the gate (documents or controls only), and it cannot be combined with `--lane`.
+Neither `--resume` nor a continued run has an effect on a commit that needs only part of the gate (documents or controls only). `--resume` and `--fresh` exclude each other, and neither can be combined with `--lane`.
 
 ### Host load
 
-An entry that ends red, blocked or interrupted carries a note on what the host was doing: the load average against the CPU count when the entry started and when it ended, and, when either was above the CPU count, the busiest process outside the gate's own process tree (name, PID and CPU use as `ps` reports it). The note is in the entry's line and in its `load` key. It is sampled with one bounded `ps` call, is absent on Windows or when the call fails, and never changes a verdict or an exit code. A gate interrupted mid-entry prints the same note, and `progress.json` keeps it.
+An entry that ends red, blocked or interrupted carries a note on what the host was doing: the load average against the CPU count when the entry started and when it ended, and, when either was above the CPU count, the busiest process outside the gate's own process tree (name, PID and CPU use as `ps` reports it). Whatever the load, the note also lists the other FireForge commands that held a pool workspace, the display or a build slot when the entry ended: the command, the checkout it was started from and its workspace, read from the locks without taking one. A red that came while another session's gate or build ran reads as one. The note is in the entry's line and in its `load` key (`load.others` for the other commands). The load is sampled with one bounded `ps` call; without a load average (Windows, or a failed sampling) the note holds the other commands and the speed reading and no load, and is absent when it has none of them. It never changes a verdict or an exit code. A gate interrupted mid-entry prints the same note, and `progress.json` keeps it. The note also carries how long a git call took when the entry ended, as `load.callMs`, and the line says `host slow` when that is above the limit ([A slow host](#a-slow-host)).
+
+### Quiet lanes
+
+A lane or stress run whose tests time themselves (frame pacing, animation waits) goes red when another session compiles Firefox beside it. `"quiet": true` keeps the two apart:
+
+```json
+{
+  "id": "tiles",
+  "files": ["browser/base/content/test/tiles/browser.toml"],
+  "dispatch": "one-browser",
+  "quiet": true
+}
+```
+
+Every compile on the host (`fireforge build`, the build a `test` or a gate starts, a control's mutation build, the gtest variant, the build of `package --release`) holds the host's quiet lock while `mach build` runs, and compiles share it with each other. A quiet entry takes the lock against every compile for its run: it waits for the compiles under way, naming who holds the lock, and a compile that starts meanwhile waits until the entry ends. The quiet entries of one gate share that hold, so two of them run at once in two workspaces ([Lanes in several workspaces](#lanes-in-several-workspaces)), the lock names the one that took it, and a compile waits until the last of them has ended; a compile of the same gate that is no part of a quiet entry, such as the gtest variant of a native test entry, waits like any other. A quiet entry of another gate waits as a compile does. Compiles that keep arriving cannot starve a quiet entry: once it waits, no new compile starts before it. Tests of other sessions are not held back, only compiles. `fireforge watch` rebuilds whenever a file changes and for as long as it runs, so it is outside this lock: stop a `watch` before a gate with quiet lanes.
+
+The wait is bounded by `--wait-lock`. A quiet entry whose wait expires is `blocked` (`lock-timeout`), not red. `fireforge workspace list --json` shows who holds the lock.
+
+The time of an entry is the time it ran. What it waited for a lock that was not free when it asked (the quiet lock, the display, a build slot, a turn at the harness start, a port lock) is recorded beside it as `waitedMs` and named on the entry's line when it is more than five seconds: `pass 1m 8s (waited 16m 0s)`. The order of the lanes in several workspaces and the longest entries of the budget note go by the time run; the time of the gate itself is the time by the clock, waits included. The wait for a port another program holds, for a turn behind an entry of the same gate, and the waits of `check` stay in the entry's time.
+
+### Disk space
+
+A volume that fills up while a negative control is applied cannot put the engine back. So the gate reads the free space of the volume the workspace is on and of the volume the checkout is on, before it starts work and again before each entry (`check`, the build, every declared entry). Below `minFreeGb` gigabytes (`~/.fireforge/host.json`, default 10; [configuration.md](configuration.md#host-configuration)):
+
+- Before any work, the gate stops with `disk-low` (exit 14) and nothing ran.
+- Inside a run, the entry is not started: no test runs and no control is applied. It is `blocked` (`disk`), and so is every entry after it while the volume stays that full. A gate with nothing else red exits 14 with `disk-low`.
+
+Free space and run `fireforge gate` again: nothing was red, so the run is continued and what passed is not run again ([Resuming](#resuming)). A volume whose free space cannot be read is not held against the run.
+
+### A slow host
+
+A host can become slow in a way the load average does not show: every short process and file operation takes 60 to 310 ms where 9 ms is usual, tests then hit their timeouts, and a long gate ends red for a reason that has nothing to do with the commit. The gate measures that before it starts work. In a fresh temporary directory on the volume of the workspace pool (the system temporary directory before the pool exists) it runs `git init` and then nine `git status --porcelain` calls one after another, under the same isolation as every git call of FireForge (the caller's `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and git configuration play no part); the reading is the median wall time of one call in milliseconds on a monotonic clock, usually about 10. The whole measurement is bounded to about ten seconds, and a git that ignores SIGTERM is killed after a short grace: one that runs into the bound reads the time per call that finished, or the bound when none did. The directory is removed afterwards; one that cannot be removed is named under `--verbose`. When git cannot be started or the directory cannot be made there is no reading, and no reading is never held against a run.
+
+- Before any work (a full run, a feedback run, the check of a documents-only commit), a reading above `slowCallMs` makes the gate wait three seconds and read once more. When the second reading is above the limit too, the gate stops with `host-slow` (exit 14, the code `disk-low` uses) and nothing ran. The message gives both readings, the limit and the usual value; restart the host or close what loads it, and run the gate again. A gate that only reports (a commit that is already verified, `gate status`) takes no reading.
+- Inside a run nothing is blocked. An entry that ends red, blocked or interrupted carries a reading taken when it ended in its [host load](#host-load) note (`load.callMs`, with the limit as `load.limitMs`), and its line says `host slow: a git call takes 180 ms (limit 75)` when the reading is above the limit. No reading is taken for an entry that passed, and the note never changes a verdict or an exit code.
+
+`slowCallMs` of `~/.fireforge/host.json` (default 75, milliseconds; [configuration.md](configuration.md#host-configuration)) is the limit; `0` turns the check off, and no reading is taken. `fireforge doctor` shows the reading against the limit as a warning when it is above.
 
 ### Feedback runs
 
@@ -199,15 +450,111 @@ An entry that ends red, blocked or interrupted carries a note on what the host w
 npx fireforge gate --lane sidebar --lane run:startup
 ```
 
-`--lane <id>` (an ID, or `kind:id`; repeat for several) is feedback only: it runs those entries, plus the build, on the working tree as it is, committed or not. It runs no `check`, records nothing, and never moves `refs/fireforge/verified`. The result is `feedback`.
+`--lane <id>` (an ID, or `kind:id`; repeat for several) is feedback only: it runs those entries, plus the build, on the working tree as it is, committed or not. It runs no `check`, records no gate result, and never moves `refs/fireforge/verified`; its entries write their output under `.fireforge/gate/`, and the controls it runs write the control record (below). The result is `feedback`. Several lanes, stress runs and native test entries named together share the workspaces as those of a full gate do ([Lanes in several workspaces](#lanes-in-several-workspaces)).
 
-`kind:*` selects every declared entry of a kind (`lane:*`, `stress:*`, `control:*`, `run:*`):
+A feedback run replaces only the output directories of the entries it runs, so `gate --lane tiles` leaves the scenes page of a preceding `gate --lane captures` in place. Every other entry's directory is what the last run of that entry wrote, on the working tree as it was then; the run's own output names the entries it ran.
+
+A value with `*` or `?` is a glob over the declared entries, each named `kind:id`: `'control:sidebar-*'` selects every control whose ID starts with `sidebar-`, and `kind:*` every declared entry of a kind (`lane:*`, `stress:*`, `gtest:*`, `control:*`, `run:*`). A pattern that matches no declared entry is refused as an unknown ID is (`invalid-argument`, exit 8).
 
 ```sh
 npx fireforge gate --lane 'control:*'
 ```
 
-runs every declared control in one workspace, each in turn, and reports a verdict per control (`caught`, `missed`, `wrong-red`, `baseline-red`, `inconclusive`) whether or not an earlier one was red. A feedback run still writes the control record below.
+runs every declared control, whether or not a proof of it stands and whether or not it is a deep entry, in as many workspaces as [`controlWorkers`](#controls-in-several-workspaces) allows and are free, and reports a verdict per control (`caught`, `missed`, `wrong-red`, `baseline-red`, `inconclusive`) whether or not an earlier one was red. A control it catches on a clean committed tree, in a workspace prepared from that commit, gets its proof.
+
+A feedback run runs what it names: the `paths` of a lane and the `deep` mark of an entry decide nothing in it, and no control takes its baseline from a lane.
+
+## Scenes
+
+A **scene** is one PNG file a lane writes for a named state of the interface: `sidebar-open.png` is the scene `sidebar-open`. A lane that declares `scenes` has its scenes compared with those of the verified commit each time it passes, so a person who is asked to accept the visual result looks at the scenes that changed and not at all of them, and is not asked at all when none did.
+
+```json
+{
+  "id": "captures",
+  "files": ["browser/base/content/test/captures/**/browser_*.js"],
+  "headed": true,
+  "env": { "CAPTURE_DIR": "{artifacts}/captures" },
+  "scenes": {
+    "dir": "{artifacts}/captures",
+    "tolerance": { "channel": 24, "ratio": 0.0005 },
+    "masks": [{ "scene": "about-*", "rect": [40, 120, 300, 24] }],
+    "volatile": ["memory-*"],
+    "variants": ["dark", "forced"],
+    "acceptance": "visual"
+  }
+}
+```
+
+| Key          | Meaning                                                                                                                                                                                                              |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dir`        | Where the lane writes its scenes: `{artifacts}` or a path under it. Only the `.png` files directly in it are scenes; other files and subdirectories are left alone                                                   |
+| `tolerance`  | `channel` (0 to 255, default 24): a pixel differs when its red, green, blue or alpha differs by more than this. `ratio` (0 to 1, default 0.0005): a scene has changed when more than this share of its pixels differ |
+| `masks`      | `{ "scene": <glob over scene names>, "rect": [x, y, width, height] }`: the pixels inside the rectangle never count in the scenes the glob matches. For a region that varies from run to run, such as a date          |
+| `volatile`   | Globs over scene names. A scene they match varies from run to run as a whole: it is compared and listed apart, and never counts                                                                                      |
+| `variants`   | Name suffixes of the looks of a scene. On the page, a scene named `<scene>-<variant>` shares the row of `<scene>`, in this order ([The comparison](#the-comparison))                                                 |
+| `acceptance` | The ID of a `gate.acceptance` entry this comparison decides                                                                                                                                                          |
+
+### The comparison
+
+After the lane passes, in a full gate and in a `--lane` feedback run, every scene is put in one class:
+
+| Class      | Meaning                                                                                                                         |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `same`     | The files are the same bytes, hold the same image data, or differ in no more than the tolerated share of pixels                 |
+| `changed`  | More than the tolerated share of pixels differ. Listed with that share, the number of pixels and the rectangle holding them all |
+| `resized`  | The width or the height differs, whatever the pixels hold                                                                       |
+| `added`    | The lane wrote it and the baseline does not have it                                                                             |
+| `removed`  | The baseline has it and the lane did not write it                                                                               |
+| `renamed`  | A removed and an added scene whose files are the same bytes: one scene under two names                                          |
+| `volatile` | It matches `volatile` and is not the same; listed with what happened to it                                                      |
+
+Changed, resized, added and removed scenes together are the scenes that **differ**. Volatile and renamed scenes never are among them.
+
+A scene the baseline has and the lane did not write, and one the lane wrote and the baseline does not have, are one `renamed` scene when their files are the same bytes: the picture stands under another name, which changes nothing the product shows. Only the bytes are compared, so a picture that changed by a pixel under its other name is one removed and one added scene. A removed scene pairs with one added scene at most: of several with its bytes, the one whose name shares the most characters with it at the start or at the end, then the first by name. A volatile scene pairs with none. A renamed scene is counted apart, an acceptance the comparison decides is not owed for it, and the set stored when the commit is verified holds it under the name the lane wrote.
+
+The comparison reads PNG files with samples of up to 8 bits that are not interlaced, which is what a browser writes for a screenshot. A file it cannot decode (16-bit samples, an interlaced or damaged file) is compared byte for byte, and is `changed` with a note when the bytes differ. Scenes are read a few at a time, so a set of any size takes the memory of a few pictures.
+
+The lane's output directory gets:
+
+- `scenes.json`: the baseline commit, the counts, every scene that differs with its figures, and every renamed scene with both names ([machine-output.md](machine-output.md#scenes));
+- `scenes.html`: one page showing the changed, resized, added and removed scenes with the picture before and after side by side, changed scenes first and the largest change first, then the renamed scenes, each one row with both names and its one picture, and the volatile ones folded away at the end. It loads nothing but the pictures, which it names where they are, so it opens from the disk as it is.
+
+With `variants` the page has one row per scene and its looks: `notice-ask`, `notice-ask-dark` and `notice-ask-forced` are one row under `"variants": ["dark", "forced"]`. A row shows the scenes of it that differ side by side, the plain one first and the others in the declared order, each with its figures and its picture before and after, and names the ones that are the same. One trailing `-<variant>` is taken off a name, the longest that fits, and never a second one: `panel-dark-forced` is a look of `panel-dark`, and a name that carries a variant in its middle is a scene of its own. The rows that differ are one list, whatever happened to their scenes, and the page states their number beside the counts. Every count, in `scenes.json`, in the gate's line and in `scenes-changed`, is of PNG files with or without `variants`, and so is what an acceptance records.
+
+The gate prints one line and adds the count to the lane's entry (`scenes-changed=<n>`, the scenes that differ, followed by `scenes-renamed=<n>` when scenes were renamed):
+
+```
+scenes: 716 compared with 7750c016a7f8: 12 changed, 0 resized, 4 added, 0 removed, 0 renamed, 24 volatile; page <path>/lane-captures/scenes.html
+```
+
+A comparison never makes a lane red. One that cannot be made (a stored picture that cannot be read, say) is one line, and `scenes.json` then says why under `error`.
+
+### The baseline
+
+When a gate ends `verified`, the scenes of each lane that passed in it are copied to the host, under `~/.fireforge/scenes/<repository>/<commit>/<lane>/` ([workspaces.md](workspaces.md#host-state)). `<repository>` stands for the git directory the repository's worktrees share, so every worktree compares with the same sets. The copy is a copy-on-write clone where the file system makes them. The sets of the three commits verified last are kept for each lane; storing a fourth removes the oldest. A set that cannot be stored is one warning and changes nothing about the verdict. A landing gate that ran the deep entries for the grace and leaves the deep run owed stores the sets of its landing lanes only, so the scenes of a deep lane that nobody accepted, or of a deep run that did not pass, never become a baseline.
+
+A lane's scenes are compared with the set of the commit `refs/fireforge/verified` points at. When there is none for it (a documents-only commit is verified without a lane), the set of the nearest ancestor of HEAD that has one is taken. When there is none at all, the gate says so, nothing is compared, and this run's set becomes the baseline once its commit is verified.
+
+### What a changed scene costs
+
+By itself, nothing: the comparison informs. With `"acceptance": "<id>"` it decides that acceptance for the commit:
+
+- A scene differs: the acceptance is owed, and the gate ends `pending` until a person has recorded it. `gate status` shows beside it how many scenes differ and where the page is.
+- No scene differs, renamed ones or none: the acceptance is not owed, whatever paths the commit changed, and the ref moves.
+- There was no baseline, or the lane wrote no scene in this run and the baseline has none: the acceptance is owed as it would be without `scenes`, by its `paths` or by every commit. A lane that wrote no PNG file into `dir` gets a warning that names the directory.
+- The comparison failed (`error` in `scenes.json`): the acceptance is owed whatever its `paths` say, and `gate accept` refuses it (`gate-scenes-failed`, exit 1) until a comparison has been made. A gate that reads a failed comparison of a recorded or resumed lane makes it again from the lane's kept captures.
+
+A comparison a lane made names the baseline that applied when it was made. Before a gate uses the comparison of a recorded result, of a resumed run or of a lane that ran while another commit was verified, it resolves the baseline that applies now; when that is another commit, the lane's kept captures are compared with it, and `scenes.json` and `scenes.html` are replaced. A person therefore never accepts on a comparison with a baseline that has been superseded. The comparison made again is judged as it is, not read back from the file. When a comparison cannot be saved, after the lane passed or when it is made again (the lane's output directory cannot be written), the gate says so, removes the document it replaces where it can, and the acceptance the lane names stays owed with that reason, whatever its `paths` say, so the gate does not end `verified`.
+
+`gate accept <id>` records, with the decision, what was looked at: the baseline, the names of the scenes that differed, and a digest of each capture file of a changed, resized or added scene ([Accepting](#accepting)). The acceptance stands only for that. When the comparison in force names another baseline, other scenes or other capture files (the lane ran again on the tree and wrote other screenshots), the acceptance is owed again, and the gate says which scenes differ.
+
+### Comparing two directories
+
+```sh
+npx fireforge scenes diff ../main/.fireforge/gate/feedback/lane-captures/captures .fireforge/gate/feedback/lane-captures/captures --out /tmp/scenes.html
+```
+
+`fireforge scenes diff <before-dir> <after-dir>` makes the same comparison between any two directories of PNG files, for looking at a branch before its gate. Inside a project it applies the tolerance, the masks, the volatile scenes and the variants of the first lane that declares `scenes`; elsewhere the default tolerance. `--out <page.html>` writes the page, with the rows of `--variant <suffix>` (repeat it for several) in place of the lane's variants when it is given, `--json` prints the document. It exits 0 whether or not scenes differ.
 
 ## Accepting
 
@@ -215,9 +562,11 @@ runs every declared control in one workspace, each in turn, and reports a verdic
 npx fireforge gate accept visual --note "Compared captures at 2x with the design, all match"
 ```
 
-`gate accept <id>` records who decided, when, and the note, against the tree of the checked-out commit. The working tree must be clean, the ID must be declared, and every entry named in its `evidence` must have passed in a gate run on this commit in this checkout (`gate-evidence-missing`, exit 1): run the gate, look at what it produced under `.fireforge/gate/<commit>/`, then accept. `--by <name>` names who decides; the default is git's `user.name`, else the login name.
+`gate accept <id>` records who decided, when, and the note, against the tree of the checked-out commit. The working tree must be clean, the ID must be declared, and every entry named in its `evidence` must have run and passed in a gate run on this commit in this checkout, made under the `gate` declaration as it is now with the files it names as they are (`gate-evidence-missing`, exit 1): run the gate, look at what it produced under `.fireforge/gate/<commit>/`, then accept. `--by <name>` names who decides; the default is `user.name` as git resolves it for the checkout (the repository's configuration, else the user's own), else the login name.
 
-Acceptances are stored as git refs, `refs/fireforge/accepted/<tree>`, shared by every worktree of the repository and bound to the tree, so a commit with the same tree keeps them. After the last acceptance, run `fireforge gate` again to move the ref.
+For an acceptance that a lane names in `scenes.acceptance`, the gate must also have compared that lane's scenes for this commit in this checkout (`gate-scenes-missing`, exit 1): look at `scenes.html` in the lane's output directory, then accept. The comparison must also have been made: one that failed (`error` in `scenes.json`) is refused (`gate-scenes-failed`, exit 1). The record then carries `scenes`: per lane, the baseline commit, the names of the changed, resized, added and removed scenes, and `digests`, the SHA-256 of each changed, resized and added scene's capture file by name, which is what was accepted. When nothing was compared (no baseline), the lists and `digests` are empty and the baseline is `null`. The decision stands for that baseline, those scenes and those capture files only ([What a changed scene costs](#what-a-changed-scene-costs)).
+
+Acceptances are stored as git refs, `refs/fireforge/accepted/<tree>`, shared by every worktree of the repository and bound to the tree, so a commit with the same tree keeps them. After the last acceptance, run `fireforge gate` again to move the ref. An acceptance the change does not owe (see [`acceptance`](#acceptance)) can be recorded all the same.
 
 ## Status
 
@@ -225,37 +574,99 @@ Acceptances are stored as git refs, `refs/fireforge/accepted/<tree>`, shared by 
 npx fireforge gate status
 ```
 
-Shows where `refs/fireforge/verified` is and how HEAD relates to it (`verified`, `ahead` by some commits, `diverged`, or `unverified`), whether the tree is clean, which gates are running in this checkout (PID, since when, and the entry each is on; [A gate that outlives its session](#a-gate-that-outlives-its-session)), what the gate recorded for HEAD in this checkout, which acceptances are recorded, which are pending, and which declared controls are owed a run.
+Shows where `refs/fireforge/verified` is and how HEAD relates to it (`verified`, `ahead` by some commits, `diverged`, or `unverified`), whether the tree is clean, which gates are running in this checkout (PID, since when, and the entries each is on; [A gate that outlives its session](#a-gate-that-outlives-its-session)), what the gate recorded for HEAD in this checkout, which acceptances are recorded, which are pending, which are not owed by the change since the verified commit, and which declared controls are owed a run. Beside a pending acceptance that a scene comparison decides it says how many scenes differ and where the page showing them is. A recorded acceptance that the gate owes again (the scenes or the baseline differ from what was accepted) is listed as `owed again` with why; in `--json` it is under `reopened` ([machine-output.md](machine-output.md)).
+
+It also says what a gate of HEAD would do:
+
+- **Lanes.** How many of the declared lanes and stress runs a gate of HEAD runs, and for each one it leaves out whether it is `not-owed` or `deep`, with the reason ([Lanes owed](#lanes-owed)). A commit that needs only part of the gate (documents or controls only) runs no lane. `lanes` in `--json` lists every lane with `state` and `why`.
+- **The deep run.** The commit of the last deep pass, how many commits HEAD is ahead of it, its age, and whether a deep run is owed, since when and why ([The deep run](#the-deep-run)); and once the grace has passed, that the next landing gate runs the deep entries itself. `deep` in `--json` carries the same as `commit`, `ahead`, `ageDays`, `owed`, `reasons` and `owedSince`, so a scheduled job can decide; `error` is `null`, or why the state could not be read, in which case the other fields are unknown:
+
+```sh
+npx fireforge gate status --json | jq -e '.deep.owed' > /dev/null && npx fireforge gate --deep
+```
+
+The status reads, and changes one thing: the time a deep run was first found owed for the last deep pass, written once as [The deep run](#the-deep-run) says.
+
+On a tree with uncommitted changes no proof is judged against the tree, since a proof stands for a committed one: `controls` in `--json` then lists every other declared control as well, with the reason `not-judged`.
+
+The last `--lane` feedback run of the checkout is shown with how it ended, from the record it left in its feedback directory: when it ended, whether every entry passed, how many entries ended and which did not pass; one whose process is gone without having ended is shown as ended without a verdict. In `--json` that is `feedback` ([machine-output.md](machine-output.md#gate)). It says nothing about a commit: a feedback run runs on the working tree as it was, and what it printed, its verdict line last, is in `.fireforge/gate/detached.log` when it was started with `--detach`.
+
+`gate status --wait` first waits while a gate of the checked-out commit, or a feedback run, runs in this checkout, then shows the same. It is the way to wait for a gate: it never starts one. A run of HEAD whose process ended without a result is not waited for and is reported ([A gate that outlives its session](#a-gate-that-outlives-its-session)).
 
 ## Controls owed
 
-Every way a control runs (the full gate, a feedback run, and `fireforge test --control`) is written to `.fireforge/gate/controls.json` in the checkout. A run is recorded with the diff's path and content hash, the declared ID when it ran as one, the tests and expected labels, what it ran against (the commit and tree when the working tree was clean, and the engine state the test runner judges by), the outcome, and the assertions that went red, including unexpected ones. The file keeps the newest runs of each control and is bounded. A file that cannot be read reads as empty.
+A control that was caught proves that its test goes red at its labels when its mutation is applied. That stays true while the control's own inputs are what they were, so the proof made on one tree stands for a later one, and only the controls without a standing proof are owed a run.
+
+**The inputs of a control** are:
+
+- its diff file and its declaration (the test, the assertions, the allowed labels, whether the test runs with a window, and the dispatch, `env`, `machArgs` and `uploadDir` of the lane it names);
+- every file its diff patches, as the checkout holds it under the source root;
+- for a diff that names a component source or a shared fragment, or patches a file a component deployment writes or edits in the engine (a file under a component's engine directory or under the Fluent directory, a `jar.mn` or `customElements.js`): `furnace.json` and everything under `components/`. Which component file lands where is decided by those together, so no single file stands for the patched one. When `furnace.json` differs between the two trees, the diff is read under both, so a mutation that landed in a deployed file on the tree it was caught on counts as one;
+- in a patch-mode project, which keeps its changes in the patch queue where no file maps to one engine file: any change under `patches/` or `components/`, and `furnace.json`;
+- what its `test` selects, and what that can reach in and around its directory (below);
+- the FireForge build, as `fireforge version` prints it, and the pinned Firefox.
+
+**What the `test` selects** is read the way `fireforge test` reads a path: backslashes are slashes, and a leading `engine/`, `.` segments and a trailing slash are dropped, so `browser/./tests/browser_a.js` and `engine/browser/tests/browser_a.js` are one path. A `test` outside the engine leaves the control with unknown inputs, so it is owed.
+
+- A **regular test file** is a path without a wildcard whose name is a test's (`browser_*` or `test_*` with a `.js`, `.mjs`, `.html` or `.xhtml` extension). The file itself is an input, and so is what it can reach (below).
+- Anything else selects tests from a directory: a **glob** from the directory before its first wildcard, a **directory** from itself, a **manifest** (`browser.toml`, `xpcshell.ini`, a `.list`) and any other file name from its directory. **Everything below that directory is an input**, other tests included, since the control may run any of them.
+
+**What a regular test file can reach in its directory** (the directory it lies in, and what is below it):
+
+- Every file counts for the control, whatever it is: a helper script (`head.js`, `head_a.sys.mjs`), a support page, a data file, a file in a subdirectory, a `moz.build`, and every test manifest, which counts whole, by its bytes, so a test added to it, a key of another test's table or a changed default makes every control of the directory owed.
+- **Another test** of the directory (a file with a test's name, as above, at any depth) counts only when the control's test names it: its file name appears literally in the text of the control's test file, on either of the two trees, or a manifest below the directory mentions it on either tree anywhere but in a table header or a comment line (as a `support-files`, `head` or `tail` entry, say). A test that merely sits beside the control's is not an input, since a control runs its own test alone. When the control's test cannot be read as text on either tree (a binary file, a test that is not in the repository because Firefox holds it, a name that is a directory), every other test counts.
+
+**Above and outside the directory**, for every form of `test`:
+
+- Every test manifest in a directory above, up to the source root (a component's directory for a component), known by its name (`browser.toml`, `xpcshell.toml`, `mochitest.toml`, `chrome.toml`, `a11y.toml`, such a name with a suffix, and the `.ini` forms), counts whole: it can list the test as `sub/browser_a.js`, or include the manifest of the directory and supply settings. So do the `moz.build` files of those directories, which register manifests.
+- Every file a manifest below the directory installs from outside it counts: a path under `support-files`, `head` or `tail`, in any table, resolved against the manifest's directory (from the engine's top when it starts with `/` or `!/`), on either tree. A glob counts everything below the directory before its first wildcard, and a path with a substitution (`@AB_CD@`) everything below the directory before it. A path that leaves the engine, and a value of one of these keys that cannot be read (a list that never closes), cannot be placed: everything under the source root counts.
+- When git cannot read the directory on one of the two trees, everything under the source root counts.
+
+What this does not see: a test that reaches another test only through a helper script or a name assembled at run time, and the files a manifest above the directory installs. A control whose test does so keeps its proof until one of the inputs above changes.
+
+**A proof stands for a commit** when its diff (by the bytes the run applied), declaration, FireForge build and pinned Firefox are those of the gated commit, and either it was made on the commit's own tree, or it was made on a commit that exists, has the tree the proof names and is an ancestor of the gated commit, and no input path differs between that tree and the commit's tree. A proof from a branch that is not part of the gated commit's history, or one that names a tree its commit does not have, does not stand.
+
+**What this does not see.** A change elsewhere can keep a mutation from reaching its test: the mutated line is never reached, or the test does not look at what it changes. Such a control keeps its proof until one of its inputs changes. `fireforge gate --all-controls` runs every control in the gate's scope whatever proof it has (the landing controls; every declared control together with `--deep`), and is the way to rule that out, for example before a release.
+
+**Where proofs come from.** Every way a control runs (the full gate, a feedback run, and `fireforge test --control`) is written to `.fireforge/gate/controls.json` in the checkout. A run is recorded with the diff's path and content hash, the declared ID when it ran as one, the tests and expected labels, what it ran against (the commit and tree when the working tree was clean, and the engine state the test runner judges by), the FireForge build and the pinned Firefox, the outcome, where the green of its unmutated tests came from (`baseline`), and what went red, including unexpected reds. The file keeps the newest runs of each control and is bounded. A file that cannot be read reads as empty.
+
+A run is recorded against a commit only when the working tree equalled that commit before the run and after it, and the workspace was prepared from it. A run counts for a declared control when it ran as that control, or when it is an ad hoc `fireforge test --control` of exactly the declared diff, test and assertions under the plan the gate makes of the control: the test alone, with the declared window, once, in the default dispatch, with no `--env`, `--mach-arg`, `--repeat`, `--shuffle`, `--coverage`, `--throttle` or `--profile-file`. A run under anything else says nothing about the declared control, caught or not.
+
+A run that caught a declared control on a clean committed tree is also shared with every worktree of the repository, by a full gate only once it has checked that its checkout did not move while it ran: the git ref `refs/fireforge/controls` points at one blob holding the newest proofs of each control ID. A fresh worktree therefore starts with the proofs the other worktrees made. The ref moves by compare-and-swap, and a writer that lost the race adds its proofs to the winner's. A newer run in this checkout that was not caught, of the control as declared, outweighs every older proof.
 
 `gate status` and the summary of every gate run list the declared controls with no standing proof, each with why:
 
-| Reason         | Meaning                                                                                                                            |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `never-run`    | No run is recorded for it in this checkout                                                                                         |
-| `changed`      | Its diff, or its declaration (the test or the assertions), changed since it last ran                                               |
-| `tree-changed` | The tree changed since it was last seen caught, by more than documents and other controls; or it was caught on an uncommitted tree |
-| `missed`       | Its last run stayed green with the mutation applied                                                                                |
-| `wrong-red`    | Its last run was red beyond the expected assertions, or not at exactly the expected ones                                           |
-| `not-caught`   | Its last run ended `baseline-red` or `inconclusive`                                                                                |
+| Reason         | Meaning                                                                                                                                                                                                                          |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `never-run`    | No run is recorded for it in this checkout, and no worktree shared a proof of it                                                                                                                                                 |
+| `changed`      | Its diff, its declaration, FireForge or the pinned Firefox changed since it was last caught                                                                                                                                      |
+| `tree-changed` | An input changed since it was last seen caught (the detail names the inputs); or it was caught on a tree that was not committed or is not in the repository; or its diff or its `test` cannot be read, so its inputs are unknown |
+| `missed`       | Its last run stayed green with the mutation applied                                                                                                                                                                              |
+| `wrong-red`    | Its last run was red beyond the expected labels, or not at exactly the expected ones                                                                                                                                             |
+| `not-caught`   | Its last run ended `baseline-red` or `inconclusive`                                                                                                                                                                              |
 
-An ad hoc `fireforge test --control` run counts for the declared control whose diff, test and assertions it repeats exactly. The list informs: it never changes an exit code or keeps the ref from moving. `fireforge gate --lane 'control:*'` runs the owed controls.
+A `tree-changed` detail names the first three inputs that changed and counts the rest. An input is named by its path. In JSON the same is `inputs` ([machine-output.md](machine-output.md#gate)).
+
+The list informs: it never changes an exit code or keeps the ref from moving. `fireforge gate --lane 'control:*'` runs every declared control as feedback.
 
 ## Where results live
 
-- `.fireforge/gate/<commit>/` in the checkout: `result.json`, `progress.json` while a run is working or after one was killed, and one directory per entry: `lane-<id>/output.log`, `lane-<id>/results.json`, `lane-<id>/upload/`, `run-<id>/console.txt`. The newest five runs are kept; a run another gate is still writing is never removed. A feedback run writes `.fireforge/gate/feedback/`, or `feedback-1/` to `feedback-3/` while another feedback run holds it.
+- `.fireforge/gate/<commit>/` in the checkout: `result.json`, `progress.json` while a run is working or after one was killed, and one directory per entry: `lane-<id>/output.log`, `lane-<id>/results.json`, `lane-<id>/upload/`, `lane-<id>/green.json` (what the lane passed, for the baselines of the controls), `lane-<id>/scenes.json` and `lane-<id>/scenes.html` for a lane that declares scenes, `gtest-<id>/results.json`, `run-<id>/console.txt`. An entry that was left out has no directory. `disturbed/<entry>/` holds the first run of an entry that ran twice, and `<entry>.printed.log` what an entry printed past the limit while entries ran side by side ([Lanes in several workspaces](#lanes-in-several-workspaces)). A carried control has no directory. The newest five runs are kept; a run another gate is still writing is never removed. A feedback run writes `.fireforge/gate/feedback/`, or `feedback-1/` to `feedback-3/` while another feedback run holds it: a directory per entry, each from the last run of that entry, and the `progress.json` of the last run.
+- `.fireforge/gate/detached.log`: what the gates started with `--detach` printed, each appended to it ([A gate that outlives its session](#a-gate-that-outlives-its-session)).
 - `.fireforge/gate/controls.json`: the control record ([Controls owed](#controls-owed)).
 - `refs/fireforge/verified`: the last commit that passed.
 - `refs/fireforge/accepted/<tree>`: the recorded acceptances.
+- `refs/fireforge/controls`: the shared proofs of the declared controls ([Controls owed](#controls-owed)).
+- `refs/fireforge/deep`: the last commit that passed with the deep entries, and `refs/fireforge/deep-state`: when that was, and since when a deep run has been owed ([The deep run](#the-deep-run)).
+- `~/.fireforge/scenes/`: the scenes of the commits verified last, on this host only ([Scenes](#the-baseline)).
 
 Push the refs if other machines should see them:
 
 ```sh
-git push origin refs/fireforge/verified 'refs/fireforge/accepted/*:refs/fireforge/accepted/*'
+git push origin refs/fireforge/verified refs/fireforge/controls refs/fireforge/deep refs/fireforge/deep-state 'refs/fireforge/accepted/*:refs/fireforge/accepted/*'
 ```
+
+A proof names the tree it was made on, so on another machine it stands only where that tree's commit was pushed as well.
 
 ## A pre-push hook
 

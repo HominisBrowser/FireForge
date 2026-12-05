@@ -54,7 +54,6 @@ export function acceptsCreatedHeader(path: string, content: string, license: Lic
 const missingHeader: Rule = {
   id: 'missing-license-header',
   severity: 'error',
-  description: 'Files the project creates start with the project license header',
   check(context) {
     const license = context.config.license;
     return context.owned
@@ -63,7 +62,6 @@ const missingHeader: Rule = {
         (file) =>
           file.created &&
           file.text !== undefined &&
-          context.selected(file.path) &&
           !acceptsCreatedHeader(file.path, file.text, license)
       )
       .map((file) => ({
@@ -78,12 +76,10 @@ const missingHeader: Rule = {
 const modifiedHeader: Rule = {
   id: 'modified-file-missing-header',
   severity: 'warning',
-  description: 'Upstream files the project modifies still start with a recognised license header',
   check(context) {
     return context.owned.all().flatMap((file): Draft[] => {
       const style = commentStyle(file.path);
       if (file.created || file.text === undefined || style === undefined) return [];
-      if (!context.selected(file.path)) return [];
       const text = file.text;
       const recognised =
         (['js', 'css', 'hash'] as const).some((candidate) => hasLicenseHeader(text, candidate)) ||

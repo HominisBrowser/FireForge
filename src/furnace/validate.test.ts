@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { makeFurnaceFixture } from '../testing/furnace.js';
-import { useTempDir } from '../testing/temp.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
 import {
   applyComponents,
   validateComponents,
@@ -118,6 +118,39 @@ describe('validateComponents', () => {
         'unlabelled-form-input',
       ],
     ],
+    [
+      'animation whose only reduced-motion query is commented out',
+      {
+        'moz-acme-x.mjs': CLEAN_MJS,
+        'moz-acme-x.css':
+          '/* @media (prefers-reduced-motion: reduce) { :host { transition: none; } } */\n:host { transition: none; }\n',
+      },
+      ['missing-reduced-motion'],
+    ],
+    [
+      'an input whose id no label names',
+      {
+        'moz-acme-x.mjs': `${CLEAN_MJS}export const a = html\`<input id="a">\`;\n`,
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      ['unlabelled-form-input'],
+    ],
+    [
+      'a label with text naming the input id by for',
+      {
+        'moz-acme-x.mjs': `${CLEAN_MJS}export const a = html\`<label for="a"><span data-l10n-id="x-name">.</span></label><input id="a">\`;\n`,
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      [],
+    ],
+    [
+      'a label whose tags the formatter wrapped',
+      {
+        'moz-acme-x.mjs': `${CLEAN_MJS}export const a = html\`<label class="l" for="field"\n  >\${this.label}</label\n><textarea id="field"\n></textarea\n>\`;\n`,
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      [],
+    ],
   ])('reports %s', async (_what, files, expected) => {
     expect(checks(await validate(files))).toEqual(expected);
   });
@@ -143,7 +176,7 @@ describe('validateComponents', () => {
   it('runs an opt-in check only when furnace.json names it', async () => {
     const mjs = CLEAN_MJS.replace(
       '<button @click=${this.go} data-l10n-id="x-go"></button>',
-      '<moz-button iconsrc="chrome://global/skin/icons/x.svg"></moz-button>'
+      '<moz-button iconsrc="chrome://global/skin/icons/x.svg"\n></moz-button\n>'
     );
     const files = { 'moz-acme-x.mjs': mjs, 'moz-acme-x.css': CLEAN_CSS };
     expect(checks(await validate(files))).toEqual([]);
@@ -208,6 +241,138 @@ describe('validateComponents', () => {
     expect(
       (await validateComponents(f.project, f.tracked, { workspace: f.workspace })).findings
     ).toEqual([]);
+  });
+
+  it('reports a fragment missing behind another fragment', async () => {
+    const f = await makeFurnaceFixture(dir(), {
+      furnace: { version: 1, componentPrefix: 'moz-', custom: { 'moz-acme-x': entry } },
+      files: {
+        'components/custom/moz-acme-x/moz-acme-x.mjs': CLEAN_MJS,
+        'components/custom/moz-acme-x/moz-acme-x.css': '/* @fireforge-include band.css */\n',
+        'components/shared/band.css': '/* @fireforge-include gone.css */\n',
+      },
+    });
+    const report = await validateComponents(f.project, f.tracked);
+    expect(report.findings.map((finding) => finding.message)).toEqual([
+      'moz-acme-x.css includes "gone.css", missing from components/shared/.',
+    ]);
+  });
+
+  it("accepts a class whose base the engine's lit-utils.mjs derives from MozLitElement", async () => {
+    const mjs = (base: string): string =>
+      `export default class MozAcmeX extends ${base} {}\ncustomElements.define("moz-acme-x", MozAcmeX);\n`;
+    const f = await makeFurnaceFixture(dir(), {
+      furnace: { version: 1, componentPrefix: 'moz-', custom: { 'moz-acme-x': entry } },
+      engine: {
+        'toolkit/content/widgets/lit-utils.mjs': [
+          'export class MozLitElement extends LitElement {}',
+          'export class MozBaseInputElement extends MozLitElement {}',
+          'export class MozCheckLike extends MozBaseInputElement {}',
+          'class MozHidden extends MozLitElement {}',
+        ].join('\n'),
+      },
+      files: { 'components/custom/moz-acme-x/moz-acme-x.css': CLEAN_CSS },
+    });
+    const judge = async (base: string, workspace = true): Promise<string[]> => {
+      await writeTree(f.root, { 'components/custom/moz-acme-x/moz-acme-x.mjs': mjs(base) });
+      const report = await validateComponents(f.project, f.tracked, {
+        ...(workspace ? { workspace: f.workspace } : {}),
+      });
+      return checks(report).filter((check) => check === 'not-moz-lit-element');
+    };
+    expect(await judge('MozBaseInputElement')).toEqual([]);
+    expect(await judge('MozCheckLike')).toEqual([]);
+    expect(await judge('MozHidden')).toEqual(['not-moz-lit-element']);
+    expect(await judge('MozBaseInputElement', false)).toEqual(['not-moz-lit-element']);
+  });
+
+  it('reports what a component directory holds that deployment leaves behind, by name', async () => {
+    const report = await validate(
+      {
+        'moz-acme-x.mjs': CLEAN_MJS,
+        'moz-acme-x.css': CLEAN_CSS,
+        'moz-acme-x-icon.svg': '<svg/>',
+        'moz-acme-x.ftl': 'x-go = Go\n',
+        'parts/moz-acme-x-part.mjs': 'export const part = 1;\n',
+        '.DS_Store': '',
+      },
+      {
+        validationExceptions: [
+          { component: 'moz-acme-x', check: 'undeployed-file', file: 'parts', reason: 'Notes.' },
+        ],
+      }
+    );
+    // The Fluent file is left behind too: the component is not localized.
+    expect(report.findings).toEqual([
+      expect.objectContaining({
+        check: 'undeployed-file',
+        severity: 'warning',
+        files: ['moz-acme-x-icon.svg', 'moz-acme-x.ftl', 'parts'],
+      }),
+    ]);
+    expect(report.findings[0]?.message).toContain(
+      'Deployment does not copy moz-acme-x-icon.svg, moz-acme-x.ftl, parts/ into the engine'
+    );
+  });
+
+  it('counts the Fluent file of a localized component as deployed', async () => {
+    const localized = await validate(
+      { 'moz-acme-x.mjs': CLEAN_MJS, 'moz-acme-x.css': CLEAN_CSS, 'moz-acme-x.ftl': 'x-go = Go\n' },
+      { custom: { 'moz-acme-x': { ...entry, localized: true } } }
+    );
+    expect(checks(localized)).toEqual([]);
+  });
+
+  it('refuses an element URL that names a file nothing packages, and accepts what a component or the engine packages', async () => {
+    const urls = (...files: string[]): string =>
+      files.map((file) => `import "chrome://global/content/elements/${file}";\n`).join('');
+    const f = await makeFurnaceFixture(dir(), {
+      furnace: {
+        version: 1,
+        componentPrefix: 'moz-',
+        tokenPrefix: '--acme-',
+        custom: {
+          'moz-acme-x': entry,
+          'moz-acme-y': { ...entry, targetPath: 'toolkit/content/widgets/moz-acme-y' },
+        },
+      },
+      files: {
+        'components/custom/moz-acme-x/moz-acme-x.mjs':
+          // A stock element, another component's module, an own companion, then two nothing packages.
+          urls('moz-card.mjs', 'moz-acme-y.mjs', 'moz-acme-x-part.mjs', 'moz-acme-x-icon.svg') +
+          '// chrome://global/content/elements/only-a-comment.mjs\n' +
+          'const url = `chrome://global/content/elements/${name}.mjs`;\n' +
+          'const other = `chrome://global/content/elements/moz-${name}.mjs`;\n' +
+          CLEAN_MJS,
+        'components/custom/moz-acme-x/moz-acme-x-part.mjs': 'export const part = 1;\n',
+        'components/custom/moz-acme-x/moz-acme-x.css':
+          '@import url("chrome://global/content/elements/moz-gone.css");\n' + CLEAN_CSS,
+        'components/custom/moz-acme-y/moz-acme-y.mjs': CLEAN_MJS.replaceAll('acme-x', 'acme-y'),
+        'components/custom/moz-acme-y/moz-acme-y.css': CLEAN_CSS,
+      },
+    });
+    // Without an engine there is no jar manifest to judge against.
+    expect(checks(await validateComponents(f.project, f.tracked))).toEqual([]);
+    await applyComponents(f.project, f.workspace);
+    const report = await validateComponents(f.project, f.tracked, { workspace: f.workspace });
+    expect(report.findings).toEqual([
+      expect.objectContaining({
+        component: 'moz-acme-x',
+        check: 'unpackaged-element-url',
+        severity: 'error',
+        files: ['moz-acme-x.css'],
+      }),
+      expect.objectContaining({
+        component: 'moz-acme-x',
+        check: 'unpackaged-element-url',
+        severity: 'error',
+        files: ['moz-acme-x.mjs'],
+      }),
+    ]);
+    expect(report.findings[1]?.message).toContain(
+      'moz-acme-x.mjs names chrome://global/content/elements/moz-acme-x-icon.svg, which nothing packages'
+    );
+    expect(report.findings[0]?.message).toContain('moz-gone.css');
   });
 
   it('reports a configured component without a directory', async () => {

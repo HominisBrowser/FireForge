@@ -70,7 +70,11 @@ describe('formatManifest', () => {
       patches: [
         entry(1, 'ui-a', {
           stagedDependencies: [{ file: 'jar.mn', creates: 'x.js', reason: 'staged' }],
-          lintIgnore: [{ rule: 'large-patch-files', max: 9, reason: 'one unit', share: 'product' }],
+          lintIgnore: [
+            { rule: 'large-patch-files', max: 9, reason: 'one unit', share: 'product' },
+            { rule: 'raw-color-value', reason: 'vendored', files: ['vendor-*.js'] },
+            { rule: 'file-too-large', max: 900, reason: 'bundle', files: ['browser/bundle.js'] },
+          ],
         }),
         entry(5, 'ui-b', { firefox: NEXT }),
       ],
@@ -122,6 +126,15 @@ describe('parseManifest', () => {
     ],
     ['a bad name', { version: 2, firefox: ESR, patches: [{ order: 1, name: 'UI_A' }] }, 'name'],
     ['a missing stamp', { version: 2, patches: [{ order: 1, name: 'ui-a' }] }, 'no Firefox stamp'],
+    [
+      'a narrowed waiver with neither a ceiling nor files',
+      {
+        version: 2,
+        firefox: ESR,
+        patches: [{ order: 1, name: 'ui-a', lintIgnore: [{ rule: 'jsdoc', reason: 'r' }] }],
+      },
+      '"patches[0].lintIgnore[0]" must be a non-empty string, or an object',
+    ],
     [
       'an unknown key',
       { version: 2, firefox: ESR, patches: [{ order: 1, name: 'ui-a', filesAffected: [] }] },

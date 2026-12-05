@@ -64,6 +64,14 @@ describe('addSubscript', () => {
     expect(addSubscript(BROWSER_MAIN, 'second', MARKER)).toBeUndefined();
   });
 
+  it('does not take another chrome package for the loader', () => {
+    const text = BROWSER_MAIN.replace(
+      'chrome://browser/content/second.js',
+      'chrome://global/content/second.js'
+    );
+    expect(addSubscript(text, 'second', MARKER)).toContain('chrome://browser/content/second.js');
+  });
+
   it('does not match a longer name', () => {
     expect(addSubscript(BROWSER_MAIN, 'sec', MARKER)).toBeDefined();
   });

@@ -16,7 +16,12 @@ export const bootstrap = defineCommand({
     const project = await loadProject(ctx.cwd, ctx.env);
     await withWorkspace(
       project,
-      { command: 'bootstrap', workspace: opts.workspace, waitMs: lockWaitMs(opts.waitLock) },
+      {
+        command: 'bootstrap',
+        workspace: opts.workspace,
+        waitMs: lockWaitMs(opts.waitLock),
+        needs: 'source',
+      },
       runBootstrap
     );
     ctx.out.line('Build dependencies are installed.');

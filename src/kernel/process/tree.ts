@@ -85,8 +85,6 @@ export interface ProcessOwnership {
    * command line names one of them may be signalled.
    */
   anchorTo(roots: readonly string[]): void;
-  /** Whether a fresh snapshot shows `pid` in the owned tree. */
-  owns(pid: number): Promise<boolean>;
   /**
    * SIGTERM, grace, SIGKILL, for every owned survivor. Runs once: later calls
    * return the same result. Never rejects.
@@ -375,10 +373,6 @@ export function ownProcessTree(child: ChildProcess): ProcessOwnership | undefine
     },
     anchorTo(extra) {
       roots.push(...extra);
-    },
-    async owns(candidate) {
-      await sampler.sample();
-      return sampler.owned().some((entry) => entry.pid === candidate);
     },
     finish(graceMs) {
       finished ??= teardown(graceMs);

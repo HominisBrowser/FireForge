@@ -12,6 +12,7 @@ import {
   chmod,
   copyFile as copyFileRaw,
   cp,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -24,6 +25,7 @@ import {
   rm,
   statfs,
   symlink,
+  utimes,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -435,6 +437,32 @@ export async function copyFile(
 }
 
 /**
+ * Makes `target` a second name for the content of `source` that keeps its
+ * modification time: a hard link, or where the filesystem has none a copy
+ * whose time is set to just before the source's. Writing a replacement of
+ * either name (a temp file renamed over it) leaves the other as it was.
+ * A file that records timestamps of other files (a git index) keeps meaning
+ * what it meant: a copy stamped later than the files it describes would make
+ * a change made after it was written look older than it.
+ *
+ * @param source - The file; absent is an error (`ENOENT`)
+ * @param target - The new name; must not exist
+ */
+export async function duplicate(source: string, target: string): Promise<void> {
+  try {
+    await link(source, target);
+    return;
+  } catch (error: unknown) {
+    if (ABSENT.has(errnoCode(error) ?? '')) throw error;
+  }
+  const info = await lstat(source);
+  await copyFileRaw(source, target, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE);
+  // Earlier than the source, never later: an entry looks racy, not clean, then.
+  const mtime = (Math.floor(info.mtimeMs) - 1) / 1000;
+  await utimes(target, mtime, mtime);
+}
+
+/**
  * The target of a symlink, exactly as stored (it may be relative).
  *
  * @param path - The symlink
@@ -563,18 +591,33 @@ export async function cloneTree(
   return 'copy';
 }
 
+/** The filesystem type `statfs` reports for APFS, the one macOS filesystem that clones. */
+const APFS_TYPE = 0x1a;
+
 /**
- * Bytes available to an unprivileged process on the filesystem holding
- * `path`, or undefined when the platform cannot say.
+ * Whether the filesystem holding a directory makes copy-on-write clones, so
+ * {@link cloneTree} there costs no space. macOS says so by the filesystem's
+ * type; Linux by cloning a probe file. Other platforms do not.
  *
- * @param path - Any existing path on the filesystem
+ * @param directory - An existing directory on the filesystem
  */
-export async function freeDiskSpace(path: string): Promise<number | undefined> {
+export async function supportsClone(directory: string): Promise<boolean> {
   try {
-    const stats = await statfs(path);
-    return stats.bavail * stats.bsize;
+    if (process.platform === 'darwin') return (await statfs(directory)).type === APFS_TYPE;
+    if (process.platform !== 'linux') return false;
   } catch {
-    return undefined;
+    return false;
+  }
+  const probe = tempPathFor(join(directory, 'clone-probe'));
+  try {
+    await writeFile(probe, 'probe', { durable: false });
+    await copyFileRaw(probe, `${probe}.clone`, fsConstants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await remove(probe).catch(() => undefined);
+    await remove(`${probe}.clone`).catch(() => undefined);
   }
 }
 

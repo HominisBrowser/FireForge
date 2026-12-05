@@ -28,7 +28,8 @@ running process: exiting, signals, locks and rollback.
   (materialize), and releases it. Parallel sessions are separate git worktrees leasing separate
   workspaces.
 - **Gate**: `check` plus a build and the declared test lanes, run on a clean committed tree. A pass
-  with every declared acceptance recorded moves `refs/fireforge/verified` to that commit.
+  with every declared acceptance recorded moves `refs/fireforge/verified` to that commit. A gate
+  that also ran the entries declared `deep` moves `refs/fireforge/deep` as well.
 
 The daily commands (`status`, `lint`, `typecheck`, `check`, `build`, `test`, `run`) mean the same
 thing and take the same flags in both modes. A mode adds verbs for its storage only.
@@ -38,12 +39,13 @@ thing and take the same flags in both modes. A mode adds verbs for its storage o
 ```
 bin/fireforge.ts     process entry: signals, exit code, stdio drain. The only caller of process.exit.
 src/
-  kernel/            no FireForge concepts: fs, json, json-edit, hash, glob, text, time, process, lock, journal,
-                     signals, schema, errors, log, tty
+  kernel/            no FireForge concepts: fs, disk, json, json-edit, hash, glob, text, time, process, lock,
+                     journal, signals, schema, errors, log, tty
   cli/               command definition, option parsing, output (human, --json, verdict line), error boundary,
                      the version and build identity
   config/            the fireforge.json schema (single source of types, validation and key paths), load, edit
-  git/               git plumbing, byte-exact diff generation, status, private index
+  git/               git plumbing, the pinned git environment, byte-exact diff generation, status, snapshots of a
+                     working tree, private index, the host speed probe
   diff/              unified diff model: parse, write, apply in memory
   mozbuild/          jar.mn, moz.build and test-manifest parsing and editing
   syntax/            the languages the fork's files are written in: JavaScript (acorn), CSS, fragment
@@ -58,14 +60,17 @@ src/
   lint/              rules over owned changes, policy, checkJs, cache
   typecheck/         project typecheck
   test/              test runs: preflight, harness invocation, crash classification, verdict, negative controls
+  scenes/            screenshots a lane writes: PNG decoding, comparing two sets, the page that shows
+                     them, the per-host store of the sets of verified commits
   furnace/           component deployment, registration, validation, scaffolding, generated typing files
   tokens/            design-token files
   register/          build-manifest registration and chrome subscript wiring
-  mode/              the one place that asks which mode is active: owned changes, workspace acquisition,
-                     tracked files, status and verify, queue export, migration, the upgrade of a project
-                     in the previous format, rebase, project setup,
-                     watch, the mode-dependent diagnostics
-  check/             the composed static check and the gate
+  mode/              the dispatch facade over both modes: each operation (owned changes, workspace
+                     acquisition, tracked files, status and verify, queue export, migration, the upgrade
+                     of a project in the previous format, rebase, project setup, watch, the
+                     mode-dependent diagnostics) dispatches on the project's mode by itself
+  check/             the composed static check, the gate, and the repository's worktrees as sessions:
+                     listing them and clearing the landed ones
   doctor/            diagnostics
   commands/          one file per top-level command: declares the command and calls its feature module
   testing/           fixtures shared by tests (temporary git repositories, synthetic Firefox trees, projects
@@ -77,24 +82,33 @@ src/
 Imports go downward only:
 
 ```
-commands  →  check, doctor  →  mode  →  feature modules  →  project  →  config, git, diff, mozbuild, syntax  →  cli, kernel
+commands  →  doctor  →  check  →  mode  →  feature modules  →  project  →  config, git, diff, mozbuild, syntax  →  cli, kernel
 ```
 
 - `kernel` imports nothing from the rest of `src`.
-- Feature modules (`engine`, `queue`, `source`, `lint`, `typecheck`, `test`, `furnace`, `tokens`,
-  `register`) do not import `commands`, and import each other only through the other module's
-  `index.ts`.
+- Feature modules (`engine`, `queue`, `source`, `lint`, `typecheck`, `test`, `scenes`, `furnace`,
+  `tokens`, `register`) do not import `commands`, and import each other only through the other module's
+  `index.ts`, along the edges `MODULE_IMPORTS` allows: most of them read `engine`, `typecheck` reads
+  `lint`, and `furnace` reads `register` and `tokens`.
 - `queue` and `source` never import each other. What both need (the owned-change model, diff
   writing, the engine) is below them.
-- Only `mode` branches on the project's mode. Below it the mode appears only where the two project
-  shapes are built (`config/schema/source.ts`, `project/project.ts`) and where a mode-only command
-  narrows its project (`requirePatchMode`, `requireSourceMode`). `mode` turns either storage into the owned-change set
-  (`ownedChanges`), gives a command its workspace (`withWorkspace`) and its writer for tracked
-  engine files (`trackedFiles`). Feature modules that judge, build or edit (`lint`, `typecheck`,
-  `test`, `furnace`, `register`, `tokens`) take a change set, a workspace or a `TrackedFiles` as an
-  argument and never ask where it came from.
+- `mode` is where an operation dispatches on the project's mode. Each of its operations does so by
+  itself; `TrackedFiles` is its one interface with an implementation per mode. `mode` turns either
+  storage into the owned-change set (`ownedChanges`), gives a command its workspace
+  (`withWorkspace`) and its writer for tracked engine files (`trackedFiles`). Feature modules that
+  judge, build or edit (`lint`, `typecheck`, `test`, `furnace`, `register`, `tokens`) take a change
+  set, a workspace or a `TrackedFiles` as an argument and never ask where it came from. Below
+  `mode` the mode appears only where the two project shapes are built (`config/schema/source.ts`,
+  `project/project.ts`) and where a mode-only command narrows its project (`requirePatchMode`,
+  `requireSourceMode`). Above it, the gate and the diagnostics branch on the mode where only one
+  mode has the thing they judge: `check/controls.ts`, `check/gateQueue.ts`, `check/gateHead.ts`,
+  `check/worktrees.ts`, `check/proofs.ts`, `doctor/index.ts`, and `commands/workspace.ts` for
+  `workspace add --build`.
 - The exact allowed imports per module are the `MODULE_IMPORTS` table in `eslint.config.js`.
 - A module exposes its API from `index.ts`. Files inside a module are free to import each other.
+  `kernel`, `cli` and `testing` are open: their files are imported directly.
+- `testing` holds the fixtures. Tests and fixtures may import it, and it may import every module
+  through its index; no production file imports it.
 - No barrel exists only to keep old import paths alive, and no file re-exports another module's API.
 
 ESLint enforces the layering with `no-restricted-imports` per directory, and `dpdm` refuses cycles.
@@ -115,6 +129,7 @@ Each of these has exactly one implementation, and new code uses it:
 | Multi-file changes that roll back on failure or signal      | `kernel/journal.ts`                |
 | Validation of untrusted documents                           | `kernel/schema.ts`                 |
 | Globs                                                       | `kernel/glob.ts`                   |
+| Reading the pixels of a PNG, comparing two sets of them     | `scenes/`                          |
 | Git invocation                                              | `git/`                             |
 | Parsing, writing and applying a unified diff                | `diff/`                            |
 | Parsing and editing `jar.mn`, `moz.build`, test manifests   | `mozbuild/`                        |
@@ -127,6 +142,7 @@ Each of these has exactly one implementation, and new code uses it:
 | Deciding whether a build is stale                           | `engine/staleness.ts`              |
 | Refusing a stale build, or building first                   | `engine/build.ts`                  |
 | The default wait for what another command holds             | `kernel/lock.ts`, `cli/command.ts` |
+| Diagnostics of work that runs beside other work, kept whole | `kernel/log.ts` (`logWhole`)       |
 | The lock over a patch-mode project's engine and queue       | `engine/workspace.ts`              |
 | Engine files a project tracks, read and written per mode    | `project/tracked.ts`, `mode/`      |
 | License header text and its detection                       | `project/license.ts`               |
@@ -163,7 +179,8 @@ interface. `run` receives a `CommandContext` and returns nothing or throws.
 - Output goes through `ctx.out`: results on stdout, progress and diagnostics on stderr. With
   `--json`, stdout carries exactly one JSON document with `schemaVersion`; a failure is
   `{schemaVersion, error, code, hint}`. Commands whose result is a pass/fail judgement (`test`, `check`,
-  `gate`, `furnace validate`) end stdout with one `FIREFORGE-VERDICT:` line written by `ctx.out.verdict`.
+  `gate`, `furnace validate`) end stdout with one `FIREFORGE-VERDICT:` line written by `ctx.out.verdict`,
+  except under `--json` ([machine-output.md](../docs/machine-output.md#the-verdict-line) says when).
 - Failures are `FireForgeError`s with a stable string `code`, a message that says what to do next,
   and an exit code from `kernel/errors.ts`. The error boundary (`cli/program.ts`) prints every
   failure the same way on stderr: `error[<code>]: <message>`, then `hint: <hint>` when there is
@@ -185,17 +202,28 @@ errors name the key path, unknown keys are refused with the nearest known key, a
   document `state.json`, the engine lock, and, for a patch-mode project, what is recorded about
   its `engine/`.
 - Host state lives under `~/.fireforge/` (`FIREFORGE_HOME` moves it): `pristine/` (pristine
-  repositories per pin), `workspaces/` (the pool), `locks/` (display, build, the pool and one
-  lease per workspace), `cache/` (downloaded archives).
+  repositories per pin), `workspaces/` (the pool), `locks/` (display, build, quiet, the pool and one
+  lease per workspace), `cache/` (downloaded archives), `scenes/` (the screenshots of the commits
+  verified last, per repository and gate lane).
+- What every worktree of a repository shares lives in git refs under `refs/fireforge/`, each
+  moved by compare-and-swap: the verified commit and the commit of the last deep pass, and JSON
+  blobs for the acceptances of a tree, the proofs of the negative controls and the times kept
+  for the deep run.
 - What is recorded about an engine's content lives beside that engine, in the workspace's state
   directory (`workspaces/<name>/` for a pool workspace, `.fireforge/` for a patch-mode project):
   one file per record (`source-ledger.json`, `furnace-deployment.json`, their journals, test
   runs).
-- Every state document has a schema and is read through it. A state file that fails its schema is
-  reported with the command that repairs it, never silently reset.
-- Anything that mutates more than one file (the patch queue, component deployment, materialization,
-  registration edits) runs inside a `kernel/journal.ts` transaction, so an error, a signal or a
-  crash leaves either the old state or the new one.
+- A snapshot of a working tree (`git/capture.ts`) is written through a capture index kept in the
+  repository's git directory, `fireforge/capture-index.<base tree>`: git compares the working tree
+  with the stat records the last snapshot left, and the base tree is read in only when there is no
+  index for it. Each
+  snapshot works on a copy that replaces the kept index when it succeeds, so snapshots at once
+  and a failed one leave a usable index; the tree is the one a fresh index of the base tree gives
+  (`captureFresh`, which snapshots with `paths`, `includeIgnored` or another base do use).
+- Every state document has a schema and is read through it; [lifecycle.md](lifecycle.md#state-documents)
+  says when a document that fails it is reported and when it reads as missing.
+- Multi-file changes run inside a `kernel/journal.ts` transaction; [lifecycle.md](lifecycle.md#multi-file-changes)
+  lists them and the commands that order their writes instead.
 
 ### The previous format
 
@@ -218,42 +246,37 @@ migrate`). No other code branches on a format.
 
 ## Workspaces in detail
 
-A workspace directory holds `engine/` (a git checkout of the pristine commit plus applied owned
-changes, with its object directory inside), `workspace.json` (the workspace's identity: its pin,
-pristine commit and last lessee; and the build baseline), and one file per record of what the engine
-holds: `source-ledger.json` (the ledger of materialized paths), `furnace-deployment.json`, their
-journals, and test runs. Everything in the directory describes its engine, so a clone copies all of
-it but the builds and their baseline, and `workspace repair` puts the engine back to pristine and
-clears every record of its content through one function (`resetWorkspaceState` in
-`engine/pool.ts`), keeping only the engine, the release build, and the identity and build sections
-of `workspace.json`.
+[workspaces.md](../docs/workspaces.md) describes workspaces for users: what a directory holds,
+repair and cloning, the order a lease takes them in, waiting, the host locks and renewal. Here are
+the owners and the invariants behind them.
 
-Acquiring one (`mode.withWorkspace`, over `engine/workspace.ts`):
+A workspace directory holds `engine/`, `workspace.json` and one file per record of what the engine
+holds (`source-ledger.json`, `furnace-deployment.json`, their journals, test runs). Everything in it
+describes its engine, so a clone copies all of it but the builds and their baseline.
+`workspace repair` puts the engine back to pristine and clears every record of its content through
+one function (`resetWorkspaceState` in `engine/pool.ts`), keeping only the engine, the release
+build, and the sections `KEPT_ON_REPAIR` names: the identity, `usedBy` and the build sections of
+`workspace.json`.
 
-1. Patch mode: the project's `engine/`, under the engine lock.
-2. Source mode: from the pool, a free workspace on the project's pin, preferring the one this
-   checkout used last (its object directory is warm for this source), then the least recently used.
-   If all are leased the command waits, naming the holders each minute, up to `--wait-lock`
-   (two hours by default; `0` does not wait). `--workspace <name>` selects one.
-3. Materialize: bring `engine/` to the checkout's owned files, writing only changed paths under a
-   journal and restoring upstream bytes for paths no longer owned. Then deploy the checkout's
-   components, so the engine holds what this checkout builds whichever checkout leased it last.
-4. Run the command; record the build baseline after a successful build.
-5. Release.
+Acquiring one is `mode.withWorkspace`, over `engine/workspace.ts`: patch mode takes `engine/` under
+the engine lock; source mode leases from the pool (`engine/poolLease.ts`), materializes
+(`source/materialize.ts`) and deploys the components (`mode.deployComponents`), runs the command,
+records the build baseline after a successful build (`engine/staleness.ts`), and releases.
+`engine.ensureBuilt` refuses a stale build or runs the build that catches up. A lease lasts for one
+command; the commands that only read owned changes take none.
 
-Before a command builds, runs or tests in its workspace it brings the deployed components in line
-with the project (`mode.deployComponents`, which also records the deployment in a source-mode
-workspace's ledger). `run`, `package` and `test` refuse a build that is older than the engine with
-the build that catches up, or run that build first under `--build` (`engine.ensureBuilt`).
+One command holds more than one workspace: a gate runs its lanes, and after them its negative
+controls, in further built workspaces that are free (`mode.withSpareWorkspace`, leased and made ready
+in `check/gateSpares.ts`; the lanes take entries from one queue in `check/gateQueue.ts`, the controls
+are dealt in `check/gateWorkers.ts`). Each is leased through the same lease, without waiting, and
+prepared the same way, so nothing below `mode` knows the difference. The units that then run side by
+side log through `logWhole`.
 
-A lease lasts for one command. Commands that only read owned changes (`lint`, `status`, `verify`,
-`export`) take no workspace: they read `src/` and the pristine repository directly.
+Three host locks apply in both modes (`engine/hostLocks.ts`): `display`, `build` and `quiet`.
 
-Two host locks apply in both modes: `display` (one headed browser at a time) and `build` (a counting
-lock, default one concurrent compile).
+`engine/poolRenew.ts` judges which workspaces are old for a project and removes the renewable ones;
+`mode/renew.ts` builds their replacements. Which repository a workspace served is the `usedBy`
+section of `workspace.json`, written at every lease.
 
-`workspace add <name>` creates a workspace from the pristine repository; `--from <name>` clones
-another workspace's engine copy-on-write with what is recorded about its content. A build is never
-copied or moved: an object directory belongs to the path it was configured at (`engine/objdir.ts`
-says why), so a new workspace starts unbuilt and a build that finds an object directory configured
-elsewhere removes it and builds from nothing.
+A build is never copied or moved: an object directory belongs to the path it was configured at
+(`engine/objdir.ts` says why).

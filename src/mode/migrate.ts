@@ -12,15 +12,22 @@
 import { join, relative } from 'node:path';
 
 import { CONFIG_FILE, configSchema, readConfigDocument } from '../config/index.js';
-import { listTree, status as gitStatus } from '../git/index.js';
+import { listTree, status as gitStatus, userExcludesFile } from '../git/index.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
-import { remove, toPosixPath, writeFile } from '../kernel/fs.js';
+import { listDir, pathInfo, remove, toPosixPath, writeFile } from '../kernel/fs.js';
 import { isRecord, type JsonObject, stringifyJson } from '../kernel/json.js';
 import { loadProject, type Project, type SourceProject } from '../project/index.js';
-import { type Queue, readQueue, replayQueue, requirePatchMode } from '../queue/index.js';
+import {
+  MANIFEST_FILE,
+  type Queue,
+  readQueue,
+  replayQueue,
+  requirePatchMode,
+} from '../queue/index.js';
 import {
   type Adopted,
   adoptTrees,
+  ancestorsOf,
   installMergeDriver,
   requireSourceMode,
   sourceChanges,
@@ -41,11 +48,6 @@ export type Migration = {
   pristineCommit: string;
 };
 
-const ancestors = (path: string): string[] => {
-  const parts = path.split('/').slice(0, -1);
-  return parts.map((_, index) => parts.slice(0, index + 1).join('/'));
-};
-
 /**
  * The globs that select each patch's created files: `<dir>/**` for the
  * shallowest directory the project itself created whose files all belong to
@@ -58,13 +60,13 @@ function createdGlobs(
 ): Map<string, string[]> {
   const directoryOwners = new Map<string, Set<string>>();
   for (const [path, owner] of owners) {
-    for (const directory of ancestors(path)) {
+    for (const directory of ancestorsOf(path)) {
       directoryOwners.set(directory, (directoryOwners.get(directory) ?? new Set()).add(owner));
     }
   }
   const globs = new Map<string, Set<string>>();
   for (const [path, owner] of owners) {
-    const whole = ancestors(path).find(
+    const whole = ancestorsOf(path).find(
       (directory) => !upstream.has(directory) && directoryOwners.get(directory)?.size === 1
     );
     globs.set(
@@ -77,7 +79,8 @@ function createdGlobs(
   );
 }
 
-function section(document: JsonObject, key: string): JsonObject {
+/** The object under `key` of a JSON document, or an empty one. */
+export function section(document: JsonObject, key: string): JsonObject {
   const value = document[key];
   return isRecord(value) ? value : {};
 }
@@ -129,9 +132,10 @@ function migratedConfig(
           : {
               group,
               rule: entry.rule,
-              max: entry.max,
+              ...(entry.max === undefined ? {} : { max: entry.max }),
               reason: entry.reason,
               ...(entry.share === undefined ? {} : { share: entry.share }),
+              ...(entry.files === undefined ? {} : { files: entry.files }),
             }
       )
     )
@@ -141,9 +145,12 @@ function migratedConfig(
     ...(groups.length === 0 ? {} : { groups }),
     ...(Object.keys(componentTiers).length === 0 ? {} : { componentTiers }),
   };
+  const configured = section(document, 'patchLint')['waivers'];
   const patchLint = {
     ...section(document, 'patchLint'),
-    ...(waivers.length === 0 ? {} : { waivers }),
+    ...(waivers.length === 0
+      ? {}
+      : { waivers: [...(Array.isArray(configured) ? configured : []), ...waivers] }),
   };
   return {
     ...document,
@@ -154,19 +161,61 @@ function migratedConfig(
   };
 }
 
-async function assertCommitted(project: Project): Promise<void> {
-  const worktree = project.checkout.worktree;
+/**
+ * Refuses a project whose tree has uncommitted changes under `root`: git is
+ * the undo of a migration, and it restores only what it tracks. Files the
+ * user's own ignore file excludes do not count, as in the gate.
+ *
+ * @param root - The project directory
+ * @param worktree - The top of the git working tree holding it, if any
+ * @throws `migrate-needs-clean-tree` (exit code 4)
+ */
+export async function assertMigrationCommitted(
+  root: string,
+  worktree: string | undefined
+): Promise<void> {
   const refuse = (message: string): FireForgeError =>
     new FireForgeError('migrate-needs-clean-tree', message, {
       exitCode: ExitCode.GIT_ERROR,
       hint: 'Commit the project first: git is the undo of a migration.',
     });
   if (worktree === undefined) throw refuse('The project is not in a git repository.');
-  const inside = toPosixPath(relative(worktree, project.root));
-  const dirty = await gitStatus(worktree, inside === '' ? {} : { paths: [inside] });
+  const inside = toPosixPath(relative(worktree, root));
+  const dirty = await gitStatus(worktree, {
+    excludesFile: await userExcludesFile(worktree),
+    ...(inside === '' ? {} : { paths: [inside] }),
+  });
   if (dirty.length > 0) {
     throw refuse(
       `The project has ${dirty.length} uncommitted change(s), such as ${dirty[0]?.path ?? ''}.`
+    );
+  }
+}
+
+/**
+ * Refuses a source or metadata root that exists and is not an empty
+ * directory, and a `patches/` directory holding anything but the queue's own
+ * files: git cannot restore an ignored file this migration would overwrite
+ * or delete.
+ */
+async function assertRoomToConvert(root: string, queue: Queue): Promise<void> {
+  const refuse = (message: string): FireForgeError =>
+    new FireForgeError('migrate-destination-occupied', message, {
+      exitCode: ExitCode.INVALID_ARGUMENT,
+      hint: 'Move it away (an ignored file is not in git), then run the command again.',
+    });
+  for (const name of [SOURCE_ROOT, METADATA_ROOT]) {
+    const path = join(root, name);
+    const info = await pathInfo(path);
+    if (info !== undefined && (info.kind !== 'directory' || (await listDir(path)).length > 0)) {
+      throw refuse(`${path} exists and is not an empty directory.`);
+    }
+  }
+  const own = new Set([MANIFEST_FILE, ...queue.patches.map((patch) => patch.filename)]);
+  const strays = (await listDir(queue.dir)).filter((entry) => !own.has(entry.name));
+  if (strays.length > 0) {
+    throw refuse(
+      `${queue.dir} holds ${strays[0]?.name ?? ''}, which is not part of the patch queue.`
     );
   }
 }
@@ -179,15 +228,16 @@ async function assertCommitted(project: Project): Promise<void> {
  *
  * @param project - A committed patch-mode project whose pin has been downloaded
  * @throws `patch-mode-required`, `pristine-missing`, `queue-does-not-apply`,
- *   `migrate-needs-clean-tree`, `adopt-destination-not-empty`,
+ *   `migrate-needs-clean-tree`, `migrate-destination-occupied`,
  *   `migrate-mismatch` (exit code 6) when the result does not reproduce the queue
  */
 export async function migrate(project: Project): Promise<Migration> {
   const patches = requirePatchMode(project);
   const { root } = project;
-  await assertCommitted(project);
+  await assertMigrationCommitted(root, project.checkout.worktree);
   const pristine = await pinnedPristine(project);
   const queue = await readQueue(patches.paths.patches);
+  await assertRoomToConvert(root, queue);
   const tree = await replayQueue(pristine.repo, pristine.commit, queue.dir);
   const { document, text } = await readConfigDocument(root);
   const configPath = join(root, CONFIG_FILE);
@@ -211,12 +261,12 @@ export async function migrate(project: Project): Promise<Migration> {
     );
     // Listing a directory's entries proves the directory and every ancestor of it.
     const upstream = await listTree(pristine.repo, pristine.commit, {
-      paths: [...new Set(adopted.created.flatMap(ancestors))].map((directory) => `${directory}/`),
+      paths: [...new Set(adopted.created.flatMap(ancestorsOf))].map((directory) => `${directory}/`),
       recursive: false,
     });
     const config = migratedConfig(document, queue, adopted, {
       commit: pristine.commit,
-      directories: new Set(upstream.flatMap((entry) => ancestors(entry.path))),
+      directories: new Set(upstream.flatMap((entry) => ancestorsOf(entry.path))),
     });
     configSchema.parse(config, { source: configPath, code: 'config-invalid' });
     await writeFile(configPath, stringifyJson(config));
@@ -230,14 +280,10 @@ export async function migrate(project: Project): Promise<Migration> {
       );
     }
   } catch (error: unknown) {
-    // A source or metadata root that was refused as occupied holds nothing of ours to undo.
-    const occupied =
-      error instanceof FireForgeError && error.code === 'adopt-destination-not-empty';
-    if (!occupied) {
-      await remove(join(root, SOURCE_ROOT));
-      await remove(join(root, METADATA_ROOT));
-      await writeFile(configPath, text);
-    }
+    // Both roots were absent or empty before, so whatever they hold is this migration's.
+    await remove(join(root, SOURCE_ROOT));
+    await remove(join(root, METADATA_ROOT));
+    await writeFile(configPath, text);
     throw error;
   }
   await remove(patches.paths.patches);

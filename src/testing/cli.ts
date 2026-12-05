@@ -15,8 +15,14 @@ import {
 /** What one CLI invocation produced. */
 export type CliResult = ProcessResult;
 
-/** How a test invokes the CLI. */
-export type CliRunOptions = ScriptOptions;
+/**
+ * The JSON document a command printed under `--json`: the whole of stdout, so
+ * anything else on the stream fails the test that reads it.
+ *
+ * @param result - A captured invocation
+ */
+export const cliJson = (result: CliResult): Record<string, unknown> =>
+  JSON.parse(result.stdout) as Record<string, unknown>;
 
 /**
  * Runs the CLI inside the test process: fast, and failures carry real stack
@@ -25,11 +31,11 @@ export type CliRunOptions = ScriptOptions;
  * the exit itself) is exercised; use {@link spawnCli} for that.
  *
  * @param args - Arguments after `fireforge`
- * @param options - See {@link CliRunOptions}; `commands` replaces the real command list
+ * @param options - See {@link ScriptOptions}; `commands` replaces the real command list
  */
 export async function runCli(
   args: readonly string[],
-  options: CliRunOptions & { commands?: readonly Command[] }
+  options: ScriptOptions & { commands?: readonly Command[] }
 ): Promise<CliResult> {
   let stdout = '';
   let stderr = '';
@@ -52,12 +58,13 @@ export async function runCli(
 }
 
 /**
- * Starts the real entry point (`bin/fireforge.ts`) in a child process.
+ * Starts the real entry point (`bin/fireforge.ts`) in a child process, for a
+ * test that signals it while it works.
  *
  * @param args - Arguments after `fireforge`
- * @param options - See {@link CliRunOptions}
+ * @param options - See {@link ScriptOptions}
  */
-function startCli(args: readonly string[], options: CliRunOptions): StartedProcess {
+export function startCli(args: readonly string[], options: ScriptOptions): StartedProcess {
   return startScript(resolve(REPO_ROOT, 'bin/fireforge.ts'), args, options);
 }
 
@@ -66,8 +73,8 @@ function startCli(args: readonly string[], options: CliRunOptions): StartedProce
  * a process boundary shows: the exit code, the stdout/stderr split, draining.
  *
  * @param args - Arguments after `fireforge`
- * @param options - See {@link CliRunOptions}
+ * @param options - See {@link ScriptOptions}
  */
-export function spawnCli(args: readonly string[], options: CliRunOptions): Promise<CliResult> {
+export function spawnCli(args: readonly string[], options: ScriptOptions): Promise<CliResult> {
   return startCli(args, options).result;
 }

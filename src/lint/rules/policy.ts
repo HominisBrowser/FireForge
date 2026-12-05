@@ -102,7 +102,6 @@ function exceptionDrafts(
 const upstreamAllowlist: Rule = {
   id: 'upstream-allowlist',
   severity: 'error',
-  description: 'Upstream files change only where patchPolicy allows it',
   check(context) {
     const policy = context.config.patchPolicy;
     if (policy === undefined) return [];
@@ -111,7 +110,11 @@ const upstreamAllowlist: Rule = {
       typeof entry === 'string' ? entry : entry.path
     );
     const drafts: Draft[] = [];
-    for (const [group, steps] of upstreamSteps(context)) {
+    const upstream = upstreamSteps(context);
+    for (const { id } of context.changes.groups) {
+      if (exceptionFor(policy, id) !== undefined && !upstream.has(id)) upstream.set(id, []);
+    }
+    for (const [group, steps] of upstream) {
       const exception = exceptionFor(policy, group);
       if (exception !== undefined) {
         drafts.push(
@@ -139,7 +142,6 @@ const upstreamAllowlist: Rule = {
 const addOnly: Rule = {
   id: 'add-only',
   severity: 'error',
-  description: 'Add-only upstream files only gain lines carrying the marker',
   async check(context) {
     const policy = context.config.patchPolicy;
     const entries = (policy?.upstreamAllowlist ?? []).filter(
@@ -172,7 +174,6 @@ const addOnly: Rule = {
 const scope: Rule = {
   id: 'scope',
   severity: 'error',
-  description: 'Groups a scope rule selects touch only the files it names',
   check(context) {
     const policy = context.config.patchPolicy;
     if (policy === undefined) return [];
@@ -202,7 +203,6 @@ const scope: Rule = {
 const documents: Rule = {
   id: 'policy-document-missing',
   severity: 'error',
-  description: 'The decision records and documents of reviewed exceptions exist',
   async check(context) {
     const policy = context.config.patchPolicy;
     if (policy?.verifyDocumentPaths !== true) return [];

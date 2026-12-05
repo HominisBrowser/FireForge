@@ -128,6 +128,44 @@ describe('a source-mode project with Furnace components', () => {
     await writeFile(configFile, JSON.stringify(config));
     expect((await cli(project.root, 'lint')).exitCode).toBe(ExitCode.SUCCESS);
 
+    // Narrowed to the vendored file, the waiver leaves the component's own files judged.
+    const own = 'toolkit/content/widgets/moz-acme-chip/moz-acme-chip-own.mjs';
+    await writeTree(project.root, {
+      'components/custom/moz-acme-chip/moz-acme-chip-own.mjs': 'export const own = 1;\n',
+    });
+    expect((await cli(project.root, 'lint')).exitCode).toBe(ExitCode.SUCCESS);
+    config['patchLint'] = {
+      waivers: [
+        {
+          group: 'moz-acme-chip',
+          rule: 'missing-license-header',
+          reason: 'Vendored.',
+          files: ['moz-acme-chip-vendor.*'],
+        },
+      ],
+    };
+    await writeFile(configFile, JSON.stringify(config));
+    const narrowed = JSON.parse((await cli(project.root, 'lint', '--json')).stdout) as {
+      findings: { rule: string; path: string | null }[];
+      suppressed: { path: string | null }[];
+      waivers: { group: string; files: string[] | null; state: string }[];
+    };
+    expect(narrowed.findings.map((finding) => [finding.rule, finding.path])).toEqual([
+      ['missing-license-header', own],
+    ]);
+    expect(narrowed.suppressed.map((finding) => finding.path)).toEqual([vendored]);
+    expect(narrowed.waivers).toEqual([
+      expect.objectContaining({
+        group: 'moz-acme-chip',
+        files: ['moz-acme-chip-vendor.*'],
+        state: 'within',
+      }),
+    ]);
+    await writeTree(project.root, {
+      'components/custom/moz-acme-chip/moz-acme-chip-own.mjs': `${HEADER}export const own = 1;\n`,
+    });
+    expect((await cli(project.root, 'lint')).exitCode).toBe(ExitCode.SUCCESS);
+
     // Leasing a workspace deploys the components, so validation judges this checkout.
     const validated = await cli(project.root, 'furnace', 'validate');
     expect(validated.stdout).not.toContain('deployment-stale');

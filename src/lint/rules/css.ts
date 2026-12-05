@@ -25,13 +25,7 @@ type TokenScale = NonNullable<PatchLintConfig['tokenScales']>[number];
 function cssFiles(context: RuleContext, accept: (file: OwnedFile) => boolean): OwnedFile[] {
   return context.owned
     .all()
-    .filter(
-      (file) =>
-        file.path.endsWith('.css') &&
-        file.text !== undefined &&
-        context.selected(file.path) &&
-        accept(file)
-    );
+    .filter((file) => file.path.endsWith('.css') && file.text !== undefined && accept(file));
 }
 
 /**
@@ -51,7 +45,6 @@ async function scannedLines(
 const rawColor: Rule = {
   id: 'raw-color-value',
   severity: 'error',
-  description: 'Owned stylesheet lines use custom properties instead of raw colours',
   async check(context) {
     const allowlist = context.config.patchLint.rawColorAllowlist ?? [];
     const drafts: Draft[] = [];
@@ -78,7 +71,6 @@ const rawColor: Rule = {
 const tokenPrefix: Rule = {
   id: 'token-prefix-violation',
   severity: 'error',
-  description: 'Custom properties an owned stylesheet references are design tokens',
   async check(context) {
     const tokens = context.tokens;
     if (tokens === undefined) return [];
@@ -249,19 +241,24 @@ function scalesFor(path: string, scales: readonly TokenScale[]): TokenScale[] {
   return scales.filter((scale) => !matchesAnyGlob(path, scale.exclude ?? []));
 }
 
+/** The first scale whose properties name the property: the one that judges its declarations. */
+function governingScale(
+  governing: readonly TokenScale[],
+  property: string
+): TokenScale | undefined {
+  return governing.find((candidate) => matchesPropertyName(property, candidate.properties));
+}
+
 const tokenScale: Rule = {
   id: 'token-scale',
   severity: 'error',
-  description: 'Governed properties in created stylesheets resolve to their token scale',
   check(context) {
     const scales = context.config.patchLint.tokenScales ?? [];
     if (scales.length === 0) return [];
     return cssFiles(context, (file) => file.created).flatMap((file) => {
       const governing = scalesFor(file.path, scales);
       return cssDeclarations(file.text ?? '').flatMap(({ property, value, line }): Draft[] => {
-        const scale = governing.find((candidate) =>
-          matchesPropertyName(property, candidate.properties)
-        );
+        const scale = governingScale(governing, property);
         if (scale === undefined || value === '') return [];
         const allowed = (scale.allowValues ?? []).some(
           (entry) =>
@@ -289,19 +286,20 @@ const tokenScale: Rule = {
 const vacuousScale: Rule = {
   id: 'token-scale-vacuous',
   severity: 'error',
-  description: 'A scale with minFiles governs at least that many created stylesheets',
   check(context) {
-    const floored = (context.config.patchLint.tokenScales ?? []).filter(
-      (scale) => scale.minFiles !== undefined
+    const scales = context.config.patchLint.tokenScales ?? [];
+    const counts = new Map(
+      scales.filter((scale) => scale.minFiles !== undefined).map((scale) => [scale, 0])
     );
-    const counts = new Map(floored.map((scale) => [scale, 0]));
     for (const file of context.owned.all()) {
       if (!file.created || !file.path.endsWith('.css') || file.text === undefined) continue;
-      const properties = cssDeclarations(file.text).map((entry) => entry.property);
-      for (const scale of scalesFor(file.path, floored)) {
-        if (properties.some((property) => matchesPropertyName(property, scale.properties))) {
-          counts.set(scale, (counts.get(scale) ?? 0) + 1);
-        }
+      const governing = scalesFor(file.path, scales);
+      const governed = new Set(
+        cssDeclarations(file.text).map(({ property }) => governingScale(governing, property))
+      );
+      for (const scale of governed) {
+        const count = scale === undefined ? undefined : counts.get(scale);
+        if (scale !== undefined && count !== undefined) counts.set(scale, count + 1);
       }
     }
     return [...counts]
@@ -318,7 +316,6 @@ const vacuousScale: Rule = {
 const staleExclude: Rule = {
   id: 'stale-token-scale-exclude',
   severity: 'warning',
-  description: 'Every token-scale exclude names an owned path',
   check(context) {
     const owned = context.changes.net().map((change) => change.path);
     return (context.config.patchLint.tokenScales ?? []).flatMap((scale, index) =>

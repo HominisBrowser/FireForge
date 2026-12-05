@@ -29,15 +29,18 @@ export function manifestReferences(manifestPath: string, text: string): Manifest
 /**
  * Whether a manifest references an engine file: relative to the manifest's
  * directory (`../` included), from the engine root with `/` or `!/`, by
- * glob (`*`, `?`, `**`), or, for test-manifest support entries, as a
- * directory that covers everything beneath it.
+ * glob (`*`, `?`, `**`), for test-manifest support entries as a directory
+ * that covers everything beneath it, or as an en-US file a jar manifest
+ * packages from its locale tree (`%browser/*.ftl`).
  *
  * @param manifestPath - Engine-relative path of the manifest
  * @param text - Manifest text
  * @param file - Engine-relative path of the file
  */
 export function manifestReferencesFile(manifestPath: string, text: string, file: string): boolean {
-  return manifestReferences(manifestPath, text).some((reference) =>
-    reference.matcher.matches(file)
-  );
+  const references =
+    manifestKind(manifestPath) === 'jar'
+      ? jarReferences(manifestPath, text, { locale: true })
+      : manifestReferences(manifestPath, text);
+  return references.some((reference) => reference.matcher.matches(file));
 }

@@ -154,6 +154,20 @@ function parseChoice<V extends string>(values: readonly V[]): (text: string, fla
   };
 }
 
+const DURATION_UNIT_MS = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
+
+/** Reads a span of time written as a number and a unit, such as `90s`, `30m`, `24h` or `7d`. */
+function parseDuration(text: string, flag: string): number {
+  const match = /^(\d+(?:\.\d+)?)([smhd])$/.exec(text.trim());
+  const unit = match?.[2] as keyof typeof DURATION_UNIT_MS | undefined;
+  if (match === null || unit === undefined) {
+    throw usageError(
+      `${flag} must be a number with a unit: s, m, h or d, such as 30m, 24h or 7d (got "${text}")`
+    );
+  }
+  return Number(match[1]) * DURATION_UNIT_MS[unit];
+}
+
 /** Option declarations. */
 export const opt = {
   /**
@@ -204,6 +218,33 @@ export const opt = {
   ) {
     const defaults = { valueName: 'choice', note: `one of: ${values.join(', ')}` };
     return valueOption<V[number], C>(description, config, defaults, parseChoice(values));
+  },
+  /**
+   * A span of time written as a number and a unit (`90s`, `30m`, `24h`,
+   * `7d`), handed to `run` in milliseconds. The default is written the same way.
+   */
+  duration<const C extends Common & { default?: string }>(
+    description: string,
+    config?: C
+  ): OptionSpec<C extends { default: string } ? number : number | undefined> {
+    return {
+      description,
+      kind: 'value',
+      short: config?.short,
+      valueName: 'duration',
+      negatable: false,
+      env: config?.env,
+      hidden: config?.hidden ?? false,
+      note: config?.default === undefined ? undefined : `default ${config.default}`,
+      convert(raw, flag) {
+        const text = single(raw) ?? config?.default;
+        return (text === undefined ? undefined : parseDuration(text, flag)) as C extends {
+          default: string;
+        }
+          ? number
+          : number | undefined;
+      },
+    };
   },
   /** A filesystem path, resolved against the working directory to an absolute path. */
   path<const C extends ValueConfig<string>>(description: string, config?: C) {

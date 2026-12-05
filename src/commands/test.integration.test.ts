@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -72,6 +72,7 @@ describe('fireforge test', () => {
     expect(JSON.parse(json.stdout)).toMatchObject({
       schemaVersion: 1,
       verdict: 'fail',
+      pass: false,
       reason: 'test-failures',
     });
   });
@@ -88,11 +89,26 @@ describe('fireforge test', () => {
     expect(usage.exitCode).toBe(8);
     const lone = await inProject(ws, 'test', A, '--expect', 'x');
     expect(lone.exitCode).toBe(8);
+    // Allowed labels belong to a control, and a control still names what it must redden.
+    const allowAlone = await inProject(ws, 'test', A, '--allow', 'x');
+    expect(allowAlone.exitCode).toBe(8);
+    const noExpect = await inProject(ws, 'test', A, '--control', 'c.diff', '--allow', 'x');
+    expect(noExpect.exitCode).toBe(8);
     for (const env of ['NOVALUE', '=x', 'FIREFORGE_TEST_RUN=1']) {
       const refused = await inProject(ws, 'test', A, '--env', env);
       expect(refused.exitCode).toBe(8);
       expect(verdictLine(refused.stdout)).toMatch(/^FIREFORGE-VERDICT: FAIL reason=preflight/);
     }
+  });
+
+  it('refuses a --profile-file outside the project before leasing anything', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const run = await inProject(ws, 'test', A, '--profile-file', '../outside');
+    expect(run.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(verdictLine(run.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=invalid-argument'
+    );
+    expect(run.stdout).toContain('is not inside the project');
   });
 
   it('hands --env assignments to the harness', async () => {
@@ -121,7 +137,7 @@ describe('fireforge test', () => {
     const wrong = await inProject(ws, 'test', A, '--control', diff, '--expect', 'elsewhere');
     expect(wrong.exitCode).toBe(5);
     expect(verdictLine(wrong.stdout)).toMatch(
-      /^FIREFORGE-VERDICT: FAIL reason=control-wrong-red .*control=wrong-red$/
+      /^FIREFORGE-VERDICT: FAIL reason=control-wrong-red .*control=wrong-red control-red=the%20guard%20holds$/
     );
     expect(wrong.stdout).toContain(
       'Negative control FAILED, red at the wrong assertions: expected "elsewhere"; the run was red at "the guard holds"'
@@ -129,6 +145,139 @@ describe('fireforge test', () => {
     expect(wrong.stdout).not.toContain('inconclusive');
     expect(wrong.stderr).toContain('control-wrong-red');
     expect(wrong.stderr).not.toContain('inconclusive');
+
+    // A red an allowed label names is not held against the control; a label in both lists is refused.
+    const allowed = await inProject(
+      ws,
+      ...['test', A, '--control', diff, '--expect', 'the guard holds'],
+      ...['--allow', 'a later red', '--allow', 'another']
+    );
+    expect(allowed.exitCode).toBe(0);
+    expect(verdictLine(allowed.stdout)).toMatch(/^FIREFORGE-VERDICT: PASS .*control=caught$/);
+    const both = await inProject(
+      ws,
+      ...['test', A, '--control', diff, '--expect', 'the guard holds'],
+      ...['--allow', 'the guard holds']
+    );
+    expect(both.exitCode).toBe(1);
+    expect(both.stdout).toContain('A label is either expected or allowed, not both');
+    expect(verdictLine(both.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=negative-control'
+    );
+  });
+
+  it('--expect-green: runs the tests under the diff alone, held when they stay green and control-not-held at a red, and records no control', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const BROWSER_JS = 'browser/base/content/browser.js';
+    const ran = async (): Promise<number> =>
+      (await readMachLog(ws.engineDir)).filter((call) => call.args[0] === 'mochitest').length;
+    // An injection the tests stay green under.
+    const injection = join(dir(), 'injection.diff');
+    await writeFile(
+      injection,
+      [
+        `--- a/${BROWSER_JS}`,
+        `+++ b/${BROWSER_JS}`,
+        '@@ -1 +1 @@',
+        '-export const browserTitle = "baseline";',
+        '+export const browserTitle = "delayed";',
+        '',
+      ].join('\n')
+    );
+    const before = await ran();
+    const held = await inProject(ws, 'test', A, '--control', injection, '--expect-green');
+    expect(held.exitCode).toBe(0);
+    expect(held.stdout).toContain('The tests stayed green with the diff applied.');
+    expect(verdictLine(held.stdout)).toMatch(
+      /^FIREFORGE-VERDICT: PASS checks=3 unexpected=0 .*control=held control-restore-build=done$/
+    );
+    // One run, under the diff: the tests are not run without it, and the engine is put back.
+    expect(await ran()).toBe(before + 1);
+    expect(await readFile(join(ws.engineDir, BROWSER_JS), 'utf8')).toContain('"baseline"');
+
+    const breaking = join(dir(), 'breaking.diff');
+    await writeScriptMutation(
+      ws.engineDir,
+      'mochitest',
+      harnessScript([A], { [A]: 'the guard holds' }),
+      breaking
+    );
+    const red = await inProject(ws, 'test', A, '--control', breaking, '--expect-green');
+    expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(verdictLine(red.stdout)).toMatch(
+      /^FIREFORGE-VERDICT: FAIL reason=control-not-held .*control=not-held control-red=the%20guard%20holds$/
+    );
+    expect(red.stdout).toContain(
+      `Not held: the tests went red with the diff applied, first at ${A}, "the guard holds".`
+    );
+    expect(red.stderr).toContain('control-not-held');
+    // Neither run is in the control record, where a green one would read as a missed control.
+    await expect(
+      readFile(join(ws.project.root, '.fireforge', 'gate', 'controls.json'), 'utf8')
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // It is a control's other wanted outcome: it takes no label, and a control names one of the two.
+    for (const args of [
+      ['--control', injection, '--expect-green', '--expect', 'x'],
+      ['--control', injection, '--expect-green', '--allow', 'x'],
+      ['--control', injection],
+      ['--expect-green'],
+    ]) {
+      expect((await inProject(ws, 'test', A, ...args)).exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    }
+  }, 60_000);
+
+  it('refuses a control whose diff does not fit, or whose test is missing, before the harness runs', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const calls = (await readMachLog(ws.engineDir)).length;
+    const diff = join(dir(), 'control.diff');
+    await writeFile(
+      diff,
+      [
+        '--- b/browser/base/content/browser.js',
+        '+++ a/browser/base/content/browser.js',
+        '@@ -1 +1 @@',
+        '-export const browserTitle = "something else";',
+        '+export const browserTitle = "x";',
+        '',
+      ].join('\n')
+    );
+    const unfit = await inProject(ws, 'test', A, '--control', diff, '--expect', 'x');
+    expect(unfit.exitCode).toBe(1);
+    expect(unfit.stdout).toContain('The control does not apply to browser/base/content/browser.js');
+    expect(verdictLine(unfit.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=negative-control'
+    );
+    await writeFile(diff, (await readFile(diff, 'utf8')).replace('something else', 'baseline'));
+    const missing = await inProject(
+      ws,
+      'test',
+      'browser/base/content/test/fork/browser_none.js',
+      '--control',
+      diff,
+      '--expect',
+      'x'
+    );
+    expect(missing.stdout).toContain('Preflight refused:');
+    expect(verdictLine(missing.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=test-path-missing'
+    );
+    // Two functions of the test file in one label would be read as one label no red matches.
+    await writeFile(
+      join(ws.engineDir, A),
+      'add_task(async function test_one() {});\nadd_task(async function test_two() {});\n'
+    );
+    const listed = await inProject(
+      ws,
+      ...['test', A, '--control', diff, '--expect', 'test_one; test_two']
+    );
+    expect(listed.stdout).toContain('lists 2 test functions (test_one, test_two)');
+    expect(verdictLine(listed.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=negative-control'
+    );
+    expect(await readMachLog(ws.engineDir)).toHaveLength(calls);
   });
 });
 
@@ -143,17 +292,17 @@ describe('fireforge test in the project workspace', () => {
       '.mach-state/script-mochitest.json': JSON.stringify(harnessScript([A])),
     });
 
-  it('patch mode: refuses an unbuilt engine, and builds first under --build', async () => {
+  it('patch mode: builds an unbuilt engine first, and refuses it under --no-build', async () => {
     await seed();
     const project = await makeEngineProject(dir(), config);
     expect((await cli(project, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-    const stale = await cli(project, 'test', A);
+    const stale = await cli(project, 'test', A, '--no-build');
     expect(stale.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(verdictLine(stale.stdout)).toBe(
       'FIREFORGE-VERDICT: FAIL reason=preflight note=build-stale'
     );
 
-    const run = await cli(project, 'test', A, '--build');
+    const run = await cli(project, 'test', A);
     expect(run.exitCode).toBe(ExitCode.SUCCESS);
     expect(verdictLine(run.stdout)).toMatch(/^FIREFORGE-VERDICT: PASS checks=3 unexpected=0 /);
     const calls = await readMachLog(join(project.root, 'engine'));
@@ -180,7 +329,14 @@ describe('fireforge test in the project workspace', () => {
       ...config,
       files: { 'src/browser/base/content/panel.mjs': 'export const panel = 1;\n' },
     });
-    const run = await cli(project, 'test', A, '--build', '--json');
+    // Two paths in one argument are refused before a workspace is leased.
+    const unsplit = await cli(project, 'test', `${A} ${TEST_PATHS.browserB}`);
+    expect(unsplit.stdout).toContain('which the shell did not split');
+    expect(verdictLine(unsplit.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=test-path-missing'
+    );
+    expect(await readdir(join(home(), 'workspaces')).catch(() => [])).toEqual([]);
+    const run = await cli(project, 'test', A, '--json');
     expect(run.exitCode).toBe(ExitCode.SUCCESS);
     expect(JSON.parse(run.stdout)).toMatchObject({ verdict: 'pass', summary: { passed: 1 } });
     const engine = join(home(), 'workspaces', 'w1', 'engine');
@@ -188,7 +344,76 @@ describe('fireforge test in the project workspace', () => {
       'panel = 1'
     );
     expect((await readMachLog(engine)).map((call) => call.args[0])).toEqual(['build', 'mochitest']);
-    // The build is fresh for this checkout, so the next run needs no --build.
-    expect((await cli(project, 'test', A)).exitCode).toBe(ExitCode.SUCCESS);
+    // The build is fresh for this checkout, so the next run builds nothing.
+    expect((await cli(project, 'test', A, '--no-build')).exitCode).toBe(ExitCode.SUCCESS);
   }, 60_000);
+});
+
+describe('fireforge test --gtest', () => {
+  const record = (action: string, fields: Record<string, unknown> = {}): unknown => ({
+    action,
+    ...fields,
+  });
+  const ran = (status: string, expected?: string): unknown[] => [
+    record('suite_start'),
+    record('test_start', { test: 'Layers.Clip' }),
+    record('test_end', {
+      test: 'Layers.Clip',
+      status,
+      ...(expected === undefined ? {} : { expected }),
+    }),
+    record('suite_end'),
+  ];
+
+  it('runs the cases a filter selects and ends with one verdict line and a record per test', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', { rawLog: ran('PASS') });
+    const run = await inProject(ws, 'test', '--gtest', 'Layers.*', '--json');
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.stdout)).toMatchObject({
+      verdict: 'pass',
+      suite: 'gtest',
+      filter: 'Layers.*',
+      tests: [{ test: 'Layers.Clip', status: 'PASS', unexpected: false }],
+    });
+    const plain = await inProject(ws, 'test', '--gtest', 'Layers.*');
+    expect(verdictLine(plain.stdout)).toMatch(
+      /^FIREFORGE-VERDICT: PASS tests=1 unexpected=0 log=\S+output\.log$/
+    );
+    expect((await readMachLog(ws.engineDir)).map((call) => call.args[0])).toEqual([
+      'build',
+      'build',
+      'gtest',
+      'build',
+      'gtest',
+    ]);
+  });
+
+  it('exits 5 on a failed test', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', { rawLog: ran('FAIL', 'PASS'), exit: 1 });
+    const red = await inProject(ws, 'test', '--gtest', 'Layers.*');
+    expect(red.exitCode).toBe(5);
+    expect(verdictLine(red.stdout)).toMatch(
+      /^FIREFORGE-VERDICT: FAIL reason=test-failures tests=1 unexpected=1 /
+    );
+  });
+
+  it('takes a filter or paths, not both, and refuses a bad filter before anything runs', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const calls = (await readMachLog(ws.engineDir)).length;
+    expect((await inProject(ws, 'test')).exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect((await inProject(ws, 'test', A, '--gtest', 'Layers.*')).exitCode).toBe(
+      ExitCode.INVALID_ARGUMENT
+    );
+    expect((await inProject(ws, 'test', '--gtest', 'Layers.*', '--headed')).exitCode).toBe(
+      ExitCode.INVALID_ARGUMENT
+    );
+    const refused = await inProject(ws, 'test', '--gtest', 'Layers.* Gfx.*');
+    expect(refused.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(verdictLine(refused.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=invalid-argument'
+    );
+    expect(await readMachLog(ws.engineDir)).toHaveLength(calls);
+  });
 });

@@ -157,6 +157,15 @@ export function overrideDeploys(type: OverrideComponent['type'], file: string): 
   return type === 'css-only' ? file.endsWith('.css') : /\.(?:mjs|css|ftl)$/.test(file);
 }
 
+/**
+ * Whether a custom component deploys the file: its modules and stylesheets,
+ * and its own Fluent file when it is localized without a shared one.
+ */
+export function customDeploys(name: string, entry: CustomComponent, file: string): boolean {
+  if (/\.(?:mjs|css)$/.test(file)) return true;
+  return file === `${name}.ftl` && entry.localized && entry.sharedFtl === undefined;
+}
+
 async function wantedOverride(
   project: FurnaceProject,
   config: FurnaceConfig,
@@ -192,7 +201,8 @@ async function wantedCustom(
   const jarDir = jarSourceDir(entry.targetPath);
   const files = new Map<string, Buffer>();
   const jar: JarFile[] = [];
-  for (const file of names.filter((candidate) => /\.(?:mjs|css)$/.test(candidate))) {
+  const deployed = names.filter((candidate) => customDeploys(name, entry, candidate));
+  for (const file of deployed.filter((candidate) => !candidate.endsWith('.ftl'))) {
     let content = await readBytes(join(dir, file));
     if (file.endsWith('.css')) {
       content = Buffer.from(await expandFragments(content.toString('utf8'), fragmentsDir(project)));
@@ -200,8 +210,8 @@ async function wantedCustom(
     files.set(`${entry.targetPath}/${file}`, content);
     jar.push(elementJarEntry(jarDir, file));
   }
-  if (entry.localized && entry.sharedFtl === undefined && names.includes(`${name}.ftl`)) {
-    files.set(`${ftlDir(config)}/${name}.ftl`, await readBytes(join(dir, `${name}.ftl`)));
+  for (const file of deployed.filter((candidate) => candidate.endsWith('.ftl'))) {
+    files.set(`${ftlDir(config)}/${file}`, await readBytes(join(dir, file)));
   }
   // Without its module the entry would name a script that does not exist.
   const registered = entry.register && names.includes(`${name}.mjs`);
@@ -558,6 +568,20 @@ export async function applyComponents(
   });
 }
 
+/**
+ * Undoes the deployment a command that died left unfinished in a workspace,
+ * putting the engine and the deployment record back as they were before it.
+ * The caller holds the workspace.
+ *
+ * @param workspace - The engine's workspace
+ * @returns Whether there was one to undo
+ * @throws `journal-busy` when its writer is still running, `journal-conflict`
+ *   when a file it wrote was edited since
+ */
+export function undoInterruptedDeployment(workspace: FurnaceWorkspace): Promise<boolean> {
+  return recoverJournal(join(workspace.stateDir, JOURNAL_FILE));
+}
+
 /** Whether a workspace's deployed components match the project. */
 export type DeploymentStatus = {
   /** True when deploying would change nothing in the engine. */
@@ -660,4 +684,49 @@ export async function deployedContent(
   return override === undefined
     ? new Map()
     : (await wantedOverride(project, config, name, override)).files;
+}
+
+/**
+ * Which of the engine paths a component deployment does not account for. A
+ * path is accounted for when the deployment record lists it and the engine
+ * holds the bytes the record's digest names. The two registration files a
+ * deployment edits in place (`jar.mn` and `customElements.js`) are accounted
+ * for as a whole while the record holds a component that registers lines in
+ * them, since only the lines are the deployment's. A record that cannot be
+ * read accounts for nothing.
+ *
+ * @param workspace - The engine and the directory holding the record
+ * @param paths - Engine paths that differ from the pinned commit
+ * @returns The paths the deployment does not account for
+ */
+export async function unaccountedByDeployment(
+  workspace: FurnaceWorkspace,
+  paths: readonly string[]
+): Promise<string[]> {
+  let record: DeploymentRecord;
+  try {
+    record = await readRecord(workspace);
+  } catch {
+    return [...paths];
+  }
+  const digests = new Map<string, string>();
+  const registration = new Set<string>();
+  for (const component of Object.values(record.components)) {
+    for (const [path, digest] of Object.entries(component.files)) digests.set(path, digest);
+    if (component.registered) registration.add(CUSTOM_ELEMENTS_JS);
+    if (component.jarDir !== undefined) registration.add(WIDGETS_JAR);
+  }
+  const unaccounted: string[] = [];
+  for (const path of paths) {
+    if (registration.has(path)) continue;
+    const digest = digests.get(path);
+    const bytes =
+      digest === undefined
+        ? undefined
+        : await readBytesIfExists(await resolveContained(workspace.engineDir, path));
+    if (digest === undefined || bytes === undefined || hash(bytes) !== digest) {
+      unaccounted.push(path);
+    }
+  }
+  return unaccounted;
 }

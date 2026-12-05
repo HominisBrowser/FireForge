@@ -19,8 +19,10 @@ import {
   fetchCommit,
   initRepository,
   isRepository,
+  listRefs,
   listTree,
   readBlobs,
+  RECOVERY_REF_PREFIX,
   resolveRevision,
   saveRecoverySnapshot,
   setConfig,
@@ -41,7 +43,7 @@ import {
 } from '../kernel/fs.js';
 import { hashFile } from '../kernel/hash.js';
 import { isRecord, readJsonIfExists, writeJson } from '../kernel/json.js';
-import { withLock } from '../kernel/lock.js';
+import { tryAcquireLock, withLock } from '../kernel/lock.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { HostPaths, PatchProject } from '../project/index.js';
 import { type DownloadOptions, ensureArchive, extractArchive } from './archive.js';
@@ -58,12 +60,22 @@ export interface Pristine {
 /** The record inside a pristine repository naming what it holds. */
 const PIN_FILE = 'fireforge-pin.json';
 
-const PinRecord = s.object({
-  firefox: s.unknown(),
-  commit: s.string({ pattern: /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/ }),
-  /** The archive the commit was imported from; absent in a record that predates it. */
-  archive: s.object({ sha256: s.string({ pattern: /^[a-f0-9]{64}$/ }) }).optional(),
-});
+/**
+ * Every checkout on the host reads the record with the FireForge it pins, so
+ * a key this version does not know is let through: what it judges a pin by
+ * (the commit, the archive's digest) is still read and checked.
+ */
+const PinRecord = s.object(
+  {
+    firefox: s.unknown(),
+    commit: s.string({ pattern: /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/ }),
+    /** The archive the commit was imported from; absent in a record that predates it. */
+    archive: s
+      .object({ sha256: s.string({ pattern: /^[a-f0-9]{64}$/ }) }, { unknownKeys: 'keep' })
+      .optional(),
+  },
+  { unknownKeys: 'keep' }
+);
 type PinRecord = Infer<typeof PinRecord>;
 
 /** The metadata of the one commit an archive imports as. */
@@ -175,6 +187,76 @@ export async function findPristine(
     );
   }
   return found.kind === 'found' ? found.pristine : undefined;
+}
+
+/**
+ * The directory of the pristine repository that serves a pin on this host,
+ * whether or not what was recorded at its import still meets the pin: the
+ * one filed under the pin's key, or for a candidate pin the release's
+ * repository when its record names the same archive.
+ *
+ * @param host - The host locations
+ * @param pin - The pin
+ * @returns The repository's directory, or undefined when this host has none for the pin
+ * @throws `pristine-invalid` (exit code 2) when a repository's record is malformed
+ */
+export async function servingPristine(
+  host: Pick<HostPaths, 'pristine'>,
+  pin: FirefoxPin
+): Promise<string | undefined> {
+  const found = await lookup(host, pin);
+  return found.kind === 'absent' ? undefined : found.pristine.repo;
+}
+
+/** A pristine repository of the host, by the name of its directory. */
+export interface StoredPristine {
+  /** The directory's name: the key of the pin it was imported for. */
+  name: string;
+  repo: string;
+  /** The commit it holds; undefined when its record does not read. */
+  commit?: string;
+}
+
+/**
+ * The pristine repositories this host holds.
+ *
+ * @param host - The host locations
+ */
+export async function listPristine(host: Pick<HostPaths, 'pristine'>): Promise<StoredPristine[]> {
+  const stored: StoredPristine[] = [];
+  for (const entry of await listDir(host.pristine)) {
+    if (entry.kind !== 'directory' || entry.name.startsWith('.')) continue;
+    const repo = join(host.pristine, entry.name);
+    const record = await readJsonIfExists(join(repo, PIN_FILE), PinRecord).catch(() => undefined);
+    stored.push({
+      name: entry.name,
+      repo,
+      ...(record === undefined ? {} : { commit: record.commit }),
+    });
+  }
+  return stored;
+}
+
+/**
+ * Deletes a pristine repository, unless an import of that pin is under way.
+ * `fireforge download` imports it again, from the cached archive when the
+ * host still has it.
+ *
+ * @param host - The host locations
+ * @param name - The repository's directory name
+ * @returns False when an import holds the repository and it was left
+ */
+export async function removePristine(host: HostPaths, name: string): Promise<boolean> {
+  const lock = await tryAcquireLock(join(host.locks, `pristine-${name}`), {
+    label: `pristine ${name}`,
+  });
+  if (lock === undefined) return false;
+  try {
+    await remove(join(host.pristine, name));
+    return true;
+  } finally {
+    await lock.release();
+  }
 }
 
 /** Whether a stored record names the archive of `pin`: product, version, candidate and digest. */
@@ -372,7 +454,8 @@ export interface EngineInstall {
  * Makes a patch-mode project's `engine/` a fresh checkout of the pristine
  * commit, under the engine lock. An engine that is already there is replaced
  * only with `force`; its working-tree state is first saved as a recovery
- * snapshot, which is carried into the new engine. The old engine stays in
+ * snapshot, and every recovery snapshot it holds is carried into the new
+ * engine. The old engine stays in
  * place until the new one is complete.
  *
  * @param project - The project
@@ -411,9 +494,11 @@ export async function installProjectEngine(
     const retired = tempPathFor(engineDir);
     try {
       await checkoutPristine(pristine, replacement);
-      if (snapshot !== undefined) {
-        await fetchCommit(replacement, engineDir, snapshot.commit);
-        await updateRef(replacement, snapshot.ref, snapshot.commit);
+      if (await isRepository(engineDir)) {
+        for (const { ref, oid } of await listRefs(engineDir, RECOVERY_REF_PREFIX)) {
+          await fetchCommit(replacement, engineDir, oid);
+          await updateRef(replacement, ref, oid);
+        }
       }
       await move(engineDir, retired);
       try {

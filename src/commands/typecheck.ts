@@ -42,7 +42,8 @@ export const typecheck = defineCommand({
     const project = await loadProject(ctx.cwd, ctx.env);
     await requireCurrentTyping(project);
     const waitMs = lockWaitMs(waitLock);
-    await withWorkspace(project, { command: 'typecheck', workspace, waitMs }, async (leased) => {
+    const lease = { command: 'typecheck', workspace, waitMs, needs: 'source' as const };
+    await withWorkspace(project, lease, async (leased) => {
       await deployComponents(leased, { waitMs });
       const subject = await lintSubject(project, { workspace: leased });
       const request = {

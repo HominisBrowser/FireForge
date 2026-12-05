@@ -9,8 +9,10 @@ export const reExport = defineCommand({
   summary: 'Rewrite patches from the edits engine/ holds now',
   description:
     'Each patch is rewritten so the queue ends in what engine/ holds in its files. An edit to a ' +
-    'file several patches change goes to the last of them being re-exported; the others keep ' +
-    'their change. A patch whose files hold no edit is left byte for byte. A deleted file is ' +
+    'file several patches change goes to the re-exported patch whose lines it alone touches, ' +
+    'else to the last of them being re-exported; the others keep their change, and an edit to ' +
+    'lines a later patch changes is refused. A patch whose files hold no edit is left byte for ' +
+    'byte. A deleted file is ' +
     'recorded as a deletion; a file the patch created that engine/ no longer has leaves the patch.',
   group: 'Patches',
   args: { patches: arg.list('Patches to rewrite (order, filename or name)') },

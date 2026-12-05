@@ -13,12 +13,6 @@ import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
 
-/** A git repository holding the pristine commit, read only. */
-export interface Pristine {
-  readonly repo: string;
-  readonly commit: string;
-}
-
 /** The modes an owned file may have: regular or executable. */
 export type RegularMode = '100644' | '100755';
 

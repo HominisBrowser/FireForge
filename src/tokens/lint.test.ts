@@ -48,6 +48,12 @@ describe('lintTokens lockstep', () => {
     expect(report.findings[0]?.message).toContain('@media (prefers-color-scheme: dark) > :root');
   });
 
+  it('judges blocks written on the same line as the base block', async () => {
+    const text = ':root { --acme-a: 1 } :root[dark] { --acme-b: 2 }\n';
+    const report = await lintTokens(TOKEN_FILE, owned({ [TOKEN_FILE]: text }), SETTINGS);
+    expect(report.findings.map((f) => f.token)).toEqual(['--acme-b']);
+  });
+
   it('refuses a missing token file', async () => {
     await expect(lintTokens(TOKEN_FILE, owned({}), SETTINGS)).rejects.toThrow(
       /Token file not found/

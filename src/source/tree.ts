@@ -15,6 +15,7 @@
  */
 import { basename, join, relative } from 'node:path';
 
+import type { Pristine } from '../engine/index.js';
 import { checkAttributes, listFiles, listTree, status, type TreeEntry } from '../git/index.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { pathInfo, toPosixPath } from '../kernel/fs.js';
@@ -29,7 +30,6 @@ import {
   foldCase,
   type OverrideRecord,
   overrideRecordSchema,
-  type Pristine,
   type RegularMode,
   unownableReason,
 } from './records.js';
@@ -127,7 +127,7 @@ const DISPOSABLE = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._.*|\..*\.swp|.*~)$
 const FILTERING_ATTRIBUTES = ['text', 'eol', 'filter', 'ident', 'working-tree-encoding'];
 
 /** Files at the top of the source root that configure git for it, not the engine. */
-const SOURCE_CONTROL_FILES = new Set(['.gitattributes', '.gitignore']);
+export const SOURCE_CONTROL_FILES = new Set(['.gitattributes', '.gitignore']);
 
 function problem(
   kind: SourceProblemKind,
@@ -511,6 +511,33 @@ async function missingAdrs(
   return found;
 }
 
+/**
+ * The files whose committed bytes git attributes could change: what a commit
+ * holds for them may differ from the bytes in the working tree.
+ *
+ * @param worktree - The checkout's top directory
+ * @param files - Worktree-relative paths
+ */
+export async function filteredByAttributes(
+  worktree: string,
+  files: readonly string[]
+): Promise<Set<string>> {
+  const attributes = await checkAttributes(worktree, files, FILTERING_ATTRIBUTES);
+  const specified = (value: string | undefined): boolean =>
+    value !== undefined && value !== 'unspecified' && value !== 'unset';
+  const found = new Set<string>();
+  for (const [file, row] of attributes) {
+    const text = row['text'];
+    const filtered =
+      text === 'set' ||
+      text === 'auto' ||
+      (text === 'unspecified' && specified(row['eol'])) ||
+      ['filter', 'ident', 'working-tree-encoding'].some((name) => specified(row[name]));
+    if (filtered) found.add(file);
+  }
+  return found;
+}
+
 /** Owned files whose committed bytes git attributes could change. */
 async function filteredFiles(
   layout: Layout,
@@ -521,32 +548,15 @@ async function filteredFiles(
       entry.file === undefined ? [] : [[`${layout.source}/${entry.path}`, entry.path] as const]
     )
   );
-  const attributes = await checkAttributes(
-    layout.worktree,
-    [...byFile.keys()],
-    FILTERING_ATTRIBUTES
+  const filtered = await filteredByAttributes(layout.worktree, [...byFile.keys()]);
+  return [...filtered].map((file) =>
+    problem(
+      'filtered',
+      byFile.get(file) ?? file,
+      'has git attributes that could change its bytes when committed',
+      `Add "* -text" to ${layout.source}/.gitattributes.`
+    )
   );
-  const specified = (value: string | undefined): boolean =>
-    value !== undefined && value !== 'unspecified' && value !== 'unset';
-  const found: SourceProblem[] = [];
-  for (const [file, row] of attributes) {
-    const text = row['text'];
-    const filtered =
-      text === 'set' ||
-      text === 'auto' ||
-      (text === 'unspecified' && specified(row['eol'])) ||
-      ['filter', 'ident', 'working-tree-encoding'].some((name) => specified(row[name]));
-    if (!filtered) continue;
-    found.push(
-      problem(
-        'filtered',
-        byFile.get(file) ?? file,
-        'has git attributes that could change its bytes when committed',
-        `Add "* -text" to ${layout.source}/.gitattributes.`
-      )
-    );
-  }
-  return found;
 }
 
 /**

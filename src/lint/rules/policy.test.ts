@@ -73,6 +73,24 @@ describe('upstream-allowlist', () => {
       "900-x.patch's exception lists upstream file(s) it no longer changes: dom/stale.cpp. Update the entry.",
     ]);
   });
+
+  it('audits an exception whose group no longer changes any upstream file', async () => {
+    const reservedRanges = [
+      {
+        from: 900,
+        to: 999,
+        allowed: [{ filename: '900-x.patch', files: ['dom/old.cpp'], adr: 'adr.md' }],
+      },
+    ];
+    const findings = await lintSteps(
+      rules,
+      [{ path: 'browser/mine.js', group: '900-x.patch', after: 'new\n' }],
+      { groups: ['900-x.patch'], config: policy({ upstreamAllowlist: allowlist, reservedRanges }) }
+    );
+    expect(findings.map((f) => f.message)).toEqual([
+      "900-x.patch's exception lists upstream file(s) it no longer changes: dom/old.cpp. Update the entry.",
+    ]);
+  });
 });
 
 describe('add-only', () => {

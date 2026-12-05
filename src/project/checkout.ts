@@ -20,8 +20,6 @@ export interface Checkout {
   readonly gitDir: string | undefined;
   /** The repository's git directory, shared by all its worktrees. */
   readonly commonDir: string | undefined;
-  /** Whether the working tree was added with `git worktree add`. */
-  readonly linked: boolean;
   /**
    * Stable identity of this checkout (16 hex digits): derived from the
    * worktree's git directory, or from the project root outside git. Use it
@@ -62,12 +60,12 @@ export async function readCheckout(projectRoot: string): Promise<Checkout> {
   const found = await findWorktree(projectRoot);
   if (found === undefined) {
     const key = keyOf(await realPath(projectRoot));
-    return { worktree: undefined, gitDir: undefined, commonDir: undefined, linked: false, key };
+    return { worktree: undefined, gitDir: undefined, commonDir: undefined, key };
   }
   const dotGit = join(found.root, '.git');
   if (found.isDirectory) {
     const gitDir = await realPath(dotGit);
-    return { worktree: found.root, gitDir, commonDir: gitDir, linked: false, key: keyOf(gitDir) };
+    return { worktree: found.root, gitDir, commonDir: gitDir, key: keyOf(gitDir) };
   }
   const pointer = /^gitdir:\s*(.+?)\s*$/m.exec((await readTextIfExists(dotGit)) ?? '')?.[1];
   if (pointer === undefined)
@@ -83,7 +81,6 @@ export async function readCheckout(projectRoot: string): Promise<Checkout> {
     worktree: found.root,
     gitDir,
     commonDir,
-    linked: common !== undefined,
     key: keyOf(gitDir),
   };
 }

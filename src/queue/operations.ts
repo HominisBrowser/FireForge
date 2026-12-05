@@ -454,13 +454,12 @@ async function removePatch(
   retire: { reason?: string } | undefined
 ): Promise<Removal> {
   let files: readonly string[] = [];
-  let released: string[] = [];
   const label = retire === undefined ? 'the deletion' : 'the retirement';
   const edit = await operate(project, label, async (draft, queue) => {
     const patch = resolvePatch(queue, identifier);
     files = patch.files;
     const kept = new Set(pathsOf(queue.patches.filter((other) => other.name !== patch.name)));
-    released = patch.files.filter((path) => !kept.has(path));
+    const released = patch.files.filter((path) => !kept.has(path));
     draft.patches = draft.patches.filter((row) => row.name !== patch.name);
     if (retire !== undefined) {
       draft.retired.push({
@@ -480,9 +479,10 @@ async function removePatch(
         'Remove the dependent patches first, or move their changes into another patch.'
       );
     }
+    // What the engine holds there is the user's work, not the queue's output. Forgotten before
+    // the queue is written: a record without the paths of a patch still queued loses nothing.
+    await forgetApplied(project, released);
   });
-  // What the engine holds there is now the user's work, not the queue's output.
-  await forgetApplied(project, released);
   return { ...edit, files };
 }
 
@@ -549,11 +549,17 @@ function ruleOf(entry: LintIgnoreEntry): string {
   return typeof entry === 'string' ? entry : entry.rule;
 }
 
-/** Whether adding `entry` replaces `other`: the same rule, and the same scope unless either waives it whole. */
+/**
+ * Whether adding `entry` replaces `other`: the same rule, and the same scope
+ * (share and files) unless either waives it whole.
+ */
 function replaces(entry: LintIgnoreEntry, other: LintIgnoreEntry): boolean {
   if (ruleOf(entry) !== ruleOf(other)) return false;
   if (typeof entry === 'string' || typeof other === 'string') return true;
-  return entry.share === other.share;
+  return (
+    entry.share === other.share &&
+    JSON.stringify(entry.files ?? null) === JSON.stringify(other.files ?? null)
+  );
 }
 
 function absent(row: PatchEntry, what: string, present: readonly string[]): FireForgeError {

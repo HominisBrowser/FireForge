@@ -103,6 +103,26 @@ const patch = defineCommand({
   ],
 });
 
+const outer = defineCommand({
+  name: 'outer',
+  summary: 'Runs, and has a subcommand',
+  json: true,
+  run: (ctx) => {
+    ctx.out.json({ ran: 'outer' });
+  },
+  subcommands: [
+    defineCommand({
+      name: 'inner',
+      summary: 'The subcommand',
+      json: true,
+      run: (ctx) => {
+        ctx.out.json({ ran: 'inner' });
+        ctx.out.line('inner');
+      },
+    }),
+  ],
+});
+
 const hidden = defineCommand({
   name: 'internal-thing',
   summary: 'Not listed',
@@ -110,7 +130,7 @@ const hidden = defineCommand({
   run: () => undefined,
 });
 
-const commands: readonly Command[] = [echo, fail, judge, patch, hidden];
+const commands: readonly Command[] = [echo, fail, judge, patch, outer, hidden];
 
 function cli(args: string[], env: Record<string, string> = {}): Promise<CliResult> {
   return runCli(args, { cwd: '/work', env, commands });
@@ -263,6 +283,12 @@ describe('help and version', () => {
     });
   });
 
+  it('refuses a root flag the parser does not know, even beside --version', async () => {
+    const result = await cli(['--bogus', '--version']);
+    expect(result.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(result.stdout).toBe('');
+  });
+
   it('groups the root help by heading, in declaration order, without hidden commands', async () => {
     const result = await cli(['--help']);
     expect(result.exitCode).toBe(0);
@@ -385,8 +411,32 @@ describe('verdict commands', () => {
     expect(result.stdout).toBe('ran 3 checks\nFIREFORGE-VERDICT: FAIL reason=lock-timeout\n');
   });
 
+  it('write a failing verdict when the arguments do not validate', async () => {
+    for (const argv of [
+      ['judge', 'stray'],
+      ['judge', '--bogus'],
+    ]) {
+      const result = await cli(argv);
+      expect(result.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+      expect(result.stdout).toBe('FIREFORGE-VERDICT: FAIL reason=invalid-argument\n');
+    }
+    expect((await cli(['judge', '--help'])).stdout).not.toContain('FIREFORGE-VERDICT');
+    expect(received(await cli(['judge', '--bogus', '--json']))).toMatchObject({
+      code: 'invalid-argument',
+    });
+  });
+
   it('write the document and no verdict line under --json', async () => {
     const result = await cli(['judge', '--pass', '--json']);
     expect(result.stdout).toBe('{"schemaVersion":1,"verdict":"pass"}\n');
+  });
+});
+
+describe('a command with a subcommand', () => {
+  it('gives --json written before the subcommand name to the subcommand', async () => {
+    const result = await cli(['outer', '--json', 'inner']);
+    expect(result.stdout).toBe('{"schemaVersion":1,"ran":"inner"}\n');
+    expect((await cli(['outer', 'inner'])).stdout).toBe('inner\n');
+    expect(received(await cli(['outer', 'inner', '--json']))).toMatchObject({ ran: 'inner' });
   });
 });

@@ -56,7 +56,11 @@ function blobReader(repo: string): (oid: string) => Promise<Uint8Array> {
         const bytes = blobs.get(oid);
         for (const waiter of waiters) {
           if (bytes === undefined)
-            waiter.reject(new FireForgeError('queue-blob-missing', `Blob ${oid} is missing.`));
+            waiter.reject(
+              new FireForgeError('queue-blob-missing', `Blob ${oid} is missing.`, {
+                exitCode: ExitCode.GIT_ERROR,
+              })
+            );
           else waiter.resolve(bytes);
         }
       }

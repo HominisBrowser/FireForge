@@ -9,6 +9,7 @@
  */
 import { join } from 'node:path';
 
+import type { Pristine } from '../engine/index.js';
 import { listTree, objectFormat, resolveRevision } from '../git/index.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { pathInfo, readBytesIfExists, readTextIfExists, writeFile } from '../kernel/fs.js';
@@ -25,7 +26,6 @@ import {
   encodeRecord,
   type OverrideRecord,
   overrideRecordSchema,
-  type Pristine,
   type RegularMode,
   unownableReason,
 } from './records.js';
@@ -35,7 +35,7 @@ import { layoutOf, recordFile } from './tree.js';
  * The project as a source-mode project.
  *
  * @param project - A loaded project
- * @throws `source-mode-required` (exit code 2) for a patch-mode project
+ * @throws `source-mode-required` (exit code 8) for a patch-mode project
  */
 export function requireSourceMode(project: Project): SourceProject {
   if (project.mode === 'source') return project;
@@ -43,15 +43,26 @@ export function requireSourceMode(project: Project): SourceProject {
     'source-mode-required',
     'This command works on source-mode projects; this project keeps a patch queue.',
     {
-      exitCode: ExitCode.CONFIG_ERROR,
+      exitCode: ExitCode.INVALID_ARGUMENT,
       hint: 'Edit engine/ directly and capture with "fireforge export".',
     }
   );
 }
 
-/** Serialises writers of owned files and records in one checkout. */
-export function withSourceLock<T>(project: SourceProject, body: () => Promise<T>): Promise<T> {
-  return withLock(join(project.paths.stateDir, 'source.lock'), { label: 'source' }, body);
+/**
+ * Serialises writers of owned files and records in one checkout.
+ *
+ * @param project - A source-mode project
+ * @param waitMs - How long to wait for another writer (default: the lock's own)
+ * @param body - The write
+ */
+export function withSourceLock<T>(
+  project: SourceProject,
+  waitMs: number | undefined,
+  body: () => Promise<T>
+): Promise<T> {
+  const lock = join(project.paths.stateDir, 'source.lock');
+  return withLock(lock, { label: 'source', ...(waitMs === undefined ? {} : { waitMs }) }, body);
 }
 
 /** The journal of changes to owned files and records in one checkout. */
@@ -86,7 +97,7 @@ async function readRecordAt(file: string): Promise<OverrideRecord | undefined> {
   return readJsonIfExists(file, overrideRecordSchema, {
     code: 'source-record-invalid',
     exitCode: ExitCode.CONFIG_ERROR,
-    hint: 'Correct the record, or remove it with "fireforge restore".',
+    hint: `Correct what is reported in ${file}, or take the record back from version control with "git restore", then run the command again.`,
   });
 }
 
@@ -116,6 +127,8 @@ export interface OverrideOptions {
   readonly adr?: string;
   /** Make the writes part of this transaction, which the caller commits. */
   readonly tx?: Transaction;
+  /** How long to wait for another writer of the checkout's owned files. */
+  readonly waitMs?: number;
 }
 
 /** What {@link override} declared. */
@@ -211,7 +224,7 @@ export async function override(
     (await readPristineBlobs(pristine, [upstream.blob])).get(upstream.blob),
     () => `the pristine blob of ${path} was read`
   );
-  await withSourceLock(project, async () => {
+  await withSourceLock(project, options.waitMs, async () => {
     const existing = await readRecordAt(located.record);
     if (existing !== undefined) {
       if (encodeRecord(existing) === encodeRecord(record)) return;
@@ -220,7 +233,7 @@ export async function override(
         `${path} already has an override record.`,
         {
           exitCode: ExitCode.INVALID_ARGUMENT,
-          hint: 'Edit the record to change it, or remove it with "fireforge restore" first.',
+          hint: `To change its component, classification or decision record, run "fireforge override ${path} --update" with the new values; "fireforge restore" removes it.`,
         }
       );
     }
@@ -259,6 +272,77 @@ export async function override(
   return { record, driverInstalled: driver.changed };
 }
 
+/** What {@link updateOverride} may change of a record; a key left out keeps its value. */
+export interface UpdateOptions {
+  readonly component?: string;
+  readonly classification?: 'registration' | 'exception';
+  /** Project-relative decision record. A record made a registration without one drops its own. */
+  readonly adr?: string;
+  /** How long to wait for another writer of the checkout's owned files. */
+  readonly waitMs?: number;
+}
+
+/** What {@link updateOverride} changed. */
+export interface Updated {
+  /** The record as it was. */
+  readonly previous: OverrideRecord;
+  /** The record as written. */
+  readonly record: OverrideRecord;
+}
+
+/**
+ * Changes what an existing override record says about its change: the
+ * component, the classification and the decision record. The upstream
+ * identity, the kind and the owned file are not touched. The new values pass
+ * the checks a first declaration makes.
+ *
+ * @param project - A source-mode project
+ * @param path - The engine path
+ * @param options - See {@link UpdateOptions}
+ * @throws `source-not-overridden`, `source-override-unchanged`,
+ *   `source-invalid-component`, `source-adr-required`, `source-adr-missing`
+ */
+export async function updateOverride(
+  project: SourceProject,
+  path: string,
+  options: UpdateOptions
+): Promise<Updated> {
+  const located = locate(project, path);
+  return withSourceLock(project, options.waitMs, async () => {
+    const previous = await readRecordAt(located.record);
+    if (previous === undefined) {
+      throw new FireForgeError('source-not-overridden', `${path} has no override record.`, {
+        exitCode: ExitCode.INVALID_ARGUMENT,
+        hint: `Declare it with "fireforge override ${path}".`,
+      });
+    }
+    const classification = options.classification ?? previous.classification;
+    // A record that becomes a registration keeps no decision record unless one is named.
+    const adr =
+      options.adr ?? (options.classification === 'registration' ? undefined : previous.adr);
+    const declared = await checkedOptions(project, path, {
+      component: options.component ?? previous.component,
+      classification,
+      ...(adr === undefined ? {} : { adr }),
+    });
+    const record: OverrideRecord = { kind: previous.kind, base: previous.base, ...declared };
+    if (encodeRecord(record) === encodeRecord(previous)) {
+      throw new FireForgeError(
+        'source-override-unchanged',
+        `The override record of ${path} already says that.`,
+        {
+          exitCode: ExitCode.INVALID_ARGUMENT,
+          hint: 'Name what changes with --component, --classification or --adr.',
+        }
+      );
+    }
+    await transaction(journalOf(project), `the update of the override of ${path}`, async (tx) => {
+      await tx.write(located.record, encodeRecord(record));
+    });
+    return { previous, record };
+  });
+}
+
 /** What {@link restore} removed. */
 export interface Restored {
   readonly path: string;
@@ -281,11 +365,11 @@ export interface Restored {
 export async function restore(
   project: SourceProject,
   path: string,
-  options: { discard?: boolean } = {}
+  options: { discard?: boolean; waitMs?: number } = {}
 ): Promise<Restored> {
   const located = locate(project, path);
   const layout = layoutOf(project);
-  return withSourceLock(project, async () => {
+  return withSourceLock(project, options.waitMs, async () => {
     const record = await readRecordAt(located.record);
     if (record === undefined) {
       throw new FireForgeError('source-not-overridden', `${path} has no override record.`, {
@@ -363,7 +447,7 @@ export async function writeSourceFile(
   const located = locate(project, path);
   const upstream = await upstreamEntry(pristine, path);
   const upstreamMode = upstream === undefined || upstream === 'other' ? undefined : upstream.mode;
-  await withSourceLock(project, async () => {
+  await withSourceLock(project, undefined, async () => {
     if (upstream !== undefined) {
       const record = await readRecordAt(located.record);
       const current =

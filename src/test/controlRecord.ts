@@ -12,10 +12,21 @@
  * and a write that fails is a warning.
  *
  * The file is bounded: the newest runs of each control, and a cap on all.
+ *
+ * A run that caught a declared control on a clean committed tree is also
+ * shared with every worktree of the repository as a proof
+ * (`controlProofs.ts`), whichever way it ran. A proof speaks for the control
+ * as the gate runs it, so a run counts for a declared control only when it
+ * ran the gate's own plan of it (the declared test and window, and what it
+ * takes from the lane it names, nothing else added), applied the bytes the
+ * record names, and ran on a checkout that was clean at the same commit
+ * before the run and after it.
  */
 import { join, relative, resolve } from 'node:path';
 
-import { resolveRevision, status } from '../git/index.js';
+import { cliVersion } from '../cli/version.js';
+import { pinKey } from '../engine/index.js';
+import { resolveRevision, status, userExcludesFile } from '../git/index.js';
 import { toError } from '../kernel/errors.js';
 import { isInside, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
@@ -25,6 +36,8 @@ import { warn } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { Project } from '../project/index.js';
 import type { ControlResult } from './control.js';
+import { type ControlProof, shareControlProofs } from './controlProofs.js';
+import type { TestPlan } from './plan.js';
 
 /** Runs of one control that stay in the record. */
 const KEPT_PER_CONTROL = 3;
@@ -47,6 +60,8 @@ const runSchema = s.object({
   /** The tests as requested (a file, directory or manifest each). */
   tests: s.array(s.string()),
   expect: s.array(s.string()),
+  /** Labels of reds the control allowed without requiring them; absent reads as none. */
+  allow: s.array(s.string()).optional(),
   against: s.object({
     /** The checked-out commit and its tree, when the working tree was clean. */
     commit: s.string().optional(),
@@ -59,7 +74,29 @@ const runSchema = s.object({
   red: s.array(s.string()),
   /** The reds no expected label names. */
   unexpected: s.array(s.string()),
+  /** Every red of the mutated run: its file, its test function, and the assertion's message. */
+  seen: s
+    .array(s.object({ test: s.string(), name: s.string(), message: s.string().optional() }))
+    .optional(),
   why: s.string().optional(),
+  /**
+   * Where the green of the unmutated tests came from: `run`, `lane:<id>` or
+   * `stress:<id>` (that entry of the same gate passed them), or `recorded`.
+   */
+  baseline: s.string().optional(),
+  /** Whether the mutated run had a window. */
+  headed: s.boolean().optional(),
+  /**
+   * Whether the run was the plan the gate makes of a declared control: its
+   * tests in the default dispatch, once, with nothing set beside the window.
+   */
+  plain: s.boolean().optional(),
+  /** What the run took from the lane its declared control names: the gate's own plan of that control. */
+  lane: s.string().optional(),
+  /** The FireForge build that judged the run, as `fireforge version` prints it. */
+  tool: s.string().optional(),
+  /** The pinned Firefox it ran on. */
+  pin: s.string().optional(),
 });
 
 /** One control run. */
@@ -104,8 +141,34 @@ async function diffIdentity(
   };
 }
 
-/** The checked-out commit and tree when the working tree equals it. */
-async function cleanCheckout(
+/**
+ * Whether a plan is the one the gate makes of a declared control: the
+ * tests, with or without a window, and nothing that changes how they run.
+ */
+function isPlainPlan(plan: TestPlan): boolean {
+  return (
+    (plan.dispatch ?? 'shards') === 'shards' &&
+    plan.repeat === 1 &&
+    plan.shuffle === undefined &&
+    (plan.exclude ?? []).length === 0 &&
+    (plan.machArgs ?? []).length === 0 &&
+    Object.keys(plan.env ?? {}).length === 0 &&
+    plan.uploadDir === undefined &&
+    plan.coverageDir === undefined &&
+    plan.validate === undefined &&
+    plan.throttle !== true &&
+    (plan.profileFiles ?? []).length === 0
+  );
+}
+
+/**
+ * The checked-out commit and tree when the working tree equals it, judged as
+ * the gate judges a clean tree: a file only the user's own ignore file
+ * excludes does not count.
+ *
+ * @param project - The project
+ */
+export async function cleanCheckout(
   project: Pick<Project, 'checkout'>
 ): Promise<{ commit: string; tree: string } | undefined> {
   const repository = project.checkout.worktree;
@@ -113,7 +176,84 @@ async function cleanCheckout(
   const commit = await resolveRevision(repository, 'HEAD', 'commit');
   const tree = commit === undefined ? undefined : await resolveRevision(repository, commit, 'tree');
   if (commit === undefined || tree === undefined) return undefined;
-  return (await status(repository)).length === 0 ? { commit, tree } : undefined;
+  const excludesFile = await userExcludesFile(repository);
+  return (await status(repository, { excludesFile })).length === 0 ? { commit, tree } : undefined;
+}
+
+/**
+ * The Firefox a project's controls run on, as a proof names it: the pin, and
+ * the pristine commit when the project pins one.
+ *
+ * @param project - The project
+ */
+export function controlPin(project: Pick<Project, 'config'>): string {
+  const commit = project.config.source?.pristineCommit;
+  return `${pinKey(project.config.firefox)}${commit === undefined ? '' : `@${commit}`}`;
+}
+
+const sameLabels = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && [...a].sort().every((value, index) => value === [...b].sort()[index]);
+
+/**
+ * The declared control a caught run proves: the one it ran as, or for a run
+ * without an ID the one whose diff, test and labels it repeats.
+ */
+function provenControl(project: Project, run: ControlRun): string | undefined {
+  const [test] = run.tests;
+  if (test === undefined || run.tests.length !== 1) return undefined;
+  const declared = project.config.gate?.controls ?? [];
+  // A run under another plan (an environment, a pref, a repetition) proves something else.
+  if (run.plain !== true) return undefined;
+  return declared.find((control) =>
+    run.id === undefined
+      ? toPosixPath(control.diff).replace(/^\.\//, '') === run.diff.path &&
+        control.test === test &&
+        sameLabels(control.assertions, run.expect) &&
+        sameLabels(control.allowed ?? [], run.allow ?? [])
+      : control.id === run.id
+  )?.id;
+}
+
+/**
+ * Shares a caught run of a declared control on a committed tree as a proof.
+ * Call it once nothing can still show that the checkout moved under the run.
+ * Never throws: a proof that was not shared is a warning.
+ *
+ * @param project - The project
+ * @param run - From {@link recordControlRun}
+ */
+export async function shareControlRun(project: Project, run: ControlRun): Promise<void> {
+  try {
+    await shareProof(project, run);
+  } catch (error: unknown) {
+    warn(`The proof of a control was not shared: ${toError(error).message}`);
+  }
+}
+
+async function shareProof(project: Project, run: ControlRun): Promise<void> {
+  const repository = project.checkout.worktree;
+  const { tree, commit } = run.against;
+  const [test] = run.tests;
+  if (run.outcome !== 'caught' || repository === undefined || tree === undefined) return;
+  if (test === undefined || run.diff.hash === '' || run.tool === undefined) return;
+  const id = provenControl(project, run);
+  if (id === undefined) return;
+  const proof: ControlProof = {
+    diff: run.diff.hash,
+    test,
+    assertions: run.expect,
+    ...((run.allow ?? []).length === 0 ? {} : { allowed: run.allow }),
+    headed: run.headed === true,
+    ...(run.lane === undefined ? {} : { lane: run.lane }),
+    tree,
+    ...(commit === undefined ? {} : { commit }),
+    tool: run.tool,
+    pin: run.pin ?? controlPin(project),
+    at: run.at,
+  };
+  if (!(await shareControlProofs(repository, { [id]: [proof] }))) {
+    warn(`The proof of control ${id} was not shared with the other worktrees.`);
+  }
 }
 
 /** What {@link recordControlRun} needs to know about a run. */
@@ -126,28 +266,54 @@ export interface ControlRunInput {
   /** The tests as requested. */
   tests: readonly string[];
   expect: readonly string[];
+  /** Labels of reds the control allowed without requiring them. */
+  allow?: readonly string[] | undefined;
+  /** What a declared control's run took from the lane it names; its plan is then the gate's own. */
+  lane?: string | undefined;
   result: ControlResult;
-  /** The checkout identity, when the caller already holds it; otherwise read when the tree is clean. */
-  against?: { commit: string; tree: string } | undefined;
+  /**
+   * The clean checkout the caller read before the run ({@link cleanCheckout});
+   * undefined when it was not clean. The run is recorded against it only when
+   * the checkout reads the same after the run.
+   */
+  against: { commit: string; tree: string } | undefined;
+  /**
+   * `later` leaves sharing the proof to the caller ({@link shareControlRun}),
+   * for a run inside a gate that has yet to check that its checkout did not
+   * move. Default: shared here.
+   */
+  share?: 'now' | 'later';
 }
 
 /**
- * Appends a control run to the record, dropping the oldest beyond the bounds.
- * Never throws: a record that cannot be written is a warning.
+ * Appends a control run to the record, dropping the oldest beyond the bounds,
+ * and shares a caught run of a declared control on a clean committed tree as
+ * a proof. Never throws: a record that cannot be written is a warning.
  *
  * @param project - The project
  * @param input - The run
+ * @returns The run as recorded, or undefined when it could not be
  */
-export async function recordControlRun(project: Project, input: ControlRunInput): Promise<void> {
+export async function recordControlRun(
+  project: Project,
+  input: ControlRunInput
+): Promise<ControlRun | undefined> {
   try {
-    const checkout = input.against ?? (await cleanCheckout(project));
+    const after = input.against === undefined ? undefined : await cleanCheckout(project);
+    const checkout =
+      after?.commit === input.against?.commit && after?.tree === input.against?.tree
+        ? after
+        : undefined;
+    const named = await diffIdentity(project, input.diff);
     const run: ControlRun = {
       at: new Date().toISOString(),
       source: input.source,
       ...(input.id === undefined ? {} : { id: input.id }),
-      diff: await diffIdentity(project, input.diff),
+      // The bytes the run applied, which a file replaced during the run no longer holds.
+      diff: { path: named.path, hash: input.result.diff ?? named.hash },
       tests: [...input.tests],
       expect: [...input.expect],
+      ...((input.allow ?? []).length === 0 ? {} : { allow: [...(input.allow ?? [])] }),
       against: {
         ...(checkout === undefined ? {} : { commit: checkout.commit, tree: checkout.tree }),
         ...(input.result.engine === undefined ? {} : { engine: input.result.engine }),
@@ -155,7 +321,18 @@ export async function recordControlRun(project: Project, input: ControlRunInput)
       outcome: input.result.outcome,
       red: input.result.red ?? [],
       unexpected: input.result.unexpected ?? [],
+      ...(input.result.seen === undefined ? {} : { seen: input.result.seen }),
       ...(input.result.why === undefined ? {} : { why: input.result.why }),
+      ...(input.result.baselineFrom === undefined ? {} : { baseline: input.result.baselineFrom }),
+      ...(input.result.mutated === undefined
+        ? {}
+        : {
+            headed: input.result.mutated.plan.headed,
+            plain: input.lane !== undefined || isPlainPlan(input.result.mutated.plan),
+          }),
+      ...(input.lane === undefined ? {} : { lane: input.lane }),
+      tool: await cliVersion().catch(() => 'unknown'),
+      pin: controlPin(project),
     };
     const path = controlRecordPath(project);
     await withLock(
@@ -166,8 +343,11 @@ export async function recordControlRun(project: Project, input: ControlRunInput)
         await writeJson(path, { version: RECORD_VERSION, runs: bound(runs) });
       }
     );
+    if (input.share !== 'later') await shareControlRun(project, run);
+    return run;
   } catch (error: unknown) {
     warn(`The control record was not updated: ${toError(error).message}`);
+    return undefined;
   }
 }
 

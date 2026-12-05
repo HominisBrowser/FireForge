@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
+import { saveRecoverySnapshot } from '../git/index.js';
 import { hashFile } from '../kernel/hash.js';
 import { hostPaths, loadProject, type PatchProject } from '../project/index.js';
 import { makeSyntheticFirefoxArchive } from '../testing/firefox.js';
@@ -275,6 +276,24 @@ describe('ensurePristine', () => {
     });
   });
 
+  it('reads a record that holds a key this version does not know by the keys it knows', async () => {
+    const host = hostAt('host');
+    const commit = 'a'.repeat(40);
+    const repo = join(host.pristine, 'firefox-esr-140.9.0esr');
+    await writeTree(repo, {
+      'fireforge-pin.json': JSON.stringify({
+        firefox: pin,
+        commit,
+        archive: { sha256: 'b'.repeat(64), size: 1 },
+        importedBy: 'another version',
+      }),
+    });
+    expect(await findPristine(host, { ...pin, allowUnverifiedDownload: true })).toEqual({
+      repo,
+      commit,
+    });
+  });
+
   it('reports a malformed record instead of importing over it', async () => {
     const host = hostAt('host');
     await writeTree(join(host.pristine, 'firefox-esr-140.9.0esr'), {
@@ -353,6 +372,20 @@ describe.skipIf(process.platform === 'win32')('installProjectEngine', () => {
       'engine',
       'fireforge.json',
     ]);
+  });
+
+  it('carries the recovery snapshots an engine already holds, even when it is clean', async () => {
+    const project = await patchProject();
+    const pristine = await ensurePristine(project.host, pin, { fetch: await mozilla() });
+    await installProjectEngine(project, pristine);
+    const engine = project.paths.engine;
+    await writeFile(join(engine, 'browser/new.js'), 'saved earlier\n');
+    const earlier = (await saveRecoverySnapshot(engine, { label: 'discard' }))?.ref ?? '';
+    await git(engine, ['clean', '-fdq']);
+
+    const replaced = await installProjectEngine(project, pristine, { force: true });
+    expect(replaced.recovery).toBeUndefined();
+    expect(await git(engine, ['show', `${earlier}:browser/new.js`])).toBe('saved earlier\n');
   });
 
   it('replaces a directory that is not a repository without a snapshot', async () => {

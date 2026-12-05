@@ -179,6 +179,7 @@ describe('checkJs over created modules', () => {
       '/** A widget. */',
       'export class W extends MozLitElement {',
       '  /** Updates. */',
+      '  static properties = { ariaLabel: { type: String, mapped: true } };',
       '  go() { this.requestUpdatee(); }',
       '}',
     ].join('\n');
@@ -245,10 +246,57 @@ describe('checkJs over created test scripts', () => {
         path: 'browser/tests/browser_b.js',
         after: 'add_task(async () => { is(helper(), 1); });\n',
       },
+      {
+        // xpcshell's properties form, beside the browser form and its .skip().
+        path: 'browser/tests/test_c.js',
+        after:
+          'add_setup({ pref_set: [["a.b", true]] }, async () => {});\n' +
+          'add_task({ skip_if: () => false }, async () => {});\n' +
+          'add_task(async () => {}).skip();\n' +
+          'add_task({ skip_if: 1 }, async () => {});\n',
+      },
     ];
     const findings = await typeFindings(steps, checkJs({ checkJsTestFiles: true }));
-    expect(findings.map((f) => [f[0], f[3].slice(0, 6)])).toEqual([
-      ['browser/tests/browser_a.js', 'TS2322'],
+    expect(findings.map((f) => [f[0], f[1], f[3].slice(0, 6)])).toEqual([
+      ['browser/tests/browser_a.js', 3, 'TS2322'],
+      ['browser/tests/test_c.js', 4, 'TS2322'],
+    ]);
+  });
+
+  it('gives a test the heads its manifest installs from elsewhere and import-globals-from names', async () => {
+    const steps = [
+      { path: 'browser/shared/head_far.js', after: 'function far() { return 1; }\n' },
+      {
+        path: 'browser/shared/head_addressed.js',
+        after: '/* import-globals-from globals.js */\nfunction addressed() { return named; }\n',
+      },
+      { path: 'browser/shared/globals.js', after: 'var named = 1;\n' },
+      { path: 'browser/shared/head_orphan.js', after: 'function orphan() {}\n' },
+      {
+        path: 'browser/tests/browser.toml',
+        after:
+          '[DEFAULT]\nsupport-files = ["../shared/head_far.js", "!/browser/shared/head_addressed.js"]\n\n["browser_a.js"]\n',
+      },
+      {
+        path: 'browser/tests/browser_a.js',
+        after: 'is(far() + addressed() + named, 3);\norphan();\n',
+      },
+    ];
+    const config = checkJs({ checkJsTestFiles: true });
+    expect((await typeFindings(steps, config)).map((f) => [f[0], f[1], f[3].slice(0, 6)])).toEqual([
+      ['browser/tests/browser_a.js', 2, 'TS2304'],
+    ]);
+    const view = await explainOwnedTypes(
+      textChangeSet(steps),
+      engineFiles(),
+      testConfig(config),
+      { projectRoot: dir() },
+      'browser/tests/browser_a.js'
+    );
+    expect(view.heads).toEqual([
+      'browser/shared/globals.js',
+      'browser/shared/head_addressed.js',
+      'browser/shared/head_far.js',
     ]);
   });
 });

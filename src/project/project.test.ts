@@ -8,7 +8,13 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
 import { git, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { findProjectRoot, hostPaths, loadProject, readCheckout } from './index.js';
+import {
+  findProjectRoot,
+  hostPaths,
+  loadProject,
+  loadProjectIfAny,
+  readCheckout,
+} from './index.js';
 
 const dir = useTempDir();
 
@@ -93,6 +99,16 @@ describe('loadProject', () => {
   });
 });
 
+describe('loadProjectIfAny', () => {
+  it('is undefined outside a project and refuses any other loading error', async () => {
+    expect(await loadProjectIfAny(dir(), {})).toBeUndefined();
+    await writeTree(dir(), { 'fireforge.json': JSON.stringify({ ...CONFIG, mode: 'source' }) });
+    expect((await failure(loadProjectIfAny(dir(), {}))).code).toBe('config-invalid');
+    await writeTree(dir(), { 'fireforge.json': JSON.stringify(CONFIG) });
+    expect((await loadProjectIfAny(dir(), {}))?.root).toBe(dir());
+  });
+});
+
 describe('hostPaths', () => {
   it('lives under ~/.fireforge unless FIREFORGE_HOME moves it', () => {
     expect(hostPaths({}).root).toBe(join(homedir(), '.fireforge'));
@@ -103,6 +119,7 @@ describe('hostPaths', () => {
       workspaces: join('/srv/ff', 'workspaces'),
       locks: join('/srv/ff', 'locks'),
       cache: join('/srv/ff', 'cache'),
+      scenes: join('/srv/ff', 'scenes'),
     });
   });
 
@@ -116,7 +133,7 @@ describe('hostPaths', () => {
 describe('readCheckout', () => {
   it('describes a directory outside git by the project root', async () => {
     const checkout = await readCheckout(dir());
-    expect(checkout).toMatchObject({ worktree: undefined, gitDir: undefined, linked: false });
+    expect(checkout).toMatchObject({ worktree: undefined, gitDir: undefined });
     expect(checkout.key).toMatch(/^[0-9a-f]{16}$/);
   });
 
@@ -128,8 +145,9 @@ describe('readCheckout', () => {
 
     const first = await readCheckout(join(main, 'nested'));
     const second = await readCheckout(linked);
-    expect(first).toMatchObject({ worktree: main, linked: false, gitDir: join(main, '.git') });
-    expect(second).toMatchObject({ worktree: linked, linked: true, commonDir: first.commonDir });
+    expect(first).toMatchObject({ worktree: main, gitDir: join(main, '.git') });
+    expect(second).toMatchObject({ worktree: linked, commonDir: first.commonDir });
+    expect(second.gitDir).not.toBe(first.commonDir);
     expect(second.key).not.toBe(first.key);
     expect((await readCheckout(linked)).key).toBe(second.key);
 

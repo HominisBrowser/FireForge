@@ -38,12 +38,10 @@ function lockstep(file: string, text: string, prefix: string): TokenLintFinding[
   const sheet = parseCss(text);
   const root = baseRoot(sheet);
   if (root === undefined) return [];
-  const inBase = (line: number): boolean =>
-    line >= root.open && (root.close === -1 || line <= root.close);
   const declared = customProperties(sheet);
-  const base = new Set(declared.filter((d) => inBase(d.line)).map((d) => d.name));
+  const base = new Set(declared.filter((d) => d.block === root).map((d) => d.name));
   return declared
-    .filter((d) => !inBase(d.line) && d.name.startsWith(prefix) && !base.has(d.name))
+    .filter((d) => d.block !== root && d.name.startsWith(prefix) && !base.has(d.name))
     .map((d) => ({
       check: 'token-lockstep',
       file,

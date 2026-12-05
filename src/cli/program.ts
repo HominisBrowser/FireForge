@@ -53,6 +53,12 @@ interface Invocation {
   verbose: boolean;
 }
 
+/** What the parser found: the command it dispatched, or the one whose command line it refused. */
+interface Parsed {
+  invocation?: Invocation;
+  refused?: Command;
+}
+
 /** The tokens before `--`: everything after it belongs to the program being run. */
 function ownTokens(argv: readonly string[]): readonly string[] {
   const end = argv.indexOf('--');
@@ -75,12 +81,7 @@ function fromEnvironment(
   return spec.kind === 'flag' ? !['0', 'false', 'no'].includes(value.toLowerCase()) : value;
 }
 
-function declare(
-  parent: Commander,
-  command: Command,
-  io: ProgramIo,
-  onInvoke: (invocation: Invocation) => void
-): void {
+function declare(parent: Commander, command: Command, io: ProgramIo, parsed: Parsed): void {
   const node = parent.command(command.name, { hidden: command.hidden }).summary(command.summary);
   node.description(command.description ?? command.summary);
   if (command.group !== undefined) node.helpGroup(`${command.group}:`);
@@ -110,7 +111,11 @@ function declare(
       node.addOption(new Option(`--no-${kebabCase(key)}`, `Turn off --${kebabCase(key)}`));
     }
   }
-  for (const child of command.subcommands) declare(node, child, io, onInvoke);
+  node.exitOverride((error) => {
+    parsed.refused = command;
+    throw error;
+  });
+  for (const child of command.subcommands) declare(node, child, io, parsed);
   const run = command.run;
   if (run === undefined) {
     // A command group run without a subcommand answers with its help.
@@ -122,21 +127,23 @@ function declare(
   if (command.json) node.option('--json', 'Write the result as one JSON document on stdout');
   node.option('-v, --verbose', 'Show debug output');
   node.action((...received: unknown[]) => {
-    const parsed = node.opts<Record<string, string | boolean | string[] | undefined>>();
+    const values = node.opts<Record<string, string | boolean | string[] | undefined>>();
     const options: Record<string, string | boolean | readonly string[] | undefined> = {};
     const given = new Set<string>();
     for (const [key, spec] of Object.entries(command.options)) {
       const value =
-        node.getOptionValueSource(key) === 'cli' ? parsed[key] : fromEnvironment(spec, io);
+        node.getOptionValueSource(key) === 'cli' ? values[key] : fromEnvironment(spec, io);
       if (value === undefined) continue;
       options[key] = value;
       given.add(key);
     }
-    onInvoke({
+    const inherited = node.optsWithGlobals<{ json?: boolean; verbose?: boolean }>();
+    parsed.invocation = {
       command,
       run,
-      json: parsed['json'] === true,
-      verbose: node.optsWithGlobals<{ verbose?: boolean }>().verbose === true,
+      // A parent's --json reaches a child that offers it, as --verbose does.
+      json: command.json && inherited.json === true,
+      verbose: inherited.verbose === true,
       raw: {
         args: Object.fromEntries(
           Object.keys(command.args).map((key, index) => [
@@ -147,15 +154,11 @@ function declare(
         options,
         given: (key) => given.has(key),
       },
-    });
+    };
   });
 }
 
-function build(
-  spec: ProgramSpec,
-  io: ProgramIo,
-  onInvoke: (invocation: Invocation) => void
-): Commander {
+function build(spec: ProgramSpec, io: ProgramIo, parsed: Parsed): Commander {
   const stderr = io.stderr ?? ((text: string): boolean => process.stderr.write(text));
   const program = new Commander(spec.name)
     .description(spec.description)
@@ -175,7 +178,7 @@ function build(
     .showSuggestionAfterError()
     .option('-v, --verbose', 'Show debug output')
     .option('-V, --version', 'Print the version');
-  for (const command of spec.commands) declare(program, command, io, onInvoke);
+  for (const command of spec.commands) declare(program, command, io, parsed);
   return program;
 }
 
@@ -237,9 +240,9 @@ async function execute(
 ): Promise<number> {
   const { command, run, raw } = invocation;
   try {
+    if (command.verdict) out.expectVerdict();
     const { args, opts } = resolveInvocation(command, raw, io.cwd);
     const context: CommandContext = { cwd: io.cwd, env: io.env, out, interactive: io.interactive };
-    if (command.verdict) out.expectVerdict();
     await run(context, args, opts);
     return ExitCode.SUCCESS;
   } catch (error: unknown) {
@@ -263,15 +266,14 @@ export async function runProgram(spec: ProgramSpec, io: ProgramIo): Promise<numb
   const logConfig = io.stderr === undefined ? {} : { write: io.stderr };
   const previousLog = log.configureLog(logConfig);
   try {
-    const hasCommand = own.some((token) => !token.startsWith('-'));
-    if (!hasCommand && (own.includes('--version') || own.includes('-V'))) {
+    // Only the root's own flags: any other token is left to the parser to judge.
+    const isVersion = (token: string): boolean => token === '--version' || token === '-V';
+    if (own.some(isVersion) && own.every((t) => isVersion(t) || t === '--verbose' || t === '-v')) {
       io.stdout(`${await spec.version()}\n`);
       return ExitCode.SUCCESS;
     }
-    let invocation: Invocation | undefined;
-    const program = build(spec, io, (next) => {
-      invocation = next;
-    });
+    const parsed: Parsed = {};
+    const program = build(spec, io, parsed);
     try {
       await program.parseAsync([...io.argv], { from: 'user' });
     } catch (error: unknown) {
@@ -282,12 +284,13 @@ export async function runProgram(spec: ProgramSpec, io: ProgramIo): Promise<numb
       // that did not parse cannot say whether --json was an option's value, so
       // the token decides: a script asking for JSON gets the failure as JSON.
       const usage = usageError(error.message.replace(/^error:\s*/, ''));
-      new Output(io.stdout, own.includes('--json')).fail({
-        message: usage.message,
-        code: usage.code,
-      });
+      const out = new Output(io.stdout, own.includes('--json'));
+      if (parsed.refused?.verdict) out.expectVerdict();
+      out.fail({ message: usage.message, code: usage.code });
+      out.close();
       return usage.exitCode;
     }
+    const { invocation } = parsed;
     if (invocation === undefined) return ExitCode.SUCCESS;
     log.configureLog({ ...logConfig, verbose: invocation.verbose });
     return await execute(invocation, spec, io, new Output(io.stdout, invocation.json));

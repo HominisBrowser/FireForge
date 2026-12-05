@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, beforeEach, vi } from 'vitest';
 
-import { type Workspace, workspaceAt } from '../engine/workspace.js';
+import { type Workspace, workspaceAt } from '../engine/index.js';
 import { exists } from '../kernel/fs.js';
 import { configureLog, type LogConfig } from '../kernel/log.js';
 import {
@@ -49,7 +49,7 @@ export function useMachSandbox(): () => string {
 }
 
 /** What {@link makeEngineProject} writes besides the defaults. */
-export interface EngineProjectOptions {
+interface EngineProjectOptions {
   /** Source mode instead of patch mode. */
   source?: boolean;
   /** Keys merged into `fireforge.json`. */

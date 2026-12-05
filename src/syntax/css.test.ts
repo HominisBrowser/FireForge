@@ -98,6 +98,11 @@ describe('cssVarReferences and foreignVariables', () => {
     ]);
   });
 
+  it('reads a reference that spans lines and ignores a longer function name', () => {
+    const sheet = parseCss('a {\n  color: var(\n    --b);\n  gap: my-var(--c);\n}\n');
+    expect(cssVarReferences(sheet)).toEqual([{ name: '--b', line: 2, fallback: false }]);
+  });
+
   it('leaves out prefixed, accepted and locally declared properties', () => {
     const sheet = parseCss(
       'a { --own: 1; color: var(--own) var(--mine-x) var(--ok) var(--x) var(--x); }'

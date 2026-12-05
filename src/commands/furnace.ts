@@ -53,6 +53,8 @@ function inWorkspace<T>(
       workspace: opts.workspace,
       waitMs: lockWaitMs(opts.waitLock),
       deploy: command === 'validate',
+      // The others answer for the deployment a build reads; a validation judges the source.
+      needs: command === 'validate' ? 'source' : 'build',
     },
     body
   );
@@ -181,7 +183,11 @@ const validate = defineCommand({
       `${report.judged} component(s): ${report.errors} error(s), ${report.warnings} warning(s)`
     );
     ctx.out.json({ pass, ...report });
-    ctx.out.verdict(pass, { errors: report.errors, warnings: report.warnings });
+    ctx.out.verdict(pass, {
+      reason: pass ? undefined : 'furnace-validation-failed',
+      errors: report.errors,
+      warnings: report.warnings,
+    });
     if (!pass) {
       throw new FireForgeError('furnace-validation-failed', 'Component validation failed.', {
         exitCode: ExitCode.FURNACE_ERROR,

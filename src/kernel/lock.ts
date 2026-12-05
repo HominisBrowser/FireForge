@@ -7,6 +7,7 @@
  *
  *     gate.<n>               owner record of generation n of the gate
  *     gate.<n>.free          generation n was released
+ *                            (so does a `gate.<n>` whose modification time is the epoch)
  *     holder.<token>         owner record of a shared holder
  *     group.<token>.<pgid>   a process group that owner started while holding
  *     waiters/<ticket>       a queued waiter
@@ -30,8 +31,9 @@
  * under the lock still runs: a build that outlives a killed FireForge must
  * not overlap the next one. Locks are not reentrant.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { rmSync, writeFileSync } from 'node:fs';
-import { link } from 'node:fs/promises';
+import { link, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { errnoCode, ExitCode, FireForgeError, toError } from './errors.js';
@@ -93,14 +95,24 @@ export interface HeldLock {
   release(): Promise<void>;
 }
 
-const OwnerRecord = s.object({
-  pid: s.int({ min: 1 }),
-  start: s.string().optional(),
-  token: s.string({ min: 1 }),
-  mode: s.enum(['exclusive', 'shared']),
-  requestedAt: s.string(),
-  info: s.record(s.string()),
-});
+/**
+ * Who holds a lock. Processes of several FireForge versions meet on the
+ * host's locks, so a field this version does not know is let through: the
+ * holder is still told alive from gone by its pid and start. A record whose
+ * known fields do not read stays a holder nobody can identify, and is never
+ * reaped.
+ */
+const OwnerRecord = s.object(
+  {
+    pid: s.int({ min: 1 }),
+    start: s.string().optional(),
+    token: s.string({ min: 1 }),
+    mode: s.enum(['exclusive', 'shared']),
+    requestedAt: s.string(),
+    info: s.record(s.string()),
+  },
+  { unknownKeys: 'keep' }
+);
 type OwnerRecord = Infer<typeof OwnerRecord>;
 
 const POLL_MIN_MS = 10;
@@ -127,11 +139,19 @@ const TICKET_HEARTBEAT_MS = 5_000;
 const TICKET_STALE_MS = 30_000;
 const GATE_ATTEMPTS = 8;
 const GATE_FILE = /^gate\.(\d+)(\.free)?$/;
+/**
+ * A generation whose record carries a modification time at or before this
+ * was released without its `.free` name. No record is written with one.
+ */
+const RELEASED_MTIME_MS = 1_000;
 
 const gatePath = (dir: string, generation: number): string => join(dir, `gate.${generation}`);
 
 /** A queued waiter's ticket: who is waiting. */
-const TicketRecord = s.object({ pid: s.int(), start: s.string().optional() });
+const TicketRecord = s.object(
+  { pid: s.int(), start: s.string().optional() },
+  { unknownKeys: 'keep' }
+);
 
 async function names(dir: string): Promise<string[]> {
   return (await listDir(dir)).map((entry) => entry.name);
@@ -172,7 +192,9 @@ async function readGate(dir: string): Promise<{ top: number; free: boolean }> {
     top = Math.max(top, generation);
     if (match[2] !== undefined) released.add(generation);
   }
-  return { top, free: top === 0 || released.has(top) };
+  if (top === 0 || released.has(top)) return { top, free: true };
+  const modified = (await pathInfo(gatePath(dir, top)).catch(() => undefined))?.mtimeMs;
+  return { top, free: modified !== undefined && modified <= RELEASED_MTIME_MS };
 }
 
 /**
@@ -220,9 +242,12 @@ async function takeGate(attempt: Attempt, thorough: boolean): Promise<GateAttemp
       await writeProposal(attempt);
       continue;
     }
+    // Owned from the link on, so a failure below still releases it.
+    attempt.gate = mine;
     // A contender working from an old listing can only link a number below
     // the current top; the claim that counts is the highest.
     if ((await readGate(dir)).top > mine) {
+      attempt.gate = undefined;
       await remove(gatePath(dir, mine));
       continue;
     }
@@ -239,10 +264,24 @@ async function releaseGate(dir: string, generation: number, token: string): Prom
     warn(`Lock ${dir} changed hands while this process held it; leaving it alone.`);
     return;
   }
-  // A second name for the same bytes: letting go needs no new data, even on a full disk.
-  await link(held, `${held}.free`).catch((error: unknown) => {
-    if (errnoCode(error) !== 'EEXIST') throw error;
-  });
+  // A second name for the same bytes: letting go needs no new data.
+  try {
+    await link(held, `${held}.free`);
+    return;
+  } catch (error: unknown) {
+    if (errnoCode(error) === 'EEXIST') return;
+    // A full disk refuses the new directory entry. The record's own
+    // modification time needs none, and reads as released the same way.
+    try {
+      await utimes(held, 0, 0);
+      verbose(`Released lock ${dir} by its record's time: ${toError(error).message}`);
+    } catch {
+      // Whoever waits takes over once this process is gone.
+      warn(
+        `Could not release lock ${dir} (${toError(error).message}); it is free again when this command ends.`
+      );
+    }
+  }
 }
 
 /** The shared holders of a lock. With `reap`, records of holders that are gone are removed. */
@@ -287,10 +326,15 @@ function arrivedBefore(a: Ticket, b: Ticket): boolean {
 }
 
 /**
- * The live queue. A ticket whose process is gone is removed; one that has
- * merely stopped being refreshed is skipped, since its owner may resume.
+ * The live queue. A ticket whose process is gone is skipped, and removed with
+ * `reap`; one that has merely stopped being refreshed is skipped, since its
+ * owner may resume.
  */
-async function readQueue(dir: string, self?: Ticket): Promise<{ depth: number; ahead: number }> {
+async function readQueue(
+  dir: string,
+  self?: Ticket,
+  reap = true
+): Promise<{ depth: number; ahead: number }> {
   const waiters = join(dir, 'waiters');
   const now = Date.now();
   const live: Ticket[] = [];
@@ -308,8 +352,9 @@ async function readQueue(dir: string, self?: Ticket): Promise<{ depth: number; a
       const start = recorded?.ok === true ? recorded.value.start : undefined;
       const modified = (await pathInfo(path))?.mtimeMs;
       if (text === undefined || modified === undefined) continue;
-      if (!isIdentityAlive({ pid: ticket.pid, start })) await remove(path);
-      else if (now - modified <= TICKET_STALE_MS) live.push(ticket);
+      if (!isIdentityAlive({ pid: ticket.pid, start })) {
+        if (reap) await remove(path);
+      } else if (now - modified <= TICKET_STALE_MS) live.push(ticket);
     } catch {
       // Left the queue between the listing and this read.
     }
@@ -439,8 +484,10 @@ async function writeProposal(attempt: Attempt): Promise<void> {
       return;
     } catch (error: unknown) {
       // A removal of the lock directory still under way took it away again,
-      // under the write or under the creation of the directory itself.
-      if (errnoCode(error) !== 'ENOENT' || round >= GATE_ATTEMPTS) throw error;
+      // under the write or under the creation of the directory itself. macOS
+      // answers EINVAL for a file opened in a directory that is being removed.
+      const code = errnoCode(error);
+      if ((code !== 'ENOENT' && code !== 'EINVAL') || round >= GATE_ATTEMPTS) throw error;
     }
   }
 }
@@ -502,6 +549,34 @@ function timeoutError(
 
 type Waiter = Awaited<ReturnType<typeof joinQueue>>;
 
+/** The time the work of {@link tallyingWaits} stood in the line of a lock, in milliseconds. */
+const waits = new AsyncLocalStorage<{ ms: number }>();
+
+/**
+ * Counts a wait for a lock that began at `since` for the work it was part of.
+ *
+ * @param since - When the wait began, in milliseconds since the epoch
+ */
+export function countWait(since: number): void {
+  const tally = waits.getStore();
+  if (tally !== undefined) tally.ms += Date.now() - since;
+}
+
+/**
+ * Runs `body` and tells how long it waited for locks that were not free when
+ * it asked: the time it stood in their lines, which is none of its work.
+ *
+ * @param body - The work
+ * @returns What `body` returned, and the milliseconds it waited
+ */
+export async function tallyingWaits<T>(
+  body: () => Promise<T>
+): Promise<{ value: T; waitedMs: number }> {
+  const tally = { ms: 0 };
+  const value = await waits.run(tally, body);
+  return { value, waitedMs: tally.ms };
+}
+
 /** Polls until the lock is held or the wait is over. Returns the queue ticket to give back. */
 async function waitUntilHeld(
   attempt: Attempt,
@@ -527,7 +602,11 @@ async function waitUntilHeld(
         attempt.gate !== undefined || queue.ahead === 0
           ? await attemptOnce(attempt, thorough)
           : 'queued';
-      if (blocked === undefined) return waiter;
+      if (blocked === undefined) {
+        // Only a lock that was not free when it was asked for was waited for.
+        if (waiter !== undefined) countWait(startedAt);
+        return waiter;
+      }
       // A waiter further back did not look at the lock itself; look now, for the message.
       const inTheWay = async (): Promise<Blocked> =>
         blocked === 'queued' ? readLockStatus(dir) : blocked;
@@ -688,6 +767,6 @@ export async function readLockStatus(path: string): Promise<LockStatus> {
       info: details,
     })),
     unidentified,
-    waiting: (await readQueue(path)).depth,
+    waiting: (await readQueue(path, undefined, false)).depth,
   };
 }

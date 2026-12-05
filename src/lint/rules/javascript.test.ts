@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 import type { TextStep } from '../../testing/changes.js';
 import { lintSteps } from '../../testing/lint.js';
 import { hasAssertion, misnamedObserverTopics } from './javascript.js';
-import { documentedParams, moduleJsDocProblems, scriptJsDocProblems } from './jsdoc.js';
 
 describe('hasAssertion', () => {
   it.each([
@@ -26,6 +25,10 @@ describe('misnamedObserverTopics', () => {
   it.each([
     ['Services.obs.notifyObservers(null, "mine-update");', ['mine-update']],
     ['Services.obs.notifyObservers(null, "mine-tab-opened");', []],
+    ['Services.obs.notifyObservers(null, "mine-tab-just-opened");', []],
+    ['Services.obs.notifyObservers(null, "other-tab-opened-mine");', ['other-tab-opened-mine']],
+    ['Services.obs.notifyObservers(null, "other-mine-tab-opened");', ['other-mine-tab-opened']],
+    ['Services.obs.notifyObservers(null, "mine-tab-opened !!!");', ['mine-tab-opened !!!']],
     ['Services.obs.addObserver(this, "profile-after-change");', []],
     ['Services.obs.addObserver(this, "quit-application-granted");', []],
     ['Services.obs.addObserver(this, `mine-${x}`);', []],
@@ -35,78 +38,6 @@ describe('misnamedObserverTopics', () => {
     ['#ifdef X\nServices.obs.notifyObservers(null, "mineready");\n#endif', ['mineready']],
   ])('%j -> %j', (source, topics) => {
     expect(misnamedObserverTopics(source, 'mine').map((entry) => entry.topic)).toEqual(topics);
-  });
-});
-
-describe('JSDoc', () => {
-  it('reads documented parameter names through nested types and defaults', () => {
-    expect(
-      documentedParams(
-        '* @param {{ id: string, args?: Record<string, boolean> }} opts\n * @param [b=1] - x\n * @param opts.id'
-      )
-    ).toEqual(['opts', 'b']);
-  });
-
-  it.each([
-    [
-      '/** Adds. @param {number} a @param {number} b @returns {number} */\nexport function add(a, b) { return a + b; }',
-      [],
-    ],
-    [
-      'export function add(a, b) { return a + b; }',
-      ['Function "add" at line 1 has no JSDoc comment.'],
-    ],
-    [
-      '/** Adds. @param a */\nexport function add(a, b) { return a + b; }',
-      [
-        'Function "add" at line 2: @param "b" is missing or misnamed in its JSDoc.',
-        'Function "add" at line 2 returns a value but its JSDoc has no @returns.',
-      ],
-    ],
-    ['/** Run. */\nexport function run({ a }, ...rest) { function inner() { return 1; } }', []],
-    ['export const LIMIT = 4;', ['Constant "LIMIT" at line 1 has no JSDoc comment.']],
-    ['/** Thing. */\nclass Thing {}\nexport { Thing };', []],
-    ['class Thing {}\nexport { Thing };', ['Class "Thing" at line 1 has no JSDoc comment.']],
-    [
-      'export function broken( {',
-      ['The module did not parse, so its JSDoc was not checked: Unexpected token (1:25)'],
-    ],
-  ])('module %j', (source, messages) => {
-    expect(
-      moduleJsDocProblems(source)
-        .filter((p) => !p.classMethod)
-        .map((p) => p.message)
-    ).toEqual(messages);
-  });
-
-  it('tags the methods of exported classes, skipping private and trivial ones', () => {
-    const source = [
-      '/** A widget. */',
-      'export class Widget {',
-      '  constructor() {}',
-      '  #secret() {}',
-      '  _internal() {}',
-      '  /** @private */',
-      '  hidden(a) {}',
-      '  get size() { return 1; }',
-      '  /** Sets. @param v */',
-      '  set size(v) {}',
-      '  /** Grows. */',
-      '  grow(by) { return by; }',
-      '}',
-    ].join('\n');
-    expect(moduleJsDocProblems(source).map((p) => [p.classMethod, p.message])).toEqual([
-      [true, 'Getter "Widget.size" at line 8 has no JSDoc comment.'],
-      [true, 'Method "Widget.grow" at line 12: @param "by" is missing or misnamed in its JSDoc.'],
-      [true, 'Method "Widget.grow" at line 12 returns a value but its JSDoc has no @returns.'],
-    ]);
-  });
-
-  it('checks the top-level declarations of a script and declines module syntax', () => {
-    expect(scriptJsDocProblems('function go() {}\nvar x = 1;')?.map((p) => p.message)).toEqual([
-      'Function "go" at line 1 has no JSDoc comment.',
-    ]);
-    expect(scriptJsDocProblems('import x from "y";')).toBeUndefined();
   });
 });
 

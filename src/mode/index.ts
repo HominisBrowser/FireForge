@@ -10,6 +10,8 @@
  * format, and moving either to a new Firefox pin.
  */
 export {
+  checkoutEngine,
+  checkoutLacks,
   lintSubject,
   mutationRoots,
   ownedChanges,
@@ -22,16 +24,19 @@ export { exportChanges } from './export.js';
 export { migrate } from './migrate.js';
 export { download, pinnedPristine } from './pristine.js';
 export { rebase } from './rebase.js';
+export { renewWorkspaces } from './renew.js';
 export { status, verify, verifyOutcome } from './report.js';
 export { createProject, type ProjectSpec, refuseExistingProject } from './setup.js';
 export { editTracked, enginePathOf, trackedFiles } from './tracked.js';
 export { upgrade } from './upgrade.js';
 export { watch } from './watch.js';
 export {
+  buildNewWorkspace,
   deployComponents,
   listAllWorkspaces,
   requireCurrentTyping,
   withOwnedRead,
+  withSpareWorkspace,
   withWorkspace,
   withWorkspaceOnDemand,
 } from './workspace.js';

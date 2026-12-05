@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: EUPL-1.2
+/**
+ * Whole gtest runs in a synthetic workspace whose stand-in `mach` plays the
+ * gtest process: it prints scripted output and writes the structured log
+ * where `MOZ_GTEST_LOG_PATH` says.
+ */
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+import type { Workspace } from '../engine/index.js';
+import { useMachSandbox } from '../testing/engine.js';
+import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
+import { makeTestWorkspace } from '../testing/harness.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
+import { gtestReport, planGtest, runGtest } from './gtest.js';
+
+const dir = useTempDir();
+useMachSandbox();
+
+const record = (action: string, fields: Record<string, unknown> = {}): unknown => ({
+  action,
+  ...fields,
+});
+
+/** The structured log of a process that ran `tests`, failing those in `failing`. */
+function gtestScript(tests: readonly string[], failing: readonly string[] = []): MachScript {
+  return {
+    rawLog: [
+      record('suite_start', { source: 'gtest', name: 'gtest', tests: {} }),
+      ...tests.flatMap((test) =>
+        failing.includes(test)
+          ? [
+              record('test_start', { test }),
+              record('test_status', {
+                test,
+                subtest: '',
+                status: 'FAIL',
+                expected: 'PASS',
+                message: 'Value of: radius',
+                stack: 'gfx/tests/gtest/TestLayers.cpp:42',
+              }),
+              record('test_end', { test, status: 'FAIL', expected: 'PASS' }),
+            ]
+          : [record('test_start', { test }), record('test_end', { test, status: 'PASS' })]
+      ),
+      record('suite_end', { source: 'gtest' }),
+    ],
+    exit: failing.length > 0 ? 1 : 0,
+  };
+}
+
+const calls = async (ws: Workspace, command: string): Promise<string[][]> =>
+  (await readMachLog(ws.engineDir))
+    .filter((call) => call.args[0] === command)
+    .map((call) => call.args);
+
+describe('planGtest', () => {
+  it('joins filters, keeps one that excludes tests, and reads the deadline', () => {
+    expect(planGtest({ filters: ['Layers.*', 'Gfx.Clip'] })).toMatchObject({
+      filter: 'Layers.*:Gfx.Clip',
+      repeat: 1,
+      timeoutMs: 20 * 60_000,
+    });
+    expect(planGtest({ filters: ['Layers.*-Layers.Slow*'], repeat: 3 })).toMatchObject({
+      filter: 'Layers.*-Layers.Slow*',
+      repeat: 3,
+    });
+    expect(planGtest({ filters: ['-Layers.Slow*'] }).filter).toBe('*-Layers.Slow*');
+    expect(planGtest({ filters: ['A.*'], machArgs: ['--timeout=90'] }).timeoutMs).toBe(90_000);
+  });
+
+  it('refuses what googletest or the run would not take as given', () => {
+    expect(() => planGtest({ filters: [] })).toThrow(/at least one filter/);
+    expect(() => planGtest({ filters: ['Layers.* Gfx.*'] })).toThrow(/not a gtest filter/);
+    expect(() => planGtest({ filters: ['A.*-A.B', 'C.*'] })).toThrow(/cannot be combined/);
+    expect(() => planGtest({ filters: ['A.*'], machArgs: ['--setpref=a=b'] })).toThrow(
+      /not accepted for gtest/
+    );
+    expect(() => planGtest({ filters: ['A.*'], env: { GTEST_FILTER: 'B.*' } })).toThrow(
+      /set by the gtest run itself/
+    );
+  });
+});
+
+describe('runGtest', () => {
+  it('builds the gtest variant, runs the filter in one process and judges each test', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', gtestScript(['Layers.Clip', 'Layers.Radius']));
+    const result = await runGtest(ws, { filters: ['Layers.*'], env: { GFX_TEST: '1' } });
+    expect(result).toMatchObject({ pass: true, reaped: 0 });
+    expect(result.runs).toMatchObject([{ run: 1, exitCode: 0, source: 'log', verdict: {} }]);
+    expect((await calls(ws, 'build')).at(-1)).toEqual(['build', 'recurse_gtest']);
+    expect(await calls(ws, 'gtest')).toEqual([
+      ['gtest', '--combine-suites', '--jobs=1', 'Layers.*'],
+    ]);
+    const env = (await readMachLog(ws.engineDir)).at(-1)?.env ?? {};
+    expect(env['MOZ_GTEST_LOG_PATH']).toMatch(/run1\.gtest\.jsonl$/);
+    expect(await readFile(result.log, 'utf8')).toContain('$ mach gtest');
+    const report = gtestReport(result, { results: '/r.json' });
+    expect(report).toMatchObject({ pass: true });
+    expect(report.failure).toBeUndefined();
+    expect(report.fields).toMatchObject({ tests: 2, unexpected: 0, results: '/r.json' });
+    expect(report.lines).toEqual(['PASS tests=2 unexpected=0  gtest Layers.*']);
+    expect(report.document).toMatchObject({
+      verdict: 'pass',
+      pass: true,
+      suite: 'gtest',
+      filter: 'Layers.*',
+      summary: { tests: 2, passed: 2, failed: 0, skipped: 0, unfinished: 0 },
+    });
+  });
+
+  it('reports a failed test with its message and where it is', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(
+      ws.engineDir,
+      'gtest',
+      gtestScript(['Layers.Clip', 'Layers.Radius'], ['Layers.Radius'])
+    );
+    const kept = join(dir(), 'kept.log');
+    const result = await runGtest(ws, { filters: ['Layers.*'] }, { keepLog: kept });
+    expect(result).toMatchObject({ pass: false, reason: 'test-failures' });
+    const report = gtestReport(result);
+    expect(report.fields).toMatchObject({ reason: 'test-failures', tests: 2, unexpected: 1 });
+    expect(report.failure).toMatchObject({ code: 'test-failure', exitCode: 5 });
+    expect(report.lines).toContain(
+      '  Layers.Radius: FAIL Value of: radius (gfx/tests/gtest/TestLayers.cpp:42)'
+    );
+    expect(report.document['tests']).toMatchObject([
+      { test: 'Layers.Clip', run: 1, finished: true, status: 'PASS', unexpected: false },
+      {
+        test: 'Layers.Radius',
+        status: 'FAIL',
+        unexpected: true,
+        failures: [{ message: 'Value of: radius', stack: 'gfx/tests/gtest/TestLayers.cpp:42' }],
+      },
+    ]);
+    expect(await readFile(kept, 'utf8')).toContain('$ mach gtest');
+  });
+
+  it('reads a process that died in a test as a crash naming it, from its output when it left no log', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', {
+      stdout: [
+        ' 0:00.51 SUITE_START: gtest - running 0 tests',
+        ' 0:00.52 TEST_START: Layers.Clip',
+        ' 0:00.53 TEST_END: PASS',
+        ' 0:00.54 TEST_START: Layers.Radius',
+      ],
+      exit: 139,
+    });
+    const result = await runGtest(ws, { filters: ['Layers.*'] });
+    expect(result).toMatchObject({ pass: false, reason: 'crash' });
+    expect(result.runs[0]).toMatchObject({ source: 'output', exitCode: 139 });
+    const report = gtestReport(result);
+    expect(report.fields).toMatchObject({
+      reason: 'crash',
+      note: 'died-in-test',
+      unfinished: 'Layers.Radius',
+    });
+    expect(report.lines.join('\n')).toContain('died while Layers.Radius ran (exit 139)');
+  });
+
+  it('reads a filter that selects no test as no-tests, never as a pass', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', gtestScript([]));
+    const result = await runGtest(ws, { filters: ['Nothing.*'] });
+    expect(result).toMatchObject({ pass: false, reason: 'no-tests' });
+    expect(gtestReport(result).lines.join('\n')).toContain('the filter Nothing.* selects none');
+  });
+
+  it('runs every repetition in a process of its own', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', gtestScript(['Layers.Clip']));
+    const result = await runGtest(ws, { filters: ['Layers.Clip'], repeat: 2 });
+    expect(result.pass).toBe(true);
+    expect(await calls(ws, 'gtest')).toHaveLength(2);
+    expect(gtestReport(result).fields).toMatchObject({ runs: '2/2' });
+  });
+
+  it('ends a process that passes its deadline and reads it as a crash', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', {
+      stdout: [' 0:00.51 SUITE_START: gtest - running 0 tests', ' 0:00.52 TEST_START: Slow.Test'],
+      sleep: 30,
+    });
+    const result = await runGtest(ws, { filters: ['Slow.*'], machArgs: ['--timeout=1'] });
+    expect(result).toMatchObject({ pass: false, reason: 'crash' });
+    expect(gtestReport(result).fields).toMatchObject({ note: 'timeout', unfinished: 'Slow.Test' });
+  });
+
+  it('refuses a stale build, and fails as a build when the gtest variant does not build', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', gtestScript(['Layers.Clip']));
+    await writeTree(ws.engineDir, { '.mach-state/fail-build': '' });
+    await expect(runGtest(ws, { filters: ['Layers.*'] })).rejects.toMatchObject({
+      code: 'build-failed',
+      exitCode: 5,
+    });
+    expect(await calls(ws, 'gtest')).toEqual([]);
+  });
+});

@@ -114,7 +114,7 @@ npx fireforge re-export --all --dry-run
 
 ### Files several patches change
 
-When two or more patches change one file, an edit to that file goes to the last of them that is being re-exported. The others keep their change unchanged, and the patches after the receiving one are adjusted so they still apply. So to put an edit into an earlier patch, re-export only that patch:
+When two or more patches change one file, an edit to that file goes to the re-exported patch whose lines it alone touches, and otherwise to the last of them that is being re-exported. The others keep their bodies; the patches after the receiving one are only taken back out of the engine's content to find the edit. An edit that touches lines a later patch changes is refused (`re-export-overlap`, naming that patch). So to put an edit into an earlier patch, re-export only that patch:
 
 ```sh
 npx fireforge re-export ui-sidebar
@@ -183,17 +183,17 @@ npx fireforge lint --per-patch
 - `verify` checks the manifest, every patch body, and that the queue replays onto the engine's `HEAD`. It reports patch files the manifest does not list (`stray-patch-file`), empty patches (`empty-patch`), unsafe paths and binary sections without content, ordering-policy problems (`patch-policy`), a patch that creates a file upstream already has (`replaces-upstream-file`, fixed by re-exporting it), and a patch that does not apply (`does-not-apply`).
 - `lint` judges what `engine/` holds. `--per-patch` judges the stored queue patch by patch instead, which is what CI should run: it sees exactly what is committed.
 
-`status` lists every owned path with its patch, and these states:
+`status` counts the owned paths and their patches (`--groups` lists the patches, `--json` every path with its patch) and lists these states:
 
-| Code             | Meaning                                                              | Fix                                                  |
-| ---------------- | -------------------------------------------------------------------- | ---------------------------------------------------- |
-| `unexported`     | Edited since its patch was written                                   | `fireforge re-export` or `discard`                   |
-| `unmanaged`      | Changed, and no patch holds it                                       | `fireforge export <path>` or `discard`               |
-| `unapplied`      | The queue changes it, and the engine holds the upstream state        | `fireforge import`                                   |
-| `outdated`       | The engine holds what an earlier import wrote; the queue moved since | `fireforge import`                                   |
-| `missing`        | Absent from the engine where the queue leaves a file                 | `fireforge discard <path>`                           |
-| `session-paused` | An import or rebase is unfinished                                    | `fireforge import --continue` or `rebase --continue` |
-| `does-not-apply` | A patch does not apply                                               | `fireforge import`                                   |
+| Code             | Meaning                                                                   | Fix                                                  |
+| ---------------- | ------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `unexported`     | Edited since its patch was written                                        | `fireforge re-export` or `discard`                   |
+| `unmanaged`      | Changed, and no patch holds it                                            | `fireforge export <path>` or `discard`               |
+| `unapplied`      | The queue changes it, and the engine holds the upstream state             | `fireforge import`                                   |
+| `outdated`       | The engine holds what an earlier import wrote; the queue moved since      | `fireforge import`                                   |
+| `missing`        | Absent from the engine where the queue, or the last import, leaves a file | `fireforge discard <path>`                           |
+| `session-paused` | An import or rebase is unfinished                                         | `fireforge import --continue` or `rebase --continue` |
+| `does-not-apply` | A patch does not apply                                                    | `fireforge import`                                   |
 
 ## Moving to another Firefox version: `rebase`
 
@@ -201,7 +201,7 @@ npx fireforge lint --per-patch
 npx fireforge rebase --to 140.10.0esr
 ```
 
-`rebase` downloads the version (`--product`, `--sha256` and `--candidate` pin it further), writes it to `fireforge.json`, replaces `engine/` with a checkout of the new source, and applies the queue again with reduced context, rewriting every patch against the new source and stamping it with the new version. Edits no patch holds, including a deleted file a patch owns, are refused; capture them first, or pass `--force` to save them in a recovery snapshot and go ahead. The check is repeated under the exclusive engine lock immediately before `engine/` is replaced, so an edit made while the new source was being prepared is refused too and the engine and the pin stay as they were.
+`rebase` downloads the version (`--product`, `--sha256` and `--candidate` pin it further), writes it to `fireforge.json`, replaces `engine/` with a checkout of the new source, and applies the queue again with reduced context, rewriting every patch against the new source and stamping it with the new version. Edits no patch holds, including a deleted file a patch owns or created, are refused; capture them first, or pass `--force` to save them in a recovery snapshot and go ahead. The check is repeated under the exclusive engine lock immediately before `engine/` is replaced, so an edit made while the new source was being prepared is refused too and the engine and the pin stay as they were.
 
 `--dry-run` reports whether the queue applies to the target version and changes nothing. It applies the queue the way the rebase does, exact context first and then reduced context, and lists each patch as `applied-clean`, `applied-fuzz` (it applies only with reduced context) or `failed`.
 
@@ -226,4 +226,6 @@ git add -A && git commit -m "Before migration"
 npx fireforge migrate --to-source
 ```
 
-`migrate --to-source` replays the queue onto the pinned Firefox and writes the result as owned files under `src/` with an override record per changed upstream file. Each patch becomes a component. `fireforge.json` takes `"mode": "source"`, a `source` block, each patch's tier and lint waivers, and `exportQueue.groups` that keep each patch's created files together in an export (named `<patch>-created` when the patch also changed upstream files, since two groups may not share an ID). The result is proven to reproduce the tree the queue replays to before anything is kept. `patches/` is removed; git is the undo. [source-workflow.md](source-workflow.md) continues from there.
+`migrate --to-source` replays the queue onto the pinned Firefox and writes the result as owned files under `src/` with an override record per changed upstream file. Each patch becomes a component. `fireforge.json` takes `"mode": "source"`, a `source` block, each patch's tier and lint waivers, and `exportQueue.groups` that keep each patch's created files together in an export (named `<patch>-created` when the patch also changed upstream files, since two groups may not share an ID). Lint waivers already in `patchLint.waivers` stay beside the converted ones. The result is proven to reproduce the tree the queue replays to before anything is kept. `patches/` is removed; git is the undo.
+
+The tree must be committed (`migrate-needs-clean-tree`, exit 4; a file only your global git ignore file excludes does not count). Since git restores only what it tracks, the conversion also refuses (`migrate-destination-occupied`, exit 8) a `src/` or `.fireforge-sources/` that exists and is not an empty directory, and a `patches/` that holds anything but `patches.json` and the queue's patch files. [source-workflow.md](source-workflow.md) continues from there.

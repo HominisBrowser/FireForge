@@ -100,6 +100,39 @@ describe('defineCommand', () => {
   });
 });
 
+describe('opt.duration', () => {
+  const clear = defineCommand({
+    name: 'clear',
+    summary: 'Clear',
+    options: {
+      idleFor: opt.duration('Idle window', { default: '24h' }),
+      keep: opt.duration('How long to keep'),
+    },
+    run: (_ctx, _args, opts) => {
+      expectTypeOf(opts).toEqualTypeOf<{ idleFor: number; keep: number | undefined }>();
+    },
+  });
+  const durations = (options: RawInvocation['options']): unknown =>
+    resolveInvocation(clear, raw(options), '/work').opts;
+
+  it('reads a number with a unit as milliseconds, and its default the same way', () => {
+    expect(durations({})).toEqual({ idleFor: 86_400_000, keep: undefined });
+    expect(durations({ idleFor: '90s', keep: '7d' })).toEqual({
+      idleFor: 90_000,
+      keep: 604_800_000,
+    });
+    expect(durations({ idleFor: '0s', keep: '1.5h' })).toEqual({ idleFor: 0, keep: 5_400_000 });
+    expect(durations({ idleFor: '30m' })).toMatchObject({ idleFor: 1_800_000 });
+    expect(clear.options['idleFor']).toMatchObject({ valueName: 'duration', note: 'default 24h' });
+  });
+
+  it.each(['24', 'h', '2 hours', '-1h', ''])('refuses %j', (text) => {
+    expect(() => durations({ idleFor: text })).toThrow(
+      `--idle-for must be a number with a unit: s, m, h or d, such as 30m, 24h or 7d (got "${text}")`
+    );
+  });
+});
+
 describe('lockWaitMs', () => {
   it('waits two hours by default, the given seconds otherwise, and not at all for zero', () => {
     expect(lockWaitMs(undefined)).toBe(7_200_000);

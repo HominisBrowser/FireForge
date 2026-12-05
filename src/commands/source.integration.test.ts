@@ -43,6 +43,47 @@ describe('override and restore', () => {
     await expect(readFile(join(value.root, 'src', MANIFEST))).rejects.toThrow();
   });
 
+  it('changes the component of a declared file with --update, and names the flag when it is missing', async () => {
+    const value = await createSourceFixture(dir());
+    const env = await value.hostEnv();
+    const options = { cwd: value.root, env };
+    expect((await runCli(['override', MANIFEST], options)).exitCode).toBe(0);
+    await writeFile(join(value.root, 'src', MANIFEST), 'edited\n');
+    const refused = await runCli(['override', MANIFEST, '--component', 'ui-sidebar'], options);
+    expect(refused.exitCode).toBe(8);
+    expect(refused.stderr).toContain('source-override-exists');
+    expect(refused.stderr).toContain(`fireforge override ${MANIFEST} --update`);
+    const updated = await runCli(
+      ['override', MANIFEST, '--update', '--component', 'ui-sidebar'],
+      options
+    );
+    expect(updated.exitCode).toBe(0);
+    expect(updated.stdout).toBe(
+      `Updated the override record of ${MANIFEST}.\n` +
+        '  was: component browser, registration\n' +
+        '  is:  component ui-sidebar, registration\n'
+    );
+    expect(await readFile(join(value.root, 'src', MANIFEST), 'utf8')).toBe('edited\n');
+    const again = await runCli(
+      ['override', MANIFEST, '--update', '--component', 'ui-sidebar', '--json'],
+      options
+    );
+    expect(again.exitCode).toBe(8);
+    expect(JSON.parse(again.stdout)).toMatchObject({ code: 'source-override-unchanged' });
+    const json = await runCli(
+      ['override', MANIFEST, '--update', '--component', 'ui', '--json'],
+      options
+    );
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      path: MANIFEST,
+      updated: true,
+      previous: { component: 'ui-sidebar' },
+      record: { component: 'ui', kind: 'override' },
+    });
+    const both = await runCli(['override', MANIFEST, '--update', '--delete'], options);
+    expect(both.exitCode).toBe(8);
+  });
+
   it('names the missing pristine repository and the command that fetches it', async () => {
     const value = await createSourceFixture(dir());
     const result = await runCli(['override', MANIFEST, '--json'], {
@@ -67,7 +108,7 @@ describe('override and restore', () => {
       })
     );
     const result = await runCli(['restore', MANIFEST, '--json'], { cwd: root });
-    expect(result.exitCode).toBe(2);
+    expect(result.exitCode).toBe(8);
     expect(JSON.parse(result.stdout)).toMatchObject({ code: 'source-mode-required' });
   });
 });

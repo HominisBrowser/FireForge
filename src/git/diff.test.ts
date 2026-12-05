@@ -7,9 +7,10 @@ import { describe, expect, it } from 'vitest';
 import { git as testGit, gitBytes as testGitBytes, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import {
+  captureWorktree,
   changedPaths,
   diffTrees,
-  diffWorktree,
+  emptyTree,
   git,
   initRepository,
   resolveRevision,
@@ -45,7 +46,16 @@ async function applyInClone(repo: string, patch: Buffer): Promise<string> {
   return clone;
 }
 
-describe('diffWorktree', () => {
+/** The diff of the working tree against `base`, from a capture of it. */
+async function worktreeDiff(
+  repo: string,
+  base = 'HEAD',
+  paths?: readonly string[]
+): Promise<Buffer> {
+  return diffTrees(repo, base, await captureWorktree(repo, { base, ...(paths && { paths }) }));
+}
+
+describe('the diff of a captured working tree', () => {
   it('equals what git writes for the staged change, byte for byte', async () => {
     const repo = join(dir(), 'repo');
     await initRepo(repo, {
@@ -67,7 +77,7 @@ describe('diffWorktree', () => {
     await rm(join(repo, 'gone.js'));
     await chmod(join(repo, 'run.sh'), 0o755);
 
-    const ours = await diffWorktree(repo);
+    const ours = await worktreeDiff(repo);
     expect(ours.toString('utf8')).toContain('GIT binary patch');
     expect(ours.toString('utf8')).toContain('\\ No newline at end of file');
     expect(ours.equals(await stagedDiff(repo))).toBe(true);
@@ -76,7 +86,7 @@ describe('diffWorktree', () => {
   it('is empty for a clean tree and leaves the index and status untouched', async () => {
     const repo = dir();
     await initRepo(repo, { 'a.txt': 'a\n' });
-    expect((await diffWorktree(repo)).length).toBe(0);
+    expect((await worktreeDiff(repo)).length).toBe(0);
     await writeTree(repo, { 'a.txt': 'b\n', 'icon.png': PNG });
     const index = await readFile(join(repo, '.git', 'index'));
     // The probe reads with the module's runner, which never refreshes the index itself.
@@ -89,7 +99,7 @@ describe('diffWorktree', () => {
       while (state.polling) polled.add(await probeStatus());
     })();
     try {
-      await diffWorktree(repo);
+      await worktreeDiff(repo);
     } finally {
       state.polling = false;
       await probe;
@@ -111,7 +121,7 @@ describe('diffWorktree', () => {
       'utf8.properties': 'k=Grüße\n',
       'plain.js': 'b\n',
     });
-    const patch = await diffWorktree(repo);
+    const patch = await worktreeDiff(repo);
     const text = patch.toString('utf8');
     expect(text).not.toContain('�');
     expect(text.match(/GIT binary patch/g)).toHaveLength(3);
@@ -136,7 +146,7 @@ describe('diffWorktree', () => {
     await initRepo(repo, { 'cert.der': PNG });
     const modified = Buffer.from([...PNG.subarray(0, 9), 0x09, 0x63]);
     await writeTree(repo, { 'cert.der': modified, 'icon.png': PNG });
-    const patch = await diffWorktree(repo);
+    const patch = await worktreeDiff(repo);
     expect(patch.toString('utf8')).not.toContain('Binary files');
     const clone = await applyInClone(repo, patch);
     expect(await readFile(join(clone, 'cert.der'))).toEqual(modified);
@@ -161,7 +171,7 @@ describe('diffWorktree', () => {
     });
     await rm(join(repo, 'gone'), { recursive: true });
     const text = (
-      await diffWorktree(repo, { paths: ['a.txt', 'new', 'gone', 'named.local', 'nowhere'] })
+      await worktreeDiff(repo, 'HEAD', ['a.txt', 'new', 'gone', 'named.local', 'nowhere'])
     ).toString();
     const headers = text.split('\n').filter((line) => line.startsWith('diff --git'));
     expect(headers).toEqual([
@@ -181,16 +191,15 @@ describe('diffWorktree', () => {
     await writeTree(repo, { 'a.txt': 'two\n' });
     await testGit(repo, ['commit', '-qam', 'two']);
     await writeTree(repo, { 'a.txt': 'three\n' });
-    const text = (await diffWorktree(repo, { base: first })).toString();
+    const text = (await worktreeDiff(repo, first)).toString();
     expect(text).toContain('-one\n+three');
-    await expect(diffWorktree(repo, { base: 'no-such-ref' })).rejects.toMatchObject({
-      code: 'git-failed',
-    });
 
     const unborn = join(dir(), 'unborn');
     await initRepository(unborn);
     await writeTree(unborn, { 'new.txt': 'n\n' });
-    expect((await diffWorktree(unborn)).toString()).toContain('new file mode 100644');
+    expect((await worktreeDiff(unborn, await emptyTree(unborn))).toString()).toContain(
+      'new file mode 100644'
+    );
   });
 });
 

@@ -5,6 +5,7 @@
  * provider's unified diff.
  */
 import { addedLines, type FileDiff, parsePatch } from '../diff/index.js';
+import { defined } from '../kernel/errors.js';
 import type { ChangeSet, CreateChange, ModifyChange, OwnedChange } from '../project/index.js';
 import { textContent } from '../project/index.js';
 
@@ -25,31 +26,6 @@ export interface OwnedFile {
 export interface AddedLine {
   readonly line: number;
   readonly text: string;
-}
-
-/**
- * A unified diff replacing every line, for a provider without a diff
- * function: correct, if larger than the real diff.
- */
-function wholeFileDiff(change: OwnedChange, before: string, after: string): string {
-  const lines = (text: string): string[] =>
-    text === '' ? [] : text.replace(/\n$/, '').split('\n');
-  const old = lines(before);
-  const next = lines(after);
-  const path = change.path;
-  return [
-    `diff --git a/${path} b/${path}`,
-    change.kind === 'create' ? '--- /dev/null' : `--- a/${path}`,
-    change.kind === 'delete' ? '+++ /dev/null' : `+++ b/${path}`,
-    `@@ -${old.length === 0 ? 0 : 1},${old.length} +${next.length === 0 ? 0 : 1},${next.length} @@`,
-    ...old.map((line) => `-${line}`),
-    ...next.map((line) => `+${line}`),
-    '',
-  ].join('\n');
-}
-
-async function readText(reader: () => Promise<Uint8Array>): Promise<string> {
-  return textContent(await reader()) ?? '';
 }
 
 /** The owned changes, indexed for rules. Build one per run with {@link loadOwnedFiles}. */
@@ -105,14 +81,10 @@ export class OwnedFiles {
 
   private async readDiff(change: OwnedChange): Promise<FileDiff | undefined> {
     if (change.binary) return undefined;
-    const text =
-      this.changes.diff === undefined
-        ? wholeFileDiff(
-            change,
-            change.kind === 'create' ? '' : await readText(change.before),
-            change.kind === 'delete' ? '' : await readText(change.after)
-          )
-        : await this.changes.diff(change);
+    const text = await defined(
+      this.changes.diff,
+      'lint needs a change set with a diff provider'
+    )(change);
     return parsePatch(text).files.find((file) => file.path === change.path);
   }
 }

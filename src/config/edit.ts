@@ -24,28 +24,19 @@ import {
 } from '../kernel/json.js';
 import { editJsonText } from '../kernel/json-edit.js';
 import { withLock } from '../kernel/lock.js';
-import { describeKeys, type Schema, type SchemaIssue } from '../kernel/schema.js';
+import { describeKeys, type Schema, schemaAt, type SchemaIssue } from '../kernel/schema.js';
 import { nearest } from '../kernel/text.js';
 import { CONFIG_FILE, readConfigDocument } from './load.js';
 import { configSchema } from './schema/index.js';
 import { modeKey } from './schema/source.js';
 
-/** One key of `fireforge.json`, as help and documentation list it. */
-export interface ConfigKey {
-  /** Dotted path from the root. */
-  path: string;
+/** A key's value in the file, beside what the schema says about it. */
+export interface ConfigValue {
   /** What the key accepts, in words. */
   type: string;
   doc: string | undefined;
-  required: boolean;
-  /** Whether the key holds further keys rather than a value. */
-  container: boolean;
   /** The value an absent key takes, if the schema gives one. */
   defaultValue: JsonValue | undefined;
-}
-
-/** A key's value in the file, beside what the schema says about it. */
-export interface ConfigValue extends ConfigKey {
   /** The value as written in the file, or undefined when the key is absent. */
   value: JsonValue | undefined;
 }
@@ -110,32 +101,9 @@ function segmentsOf(key: string): string[] {
 
 /** The schema of the value a key path names, following object keys, dictionary keys and indices. */
 function schemaOf(key: string, segments: readonly string[]): AnySchema {
-  let current: AnySchema | undefined = configSchema;
-  for (const segment of segments) {
-    const structure: { shape?: Readonly<Record<string, AnySchema>>; element?: AnySchema } =
-      current.structure;
-    const { shape, element } = structure;
-    current =
-      shape === undefined ? element : Object.hasOwn(shape, segment) ? shape[segment] : undefined;
-    if (current === undefined) throw unknownKey(key, 'is not a key of fireforge.json');
-  }
-  return current;
-}
-
-function describeKey(path: string, schema: AnySchema): ConfigKey {
-  return {
-    path,
-    type: schema.type,
-    doc: schema.doc,
-    required: !schema.isOptional && schema.fallback === undefined,
-    container: schema.structure.shape !== undefined,
-    defaultValue: schema.fallback?.value as JsonValue | undefined,
-  };
-}
-
-/** Every key `fireforge.json` declares, depth first, containers included. */
-export function configKeys(): ConfigKey[] {
-  return describeKeys(configSchema).map((info) => describeKey(info.path, info.schema));
+  const schema = schemaAt(configSchema, segments);
+  if (schema === undefined) throw unknownKey(key, 'is not a key of fireforge.json');
+  return schema;
 }
 
 function valueAt(document: JsonValue, segments: readonly string[]): JsonValue | undefined {
@@ -161,7 +129,12 @@ export async function getConfigValue(projectRoot: string, key: string): Promise<
   const segments = segmentsOf(key);
   const schema = schemaOf(key, segments);
   const { document } = await readConfigDocument(projectRoot);
-  return { ...describeKey(key, schema), value: valueAt(document, segments) };
+  return {
+    type: schema.type,
+    doc: schema.doc,
+    defaultValue: schema.fallback?.value as JsonValue | undefined,
+    value: valueAt(document, segments),
+  };
 }
 
 function issueLines(prefix: string, issues: readonly SchemaIssue[]): string {
@@ -271,12 +244,14 @@ function modeSwitch(target: JsonValue): FireForgeError {
 export async function setConfigValue(
   projectRoot: string,
   key: string,
-  text: string
+  text: string,
+  waitMs?: number
 ): Promise<ConfigEdit> {
   const segments = segmentsOf(key);
   const value = coerceConfigValue(key, text);
   const lock = join(projectRoot, '.fireforge', 'config.lock');
-  return withLock(lock, { label: CONFIG_FILE, info: { command: 'config set' } }, async () => {
+  const held = { label: CONFIG_FILE, info: { command: 'config set' } };
+  return withLock(lock, waitMs === undefined ? held : { ...held, waitMs }, async () => {
     const current = await readConfigDocument(projectRoot);
     if (key === 'mode' && value !== (current.document['mode'] ?? modeKey.fallback?.value)) {
       throw modeSwitch(value);

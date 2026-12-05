@@ -252,6 +252,22 @@ describe('reExport', () => {
     ]);
   });
 
+  it('keeps an edit back to what the last import wrote as an edit, not as behind', async () => {
+    const fixture = await createPatchProject(dir());
+    await fixture.addPatch('ui-title', { [BROWSER]: 'export const browserTitle = "v1";\n' });
+    await fixture.resetEngine();
+    const project = await fixture.project();
+    await importQueue(project);
+    await fixture.edit({ [BROWSER]: 'export const browserTitle = "v2";\n' });
+    await reExport(project, { all: true });
+    await fixture.edit({ [BROWSER]: 'export const browserTitle = "v1";\n' });
+    expect((await queueStatus(project)).paths).toMatchObject([
+      { path: BROWSER, state: 'modified' },
+    ]);
+    await expect(importQueue(project)).rejects.toMatchObject({ code: 'engine-unexported-edits' });
+    expect(await fixture.read(BROWSER)).toBe('export const browserTitle = "v1";\n');
+  });
+
   it('writes nothing on a dry run, and refuses while an import is paused', async () => {
     const fixture = await overlapping();
     await fixture.edit({ [BROWSER]: 'export const browserTitle = "edited";\n' });
@@ -383,10 +399,16 @@ describe('exportPatch', () => {
         },
       }),
     });
-    await fixture.edit({ 'browser/a.js': 'a\n', 'browser/b.js': 'b\n', 'browser/c.js': 'c\n' });
+    await fixture.edit({
+      'browser/a.js': 'a\n',
+      'browser/b.js': 'b\n',
+      'browser/c.js': 'c\n',
+      'browser/d.js': 'd\n',
+    });
     const project = await fixture.project();
     const first = await exportPatch(project, { paths: ['browser/a.js'], name: 'ui-a' });
     expect(first.patch.order).toBe(100);
+    await exportPatch(project, { paths: ['browser/d.js'], name: 'ui-d', order: 199 });
     await expect(
       exportPatch(project, { paths: ['browser/b.js'], name: 'ui-b', order: 5 })
     ).rejects.toMatchObject({ code: 'queue-policy' });
@@ -396,6 +418,13 @@ describe('exportPatch', () => {
       code: 'queue-policy',
       message: expect.stringContaining('reserved') as string,
     });
+    // The range has no free order after its last patch, but an explicit one is free.
+    const placed = await exportPatch(project, {
+      paths: ['browser/b.js'],
+      name: 'ui-b',
+      order: 150,
+    });
+    expect(placed.patch.order).toBe(150);
     await expect(
       exportPatch(project, { paths: ['browser/c.js'], name: 'infra-c' })
     ).rejects.toMatchObject({ code: 'queue-category-unknown' });

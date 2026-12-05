@@ -183,9 +183,19 @@ async function* unstalled(
           );
         }, stallMs);
       });
-      const next = await Promise.race([reader.read(), stalled]).finally(() => {
-        clearTimeout(timer);
-      });
+      const next = await Promise.race([reader.read(), stalled])
+        .catch((error: unknown) => {
+          if (error instanceof FireForgeError) throw error;
+          throw downloadError(
+            'download-failed',
+            `The download of ${url} failed: ${toError(error).message}`,
+            'Check the network connection and retry; the transfer starts over.',
+            error
+          );
+        })
+        .finally(() => {
+          clearTimeout(timer);
+        });
       if (next.done) return;
       onChunk(next.value.byteLength);
       yield next.value;
@@ -503,14 +513,17 @@ export async function extractArchive(archivePath: string, destination: string): 
   }
   const staging = await makeTempDir(`${basename(destination)}.extract-`, dirname(destination));
   try {
-    // Each listing decompresses the whole archive, so the two run side by side.
-    await Promise.all([
+    // Each listing decompresses the whole archive, so the two run side by side;
+    // both have ended before the archive is discarded or the lock released.
+    const scans = await Promise.allSettled([
       scanListing(archivePath, '-tf', unsafeArchiveMember),
       scanListing(archivePath, '-tvf', unsafeArchiveLink),
-    ]).catch(async (error: unknown) => {
+    ]);
+    const failed = scans.find((scan) => scan.status === 'rejected');
+    if (failed !== undefined) {
       await discardArchive(archivePath);
-      throw error;
-    });
+      throw failed.reason;
+    }
     const extracted = await run('tar', ['-xf', archivePath, '-C', staging]);
     if (extracted.exitCode !== 0) {
       const tail = tailLines(extracted.stderr, 5).join('\n');

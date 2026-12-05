@@ -35,6 +35,19 @@ describe('siblingSheets', () => {
     });
   });
 
+  it('reads an unquoted url() import and ignores a commented-out one', async () => {
+    const files = owned({
+      'x/main.css': '/* @import "gone.css"; */\n@import url(parts/one.css);\n',
+      'x/parts/one.css': '',
+      'x/gone.css': '',
+    });
+    const sheets = ['x/main.css', 'x/parts/one.css', 'x/gone.css'];
+    expect(plain(await siblingSheets(files, sheets, tokenSettings(undefined, 'acme')))).toEqual({
+      'x/main.css': ['x/parts/one.css'],
+      'x/parts/one.css': ['x/main.css'],
+    });
+  });
+
   it('pairs a sheet with what it imports, and adds configured pairings by glob', async () => {
     const files = owned({
       'x/main.css': '@import url("parts/one.css");\n',

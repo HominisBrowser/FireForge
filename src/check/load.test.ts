@@ -4,17 +4,23 @@ import { describe, expect, it } from 'vitest';
 import { busiestOutsider, parseBusiest, sampleLoad } from './hostLoad.js';
 import { attributeLoad, type LoadSources, renderLoad } from './load.js';
 
+const row = (
+  pid: number,
+  ppid: number,
+  pcpu: string,
+  comm: string
+): { pid: number; ppid: number; pcpu: string; comm: string } => ({ pid, ppid, pcpu, comm });
+
 const LISTING = [
-  '    1     0  0.1 /sbin/launchd',
-  '  100     1  2.0 /Applications/Some App/Contents/MacOS/Some App',
-  '  200     1  1.5 node',
-  '  201   200 99.0 /usr/bin/python3',
-  '  202   201 80.0 clang',
-  '  300     1 55.5 /usr/bin/clang++',
-  '  310   300 10.0 ld',
-  '  400     1  0.0 idle',
-  'garbage line',
-].join('\n');
+  row(1, 0, '0.1', '/sbin/launchd'),
+  row(100, 1, '2.0', '/Applications/Some App/Contents/MacOS/Some App'),
+  row(200, 1, '1.5', 'node'),
+  row(201, 200, '99.0', '/usr/bin/python3'),
+  row(202, 201, '80.0', 'clang'),
+  row(300, 1, '55.5', '/usr/bin/clang++'),
+  row(310, 300, '10.0', 'ld'),
+  row(400, 1, '0.0', 'idle'),
+];
 
 describe('parseBusiest', () => {
   it('names the busiest process outside the command own tree', () => {
@@ -23,14 +29,12 @@ describe('parseBusiest', () => {
   });
 
   it('keeps a name with spaces and drops the directory', () => {
-    expect(
-      parseBusiest('  100     1  2.0 /Applications/Some App/Contents/MacOS/Some App', 5)
-    ).toEqual({ pid: 100, name: 'Some App', cpu: 2 });
+    expect(parseBusiest(LISTING.slice(1, 2), 5)).toEqual({ pid: 100, name: 'Some App', cpu: 2 });
   });
 
   it('reports nothing when no other process uses the CPU', () => {
-    expect(parseBusiest('  400     1  0.0 idle\n', 5)).toBeUndefined();
-    expect(parseBusiest('', 5)).toBeUndefined();
+    expect(parseBusiest(LISTING.slice(7), 5)).toBeUndefined();
+    expect(parseBusiest([], 5)).toBeUndefined();
   });
 });
 
@@ -59,7 +63,37 @@ describe('attributeLoad', () => {
     expect(calls.busiest).toBe(1);
   });
 
-  it('says nothing where there is no load average or the sampling fails', async () => {
+  it('names the other FireForge commands at work whatever the load, and survives not learning them', async () => {
+    const calls = { busiest: 0 };
+    const others = [{ pid: 4711, command: 'test', checkout: '/work/other', workspace: 'w2' }];
+    const beside = await attributeLoad(
+      { load: 1, cpus: 10 },
+      { ...sources(2, calls), others: () => Promise.resolve(others) }
+    );
+    expect(beside).toEqual({ cpus: 10, start: 1, end: 2, others });
+    expect(calls.busiest).toBe(0);
+    const unknown = await attributeLoad(
+      { load: 1, cpus: 10 },
+      { ...sources(2, calls), others: () => Promise.reject(new Error('no')) }
+    );
+    expect(unknown).toEqual({ cpus: 10, start: 1, end: 2 });
+  });
+
+  it('carries the speed reading with its limit, and survives not reading it', async () => {
+    const calls = { busiest: 0 };
+    const slow = await attributeLoad(
+      { load: 1, cpus: 10 },
+      { ...sources(2, calls), speed: () => Promise.resolve({ callMs: 180, limitMs: 75 }) }
+    );
+    expect(slow).toEqual({ cpus: 10, start: 1, end: 2, callMs: 180, limitMs: 75 });
+    const none = await attributeLoad(
+      { load: 1, cpus: 10 },
+      { ...sources(2, calls), speed: () => Promise.reject(new Error('no')) }
+    );
+    expect(none).toEqual({ cpus: 10, start: 1, end: 2 });
+  });
+
+  it('says nothing where there is no load average and nothing else is known', async () => {
     const calls = { busiest: 0 };
     expect(await attributeLoad(undefined, sources(50, calls))).toBeUndefined();
     expect(
@@ -81,6 +115,36 @@ describe('attributeLoad', () => {
     ).toBeUndefined();
   });
 
+  it('takes the speed reading and the other commands without a load average', async () => {
+    const others = [{ pid: 4711, command: 'test' }];
+    const speed = (): Promise<{ callMs: number; limitMs: number }> =>
+      Promise.resolve({ callMs: 180, limitMs: 75 });
+    const noAverage = {
+      sample: () => undefined,
+      busiest: () => Promise.reject(new Error('never asked')),
+      others: () => Promise.resolve(others),
+      speed,
+    };
+    const note = await attributeLoad(undefined, noAverage);
+    expect(note).toEqual({ others, callMs: 180, limitMs: 75 });
+    expect(await attributeLoad({ load: 1, cpus: 10 }, noAverage)).toEqual(note);
+    expect(
+      await attributeLoad(
+        { load: 1, cpus: 10 },
+        {
+          ...noAverage,
+          sample: () => {
+            throw new Error('no');
+          },
+        }
+      )
+    ).toEqual(note);
+    expect(renderLoad({ callMs: 180, limitMs: 75 })).toBe(
+      'host slow: a git call takes 180 ms (limit 75)'
+    );
+    expect(renderLoad({ callMs: 9, limitMs: 75 })).toBe('');
+  });
+
   it('reads as a note with the load against the CPU count', () => {
     expect(renderLoad({ cpus: 10, start: 2, end: 3 })).toBe(
       'host load 2 at the start, 3 at the end, on 10 CPUs'
@@ -90,6 +154,17 @@ describe('attributeLoad', () => {
     ).toBe(
       'host load 45 at the start, 3 at the end, on 10 CPUs (above the CPU count); ' +
         'busiest process outside this command: clang (PID 4242, 310% CPU)'
+    );
+  });
+});
+
+describe('renderLoad on a slow host', () => {
+  it('says a git call is slow only when it is above the limit', () => {
+    expect(renderLoad({ cpus: 10, start: 2, end: 3, callMs: 180, limitMs: 75 })).toBe(
+      'host load 2 at the start, 3 at the end, on 10 CPUs; host slow: a git call takes 180 ms (limit 75)'
+    );
+    expect(renderLoad({ cpus: 10, start: 2, end: 3, callMs: 75, limitMs: 75 })).toBe(
+      'host load 2 at the start, 3 at the end, on 10 CPUs'
     );
   });
 });

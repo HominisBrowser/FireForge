@@ -66,7 +66,7 @@ class Conversion {
     for (const [key, value] of Object.entries(object)) {
       const reason = reasons[key];
       if (reason === undefined || value === undefined) kept[key] = value;
-      else this.remove(`${at}.${key}`, reason);
+      else this.remove(at === '' ? key : `${at}.${key}`, reason);
     }
     return kept;
   }
@@ -107,10 +107,12 @@ function upgradeSources(document: JsonObject, conversion: Conversion): JsonObjec
 }
 
 const LANE_REMOVED: Readonly<Record<string, string>> = {
-  owns: 'every lane runs in every gate; no lane is selected by the paths a change touches',
-  quiet: 'a gate runs its entries one after another in one workspace',
+  owns: 'a lane is selected by "paths", the globs of repository paths that make it owed when one changed since the verified commit',
+  quiet:
+    'a lane\'s "quiet" means: run it while no compile runs on the host; set it again where that is wanted',
   args: 'a lane takes no further test options; dispatch, headed, env, uploadDir and machArgs remain',
-  keepAwake: 'the gate does not manage the host’s sleep',
+  keepAwake:
+    'the gate holds the host awake for every entry; "keepAwake" in host.json turns that off',
   holdFront: 'a headed lane holds the display lock for its whole run',
   throttle: 'lanes are not throttled',
 };
@@ -148,10 +150,11 @@ function upgradeLane(lane: JsonObject, at: string, conversion: Conversion): Json
  */
 function upgradeRun(run: JsonObject, at: string, conversion: Conversion): JsonObject {
   const kept = conversion.drop(run, at, {
-    quiet: 'a gate runs its entries one after another in one workspace',
+    quiet: 'a smoke start has no "quiet" setting',
     env: 'a smoke start takes no environment',
     uploadDir: 'a smoke start writes into its output directory, which {artifacts} names',
-    keepAwake: 'the gate does not manage the host’s sleep',
+    keepAwake:
+      'the gate holds the host awake for every entry; "keepAwake" in host.json turns that off',
   });
   const args = strings(kept['args']);
   if (args === undefined) return kept;
@@ -252,7 +255,7 @@ function upgradeProof(document: JsonObject, conversion: Conversion): JsonObject 
     gate = upgradeEntries(gate, 'runs', (entry, at) => upgradeRun(entry, at, conversion));
     gate = upgradeEntries(gate, 'acceptance', (entry, at) =>
       conversion.drop(entry, at, {
-        owns: 'an acceptance is owed by every gate that is not documents-only',
+        owns: 'an acceptance is selected by "paths", the globs of repository paths that make it owed when one changed since the verified commit',
       })
     );
   } else if (declared !== undefined) {
@@ -328,7 +331,8 @@ function upgradeCheck(document: JsonObject, conversion: Conversion): JsonObject 
     next = {
       ...next,
       status: conversion.drop(next['status'], 'check.status', {
-        failOnUnknown: 'an unknown status code is refused by the schema',
+        failOnUnknown:
+          'a status code the step does not report matches nothing; "failOn" lists the codes that fail',
       }),
     };
   }
@@ -446,11 +450,6 @@ function upgradeRest(document: JsonObject, conversion: Conversion): JsonObject {
   return next;
 }
 
-/** `drop` reports top-level keys as `.key`; a note names them without the dot. */
-function tidy(notes: readonly UpgradeNote[]): UpgradeNote[] {
-  return notes.map((note) => ({ ...note, key: note.key.replace(/^\./, '') }));
-}
-
 /**
  * Converts a `fireforge.json` document of the previous format.
  *
@@ -477,9 +476,9 @@ export function upgradeConfig(document: JsonObject): ConfigUpgrade {
   }
   return {
     document: next,
-    converted: tidy(conversion.converted),
-    removed: tidy(conversion.removed),
-    manual: tidy(conversion.manual),
-    blockers: tidy(conversion.blockers),
+    converted: conversion.converted,
+    removed: conversion.removed,
+    manual: conversion.manual,
+    blockers: conversion.blockers,
   };
 }

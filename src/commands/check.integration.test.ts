@@ -7,9 +7,10 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { DEFAULT_LICENSE } from '../config/index.js';
+import { speedReader } from '../git/index.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { type HostPaths, hostPaths, licenseHeader } from '../project/index.js';
@@ -23,8 +24,19 @@ import {
 import { makeFurnaceFixture } from '../testing/furnace.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 
+/** The load a timed-out step reads, on 4 CPUs: quiet unless a test raises it. */
+const hostState = vi.hoisted(() => ({ load: 1 }));
+
+vi.mock('../check/hostLoad.js', () => ({
+  sampleLoad: () => ({ load: hostState.load, cpus: 4 }),
+  busiestOutsider: () => Promise.resolve(undefined),
+}));
+
 const dir = useTempDir();
 useMachSandbox();
+afterEach(() => {
+  hostState.load = 1;
+});
 
 const HEADER = `${licenseHeader(DEFAULT_LICENSE, 'js')}\n`;
 const PANEL = 'browser/base/content/panel.mjs';
@@ -167,6 +179,43 @@ describe('fireforge check in patch mode', () => {
     expect(Object.keys(steps(only))).toEqual(['record']);
   }, 60_000);
 
+  it('reads a step that timed out on an overloaded host as inconclusive, beside a real red too', async () => {
+    const project = await patchProject({
+      check: {
+        extraSteps: [
+          { name: 'broken', command: [NODE, '-e', 'process.exit(3)'] },
+          { name: 'slow', command: [NODE, '-e', 'setTimeout(() => {}, 60000)'], timeout: 1 },
+        ],
+      },
+    });
+    hostState.load = 9;
+    const starved = await cli(project, 'check', '--only', 'slow');
+    expect(starved.exitCode).toBe(ExitCode.INCONCLUSIVE);
+    expect(starved.stdout).toMatch(
+      /^slow +inconclusive +\S+ +timed out after 1s; host load 9 at the start, 9 at the end, on 4 CPUs \(above the CPU count\)/m
+    );
+    expect(starved.stdout).toContain(
+      'Check inconclusive (slow): 0 passed, 0 failed, 1 inconclusive'
+    );
+    expect(verdict(starved)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=check-inconclusive inconclusive=slow steps=1 passed=0 skipped=0'
+    );
+    expect(starved.stderr).toContain('"fireforge check --only slow"');
+
+    hostState.load = 1;
+    speedReader.callMs = () => Promise.resolve(200);
+    const red = await cli(project, 'check', '--only', 'slow', '--only', 'broken', '--json');
+    expect(red.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(JSON.parse(red.stdout)).toMatchObject({ failed: ['broken'], inconclusive: ['slow'] });
+    expect(steps(red)).toMatchObject({
+      broken: { status: 'fail' },
+      slow: {
+        status: 'inconclusive',
+        detail: expect.stringContaining('host slow: a git call takes 200 ms (limit 75)') as unknown,
+      },
+    });
+  }, 60_000);
+
   it('fails furnace-validate on a component that breaks the rules', async () => {
     const f = await makeFurnaceFixture(dir(), {
       furnace: {
@@ -224,6 +273,24 @@ describe('fireforge check in source mode', () => {
     expect(red.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(JSON.parse(red.stdout)).toMatchObject({ failed: ['status', 'verify', 'lint'] });
     expect(steps(red)['lint']?.output.join('\n')).toContain('missing-license-header');
+  }, 60_000);
+
+  it('ends inconclusive, not red, when the workspace holds what the lease cannot put back', async () => {
+    const project = await makeSourceProject(dir(), {
+      files: { [`src/${PANEL}`]: `${HEADER}export const panel = 1;\n` },
+      config: {
+        check: {
+          extraSteps: [{ name: 'engine-reader', command: [NODE, '-e', '0'], engine: true }],
+        },
+      },
+    });
+    expect((await cli(project, 'check')).exitCode).toBe(ExitCode.SUCCESS);
+    // An owned file edited in the engine itself: the next lease refuses to overwrite it.
+    await writeTree(join(host().workspaces, 'w1', 'engine'), { [PANEL]: 'edited in the engine\n' });
+    const refused = await cli(project, 'check');
+    expect(refused.exitCode).toBe(ExitCode.INCONCLUSIVE);
+    expect(refused.stderr).toContain('materialize-drift');
+    expect(verdict(refused)).toContain('reason=materialize-drift');
   }, 60_000);
 
   it('type-checks the configured projects in the leased workspace', async () => {

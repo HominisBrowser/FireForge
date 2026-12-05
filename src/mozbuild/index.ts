@@ -22,6 +22,7 @@ export type { NewTest } from './testManifest.js';
 export {
   addTest,
   defaultValue,
+  installedPaths,
   listTests,
   newTestManifest,
   removeTest,

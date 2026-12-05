@@ -9,7 +9,7 @@
  * engine to deploy into ({@link FurnaceWorkspace}); edits of engine files
  * the project tracks go through the caller's `TrackedFiles`.
  */
-export { componentHostFiles, type FurnaceProject, loadFurnaceConfig } from './config.js';
+export { componentHostFiles, ftlDir, type FurnaceProject, loadFurnaceConfig } from './config.js';
 export {
   applyComponents,
   type ApplyOptions,
@@ -18,6 +18,8 @@ export {
   deploymentStatus,
   type FurnaceWorkspace,
   hasDeployment,
+  unaccountedByDeployment,
+  undoInterruptedDeployment,
 } from './deploy.js';
 export { componentDiff } from './diff.js';
 export { type EditResult } from './edit.js';
@@ -29,5 +31,6 @@ export {
   updateTypingFiles,
 } from './operations.js';
 export { TEST_STYLES } from './scaffold.js';
+export { type ComponentSources, componentSources } from './sources.js';
 export { typingDrift } from './typing.js';
 export { validateComponents, validationPasses, type ValidationReport } from './validate.js';

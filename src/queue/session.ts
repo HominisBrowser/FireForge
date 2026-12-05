@@ -751,14 +751,21 @@ export async function resetWorktree(
  */
 async function requireNothingToLose(project: PatchProject, queue: Queue): Promise<void> {
   const engine = project.paths.engine;
-  const changed = (await status(engine)).map((entry) => entry.path);
-  if (changed.length === 0) return;
   const projection = await projectQueue(project, queue);
-  const owned = new Set(projection.paths);
   const applied = await readApplied(project, projection.base);
+  const changed = [
+    ...new Set([...(await status(engine)).map((entry) => entry.path), ...applied.keys()]),
+  ];
+  if (changed.length === 0) return;
+  const owned = new Set(projection.paths);
   const current = await engineStates(engine, projection.start, changed);
+  // A file the last import left and the user deleted since is an edit, though the queue creates it.
+  const deleted = (path: string): boolean =>
+    current.get(path) === null && (applied.get(path) ?? null) !== null;
   const unaccounted = unaccountedPaths(current, (path) => [
-    ...(owned.has(path) ? projection.history(path).map((entry) => entry.state) : []),
+    ...(owned.has(path) && !deleted(path)
+      ? projection.history(path).map((entry) => entry.state)
+      : []),
     ...(applied.has(path) ? [applied.get(path) ?? null] : []),
   ]);
   if (unaccounted.length > 0) throw unexportedError(unaccounted, 'rebase');

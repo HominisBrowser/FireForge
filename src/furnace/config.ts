@@ -335,7 +335,7 @@ export function fragmentsDir(project: FurnaceProject): string {
 }
 
 /** The engine directory a component's `.ftl` deploys into. */
-export function ftlDir(config: FurnaceConfig): string {
+export function ftlDir(config: Pick<FurnaceConfig, 'ftlBasePath'>): string {
   return config.ftlBasePath ?? DEFAULT_FTL_DIR;
 }
 

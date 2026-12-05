@@ -77,9 +77,13 @@ export interface RuleContext {
   readonly tokens: TokenPolicy | undefined;
   /** Directory for the TypeScript result cache, or undefined to keep none. */
   readonly cacheDir: string | undefined;
-  /** Whether findings on a path are wanted; group findings are always kept. */
+  /**
+   * Whether the type check covers a path. It is the one rule a path-limited
+   * run narrows, because it costs a compiler program per unit; every other
+   * rule judges the whole change set and the report is filtered afterwards.
+   */
   readonly selected: (path: string) => boolean;
-  /** Every path is wanted: the run covers the whole change set. */
+  /** Every path is wanted, so type-check results the run did not use are dropped. */
   readonly complete: boolean;
   /**
    * Whether a path is a deployed component host file, whose source `furnace
@@ -89,11 +93,10 @@ export interface RuleContext {
   readonly component: (path: string) => boolean;
 }
 
-/** A rule: its ID, default severity (`off` until configured), purpose, and check. */
+/** A rule: its ID, default severity (`off` until configured), and check. */
 export interface Rule {
   readonly id: LintRuleId;
   readonly severity: Severity | 'off';
-  readonly description: string;
   check(context: RuleContext): Promise<readonly Draft[]> | readonly Draft[];
 }
 

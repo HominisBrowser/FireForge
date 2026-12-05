@@ -34,7 +34,7 @@ export interface FurnaceFixture {
 }
 
 /** What a fixture holds besides the synthetic engine. */
-export interface FurnaceFixtureOptions {
+interface FurnaceFixtureOptions {
   /** The `furnace.json` document; omitted, the project has none. */
   furnace?: object;
   /** Project files, such as `components/custom/<name>/<name>.mjs`. */

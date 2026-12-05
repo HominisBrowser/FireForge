@@ -5,9 +5,11 @@
  * Programs are built in memory over the owned files' final content; the
  * engine is never read except for the targets of a reviewed `paths`
  * mapping. One program checks every created module (`.sys.mjs`); with
- * `checkJsTestFiles` each created test script is its own program with its
- * directory's created `head*.js` helpers, since mochitest scripts share
- * top-level scope only with those. Every program resolves `resource:` and
+ * `checkJsTestFiles` each created test script is its own program with the
+ * created helpers it loads, since mochitest scripts share top-level scope
+ * only with those: its directory's `head*.js`, the heads its directory's
+ * test manifests install from elsewhere, and what any of them names in an
+ * `import-globals-from` comment. Every program resolves `resource:` and
  * `chrome:` imports to the created module whose basename the specifier ends
  * with (`.mjs` also finding `.sys.mjs`), when exactly one matches and no
  * reviewed `paths` mapping names the specifier; any other
@@ -20,12 +22,14 @@ import { posix } from 'node:path';
 
 import type { PatchLintConfig } from '../config/index.js';
 import { hash } from '../kernel/hash.js';
+import { installedPaths, manifestKind, resolveManifestPath } from '../mozbuild/index.js';
 import { textContent } from '../project/index.js';
 import { importSpecifiers } from '../syntax/index.js';
 import { type CachedFinding, cacheWarner, pruneCache, readCached, writeCached } from './cache.js';
 import type { OwnedFiles } from './input.js';
 import { basename, directoryOf, type Draft, type EngineReader, isTestFile } from './rule.js';
 import {
+  compilerFailure,
   composeShim,
   judgeDiagnostic,
   loadTypeScript,
@@ -58,7 +62,7 @@ interface Unit {
 
 /** Whether a path is a test script the test pass checks. */
 function isTestScript(path: string): boolean {
-  return path.endsWith('.js') && !path.endsWith('.sys.mjs') && isTestFile(path);
+  return path.endsWith('.js') && isTestFile(path);
 }
 
 /** Whether a path is a test directory's `head.js` / `head_*.js` helper. */
@@ -274,10 +278,20 @@ function runUnit(shared: Shared, unit: Unit): { findings: CachedFinding[]; read:
     const path = file.fileName.startsWith(ROOT) ? file.fileName.slice(ROOT.length) : undefined;
     if (path === undefined || !unit.report.has(path)) continue;
     const anyTyped = unresolved.get(file.fileName);
-    for (const diagnostic of [
-      ...program.getSyntacticDiagnostics(file),
-      ...program.getSemanticDiagnostics(file),
-    ]) {
+    let diagnostics: import('typescript').Diagnostic[];
+    try {
+      diagnostics = [
+        ...program.getSyntacticDiagnostics(file),
+        ...program.getSemanticDiagnostics(file),
+      ];
+    } catch (error: unknown) {
+      // A checker that threw answers nothing more that can be trusted.
+      const others = unit.roots.length - 1;
+      const named = `the program of ${unit.roots[0] ?? path}${others > 0 ? ` and ${others} more` : ''}`;
+      findings.push({ path, line: 1, severity: 'error', message: compilerFailure(error, named) });
+      break;
+    }
+    for (const diagnostic of diagnostics) {
       const judged = judgeDiagnostic(ts, diagnostic, {
         undefinedIdentifiers: shared.undefinedIdentifiers,
         // The program resolves no file path and no package itself (it holds owned files only,
@@ -316,15 +330,64 @@ function runUnit(shared: Shared, unit: Unit): { findings: CachedFinding[]; read:
   return { findings, read };
 }
 
-/** The programs to run: the module program, then one per test script. */
-async function plan(
-  input: CheckJsInput
-): Promise<{ units: Unit[]; modules: string[]; sources: Map<string, string> }> {
+const IMPORT_GLOBALS = /\/\*\s*import-globals-from\s+(\S+)\s*\*\//g;
+
+/**
+ * The created scripts a test's program holds beside it: the heads of its
+ * directory, the heads a test manifest of its directory installs from
+ * elsewhere (`support-files`, `head`), and the files any of them, or the
+ * test, names in an `import-globals-from` comment.
+ */
+function loadedWith(
+  input: CheckJsInput,
+  sources: ReadonlyMap<string, string>,
+  test: string
+): string[] {
+  const here = directoryOf(test);
+  const installed = input.owned
+    .all()
+    .flatMap(({ path, text }) =>
+      text !== undefined && directoryOf(path) === here && manifestKind(path) === 'test-manifest'
+        ? installedPaths(path, text).paths.flatMap(
+            (entry) => resolveManifestPath(path, entry, { directories: true }) ?? []
+          )
+        : []
+    );
+  const loaded = new Set([test]);
+  for (const path of sources.keys()) {
+    if (
+      isHeadScript(path) &&
+      (directoryOf(path) === here || installed.some((matcher) => matcher.matches(path)))
+    ) {
+      loaded.add(path);
+    }
+  }
+  // A set visits what joins it while it is walked, so a named file's own comments are read too.
+  for (const path of loaded) {
+    for (const [, named = ''] of (sources.get(path) ?? '').matchAll(IMPORT_GLOBALS)) {
+      const target = posix.join(directoryOf(path), named);
+      if (sources.has(target)) loaded.add(target);
+    }
+  }
+  loaded.delete(test);
+  return [...loaded].sort();
+}
+
+/** The created files' text, and the created modules among them. */
+function createdFiles(input: CheckJsInput): { sources: Map<string, string>; modules: string[] } {
   const created = input.owned.all().filter((file) => file.created && file.text !== undefined);
   const sources = new Map(created.map((file) => [file.path, file.text ?? '']));
   const modules = created
     .map((file) => file.path)
     .filter((path) => path.endsWith('.mjs') && !isTestScript(path));
+  return { sources, modules };
+}
+
+/** The programs to run: the module program, then one per test script. */
+async function plan(
+  input: CheckJsInput
+): Promise<{ units: Unit[]; modules: string[]; sources: Map<string, string> }> {
+  const { sources, modules } = createdFiles(input);
   const roots = modules.filter((path) => path.endsWith('.sys.mjs') && input.selected(path));
   const units: Unit[] = [];
   const litTypes = input.lint.litTypes;
@@ -333,19 +396,17 @@ async function plan(
     units.push({ roots, report: new Set(roots), shim });
   }
   if (input.lint.checkJsTestFiles) {
-    const paths = created.map((file) => file.path);
-    const heads = paths.filter(isHeadScript);
-    const selected = paths.filter(
+    const tests = [...sources.keys()].filter(
       (path) => isTestScript(path) && !isHeadScript(path) && input.selected(path)
     );
-    if (selected.length > 0) {
+    if (tests.length > 0) {
       const shim = await composeShim(input.projectRoot, input.lint.checkJsTestShim, {
         litTypes,
         testHarness: true,
       });
-      for (const test of selected.sort()) {
-        const own = heads.filter((head) => directoryOf(head) === directoryOf(test));
-        units.push({ roots: [test, ...own], report: new Set([test]), shim });
+      for (const test of tests.sort()) {
+        const loaded = loadedWith(input, sources, test);
+        units.push({ roots: [test, ...loaded], report: new Set([test]), shim });
       }
     }
   }
@@ -419,7 +480,7 @@ export interface OwnedTypesView {
   readonly program: 'module' | 'test' | 'none';
   /** Why no program checks it. */
   readonly reason?: string;
-  /** For a test: the head helpers its program loads beside it. */
+  /** For a test: the created helpers its program loads beside it. */
   readonly heads: readonly string[];
   /** The file's URL imports and what each resolves to: an owned module, a `paths` target, or `any`. */
   readonly imports: readonly OwnedImport[];
@@ -437,11 +498,12 @@ export interface OwnedImport {
 function noneReason(input: CheckJsInput, path: string): string | undefined {
   const file = input.owned.get(path);
   if (!input.lint.checkJs) return 'patchLint.checkJs is off';
+  if (input.lint.rules?.['checkjs-type-error'] === 'off') return 'rules.checkjs-type-error is off';
   if (file === undefined) return 'the project does not own this file';
   if (!file.created)
     return 'the project modifies this upstream file; only files it creates are checked';
   if (isHeadScript(path)) {
-    return 'it is a head helper, checked inside each test program of its directory';
+    return 'it is a head helper, checked inside each test program that loads it';
   }
   if (isTestScript(path)) {
     return input.lint.checkJsTestFiles
@@ -461,7 +523,7 @@ function noneReason(input: CheckJsInput, path: string): string | undefined {
  */
 export async function explainOwnedJs(input: CheckJsInput, path: string): Promise<OwnedTypesView> {
   const text = input.owned.get(path)?.text ?? '';
-  const { modules, sources } = await plan({ ...input, selected: () => false });
+  const { modules, sources } = createdFiles(input);
   const paths = input.lint.checkJsStrict ? input.lint.checkJsCompilerOptions?.paths : undefined;
   const { mapped } = await programFiles(input, new Map([...sources, [path, text]]), paths);
   const match = moduleMatcher(modules);
@@ -478,15 +540,7 @@ export async function explainOwnedJs(input: CheckJsInput, path: string): Promise
   const reason = noneReason(input, path);
   if (reason !== undefined) return { program: 'none', reason, heads: [], imports };
   const test = isTestScript(path);
-  const heads = test
-    ? input.owned
-        .all()
-        .map((file) => file.path)
-        .filter(
-          (other) =>
-            other !== path && isHeadScript(other) && directoryOf(other) === directoryOf(path)
-        )
-    : [];
+  const heads = test ? loadedWith(input, sources, path) : [];
   const shim = test ? input.lint.checkJsTestShim : input.lint.checkJsExtraShim;
   return {
     program: test ? 'test' : 'module',

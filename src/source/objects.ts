@@ -10,19 +10,19 @@
 import { join } from 'node:path';
 
 import { formatPatch, parsePatch } from '../diff/index.js';
+import type { Pristine } from '../engine/index.js';
 import {
   diffTrees,
-  git,
   initRepository,
   objectFormat,
   readBlobs,
+  storeFiles,
   writeBlobs,
   writeTree,
 } from '../git/index.js';
 import { defined, invariant } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import type { Pristine } from './records.js';
 import type { SourceEntry, SourceTree } from './tree.js';
 
 /** A repository's object format. */
@@ -72,22 +72,6 @@ async function objectStore(tree: Pick<SourceTree, 'project' | 'pristine'>): Prom
     });
   }
   return store;
-}
-
-/**
- * Stores files from disk as blobs, byte for byte.
- *
- * @param store - The repository
- * @param files - Absolute paths
- * @returns Their blob ids, in input order
- */
-async function storeFiles(store: string, files: readonly string[]): Promise<string[]> {
-  if (files.length === 0) return [];
-  const output = await git(['hash-object', '-w', '--no-filters', '--stdin-paths'], {
-    cwd: store,
-    input: `${files.join('\n')}\n`,
-  });
-  return output.trim().split('\n');
 }
 
 /** The two sides of the owned changes as trees in the object store. */

@@ -9,6 +9,12 @@
  * path and the command that repairs it; it is never silently reset. Updates
  * are serialised by a lock, and the file is replaced atomically, so a reader
  * never sees a half-written document and no update is lost.
+ *
+ * A state document that several checkouts share (a pool workspace's) may
+ * have been written by another FireForge version, with a key this one does
+ * not know. A module whose section is safe to lose reads it with
+ * {@link readStateIfReadable}, which gives nothing for a section it cannot
+ * read, and replaces it with `replaceUnreadable` when it writes.
  */
 import { join } from 'node:path';
 
@@ -90,25 +96,74 @@ export async function readState<T>(
 }
 
 /**
+ * Whether an error is a state document, or a section of one, that could not
+ * be read: damaged JSON, or content that fails its schema.
+ *
+ * @param error - What a read of the state threw
+ */
+export const isUnreadableState = (error: unknown): error is FireForgeError =>
+  error instanceof FireForgeError &&
+  (error.code === 'state-invalid' || error.code === 'json-invalid');
+
+/**
+ * Reads one section of the state document, giving nothing for a document or
+ * a section this FireForge cannot read. It is for a section that is safe to
+ * lose, in a document another FireForge version may write: the caller goes
+ * on as if nothing were recorded.
+ *
+ * @param project - The project whose state to read
+ * @param section - The section
+ * @param unreadable - Told why, when the section could not be read
+ * @returns The section, or undefined when it is absent or cannot be read
+ */
+export async function readStateIfReadable<T>(
+  project: { readonly paths: StatePaths },
+  section: StateSection<T>,
+  unreadable?: (reason: string) => void
+): Promise<T | undefined> {
+  try {
+    return await readState(project, section);
+  } catch (error: unknown) {
+    if (!isUnreadableState(error)) throw error;
+    unreadable?.(error.message);
+    return undefined;
+  }
+}
+
+/** How {@link updateState} treats the section it replaces. */
+export interface UpdateStateOptions {
+  /** Treat a current section that fails its schema as absent, and replace it, instead of refusing. */
+  replaceUnreadable?: boolean;
+}
+
+/**
  * Replaces one section of the state document with what `update` returns,
  * under the state lock. Returning undefined removes the section.
  *
  * @param project - The project whose state to update
  * @param section - The section
  * @param update - Receives the current section (undefined when absent) and returns the next
+ * @param options - See {@link UpdateStateOptions}
  * @returns The section as written
- * @throws `state-invalid` (exit code 2) when the current document or section is malformed
+ * @throws `state-invalid` (exit code 2) when the current document is malformed, or the current section is and `replaceUnreadable` is off
  */
 export async function updateState<T>(
   project: { readonly paths: StatePaths },
   section: StateSection<T>,
-  update: (current: T | undefined) => T | undefined
+  update: (current: T | undefined) => T | undefined,
+  options: UpdateStateOptions = {}
 ): Promise<T | undefined> {
   const { paths } = project;
   const lock = join(paths.stateDir, 'state.lock');
   return withLock(lock, { label: 'project state' }, async () => {
     const document = await readDocument(paths);
-    const next = update(sectionOf(paths, document, section));
+    let current: T | undefined;
+    try {
+      current = sectionOf(paths, document, section);
+    } catch (error: unknown) {
+      if (options.replaceUnreadable !== true || !isUnreadableState(error)) throw error;
+    }
+    const next = update(current);
     invariant(
       next === undefined || section.schema.validate(next).ok,
       () => `the update of state section "${section.key}" does not match its schema`

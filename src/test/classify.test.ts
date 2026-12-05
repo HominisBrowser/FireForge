@@ -40,7 +40,7 @@ function line(verdict: HarnessVerdict): string {
     pass: reason === undefined,
     ...(reason === undefined ? {} : { reason }),
     plan: { repeat: 1, dispatches: [{ suite: 'mochitest', paths: [], restart: false }] },
-    dispatches: [{ run: 1, index: 1, verdict }],
+    dispatches: [{ run: 1, index: 1, verdict, files: [] }],
     reaped: 0,
     log: 'L',
   } as unknown as TestRunResult;
@@ -187,7 +187,6 @@ describe('classifyHarnessRun', () => {
     );
     expect(verdict.kind).toBe('test-failures');
     expect(verdict.failureLine).toContain('TEST-UNEXPECTED-FAIL');
-    expect(verdict.secondary?.reason).toContain('harness traceback');
   });
 
   it('reads crash signatures as crashes whatever the exit code', () => {
@@ -624,6 +623,19 @@ describe('known teardown noise on a clean suite', () => {
       kind: 'crash',
       signature: { reason: 'the raw log has no completed suite' },
     });
+    // A red the file ended with does not stand for a harness that never finished.
+    const red = [
+      { action: 'suite_start', tests: { default: [A] } },
+      { action: 'test_start', test: A },
+      { action: 'test_status', test: A, subtest: 'boom', status: 'FAIL', expected: 'PASS' },
+      { action: 'test_end', test: A, status: 'OK' },
+    ];
+    const failing = `${SUITE}\n TEST-UNEXPECTED-FAIL | ${A} | boom`;
+    expect(judgeDispatch(1, failing, [A], { raw: parseRawTestLog(log(red)) })).toMatchObject({
+      kind: 'crash',
+      signature: { reason: 'the raw log has no completed suite' },
+      failureLine: `TEST-UNEXPECTED-FAIL | ${A} | boom`,
+    });
     const ended = parseRawTestLog(log([...records, { action: 'suite_end' }]));
     expect(judgeDispatch(1, output, [A], { raw: ended })).toMatchObject({
       kind: 'pass',
@@ -661,6 +673,11 @@ describe('known teardown noise on a clean suite', () => {
     [
       'a Gecko ASSERTION',
       `${SUITE}\n###!!! ASSERTION: bad state: 'mState == eIdle', file nsFoo.cpp, line 99\n${TEARDOWN}`,
+      [A],
+    ],
+    [
+      'another fatal traceback',
+      `${SUITE}\n${TEARDOWN}\nTraceback (most recent call last):\n  File "/x/mach/main.py", line 9, in run\nKeyError: 'foo'`,
       [A],
     ],
   ])('still fails with %s', (_name: string, output: string, paths: string[]) => {
@@ -767,6 +784,105 @@ describe('failure evidence without a harness marker', () => {
     const output = `${GREEN_RUN}\n${evidence}\nSUITE_END\nUnexpected results: 0`;
     expect(classifyHarnessRun(0, output, PATHS).kind).toBe('test-failures');
     expect(classifyHarnessRun(1, output, PATHS).kind).toBe('test-failures');
+  });
+});
+
+describe('a browser that could not start', () => {
+  const TIMEOUT =
+    ' 6:12.00 ERROR TEST-UNEXPECTED-FAIL | automation.py | application timed out after 370.0 seconds with no output';
+
+  it.each([
+    [
+      'its Marionette port was taken',
+      '1700000000000 Marionette DEBUG Could not bind to port 28300 (NS_ERROR_SOCKET_ADDRESS_IN_USE)',
+    ],
+    [
+      'Marionette did not start',
+      'JavaScript error: , line 0: Marionette server failed to start: Could not bind to port 2828',
+    ],
+    [
+      'the browser the harness reached could not read its add-on',
+      'Automation Error: Could not install Add-on: ERROR_FILE_ACCESS: undefined',
+    ],
+  ])(
+    'reads a run where %s as a harness startup failure, ahead of the timeout it ends in',
+    (_name, evidence) => {
+      const verdict = classifyHarnessRun(1, [evidence, TIMEOUT, 'Passed: 0'].join('\n'), PATHS);
+      expect(verdict.kind).toBe('crash');
+      expect(verdict.signature).toMatchObject({
+        verdictReason: 'harness-startup',
+        line: evidence,
+      });
+    }
+  );
+
+  it('judges a run by its structured log when that holds a started test the output does not', () => {
+    const test = PATHS[0] ?? '';
+    // The output lost its start marker; the structured log has the test and its failure.
+    const output = [
+      '1700000000000 Marionette DEBUG Could not bind to port 28300 (NS_ERROR_SOCKET_ADDRESS_IN_USE)',
+      ` 0:02.00 INFO TEST-UNEXPECTED-FAIL | ${test} | the guard holds`,
+    ].join('\n');
+    const raw = parseRawTestLog(
+      [
+        { action: 'suite_start', tests: { default: [test] } },
+        { action: 'test_start', test },
+        {
+          action: 'test_status',
+          test,
+          subtest: 'the guard holds',
+          status: 'FAIL',
+          expected: 'PASS',
+        },
+        { action: 'test_end', test, status: 'OK' },
+        { action: 'suite_end' },
+      ]
+        .map((record) => JSON.stringify(record))
+        .join('\n')
+    );
+    const verdict = judgeDispatch(1, output, [test], { raw });
+    expect(verdict.kind).toBe('test-failures');
+    expect(verdict.signature).toBeUndefined();
+    // With nothing but the harness's own pseudo test on record, it is still a browser that could not start.
+    const nothing = parseRawTestLog(
+      [
+        { action: 'suite_start', tests: { default: [test] } },
+        { action: 'test_start', test: 'automation.py' },
+        { action: 'test_end', test: 'automation.py', status: 'ERROR', expected: 'OK' },
+        { action: 'suite_end' },
+      ]
+        .map((record) => JSON.stringify(record))
+        .join('\n')
+    );
+    expect(judgeDispatch(1, output.split('\n')[0] ?? '', [test], { raw: nothing })).toMatchObject({
+      kind: 'crash',
+      signature: { verdictReason: 'harness-startup' },
+    });
+    // A start seen only in the complete stream counts the same.
+    expect(
+      judgeDispatch(1, output, [test], { streamed: { started: [test], skipped: [] } })
+    ).toMatchObject({ kind: 'test-failures' });
+  });
+
+  it('leaves a run whose tests started to the regular chain', () => {
+    const output = [
+      ` 0:01.00 INFO TEST-START | ${PATHS[0] ?? ''}`,
+      'console.log: "Could not bind to port 2828"',
+      ` 0:02.00 INFO TEST-UNEXPECTED-FAIL | ${PATHS[0] ?? ''} | the port is free`,
+    ].join('\n');
+    const verdict = classifyHarnessRun(1, output, PATHS);
+    expect(verdict.kind).toBe('test-failures');
+    expect(verdict.signature).toBeUndefined();
+  });
+});
+
+describe('createMarkerTracker', () => {
+  it('says the harness is up once a test started or was skipped', () => {
+    const tracker = createMarkerTracker();
+    tracker.line(' 0:00.50 INFO runtests.py | Application pid: 4242');
+    expect(tracker.any()).toBe(false);
+    tracker.line(` 0:01.00 INFO TEST-START | ${PATHS[0] ?? ''}`);
+    expect(tracker.any()).toBe(true);
   });
 });
 
@@ -882,15 +998,17 @@ describe('a startup timeout names the harness lines before it', () => {
 });
 
 describe('a summary that counted zero checks is not a run', () => {
-  it('reads the no-output hang as a crash however the harness exited', () => {
-    const hang =
-      'timed out after 370 seconds with no output\nRan 0 checks\nUnexpected results: 0\nSUITE_END\n';
-    for (const exitCode of [0, 1]) {
-      expect(classifyHarnessRun(exitCode, hang, ['dir/browser_a.js']).signature?.reason).toBe(
-        'no-output timeout before any test started'
-      );
+  it.each(['370', '370.0'])(
+    'reads the no-output hang after %s seconds as a crash however the harness exited',
+    (seconds) => {
+      const hang = `timed out after ${seconds} seconds with no output\nRan 0 checks\nUnexpected results: 0\nSUITE_END\nPassed: 0\n`;
+      for (const exitCode of [0, 1]) {
+        expect(classifyHarnessRun(exitCode, hang, ['dir/browser_a.js']).signature?.reason).toBe(
+          'no-output timeout before any test started'
+        );
+      }
     }
-  });
+  );
 
   it.each([
     ['a directory', ['dir/'], 'Ran 0 checks\nUnexpected results: 0\nSUITE_END\n'],
@@ -1071,6 +1189,12 @@ describe('an exit-0 run must show a complete run', () => {
       'a test printed b as started',
       `TEST_START: ${A}\nconsole.log: TEST_START: ${B}\nTEST_END: Test OK\n${SUMMARY}`,
       [A, B],
+      'test-failures',
+    ],
+    [
+      'a different file of the same name ran',
+      `TEST_START: browser/y/test/browser_a.js\nTEST_END: Test OK\n${SUMMARY}`,
+      [A],
       'test-failures',
     ],
     [

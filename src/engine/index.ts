@@ -22,30 +22,55 @@ export {
 // Workspaces and the pool
 export {
   addWorkspace,
-  leaseWorkspace,
   listWorkspaces,
   type PoolWorkspace,
+  readPool,
   removeWorkspace,
+  removeWorkspacesFor,
   repairWorkspace,
+  type UnreadableWorkspace,
+  withPoolLock,
   workspaceLockPath,
 } from './pool.js';
+export { leaseWorkspace } from './poolLease.js';
+export { type QueuedWaiter, readPoolWaiters, type WorkspaceNeed } from './poolQueue.js';
+export {
+  explainEngineChangesWith,
+  type OldWorkspace,
+  oldWorkspaces,
+  removeOldWorkspaces,
+} from './poolRenew.js';
+export { setUpWorkspace } from './setup.js';
 export {
   engineLockPath,
   withEngineLock,
   withProjectWorkspace,
   type Workspace,
+  workspaceAt,
 } from './workspace.js';
 
 // Host configuration and locks
-export { readHostLocks, withDisplay } from './hostLocks.js';
+export {
+  readHostConfig,
+  readHostLocks,
+  withDisplay,
+  withHostAwake,
+  withQuiet,
+} from './hostLocks.js';
 
 // mach
 export { runMach } from './mach.js';
 export { withoutObjdir } from './mozconfig.js';
 
 // Builds and staleness
-export { bootstrap, build, ensureBuilt } from './build.js';
-export { type BuildKind, readBuildBaseline } from './staleness.js';
+export { bootstrap, build, buildGtestVariant, type BuildResult, ensureBuilt } from './build.js';
+export { testsUnknownToBuild } from './installManifests.js';
+export {
+  type BuildKind,
+  buildStaleness,
+  interruptedBuild,
+  readBuildBaseline,
+} from './staleness.js';
 
 // Running, packaging, watching
 export { packageBrowser } from './package.js';

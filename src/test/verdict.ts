@@ -6,8 +6,14 @@
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
 import type { GreenSummaryRejection, HarnessVerdict, IncompleteRun } from './classify.js';
-import type { ControlResult } from './control.js';
-import { dispatchReason, type DispatchResult, type FileResult, type TestRunResult } from './run.js';
+import { type ControlResult, describeLabels, type MutatedRun } from './control.js';
+import {
+  dispatchReason,
+  type DispatchResult,
+  type FileResult,
+  skippedFiles,
+  type TestRunResult,
+} from './run.js';
 
 /** `key=value` pairs for `ctx.out.verdict`. */
 export type VerdictFields = Record<string, string | number | undefined>;
@@ -34,18 +40,40 @@ function incompleteFields(incomplete: IncompleteRun | undefined): VerdictFields 
   };
 }
 
-/** The dispatch that decides the run's reason: the first with the run's reason. */
+/**
+ * The dispatch that decides the run's reason: the first with the run's
+ * reason, which for a run a browser start left inconclusive is that start.
+ */
 function decidingDispatch(result: TestRunResult): DispatchResult | undefined {
+  const deciding = startupDecides(result) ? 'harness-startup' : result.reason;
   return (
-    result.dispatches.find((dispatch) => dispatchReason(dispatch.verdict) === result.reason) ??
+    result.dispatches.find((dispatch) => dispatchReason(dispatch.verdict) === deciding) ??
     result.dispatches[0]
   );
 }
 
+/** Whether the run is inconclusive because a browser could not start, not because the engine moved. */
+const startupDecides = (result: TestRunResult): boolean =>
+  result.reason === 'inconclusive' &&
+  result.engineMoved === undefined &&
+  result.harnessStartup !== undefined;
+
+/**
+ * Whether a dispatch's summary counted files and no assertion: xpcshell runs
+ * several files in parallel and then logs one result per file, so the
+ * harness's `Ran N checks` is the number of files.
+ */
+const countsFiles = (dispatch: DispatchResult): boolean =>
+  dispatch.suite === 'xpcshell' &&
+  dispatch.paths.length > 1 &&
+  dispatch.verdict.checks === dispatch.files.length;
+
 /**
  * The verdict line of a run: `PASS` or `FAIL reason=<reason>`, the summary
- * counts of a single dispatch, `shards=` and `runs=` of several, where an
- * incomplete run stopped, and where its log and results are.
+ * counts of a single dispatch (`files=` in place of `checks=` when the
+ * harness counted files only), `shards=` and `runs=` of several, where an
+ * incomplete run stopped, `note=harness-startup` and the `port=` of a browser
+ * that could not start, and where its log and results are.
  *
  * @param result - The run
  * @param extra - Further fields: `results=`, `control=`
@@ -62,11 +90,22 @@ export function verdictFields(
       .filter((dispatch) => dispatch.run === index + 1)
       .every((dispatch) => dispatch.verdict.kind === 'pass')
   ).filter(Boolean).length;
+  const skipped = skippedFiles(result.dispatches).skipped.length;
+  const skippedTasks = result.dispatches
+    .flatMap((dispatch) => dispatch.files)
+    .flatMap((file) => file.skippedTasks ?? []).length;
   const fields: VerdictFields = {
     reason: result.reason,
-    note: single === undefined ? undefined : passNote(single.verdict),
-    checks: single?.verdict.checks,
+    note: startupDecides(result)
+      ? 'harness-startup'
+      : single === undefined
+        ? undefined
+        : passNote(single.verdict),
+    port: startupDecides(result) ? result.harnessStartup?.port : undefined,
+    [single !== undefined && countsFiles(single) ? 'files' : 'checks']: single?.verdict.checks,
     unexpected: single?.verdict.unexpected,
+    skipped: skipped > 0 ? skipped : undefined,
+    'skipped-tasks': skippedTasks > 0 ? skippedTasks : undefined,
     shards:
       perRun > 1 && result.plan.repeat === 1
         ? `${result.dispatches.filter((dispatch) => dispatch.verdict.kind === 'pass').length}/${perRun}`
@@ -93,7 +132,7 @@ function controlVerdictFields(
   extra: VerdictFields = {}
 ): { pass: boolean; fields: VerdictFields } {
   const run = control.mutated ?? control.baseline;
-  const base = run === undefined ? { fields: {} } : verdictFields(run, extra);
+  const base = run === undefined ? { fields: extra } : verdictFields(run, extra);
   return {
     pass: control.outcome === 'caught',
     fields: {
@@ -104,10 +143,27 @@ function controlVerdictFields(
           : control.outcome === 'inconclusive'
             ? 'inconclusive'
             : `control-${control.outcome}`,
+      baseline: control.baselineFrom,
       control: control.outcome,
+      'control-red': control.outcome === 'wrong-red' ? redNames(control) : undefined,
       'control-restore-build': control.restoreBuild,
     },
   };
+}
+
+/** Red test functions a verdict line names before it counts the rest. */
+const NAMED_REDS = 5;
+
+/** The test functions (or, where the harness names none, the messages) a mutated run went red at. */
+function redNames(control: ControlResult): string | undefined {
+  const names = [
+    ...new Set(
+      (control.seen ?? []).map((red) => (red.name === '' ? (red.message ?? '') : red.name))
+    ),
+  ].filter((name) => name !== '');
+  if (names.length === 0) return undefined;
+  const rest = names.length - NAMED_REDS;
+  return `${names.slice(0, NAMED_REDS).join(',')}${rest > 0 ? `,+${rest}` : ''}`;
 }
 
 /**
@@ -184,6 +240,7 @@ function resultsDocument(result: TestRunResult): JsonObject {
   const files = result.dispatches.flatMap((dispatch) => dispatch.files);
   return {
     verdict: result.pass ? 'pass' : 'fail',
+    pass: result.pass,
     ...(result.reason === undefined ? {} : { reason: result.reason }),
     log: result.log,
     tree: result.tree,
@@ -197,18 +254,23 @@ function resultsDocument(result: TestRunResult): JsonObject {
       attempts: dispatch.attempts,
       verdict: verdictJson(dispatch.verdict),
     })),
-    files: files.map((file) => {
+    files: files.map(({ tasks, ...file }) => {
       const { failures, omitted } = boundedFailures(file);
       return {
         ...file,
         ...(file.message === undefined ? {} : { message: clip(file.message) }),
+        ...(tasks === undefined ? {} : { tasks: tasks.map((task) => ({ ...task })) }),
         failures,
         ...(omitted > 0 ? { failuresOmitted: omitted } : {}),
       };
     }),
     summary: {
       files: files.filter((file) => file.planned).length,
-      passed: files.filter((file) => file.planned && file.finished && !file.unexpected).length,
+      passed: files.filter(
+        (file) => file.planned && file.finished && !file.unexpected && !file.skipped
+      ).length,
+      skipped: skippedFiles(result.dispatches).skipped.length,
+      skippedTasks: files.flatMap((file) => file.skippedTasks ?? []).length,
       failed: files.filter((file) => file.finished && file.unexpected).length,
       unfinished: files.filter((file) => file.started && !file.finished).length,
       neverStarted: files.filter((file) => file.planned && !file.started).length,
@@ -216,6 +278,10 @@ function resultsDocument(result: TestRunResult): JsonObject {
     },
     ...(result.built === undefined ? {} : { built: result.built }),
     ...(result.engineMoved === undefined ? {} : { engineMoved: result.engineMoved }),
+    ...(result.harnessStartup === undefined
+      ? {}
+      : { harnessStartup: { ...result.harnessStartup } }),
+    ...(result.marionettePort === undefined ? {} : { marionettePort: result.marionettePort }),
     ...(result.validateExit === undefined ? {} : { validateExit: result.validateExit }),
   };
 }
@@ -229,10 +295,13 @@ function resultsDocument(result: TestRunResult): JsonObject {
 function controlDocument(control: ControlResult): JsonObject {
   return {
     verdict: control.outcome === 'caught' ? 'pass' : 'fail',
+    pass: control.outcome === 'caught',
     control: control.outcome,
     ...(control.why === undefined ? {} : { why: control.why }),
     targets: control.targets,
+    ...(control.seen === undefined ? {} : { seen: control.seen.map((red) => ({ ...red })) }),
     ...(control.restoreBuild === undefined ? {} : { restoreBuild: control.restoreBuild }),
+    ...(control.baselineFrom === undefined ? {} : { baselineFrom: control.baselineFrom }),
     ...(control.baseline === undefined ? {} : { baseline: resultsDocument(control.baseline) }),
     ...(control.mutated === undefined ? {} : { mutated: resultsDocument(control.mutated) }),
   };
@@ -296,9 +365,16 @@ function incompleteRunMessage(evidence: IncompleteRun): string {
   return `The run is incomplete and was NOT treated as a pass:\n${lines.join('\n')}`;
 }
 
-/** What a recognized harness failure was, once its retries were spent. */
+/** What a recognized harness failure was, once its retries were spent or a test had started. */
 function crashMessage(verdict: HarnessVerdict, attempts: number): string {
   const signature = verdict.signature;
+  if (signature?.verdictReason === 'harness-startup') {
+    return (
+      `The browser could not start for the harness on all ${attempts} attempt(s), so no test ran: ${signature.line}\n` +
+      'That says who else used the host, not how the tests are: another process held the port, or another ' +
+      'harness reached this browser. Run again.'
+    );
+  }
   if (signature?.verdictReason === 'server-startup') {
     return (
       `A mochitest server could not start on all ${attempts} attempt(s), so no test ran: ${signature.line}\n` +
@@ -311,7 +387,9 @@ function crashMessage(verdict: HarnessVerdict, attempts: number): string {
       : `\nHarness lines before the timeout:\n${signature.harnessLines.map((line) => `  ${line}`).join('\n')}\n` +
         'A harness in another workspace holding one of these ports can stall this one.';
   return (
-    `The harness failed around the tests, not in them, on all ${attempts} attempt(s).\n` +
+    (attempts > 1
+      ? `The harness failed around the tests, not in them, on all ${attempts} attempt(s).\n`
+      : 'The harness failed after a test started, so it was not run again.\n') +
     `Recognized: ${signature?.reason ?? 'no recognized shape'}\nEvidence: ${signature?.line ?? '(none)'}${context}`
   );
 }
@@ -342,14 +420,25 @@ function noTestsMessage(dispatch: DispatchResult): string {
   return `No requested test ran. ${exit}${zero}\nRequested: ${dispatch.paths.join(', ')}`;
 }
 
+/** The harness's summary counts as a dispatch's line shows them: `files=` when it counted files only. */
+function summaryCounts(dispatch: DispatchResult): string {
+  const { checks, unexpected } = dispatch.verdict;
+  return [
+    checks === undefined ? '' : ` ${countsFiles(dispatch) ? 'files' : 'checks'}=${checks}`,
+    unexpected === undefined ? '' : ` unexpected=${unexpected}`,
+  ].join('');
+}
+
+const FILES_ONLY =
+  '  The harness kept no per-assertion output for files it ran in parallel: files= counts the files, and a file run by itself reports its checks.';
+
 function dispatchLines(dispatch: DispatchResult, label: string): string[] {
   const { verdict } = dispatch;
   const reason = dispatchReason(verdict);
-  const counts = [
-    verdict.checks === undefined ? '' : ` checks=${verdict.checks}`,
-    verdict.unexpected === undefined ? '' : ` unexpected=${verdict.unexpected}`,
-  ].join('');
-  const lines = [`${reason === undefined ? 'PASS' : `FAIL ${reason}`}${counts}  ${label}`];
+  const lines = [
+    `${reason === undefined ? 'PASS' : `FAIL ${reason}`}${summaryCounts(dispatch)}  ${label}`,
+    ...(countsFiles(dispatch) ? [FILES_ONLY] : []),
+  ];
   for (const file of dispatch.files) {
     const { failures, omitted } = boundedFailures(file);
     for (const failure of failures) {
@@ -406,10 +495,20 @@ function renderRun(result: TestRunResult): string[] {
     const where = result.plan.repeat > 1 ? `run ${dispatch.run}, ` : '';
     lines.push(...dispatchLines(dispatch, `${where}${files}`));
   }
+  const { skipped, all } = skippedFiles(result.dispatches);
+  if (skipped.length > 0) {
+    lines.push(
+      `${all ? 'No requested test ran: the' : 'The'} harness skipped ${all ? 'every requested file' : `${skipped.length} requested file(s)`} ` +
+        `(a condition of the manifest holds for this run, or every test task was skipped), so none of their test tasks ran: ${skipped.join(', ')}`
+    );
+  }
   if (result.engineMoved !== undefined) {
     lines.push(
       `The engine changed while the harness ran, so the result was discarded: ${result.engineMoved.slice(0, 10).join(', ')}`
     );
+  }
+  if (startupDecides(result)) {
+    lines.push('A browser that could not start is not a test result: the run is inconclusive.');
   }
   if (result.validateExit !== undefined && result.validateExit !== 0) {
     lines.push(`The validator rejected what the harness produced (exit ${result.validateExit}).`);
@@ -437,7 +536,7 @@ const CONTROL_OUTCOMES: Readonly<
     line: (why) => `Negative control FAILED, red at the wrong assertions: ${why}`,
     exitCode: ExitCode.BUILD_ERROR,
     message: 'The negative control went red, but not at exactly the expected assertions',
-    hint: 'Correct --expect when the mutation breaks what the run shows, or narrow the mutation or the tests until only the expected assertions fail.',
+    hint: 'Correct --expect when the mutation breaks what the run shows, name a further red the mutation may cause with --allow, or narrow the mutation or the tests until only the expected assertions fail.',
   },
   'baseline-red': {
     line: (why) => `Negative control FAILED, red without the mutation: ${why}`,
@@ -449,7 +548,7 @@ const CONTROL_OUTCOMES: Readonly<
     line: (why) => `Negative control inconclusive: ${why}`,
     exitCode: ExitCode.INCONCLUSIVE,
     message: 'The negative control proved nothing',
-    hint: 'Run the control again once the engine is quiet.',
+    hint: 'Run the control again once the engine is quiet and no other run takes its ports.',
   },
 };
 
@@ -493,14 +592,23 @@ export function runReport(result: TestRunResult, extra: VerdictFields = {}): Tes
     result.reason === undefined
       ? undefined
       : result.reason === 'inconclusive'
-        ? new FireForgeError(
-            'test-inconclusive',
-            `The engine changed while the harness ran (${(result.engineMoved ?? []).slice(0, 5).join(', ')}); the result was discarded.`,
-            {
-              exitCode: ExitCode.INCONCLUSIVE,
-              hint: 'Run the tests again once the engine is quiet.',
-            }
-          )
+        ? startupDecides(result)
+          ? new FireForgeError(
+              'test-inconclusive',
+              `The browser could not start for the harness (${result.harnessStartup?.line ?? ''}); no test ran, so nothing was judged.`,
+              {
+                exitCode: ExitCode.INCONCLUSIVE,
+                hint: 'Run the tests again; "fireforge workspace list" shows what else runs on this host.',
+              }
+            )
+          : new FireForgeError(
+              'test-inconclusive',
+              `The engine changed while the harness ran (${(result.engineMoved ?? []).slice(0, 5).join(', ')}); the result was discarded.`,
+              {
+                exitCode: ExitCode.INCONCLUSIVE,
+                hint: 'Run the tests again once the engine is quiet.',
+              }
+            )
         : new FireForgeError('test-failure', `The tests did not pass (reason=${result.reason}).`, {
             exitCode: ExitCode.BUILD_ERROR,
             hint: `The lines above say what failed; the complete output is ${result.log}.`,
@@ -517,7 +625,8 @@ export function runReport(result: TestRunResult, extra: VerdictFields = {}): Tes
 /**
  * The report of a negative control. A control that failed (`missed`,
  * `wrong-red`, `baseline-red`) ends with `control-<outcome>` and exit 5; one
- * whose engine moved under it ends with `control-inconclusive` and exit 14.
+ * whose engine moved under it, or whose browser could not start, ends with
+ * `control-inconclusive` and exit 14.
  *
  * @param control - The control
  * @param extra - Further verdict fields
@@ -539,5 +648,53 @@ export function controlReport(control: ControlResult, extra: VerdictFields = {})
     pass,
     fields,
     ...(failure === undefined ? {} : { failure }),
+  };
+}
+
+/**
+ * The report of a run that had to stay green under a diff: the run's own
+ * report with `control=held`. A red run ends with `control-not-held` and exit
+ * 5, naming the first red (`control-red=` on the verdict line); one that
+ * judged nothing stays inconclusive.
+ *
+ * @param held - The run under the diff
+ * @param extra - Further verdict fields
+ */
+export function heldReport(held: MutatedRun, extra: VerdictFields = {}): TestReport {
+  const { mutated: run, restoreBuild } = held;
+  const report = runReport(run, extra);
+  const control = run.pass ? 'held' : run.reason === 'inconclusive' ? 'inconclusive' : 'not-held';
+  const fields = { ...report.fields, control, 'control-restore-build': restoreBuild };
+  const document = { ...report.document, control };
+  if (control !== 'not-held') {
+    const lines = run.pass ? ['The tests stayed green with the diff applied.'] : [];
+    return { ...report, lines: [...report.lines, ...lines], document, fields };
+  }
+  const file = run.dispatches.flatMap((entry) => entry.files).find((entry) => entry.unexpected);
+  const [red] = file?.failures ?? [];
+  const first =
+    file === undefined
+      ? `reason=${run.reason ?? 'unknown'}`
+      : `${file.test}, ${red === undefined ? `which ended ${file.status ?? 'unfinished'}` : describeLabels([red])}`;
+  return {
+    ...report,
+    lines: [
+      ...report.lines,
+      `Not held: the tests went red with the diff applied, first at ${first}.`,
+    ],
+    document,
+    fields: {
+      ...fields,
+      reason: 'control-not-held',
+      'control-red': red === undefined ? undefined : red.assertion || red.message,
+    },
+    failure: new FireForgeError(
+      'control-not-held',
+      `The tests did not stay green with the diff applied: the first red is ${first}.`,
+      {
+        exitCode: ExitCode.BUILD_ERROR,
+        hint: `The lines above say what failed; the complete output is ${run.log}.`,
+      }
+    ),
   };
 }

@@ -9,15 +9,15 @@
  * context, and the patches are the groups of `groups.ts`, each named after
  * its group's ID. The plan is a
  * function of the owned files and the pin: planning twice gives the same
- * bytes, and an edit to one file changes only that file's patch and the
- * manifest source.
+ * bytes, and an edit that leaves the groups as they are changes only that
+ * file's patch and the manifest source.
  */
+import type { Pristine } from '../engine/index.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { hash } from '../kernel/hash.js';
 import type { SourceProject } from '../project/index.js';
 import { exportedPatchName, planGroups } from './groups.js';
 import { diffSections, writeDeltaTrees } from './objects.js';
-import type { Pristine } from './records.js';
 import { readSourceTree } from './tree.js';
 
 /** One patch of the planned queue. */

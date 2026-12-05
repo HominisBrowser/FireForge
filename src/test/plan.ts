@@ -15,7 +15,7 @@
 import { join, posix } from 'node:path';
 
 import { usageError } from '../cli/command.js';
-import { ExitCode, FireForgeError } from '../kernel/errors.js';
+import { errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, readTextIfExists, walkFiles } from '../kernel/fs.js';
 import { globToRegExp } from '../kernel/glob.js';
 import { escapeRegExp } from '../kernel/text.js';
@@ -79,6 +79,10 @@ export interface TestRequest {
   coverageDir?: string;
   /** Run after every repetition exited clean; a nonzero exit is red. */
   validate?: Validator;
+  /** Run the harness, and the browser under it, at background priority. */
+  throttle?: boolean;
+  /** Absolute files or directories copied into the test profile's root, each under its base name. */
+  profileFiles?: readonly string[];
 }
 
 /** A resolved, validated test run. */
@@ -230,7 +234,7 @@ async function resolveFile(
   );
 }
 
-/** Every test the manifests under a directory list inside it. */
+/** Every test the manifests under a directory, or a few above it, list inside it. */
 async function resolveDirectory(
   engineDir: string,
   manifests: Manifests,
@@ -245,17 +249,38 @@ async function resolveDirectory(
       if (test.path.startsWith(`${dir}/`)) found.push(test);
     }
   }
+  // A manifest above the directory can list tests inside it.
+  for (const manifest of await manifests.near(`${dir}/`)) {
+    for (const test of await manifestTests(manifests, manifest.path)) {
+      if (test.path.startsWith(`${dir}/`)) found.push(test);
+    }
+  }
   return found;
+}
+
+/**
+ * Whether a normalized request is a glob, which the planner expands instead
+ * of looking it up.
+ *
+ * @param path - A request as {@link normalizeRequest} returns it
+ */
+export const isGlob = (path: string): boolean => GLOB.test(path);
+
+/**
+ * The directory a glob selects below: its leading segments that hold no
+ * wildcard, joined; empty when the first segment has one.
+ *
+ * @param glob - A normalized request that is a glob
+ */
+export function globBase(glob: string): string {
+  const segments = glob.split('/');
+  const first = segments.findIndex((segment) => GLOB.test(segment));
+  return (first === -1 ? segments : segments.slice(0, first)).join('/');
 }
 
 /** The engine files a glob matches, walking only below its fixed prefix. */
 async function expandGlob(engineDir: string, glob: string): Promise<string[]> {
-  const segments = glob.split('/');
-  const fixed = segments.slice(
-    0,
-    segments.findIndex((segment) => GLOB.test(segment))
-  );
-  const base = fixed.join('/');
+  const base = globBase(glob);
   const pattern = globToRegExp(glob);
   const files = await walkFiles(join(engineDir, base), skipBuildOutput);
   return files
@@ -263,7 +288,14 @@ async function expandGlob(engineDir: string, glob: string): Promise<string[]> {
     .filter((file) => pattern.test(file));
 }
 
-function normalizeRequest(path: string): string {
+/**
+ * An engine-relative request as the planner reads it: slashes, no leading
+ * `engine/`, no trailing slash.
+ *
+ * @param path - A declared test file, directory, manifest or glob
+ * @throws `invalid-argument` for a path outside the engine
+ */
+export function normalizeRequest(path: string): string {
   const clean = posix
     .normalize(path.replaceAll('\\', '/').replace(/^engine\//, ''))
     .replace(/\/+$/, '');
@@ -277,6 +309,38 @@ function normalizeRequest(path: string): string {
     throw usageError(`${path} is not an engine-relative path`);
   }
   return clean;
+}
+
+/** The refusal of a requested path the engine does not hold; `unsplit` when it reads as several. */
+function missingPath(path: string, unsplit: boolean): FireForgeError {
+  return unsplit
+    ? refusal(
+        'test-path-missing',
+        `${path} does not exist in the engine: the one argument seems to hold several paths, which the shell did not split`,
+        'Pass each path as an argument of its own: in zsh an unquoted variable is not split, so write ${=FILES} or use an array.'
+      )
+    : refusal(
+        'test-path-missing',
+        `${path} does not exist in the engine`,
+        'A test that comes from the owned changes appears once they are applied to the workspace.'
+      );
+}
+
+/**
+ * Refuses a requested path the engine does not hold, as {@link resolveTests}
+ * does, for a caller that can tell before it has a workspace. A glob is left
+ * to the planner, which expands it.
+ *
+ * @param paths - Engine-relative files, directories, manifests or globs
+ * @param lacks - Of the paths it is given, those the engine does not hold
+ * @throws `test-path-missing`
+ */
+export async function refuseMissingPaths(
+  paths: readonly string[],
+  lacks: (paths: string[]) => Promise<string[]>
+): Promise<void> {
+  const [path] = await lacks(paths.map(normalizeRequest).filter((path) => !GLOB.test(path)));
+  if (path !== undefined) throw missingPath(path, /\s/.test(path));
 }
 
 /**
@@ -305,13 +369,13 @@ export async function resolveTests(
         if (!(resolved instanceof FireForgeError)) tests.push(resolved);
       }
     } else {
-      const info = await pathInfo(join(engineDir, path));
-      if (info === undefined) {
-        throw refusal(
-          'test-path-missing',
-          `${path} does not exist in the engine`,
-          'A test that comes from the owned changes appears once they are applied to the workspace.'
-        );
+      // A path too long for the file system is a list the shell did not split, as one with whitespace is.
+      const info = await pathInfo(join(engineDir, path)).catch((error: unknown) => {
+        if (errnoCode(error) === 'ENAMETOOLONG') return 'unsplit' as const;
+        throw error;
+      });
+      if (info === 'unsplit' || info === undefined) {
+        throw missingPath(path, info === 'unsplit' || /\s/.test(path));
       }
       if (info.kind === 'directory') tests = await resolveDirectory(engineDir, manifests, path);
       else if (await manifests.isManifest(path)) {
@@ -342,7 +406,9 @@ export async function resolveTests(
 
 /**
  * Cuts resolved tests into the invocations of one repetition: xpcshell files
- * in one, generic manifests in one, and mochitest files as the mode asks.
+ * in one, generic manifests in one, and mochitest files as the mode asks: all
+ * in one invocation, or an invocation each, which for `standalone` also tells
+ * the harness that it runs each file on its own.
  *
  * @param tests - Resolved tests, sorted
  * @param mode - The dispatch mode
@@ -355,11 +421,14 @@ export function planDispatches(
     tests.filter((test) => test.suite === suite).map((test) => test.path);
   const mochitest = of('mochitest');
   const dispatches: PlannedDispatch[] = [];
-  if (mode === 'shards') {
-    for (const path of mochitest)
-      dispatches.push({ suite: 'mochitest', paths: [path], restart: false });
+  if (mode === 'shards' || mode === 'standalone') {
+    // A harness that restarts between files also restarts its servers for each, checking and
+    // binding its ports again; one invocation per file puts every such start in a turn of its own.
+    for (const path of mochitest) {
+      dispatches.push({ suite: 'mochitest', paths: [path], restart: mode === 'standalone' });
+    }
   } else if (mochitest.length > 0) {
-    dispatches.push({ suite: 'mochitest', paths: mochitest, restart: mode === 'standalone' });
+    dispatches.push({ suite: 'mochitest', paths: mochitest, restart: false });
   }
   for (const suite of ['xpcshell', 'generic'] as const) {
     const paths = of(suite);
@@ -460,6 +529,15 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
   if (request.coverageDir !== undefined && dispatches.some((entry) => entry.suite === 'generic')) {
     throw usageError(
       '--coverage needs mochitest or xpcshell tests; reftest manifests have no coverage'
+    );
+  }
+  if (
+    (request.profileFiles ?? []).length > 0 &&
+    dispatches.some((entry) => entry.suite !== 'mochitest')
+  ) {
+    throw usageError(
+      '--profile-file needs mochitest files only',
+      'The xpcshell and reftest harnesses take no file for their profile.'
     );
   }
   return { ...request, tests, dispatches, repeat, headed: request.headed === true };

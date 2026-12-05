@@ -12,69 +12,100 @@
  *
  * `refs/fireforge/verified` moves to the commit, by compare-and-swap against
  * the value it had when the gate started and fast-forward only, when every
- * entry passed and every declared acceptance is recorded for the commit's
+ * entry passed and every acceptance the commit owes is recorded for its
  * tree. A passed run whose acceptances are outstanding is `pending`; the
  * next gate reads the recorded pass instead of running again. A commit that
  * differs from the verified one only in `gate.documents` paths needs `check`
  * alone; one that also changes the diff file of a declared control, or
  * `gate.controls`, needs `check`, the build and the controls that changed.
  *
+ * A full run leaves two kinds of declared entries out, and neither counts
+ * against the commit: a lane whose `paths` no change since the verified
+ * commit matches (`gateLanes.ts`), and the entries marked `deep`, which only
+ * a deep run runs. A deep run is one that was asked for, or a landing gate
+ * of a commit for which a deep run has been owed longer than the project
+ * allows; when it ends verified, `refs/fireforge/deep` moves to the commit
+ * as well (`gateDeep.ts`). In the second kind the deep entries are judged as
+ * a deep run of the commit judges them: one that is not a pass, or an
+ * acceptance that stands on one and is not recorded, keeps the deep ref where
+ * it is and the deep run owed, and the landing entries alone decide the
+ * verified ref.
+ *
  * An entry that could not judge the commit (a lock that did not come free,
- * an engine that changed under it) is `blocked`, not red: the gate exits with
- * the code of that failure instead of reading the commit as bad.
+ * an engine that changed under it, a volume with too little free space) is
+ * `blocked`, not red: the gate exits with the code of that failure instead
+ * of reading the commit as bad.
+ *
+ * The host is held awake while a run works, and watched while each entry
+ * runs. An entry that is red while the host slept, lost its network or had no
+ * display awake runs once more, and the second run decides: a pass stands, a red on a quiet host
+ * is the commit's, and a red on a host disturbed again is `blocked`. A gate of
+ * a commit whose last run was killed, or ended with nothing red but blocked
+ * entries, continues that run instead of repeating what passed in it.
+ *
+ * One gate runs on a commit at a time in a checkout. A gate that waited for
+ * another gate of its commit reports what that gate recorded, red included,
+ * and runs nothing itself.
+ *
+ * The parts live beside this file: the checked-out commit (`gateHead.ts`),
+ * the declared entries (`gateEntries.ts`), running them (`gateRun.ts`),
+ * acceptances (`gateAccept.ts`) and `gate status` (`gateStatus.ts`).
  */
-import { userInfo } from 'node:os';
-import { join, resolve } from 'node:path';
-
-import { usageError } from '../cli/command.js';
-import { ARTIFACTS_PLACEHOLDER, type GateConfig, type GateLane } from '../config/index.js';
-import { build, runBrowser, type Workspace } from '../engine/index.js';
-import { getConfig, git, isAncestor, resolveRevision, status, updateRef } from '../git/index.js';
+import { withHostAwake } from '../engine/index.js';
+import { isAncestor, resolveRevision, updateRef } from '../git/index.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { ensureDir, readBytesIfExists, remove } from '../kernel/fs.js';
-import { hash } from '../kernel/hash.js';
-import { info, step, verbose } from '../kernel/log.js';
-import { run } from '../kernel/process/index.js';
-import { formatDuration } from '../kernel/time.js';
-import { deployComponents, mutationRoots, withWorkspace } from '../mode/index.js';
+import { matchesGlob } from '../kernel/glob.js';
+import { info, verbose } from '../kernel/log.js';
+import { withWorkspace } from '../mode/index.js';
 import type { Project } from '../project/index.js';
-import {
-  controlReport,
-  type ControlSession,
-  controlSession,
-  planTests,
-  proveBaselines,
-  recordControlRun,
-  runControl,
-  runReport,
-  runTests,
-  settleControls,
-  type TestPlan,
-  validatorEnvironment,
-  writeResults,
-} from '../test/index.js';
+import { type ControlRun, shareControlRun } from '../test/index.js';
 import { type CheckReport, runCheck } from './check.js';
-import { lightChange, type OwedControl, owedControls } from './controls.js';
-import { type LoadSample, sampleLoad } from './hostLoad.js';
-import { attributeLoad, renderLoad } from './load.js';
+import { type OwedControl, owedControls } from './controls.js';
+import { acceptanceState, type NotOwed } from './gateAccept.js';
+import { carriedControls, preflightEntries, staleControls } from './gateCarry.js';
+import { type DeepStatus, deepStatus, recordDeepPass } from './gateDeep.js';
 import {
-  type Acceptance,
-  type Blocked,
-  declarationHash,
+  type Declared,
+  declaredEntries,
+  deepEntryIds,
+  judgedBeforeWait,
+  selectEntries,
+} from './gateEntries.js';
+import { cleanHead, type Head, requireConsumed, requireUnmoved } from './gateHead.js';
+import { inputsHash } from './gateInputs.js';
+import { entryStates, leftOut, type RunScope, shortRun } from './gateLanes.js';
+import {
+  buildAndRun,
+  checkInRun,
+  decidedCheck,
+  lowDisk,
+  showFirstCheck,
+  withLoadNote,
+} from './gateRun.js';
+import {
+  headScenes,
+  type RefreshedScenes,
+  refreshScenes,
+  scenesLanes,
+  storeVerifiedScenes,
+} from './gateScenes.js';
+import { sampleLoad } from './hostLoad.js';
+import { slowHost } from './hostSpeed.js';
+import { decide } from './hostWatch.js';
+import {
+  DEEP_REF,
   dropResult,
   gateDir,
   type GateEntry,
-  type GateLoad,
+  type GateResult,
   hasArtifacts,
+  type NotRun,
+  openFeedbackRecord,
   openRunRecord,
   prepareGateDir,
-  readAcceptances,
   readResult,
   readResumable,
-  readRunningGates,
-  recordAcceptance,
   type Resumable,
-  type RunningGate,
   type RunRecorder,
   VERIFIED_REF,
   withFeedbackDir,
@@ -95,8 +126,23 @@ export interface GateOptions {
   /**
    * Take the passes of the last full run of this commit, tree, FireForge
    * version and gate declaration instead of running those entries again.
+   * Without it, only a run that judged nothing red is continued: one that was
+   * killed, or whose every failed entry was blocked.
    */
   resume?: boolean | undefined;
+  /** Run every entry, and continue no earlier run of the commit. */
+  fresh?: boolean | undefined;
+  /**
+   * Run every control in the gate's scope, whether or not a proof of it
+   * stands: the landing controls, and every declared control with `deep`.
+   */
+  allControls?: boolean | undefined;
+  /** Run every declared lane and stress run, whatever paths it declares. */
+  allLanes?: boolean | undefined;
+  /** Run the deep entries as well, and move the deep ref when the gate ends verified. */
+  deep?: boolean | undefined;
+  /** Wait, `waitMs` at most, for the further workspaces the lanes and the controls may run in. */
+  waitWorkers?: boolean | undefined;
 }
 
 /** What a gate invocation came to. */
@@ -124,422 +170,63 @@ export interface GateReport {
   check?: CheckReport;
   /** Declared acceptances the tree still needs, by ID. */
   pending: string[];
+  /** Declared acceptances nobody recorded and that the commit's change does not owe, each with why. */
+  notOwed: NotOwed[];
   /** Where logs and outputs are, when anything ran. */
   artifacts?: string;
   /** Declared controls with no standing proof in this checkout, each with why. */
   owed: OwedControl[];
-  /** Present when the run was asked to resume: the entries taken from the earlier run, and why none were when it could not. */
+  /**
+   * Present when the run was asked to resume, or continued an earlier run by
+   * itself: the entries taken from that run, and why none were when a resume
+   * that was asked for could not happen.
+   */
   resume?: { reused: string[]; why?: string };
+  /** For a recorded result: when the run that produced it ended. */
+  recordedAt?: string;
+  /**
+   * How long the run the entries come from took by the clock, in
+   * milliseconds, its waits included; absent when nothing ran and for a
+   * recorded result that does not say.
+   */
+  durationMs?: number;
+  /** Set when the recorded result is one another gate of the commit wrote while this one waited for it. */
+  waited?: boolean;
+  /**
+   * The declared entries that were left out and do not count against the
+   * commit: lanes whose `paths` the change does not match, and deep entries
+   * in a landing gate.
+   */
+  notRun: NotRun[];
+  /**
+   * The deep run: whether the deep entries were part of what the entries
+   * report, why when nobody asked for them, and where `refs/fireforge/deep`
+   * is now. In a gate that ran them only for the grace and passed on its
+   * landing entries, what keeps the deep ref where it was: `red`, the deep
+   * entries that did not pass, and `accept`, the acceptances that stand on a
+   * deep entry and are not recorded.
+   */
+  deep: { ran: boolean; why?: string; commit?: string; red?: string[]; accept?: string[] };
 }
 
-interface Head {
-  /** The top directory of the repository's working tree. */
-  repository: string;
-  commit: string;
-  tree: string;
-}
-
-/** The project's checked-out commit. */
-async function headCommit(project: Project): Promise<Head> {
-  const repository = project.checkout.worktree;
-  const commit =
-    repository === undefined ? undefined : await resolveRevision(repository, 'HEAD', 'commit');
-  if (repository === undefined || commit === undefined) {
-    throw new FireForgeError('gate-no-commit', 'The gate judges a commit, and there is none.', {
-      exitCode: ExitCode.GIT_ERROR,
-      hint: 'Commit the project to a git repository first.',
-    });
-  }
-  const tree = await resolveRevision(repository, commit, 'tree');
-  return { repository, commit, tree: tree ?? '' };
-}
-
-/** The project's checked-out commit, refused unless the working tree equals it. */
-async function cleanHead(project: Project): Promise<Head> {
-  const head = await headCommit(project);
-  const dirty = (await status(head.repository)).map((entry) => entry.path);
-  if (dirty.length > 0) {
-    const shown = dirty.slice(0, 20).join('\n  ');
-    throw new FireForgeError(
-      'gate-dirty-tree',
-      `The gate judges a commit, and the working tree differs from it in ${dirty.length} path(s):\n  ${shown}` +
-        (dirty.length > 20 ? `\n  and ${dirty.length - 20} more` : ''),
-      { hint: 'Commit the changes, or remove or ignore the files, then run the gate again.' }
-    );
-  }
-  return head;
-}
-
-interface RunContext {
-  workspace: Workspace;
-  waitMs: number | undefined;
-  /** Shared by the controls of this run: one build restores the engine for all of them. */
-  session: ControlSession;
-  /** How the controls are recorded: a full run, or a feedback subset. */
-  source: 'gate' | 'feedback';
-  /** The commit and tree of a full run, which the controls record they ran against. */
-  head?: { commit: string; tree: string } | undefined;
-  /** Where the run records its progress; absent for a feedback run. */
-  recorder?: RunRecorder | undefined;
-  /** Entries of an earlier run of this commit that stand and are not run again. */
-  reuse?: ReadonlyMap<string, GateEntry> | undefined;
-}
-
-/** How one declared entry came out. */
-interface Judged {
-  pass: boolean;
-  detail: string;
-  /** Set on a red that says nothing about the commit. */
-  blocked?: Blocked | undefined;
-  /** A negative control's outcome. */
-  control?: GateEntry['control'];
-}
-
-/** A declared lane, stress run, control or smoke start, ready to run. */
-interface Declared {
-  /** `kind:id`. */
-  id: string;
-  /** Runs it with `artifacts` as its private output directory. A thrown error is a red. */
-  run: (context: RunContext, artifacts: string) => Promise<Judged>;
-  /** For a control: the plan of its tests, so the unmutated runs of several controls happen before the first mutation. */
-  plan?: (workspace: Workspace) => Promise<TestPlan>;
-}
-
-const expand = (value: string, artifacts: string): string =>
-  value.replaceAll(ARTIFACTS_PLACEHOLDER, artifacts);
-
-type Validate = NonNullable<GateLane['validate']>;
-
-const validator = (
-  project: Project,
-  validate: Validate,
-  artifacts: string
-): { command: string[]; cwd: string } => ({
-  command: validate.command.map((word) => expand(word, artifacts)),
-  cwd: project.root,
-});
-
-function lane(project: Project, declared: GateLane): Declared['run'] {
-  return async ({ workspace, waitMs }, artifacts) => {
-    const env = Object.fromEntries(
-      Object.entries(declared.env ?? {}).map(([name, value]) => [name, expand(value, artifacts)])
-    );
-    const uploadDir = join(artifacts, 'upload');
-    if (declared.uploadDir) await ensureDir(uploadDir);
-    const plan = await planTests(workspace.engineDir, {
-      paths: declared.files,
-      dispatch: declared.dispatch,
-      headed: declared.headed,
-      env,
-      ...(declared.exclude === undefined ? {} : { exclude: declared.exclude }),
-      ...(declared.repeat === undefined ? {} : { repeat: declared.repeat }),
-      ...(declared.machArgs === undefined ? {} : { machArgs: declared.machArgs }),
-      ...(declared.uploadDir ? { uploadDir } : {}),
-      ...(declared.validate === undefined
-        ? {}
-        : { validate: validator(project, declared.validate, artifacts) }),
-    });
-    const result = await runTests(workspace, plan, {
-      keepLog: join(artifacts, 'output.log'),
-      ...(waitMs === undefined ? {} : { waitMs }),
-    });
-    await writeResults(join(artifacts, 'results.json'), runReport(result).document);
-    const files = `${plan.tests.length} test file(s)${plan.repeat > 1 ? ` x ${plan.repeat}` : ''}`;
-    return {
-      pass: result.pass,
-      detail: result.pass ? files : `${files}, reason=${result.reason ?? 'unknown'}`,
-      ...(result.reason === 'inconclusive' ? { blocked: 'inconclusive' as const } : {}),
-    };
-  };
-}
-
-function control(
-  project: Project,
-  declared: NonNullable<GateConfig['controls']>[number]
-): Declared['run'] {
-  return async ({ workspace, waitMs, session, source, head }, artifacts) => {
-    const plan = await planTests(workspace.engineDir, { paths: [declared.test] });
-    const diff = join(project.root, declared.diff);
-    const result = await runControl(
-      workspace,
-      plan,
-      { diff, expect: declared.assertions, roots: await mutationRoots(project) },
-      waitMs === undefined ? {} : { waitMs },
-      session
-    );
-    await recordControlRun(project, {
-      source,
-      id: declared.id,
-      diff,
-      tests: [declared.test],
-      expect: declared.assertions,
-      result,
-      against: head,
-    });
-    await writeResults(join(artifacts, 'results.json'), controlReport(result).document);
-    return {
-      pass: result.outcome === 'caught',
-      detail: result.why === undefined ? result.outcome : `${result.outcome}: ${result.why}`,
-      control: result.outcome,
-      ...(result.outcome === 'inconclusive' ? { blocked: 'inconclusive' as const } : {}),
-    };
-  };
-}
-
-function smoke(
-  project: Project,
-  declared: NonNullable<GateConfig['runs']>[number]
-): Declared['run'] {
-  return async ({ workspace, waitMs }, artifacts) => {
-    await runBrowser(workspace, {
-      smokeExit: declared.smokeExit,
-      headless: declared.headless,
-      captureConsole: join(artifacts, 'console.txt'),
-      ...(declared.args === undefined ? {} : { args: declared.args }),
-      ...(declared.consoleAllowFile === undefined
-        ? {}
-        : { consoleAllowFile: join(project.root, declared.consoleAllowFile) }),
-      ...(waitMs === undefined ? {} : { waitMs }),
-    });
-    const started = `smoke start of ${declared.smokeExit}s`;
-    if (declared.validate === undefined) return { pass: true, detail: started };
-    const { command, cwd } = validator(project, declared.validate, artifacts);
-    const [program = '', ...args] = command;
-    const judged = await run(program, args, {
-      cwd,
-      env: validatorEnvironment(workspace),
-      onLine: info,
-    });
-    return judged.exitCode === 0
-      ? { pass: true, detail: started }
-      : { pass: false, detail: `${started}; its validator exited ${judged.exitCode}` };
-  };
-}
-
-/** Everything the project's gate declares, in the order it runs. */
-function declaredEntries(project: Project): Declared[] {
-  const gate = project.config.gate;
-  return [
-    ...(gate?.lanes ?? []).map((entry) => ({ id: `lane:${entry.id}`, run: lane(project, entry) })),
-    ...(gate?.stress ?? []).map((entry) => ({
-      id: `stress:${entry.id}`,
-      run: lane(project, entry),
-    })),
-    ...(gate?.controls ?? []).map((entry) => ({
-      id: `control:${entry.id}`,
-      run: control(project, entry),
-      plan: (workspace: Workspace) => planTests(workspace.engineDir, { paths: [entry.test] }),
-    })),
-    ...(gate?.runs ?? []).map((entry) => ({ id: `run:${entry.id}`, run: smoke(project, entry) })),
-  ];
-}
-
-/** Whether a name selects a declared entry: its `kind:id`, a bare ID, or `kind:*` for every entry of a kind. */
-const selects = (entry: Declared, name: string): boolean =>
-  entry.id === name ||
-  entry.id.endsWith(`:${name}`) ||
-  (name.endsWith(':*') && entry.id.startsWith(name.slice(0, -1)));
-
-/** The declared entries an invocation named, in the order the gate runs them. */
-function selectEntries(all: readonly Declared[], names: readonly string[]): Declared[] {
-  for (const name of names) {
-    if (!all.some((entry) => selects(entry, name))) {
-      throw usageError(
-        `The gate declares no "${name}"`,
-        all.length === 0
-          ? 'fireforge.json declares no lanes, stress runs, controls or runs under "gate".'
-          : `Declared: ${all.map((entry) => entry.id).join(', ')}.`
-      );
-    }
-  }
-  return all.filter((entry) => names.some((name) => selects(entry, name)));
-}
-
-/** Why a thrown error says nothing about the commit, from the exit code of the failure. */
-function blockedBy(error: unknown): Blocked | undefined {
-  if (!(error instanceof FireForgeError)) return undefined;
-  if (error.exitCode === ExitCode.LOCK_TIMEOUT) return 'lock-timeout';
-  return error.exitCode === ExitCode.INCONCLUSIVE ? 'inconclusive' : undefined;
-}
-
-/** Whether an error is an interrupt, which ends the gate instead of being an entry's result. */
-const isInterrupt = (error: unknown): boolean =>
-  error instanceof FireForgeError &&
-  (error.exitCode === ExitCode.USER_CANCELLED || error.exitCode === ExitCode.TERMINATED);
-
-/** Says what the host was doing when an interrupt ended an entry, and records it with the run. */
-async function noteInterrupt(
-  id: string,
-  startLoad: LoadSample | undefined,
-  recorder: RunRecorder | undefined
-): Promise<void> {
-  const load = await attributeLoad(startLoad);
-  if (load !== undefined) info(`Gate: ${id} was interrupted; ${renderLoad(load)}.`);
-  await recorder?.interrupted(id, load);
-}
-
-async function timed(
-  id: string,
-  artifacts: string | undefined,
-  body: () => Promise<Judged>,
-  recorder?: RunRecorder
-): Promise<GateEntry> {
-  const startedAt = Date.now();
-  const startLoad = sampleLoad();
-  step(`Gate: ${id}`);
-  await recorder?.begin(id);
-  let outcome: Judged;
-  let hint: string | undefined;
-  try {
-    outcome = await body();
-  } catch (error: unknown) {
-    if (isInterrupt(error)) {
-      await noteInterrupt(id, startLoad, recorder);
-      throw error;
-    }
-    outcome = {
-      pass: false,
-      detail: toError(error).message.split('\n')[0] ?? '',
-      blocked: blockedBy(error),
-    };
-    hint = error instanceof FireForgeError ? error.hint : undefined;
-  }
-  const load = outcome.pass ? undefined : await attributeLoad(startLoad);
-  const entry = finish(id, artifacts, startedAt, outcome, { hint, load });
-  await recorder?.complete(entry);
-  return entry;
-}
-
-function finish(
-  id: string,
-  artifacts: string | undefined,
-  startedAt: number,
-  outcome: Judged,
-  extra: { hint?: string | undefined; load?: GateLoad | undefined } = {}
-): GateEntry {
-  const { hint, load } = extra;
-  return {
-    id,
-    status: outcome.pass ? 'pass' : 'fail',
-    detail: outcome.detail,
-    durationMs: Date.now() - startedAt,
-    ranAt: new Date().toISOString(),
-    ...(artifacts === undefined ? {} : { artifacts }),
-    ...(outcome.blocked === undefined ? {} : { blocked: outcome.blocked }),
-    ...(hint === undefined ? {} : { hint }),
-    ...(outcome.control === undefined ? {} : { control: outcome.control }),
-    ...(load === undefined ? {} : { load }),
-  };
-}
-
-/** Deploys the components, builds, and runs `entries`, all in the held workspace. */
-async function buildAndRun(
-  project: Project,
-  entries: readonly Declared[],
-  context: Omit<RunContext, 'session'>,
-  dir: string
-): Promise<GateEntry[]> {
-  const { workspace, waitMs, recorder, reuse } = context;
-  const built = await timed(
-    'build',
-    undefined,
-    async () => {
-      await deployComponents(workspace, { waitMs });
-      const result = await build(workspace, { ui: project.config.gate?.build !== 'full', waitMs });
-      return { pass: true, detail: `${result.kind} build` };
-    },
-    recorder
-  );
-  const session = controlSession();
-  const results = [built];
-  let proven = false;
-  const toRun = entries.filter((entry) => reuse?.has(entry.id) !== true);
-  for (const entry of entries) {
-    const artifacts = entry.id.replace(':', '-');
-    const reused = reuse?.get(entry.id);
-    if (reused !== undefined) {
-      results.push(reused);
-      continue;
-    }
-    if (built.status !== 'pass') {
-      const detail = built.blocked === undefined ? 'the build failed' : 'the build could not run';
-      results.push({ id: entry.id, status: 'skipped', detail, durationMs: 0 });
-      continue;
-    }
-    // Whatever follows the controls uses the build, which must not hold a mutation.
-    if (!entry.id.startsWith('control:')) {
-      await settle(workspace, session, waitMs, results);
-    } else if (!proven) {
-      proven = true;
-      await proveFirst(toRun, workspace, session, waitMs);
-    }
-    // An entry that runs again leaves nothing of an earlier run in its directory.
-    await remove(join(dir, artifacts));
-    await ensureDir(join(dir, artifacts));
-    results.push(
-      await timed(
-        entry.id,
-        artifacts,
-        () => entry.run({ ...context, session }, join(dir, artifacts)),
-        recorder
-      )
-    );
-  }
-  await settle(workspace, session, waitMs, results);
-  return results;
-}
+/** What a run, a recorded result or a check contributes to the report. */
+type Ran = Pick<
+  GateReport,
+  'basis' | 'entries' | 'check' | 'artifacts' | 'resume' | 'recordedAt' | 'waited' | 'durationMs'
+> & {
+  notRun?: NotRun[];
+  /** Whether the deep entries were part of the run. */
+  deepRan?: boolean;
+};
 
 /**
- * Runs the unmutated tests of the controls before the first mutation, so no
- * control needs the engine rebuilt between two mutations to get its baseline.
- * A failure here only means each control runs its own baseline.
+ * The entries that decide the verified ref. In a gate that runs the deep
+ * entries only because `gate.deep.grace` has run out, those are judged as a
+ * deep run of the commit judges them, and count for the deep ref alone.
  */
-async function proveFirst(
-  entries: readonly Declared[],
-  workspace: Workspace,
-  session: ControlSession,
-  waitMs: number | undefined
-): Promise<void> {
-  const planners = entries.flatMap((entry) => (entry.plan === undefined ? [] : [entry.plan]));
-  if (planners.length < 2) return;
-  try {
-    const plans = await Promise.all(planners.map((plan) => plan(workspace)));
-    await proveBaselines(workspace, plans, session, waitMs === undefined ? {} : { waitMs });
-  } catch (error: unknown) {
-    verbose(`The tests of the controls were not run first: ${toError(error).message}`);
-  }
-}
-
-/** Builds the restored engine the controls left owed, and says so on the last control when that build failed. */
-async function settle(
-  workspace: Workspace,
-  session: ControlSession,
-  waitMs: number | undefined,
-  results: GateEntry[]
-): Promise<void> {
-  const settled = await settleControls(workspace, session, waitMs === undefined ? {} : { waitMs });
-  const last = results.findLast((entry) => entry.id.startsWith('control:'));
-  if (settled === 'failed' && last !== undefined) {
-    last.detail = `${last.detail}; the build of the restored engine failed, so the workspace needs "fireforge build"`;
-  }
-}
-
-function checkEntry(check: CheckReport): GateEntry {
-  return {
-    id: 'check',
-    status: check.pass ? 'pass' : 'fail',
-    detail: check.pass ? `${check.steps.length} step(s)` : `failed: ${check.failed.join(', ')}`,
-    durationMs: check.durationMs,
-    ranAt: new Date().toISOString(),
-  };
-}
-
-/** The declared acceptances nobody has recorded for the tree. */
-async function outstanding(project: Project, head: Head): Promise<string[]> {
-  const declared = project.config.gate?.acceptance ?? [];
-  if (declared.length === 0) return [];
-  const recorded = await readAcceptances(head.repository, head.tree);
-  return declared.map((entry) => entry.id).filter((id) => recorded[id] === undefined);
+function counted(project: Project, entries: readonly GateEntry[], grace: boolean): GateEntry[] {
+  const apart = new Set(grace ? deepEntryIds(project) : []);
+  return entries.filter((entry) => !apart.has(entry.id));
 }
 
 /** The controls owed a run, read against the tree when the checkout is clean. */
@@ -553,50 +240,75 @@ async function owedFor(project: Project): Promise<OwedControl[]> {
   }
 }
 
+/** Refuses to start work on a volume with too little free space, or on a host that runs short processes slowly. */
+async function requireDisk(project: Project): Promise<void> {
+  const low = await lowDisk(project);
+  if (low !== undefined) throw low;
+  const slow = await slowHost(project.host);
+  if (slow !== undefined) throw slow;
+}
+
 /** A subset of the declared entries on the working tree as it is: built, run, and nothing recorded. */
 async function feedback(
   project: Project,
   entries: readonly Declared[],
   options: GateOptions
 ): Promise<GateReport> {
-  const { dir, results } = await withFeedbackDir(project, options.waitMs, async (dir) => ({
-    dir,
-    results: await withWorkspace(
+  const startedAt = Date.now();
+  await preflightEntries(judgedBeforeWait(project, entries));
+  await requireDisk(project);
+  // What the controls record they ran against: the commit, when the working tree equals it now.
+  const before = await cleanHead(project).catch(() => undefined);
+  const head = before === undefined ? undefined : { commit: before.commit, tree: before.tree };
+  const run = async (dir: string): Promise<{ dir: string; results: GateEntry[] }> => {
+    // What `gate status` names the entries at work from: no result, and gone when the run ends.
+    const order = ['build', ...entries.map((entry) => entry.id)];
+    const recorder = await openFeedbackRecord(project, dir, order);
+    const results = await withWorkspace(
       project,
       { command: 'gate', waitMs: options.waitMs, workspace: options.workspace },
-      (workspace) =>
-        buildAndRun(
+      async (workspace) => {
+        // The lease may have waited: the commit stands only for a workspace prepared from it.
+        const kept =
+          head !== undefined &&
+          (await requireUnmoved(project, head.commit)
+            .then(() => requireConsumed(workspace, head.commit))
+            .then(
+              () => true,
+              () => false
+            ));
+        const against = kept ? head : undefined;
+        return buildAndRun(
           project,
           entries,
-          { workspace, waitMs: options.waitMs, source: 'feedback' },
+          {
+            workspace,
+            waitMs: options.waitMs,
+            waitWorkers: options.waitWorkers,
+            source: 'feedback',
+            head: against,
+            recorder,
+          },
           dir
-        )
-    ),
-  }));
+        );
+      }
+    ).finally(() => recorder.close());
+    return { dir, results };
+  };
+  const { dir, results } = await withFeedbackDir(project, options.waitMs, run);
   return {
     outcome: 'feedback',
     basis: 'feedback',
     pass: results.every((entry) => entry.status === 'pass'),
     entries: results,
     pending: [],
+    notOwed: [],
     artifacts: dir,
+    durationMs: Date.now() - startedAt,
     owed: await owedFor(project),
+    notRun: [],
+    deep: { ran: false },
   };
-}
-
-/** The error of a gate whose checkout moved while it ran, which makes its result say nothing. */
-async function requireUnmoved(project: Project, commit: string): Promise<void> {
-  const now = await cleanHead(project).catch(() => undefined);
-  if (now?.commit !== commit) {
-    throw new FireForgeError(
-      'gate-tree-moved',
-      'The working tree or HEAD changed while the gate ran, so its result says nothing about the commit.',
-      {
-        exitCode: ExitCode.INCONCLUSIVE,
-        hint: 'Run the gate again and leave the checkout alone.',
-      }
-    );
-  }
 }
 
 /** The declared controls a commit's change makes run again, or undefined when it needs more than that. */
@@ -605,11 +317,8 @@ async function lightRun(
   head: Head,
   verified: string
 ): Promise<{ declared: Declared[]; documentsOnly: boolean } | undefined> {
-  const light = await lightChange(project, verified, head.commit);
+  const light = await shortRun(project, verified, head.commit);
   if (light === undefined) return undefined;
-  // A person who accepted on the output of a control looks at it again: that takes the full run.
-  const evidence = (project.config.gate?.acceptance ?? []).flatMap((entry) => entry.evidence ?? []);
-  if (light.rerun.some((id) => evidence.includes(`control:${id}`))) return undefined;
   const wanted = new Set(light.rerun.map((id) => `control:${id}`));
   const declared = declaredEntries(project).filter((entry) => wanted.has(entry.id));
   return { declared, documentsOnly: light.documentsOnly };
@@ -617,19 +326,25 @@ async function lightRun(
 
 /**
  * The entries of an earlier run of the commit that stand again: declared
- * entries that passed in it and whose output is still in the commit's
- * directory, marked as reused with when they originally ran.
+ * entries that ran and passed in it and whose output is still in the
+ * commit's directory, marked as reused with when they originally ran. A
+ * control that run only carried did not run in it: whether its proof stands
+ * is asked again each time, so it is never taken from a run. With
+ * `allControls` no control is taken.
  */
 async function reusedEntries(
   project: Project,
   commit: string,
   found: Resumable,
-  declared: readonly Declared[]
+  declared: readonly Declared[],
+  allControls: boolean
 ): Promise<Map<string, GateEntry>> {
   const wanted = new Set(declared.map((entry) => entry.id));
   const reused = new Map<string, GateEntry>();
   for (const entry of found.entries) {
     if (entry.status !== 'pass' || !wanted.has(entry.id)) continue;
+    if (entry.carried !== undefined) continue;
+    if (allControls && entry.id.startsWith('control:')) continue;
     if (!(await hasArtifacts(project, commit, entry))) continue;
     reused.set(entry.id, { ...entry, reused: true, ranAt: entry.ranAt ?? found.at });
   }
@@ -637,54 +352,53 @@ async function reusedEntries(
 }
 
 /**
- * A hash of what the gate declares and of the files its entries read by
- * name: the control diffs and the console allow files. The tree does not
- * speak for a file git ignores, so a recorded pass stands, and a run is
- * resumed, only while these hold what they held.
+ * What a full run makes of the recorded run of its commit: the entries that
+ * stand, and what to tell the report. Asked with `--resume`, the passes of
+ * any matching run stand. Unasked, only a run that judged nothing red is
+ * continued: one that was killed, or whose every failed entry was blocked.
+ * So is a run that passed with a red deep entry, which a gate that ran the
+ * deep entries for the grace records: its red was not held against the commit.
  */
-async function inputsHash(project: Project): Promise<string> {
-  const gate = project.config.gate;
-  const named = new Set([
-    ...(gate?.controls ?? []).map((entry) => entry.diff),
-    ...(gate?.runs ?? []).flatMap((entry) =>
-      entry.consoleAllowFile === undefined ? [] : [entry.consoleAllowFile]
-    ),
-  ]);
-  const files: Record<string, string | null> = {};
-  for (const path of [...named].sort()) {
-    const bytes = await readBytesIfExists(resolve(project.root, path)).catch(() => undefined);
-    files[path] = bytes === undefined ? null : hash(bytes);
-  }
-  return declarationHash({ gate: gate ?? null, files });
-}
-
-/** What `--resume` makes of the recorded run: the entries that stand, and what to tell the report. */
 async function planResume(
   project: Project,
   head: Head,
   options: GateOptions,
-  plan: Omit<RunPlanned, 'reuse'>
+  plan: Pick<RunPlanned, 'entries' | 'declaration'>
 ): Promise<{ reuse: Map<string, GateEntry>; resume: GateReport['resume'] }> {
-  const { entries, declaration, partial } = plan;
-  const none = new Map<string, GateEntry>();
-  if (options.resume !== true) return { reuse: none, resume: undefined };
-  if (partial) {
-    return {
-      reuse: none,
-      resume: { reused: [], why: 'this commit needs only part of the gate, which always runs' },
-    };
-  }
+  const { entries, declaration } = plan;
+  const none = { reuse: new Map<string, GateEntry>(), resume: undefined };
+  const asked = options.resume === true;
+  if (options.fresh === true) return none;
   const found = await readResumable(project, head.commit, head.tree, declaration);
   if ('why' in found) {
+    if (!asked) return none;
     info(`Not resuming: ${found.why}. Every entry runs.`);
-    return { reuse: none, resume: { reused: [], why: found.why } };
+    return { ...none, resume: { reused: [], why: found.why } };
   }
-  const reuse = await reusedEntries(project, head.commit, found, entries);
-  info(
-    reuse.size === 0
-      ? `Nothing passed in the ${found.how} run of ${found.at}; every entry runs.`
-      : `Resuming the ${found.how} run of ${found.at}: ${reuse.size} entr${reuse.size === 1 ? 'y' : 'ies'} that passed in it ${reuse.size === 1 ? 'is' : 'are'} not run again; check, the build and the rest run.`
+  const judgedRed = found.entries.some(
+    (entry) => entry.status === 'fail' && entry.blocked === undefined
   );
+  if (!asked && judgedRed && !found.passed) return none;
+  const reuse = await reusedEntries(
+    project,
+    head.commit,
+    found,
+    entries,
+    options.allControls === true
+  );
+  if (!asked && reuse.size === 0) return none;
+  const ended = found.entries.every((entry) => entry.status === 'pass') ? 'finished' : 'blocked';
+  const kept = `${reuse.size} entr${reuse.size === 1 ? 'y' : 'ies'} that passed in it ${reuse.size === 1 ? 'is' : 'are'} not run again; check, the build and the rest run`;
+  if (reuse.size === 0) {
+    info(`Nothing passed in the ${found.how} run of ${found.at}; every entry runs.`);
+  } else if (asked) {
+    info(`Resuming the ${found.how} run of ${found.at}: ${kept}.`);
+  } else {
+    const what = judgedRed
+      ? `run of ${found.at}, which passed on its landing entries`
+      : `${found.how === 'finished' ? ended : 'interrupted'} run of ${found.at}, which judged nothing red`;
+    info(`Continuing the ${what}: ${kept}. "fireforge gate --fresh" runs everything.`);
+  }
   return { reuse, resume: { reused: [...reuse.keys()] } };
 }
 
@@ -696,6 +410,16 @@ interface RunPlanned {
   reuse: ReadonlyMap<string, GateEntry>;
   /** Whether only part of the gate runs, so no result is recorded for the commit. */
   partial: boolean;
+  /** Controls that are not run because a proof of each stands, as the report shows them. */
+  carried?: ReadonlyMap<string, GateEntry>;
+  /** Every declared entry ID in the order the gate runs them, for the order of the result. */
+  order?: readonly string[];
+  /** The declared entries the run leaves out. */
+  notRun?: readonly NotRun[];
+  /** Whether the deep entries are part of the run. */
+  deep?: boolean;
+  /** Whether they are only because the grace has run out: see {@link counted}. */
+  grace?: boolean;
 }
 
 /** Leases a workspace and runs the check, the build and `entries`, recording each entry as it ends. */
@@ -704,9 +428,14 @@ async function executeRun(
   head: Head,
   options: GateOptions,
   planned: RunPlanned
-): Promise<Pick<GateReport, 'basis' | 'entries' | 'check' | 'artifacts'>> {
+): Promise<Ran> {
   const { commit, tree } = head;
   const { entries, declaration, reuse, partial } = planned;
+  const startedAt = Date.now();
+  const carried = [...(planned.carried?.values() ?? [])];
+  // Before anything of an earlier run is removed, and before a workspace is leased.
+  await preflightEntries(judgedBeforeWait(project));
+  await requireDisk(project);
   const dir = await prepareGateDir(project, commit, { keep: reuse.size > 0 });
   const opened = await openRunRecord(project, {
     commit,
@@ -714,12 +443,12 @@ async function executeRun(
     declaration,
     full: !partial,
     order: ['check', 'build', ...entries.map((entry) => entry.id)],
-    carried: [...reuse.values()],
+    carried: [...reuse.values(), ...carried],
   });
   // A killed run never reaches the check that the checkout did not move, so
   // a pass is recorded for a later `--resume` only on a checkout still at the commit.
   const recorder: RunRecorder = {
-    begin: (id) => opened.begin(id),
+    begin: (id, workspace) => opened.begin(id, workspace),
     complete: async (entry) => {
       const stands =
         entry.status !== 'pass' ||
@@ -729,21 +458,42 @@ async function executeRun(
     interrupted: (id, load) => opened.interrupted(id, load),
     close: () => opened.close(),
   };
-  // The new record holds everything the old result did, so the old one can go.
-  if (reuse.size > 0) await dropResult(project, commit);
+  // Once the new record holds everything the old result did, the old one can go.
+  if (reuse.size > 0 && opened.saved) await dropResult(project, commit);
+  const proofs: ControlRun[] = [];
+  const closing = async (check: () => Promise<void>): Promise<void> => {
+    try {
+      await check();
+    } catch (error: unknown) {
+      await recorder.close();
+      throw error;
+    }
+  };
   const ran = await withWorkspace(
     project,
-    { command: 'gate', waitMs: options.waitMs, workspace: options.workspace },
+    {
+      command: 'gate',
+      waitMs: options.waitMs,
+      workspace: options.workspace,
+      // The lease may have waited: the checkout is looked at right before the workspace is prepared from it ...
+      before: () => closing(() => requireUnmoved(project, commit)),
+    },
     async (workspace) => {
-      step('Gate: check');
-      const { check, checked } = await checkInRun(project, workspace, options, recorder);
+      // ... and again once it is, with what was written into the engine compared with the commit's own files.
+      await closing(async () => {
+        await requireUnmoved(project, commit);
+        await requireConsumed(workspace, commit);
+      });
+      const { check, checked } = await checkInRun(project, workspace, options.waitMs, recorder);
       const context = {
         workspace,
         waitMs: options.waitMs,
+        waitWorkers: options.waitWorkers,
         source: 'gate' as const,
         head: { commit, tree },
         recorder,
         reuse,
+        proofs,
       };
       return { check, checked, entries: await buildAndRun(project, entries, context, dir) };
     }
@@ -755,44 +505,356 @@ async function executeRun(
     await recorder.close();
     throw error;
   }
-  const all = [ran.checked, ...ran.entries];
+  // Only now is it known that the controls ran on the commit: their proofs go to the other worktrees.
+  for (const run of proofs) await shareControlRun(project, run);
+  // In the order the gate declares them, with the controls that were carried among those that ran.
+  const position = (id: string): number => (planned.order ?? []).indexOf(id);
+  const all = [
+    ran.checked,
+    ...[...ran.entries, ...carried]
+      .map((entry, index) => ({ entry, index }))
+      .sort((a, b) => position(a.entry.id) - position(b.entry.id) || a.index - b.index)
+      .map(({ entry }) => entry),
+  ];
   // What stands for a commit is a full run; a partial one proves the changed controls and no more.
+  const notRun = [...(planned.notRun ?? [])];
+  const durationMs = Date.now() - startedAt;
   if (!partial) {
     await writeResult(project, {
       commit,
       tree,
-      pass: all.every((e) => e.status === 'pass'),
+      pass: counted(project, all, planned.grace === true).every((e) => e.status === 'pass'),
       entries: all,
       declaration,
+      durationMs,
+      ...(notRun.length === 0 ? {} : { notRun }),
+      ...(planned.deep === true ? { deep: true } : {}),
     });
   }
   await recorder.close();
-  return { basis: partial ? 'controls' : 'run', entries: all, check: ran.check, artifacts: dir };
+  return {
+    basis: partial ? 'controls' : 'run',
+    entries: all,
+    ...(ran.check === undefined ? {} : { check: ran.check }),
+    artifacts: dir,
+    notRun,
+    deepRan: planned.deep === true,
+    durationMs,
+  };
 }
 
-/** Runs the check in the held workspace and records its entry. */
-async function checkInRun(
+/** The check alone, for a commit that changed nothing the build or the tests read. */
+async function checkAlone(
   project: Project,
-  workspace: Workspace,
+  commit: string,
   options: GateOptions,
-  recorder: RunRecorder
-): Promise<{ check: CheckReport; checked: GateEntry }> {
-  await recorder.begin('check');
+  light: { documentsOnly: boolean; notRun: NotRun[] }
+): Promise<Ran> {
+  const { documentsOnly, notRun } = light;
+  info(
+    documentsOnly
+      ? 'Only documents changed since the verified commit; the check alone decides.'
+      : `Only documents, control diffs and gate.controls changed since the verified commit, and ${notRun.length === 0 ? 'no control changed' : 'the controls that changed are deep entries'}; the check alone decides.`
+  );
+  await requireDisk(project);
+  const startedAt = Date.now();
   const startLoad = sampleLoad();
-  let check: CheckReport;
-  try {
-    check = await runCheck(project, { held: workspace, waitMs: options.waitMs });
-  } catch (error: unknown) {
-    if (isInterrupt(error)) await noteInterrupt('check', startLoad, recorder);
-    throw error;
+  const decided = await decide(
+    'check',
+    () => runCheck(project, { waitMs: options.waitMs, workspace: options.workspace }),
+    (ran) => !ran.pass,
+    showFirstCheck
+  );
+  await requireUnmoved(project, commit);
+  return {
+    basis: documentsOnly ? 'documents' : 'controls',
+    entries: [await withLoadNote(decidedCheck(decided, startedAt), startLoad, project.host)],
+    check: decided.result,
+    notRun,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+/**
+ * The recorded result of the commit that answers this gate without a run.
+ * A pass stands whenever it was recorded. A result that did not pass answers
+ * only a gate that waited for the run that wrote it: that run judged the
+ * commit while this gate stood by, and repeating it would say the same after
+ * the same hours. `--resume` and `--fresh` ask for a run and get one.
+ *
+ * @param found - The result recorded for the commit's tree by this FireForge version
+ * @param declaration - The gate as declared, with the files it reads as they are
+ * @param askedAt - When this gate was started (ISO)
+ */
+function standingResult(
+  found: GateResult | undefined,
+  declaration: string,
+  askedAt: string,
+  options: GateOptions
+): (GateResult & { waited: boolean }) | undefined {
+  // A result stands only for the gate as declared, with the files it reads as they were.
+  if (
+    found === undefined ||
+    (found.declaration !== undefined && found.declaration !== declaration)
+  ) {
+    return undefined;
   }
-  const checked = checkEntry(check);
-  if (checked.status !== 'pass') {
-    const load = await attributeLoad(startLoad);
-    if (load !== undefined) checked.load = load;
+  const waited = found.finishedAt > askedAt;
+  if (found.pass) return { ...found, waited };
+  return waited && options.resume !== true && options.fresh !== true
+    ? { ...found, waited }
+    : undefined;
+}
+
+/** What a gate asks of the entries it reports. */
+interface Asked extends RunScope {
+  /** Run every control in the gate's scope. */
+  allControls: boolean;
+  /** Whether the deep entries run only because `gate.deep.grace` has run out. */
+  grace: boolean;
+}
+
+/**
+ * Why a recorded result does not answer this gate although it is of the
+ * gate as declared, or undefined when it does. A control a recorded pass
+ * only carried stands on its proof, not on that run: the pass answers while
+ * each such proof still stands. A lane it left out as not owed must still be
+ * not owed. Asked for every control or every lane, a result in which one did
+ * not run answers nothing, and neither does one without the deep entries
+ * when this gate runs them. A pass in which a deep entry did not pass is one
+ * of a gate that ran the deep entries for the grace, and answers only such a
+ * gate.
+ */
+async function staleResult(
+  project: Project,
+  head: Head,
+  declared: readonly Declared[],
+  found: GateResult,
+  asked: Asked
+): Promise<string | undefined> {
+  const controls = found.entries.filter((entry) => entry.id.startsWith('control:'));
+  const unfit = staleControls(found, declared, asked);
+  if (unfit !== undefined) return unfit;
+  const left = (found.notRun ?? []).filter((entry) => entry.state === 'not-owed');
+  if (asked.allLanes && left.length > 0) {
+    return 'not every lane ran in it, and --all-lanes asks for every one';
   }
-  await recorder.complete(checked);
-  return { check, checked };
+  if (asked.deep && found.deep !== true) {
+    return 'the deep entries did not run in it, and this gate runs them';
+  }
+  if (found.pass && !asked.grace && found.entries.some((entry) => entry.status !== 'pass')) {
+    return 'a deep entry did not pass in it, which only a gate that runs the deep entries for gate.deep.grace leaves to the deep run';
+  }
+  if (!found.pass) return undefined;
+  if (left.length > 0) {
+    const now = await entryStates(project, head, declared, { ...asked, deep: found.deep === true });
+    const owed = left
+      .filter((entry) => now.find((state) => state.id === entry.id)?.state === 'owed')
+      .map((entry) => entry.id);
+    if (owed.length > 0) {
+      return `${owed.join(', ')} ${owed.length === 1 ? 'was' : 'were'} not run in it as not owed, and ${owed.length === 1 ? 'is' : 'are'} owed now`;
+    }
+  }
+  const carried = controls.filter((entry) => entry.carried !== undefined);
+  if (carried.length === 0) return undefined;
+  const standing = await carriedControls(project, head, declared, false, { quiet: true });
+  const lost = carried.filter((entry) => !standing.has(entry.id)).map((entry) => entry.id);
+  return lost.length === 0
+    ? undefined
+    : `${lost.join(', ')} ${lost.length === 1 ? 'was' : 'were'} not run in it, and ${lost.length === 1 ? 'its proof no longer stands' : 'their proofs no longer stand'}`;
+}
+
+/**
+ * Refuses to move the deep ref to a commit that does not descend from the
+ * commit of the last deep pass, unless a rewrite was allowed.
+ *
+ * @throws `gate-deep-not-fast-forward` (exit code 4)
+ */
+async function requireDeepFastForward(
+  head: Head,
+  deepRef: string | undefined,
+  options: GateOptions,
+  forced: boolean
+): Promise<void> {
+  if (
+    deepRef === undefined ||
+    options.allowRewrite === true ||
+    (await isAncestor(head.repository, deepRef, head.commit))
+  ) {
+    return;
+  }
+  throw new FireForgeError(
+    'gate-deep-not-fast-forward',
+    `${DEEP_REF} is at ${deepRef}, which is not an ancestor of ${head.commit}` +
+      (forced ? ', and a deep run has been owed for longer than gate.deep.grace allows.' : '.'),
+    {
+      exitCode: ExitCode.GIT_ERROR,
+      hint: `Gate a descendant of the commit of the last deep pass; --allow-rewrite moves ${DEEP_REF} here anyway.`,
+    }
+  );
+}
+
+/**
+ * Whether this gate runs the deep entries: asked for, or a landing gate of a
+ * commit for which a deep run has been owed for the project's grace or
+ * longer; `status` is where the deep run stands for the commit, when that
+ * could be read.
+ *
+ * @throws `gate-deep-not-fast-forward` (exit code 4) when the deep entries
+ *   would run and the last deep pass is not an ancestor of the commit
+ */
+async function deepScope(
+  head: Head,
+  deepRef: string | undefined,
+  options: GateOptions,
+  status: DeepStatus | undefined
+): Promise<{ deep: boolean; why?: string }> {
+  const forced = options.deep !== true && status?.forced === true;
+  if (options.deep !== true && !forced) return { deep: false };
+  await requireDeepFastForward(head, deepRef, options, forced);
+  if (!forced) return { deep: true };
+  const why =
+    `a deep run has been owed since ${status.owedSince ?? ''} ` +
+    `(${status.reasons.map((entry) => entry.detail).join('; ')}), ` +
+    `which is the ${status.grace ?? 0} day(s) of gate.deep.grace or longer`;
+  info(`This gate runs the deep entries too: ${why}.`);
+  return { deep: true, why };
+}
+
+/** Refuses a commit the verified commit is not an ancestor of, unless a rewrite was allowed. */
+async function requireFastForward(
+  head: Head,
+  verified: string | undefined,
+  options: GateOptions
+): Promise<void> {
+  if (
+    verified === undefined ||
+    options.allowRewrite === true ||
+    (await isAncestor(head.repository, verified, head.commit))
+  ) {
+    return;
+  }
+  throw new FireForgeError(
+    'gate-not-fast-forward',
+    `${VERIFIED_REF} is at ${verified}, which is not an ancestor of ${head.commit}.`,
+    {
+      exitCode: ExitCode.GIT_ERROR,
+      hint:
+        'Gate a descendant of the verified commit: merge the verified commit, or the branch that holds it, ' +
+        'into this one instead of rebasing a verified commit. --allow-rewrite moves the ref here anyway.',
+    }
+  );
+}
+
+/** What the result recorded for the commit contributes, when it answers this gate. */
+async function recordedRun(
+  project: Project,
+  head: Head,
+  declared: readonly Declared[],
+  gate: { declaration: string; askedAt: string; options: GateOptions; asked: Asked }
+): Promise<Ran | undefined> {
+  const found = standingResult(
+    await readResult(project, head.commit, head.tree),
+    gate.declaration,
+    gate.askedAt,
+    gate.options
+  );
+  if (found === undefined) return undefined;
+  const stale = await staleResult(project, head, declared, found, gate.asked);
+  if (stale !== undefined) {
+    info(
+      `The result recorded for this commit at ${found.finishedAt} does not answer this gate: ${stale}.`
+    );
+    return undefined;
+  }
+  info(
+    found.pass
+      ? `This commit passed the gate at ${found.finishedAt}; that result stands.`
+      : `The gate of this commit that was running ended at ${found.finishedAt} without passing. That is its result; nothing runs again.`
+  );
+  return {
+    basis: 'recorded',
+    entries: found.entries,
+    artifacts: gateDir(project, head.commit),
+    recordedAt: found.finishedAt,
+    ...(found.durationMs === undefined ? {} : { durationMs: found.durationMs }),
+    ...(found.waited ? { waited: true } : {}),
+    notRun: found.notRun ?? [],
+    deepRan: found.deep === true,
+  };
+}
+
+/** What a gate that runs something is made of. */
+interface Running {
+  declared: readonly Declared[];
+  options: GateOptions;
+  asked: Asked;
+  declaration: string;
+}
+
+/**
+ * The shorter run of a commit that changed only documents, control diffs and
+ * `gate.controls`: the check, and the build and the controls that changed
+ * when there are any. A control that changed and is a deep entry is left to
+ * the deep run like any other.
+ */
+async function partialRun(
+  project: Project,
+  head: Head,
+  running: Running,
+  light: { declared: Declared[]; documentsOnly: boolean }
+): Promise<Ran> {
+  const { options, declaration } = running;
+  const notRun: NotRun[] = light.declared
+    .filter((entry) => entry.deep)
+    .map((entry) => ({
+      id: entry.id,
+      state: 'deep',
+      why: 'a landing gate leaves it to "fireforge gate --deep"',
+    }));
+  const entries = light.declared.filter((entry) => !entry.deep);
+  if (entries.length === 0) {
+    return checkAlone(project, head.commit, options, {
+      documentsOnly: light.documentsOnly,
+      notRun,
+    });
+  }
+  info(
+    `Only documents, control diffs and gate.controls changed since the verified commit; the check, the build and ${entries.length} control(s) decide.`
+  );
+  const report = await executeRun(project, head, options, {
+    entries,
+    declaration,
+    reuse: new Map<string, GateEntry>(),
+    partial: true,
+    notRun,
+  });
+  const why = 'this commit needs only part of the gate, which always runs';
+  return options.resume === true ? { ...report, resume: { reused: [], why } } : report;
+}
+
+/** The full run: everything declared but what the commit does not owe and what a proof stands for. */
+async function fullRun(project: Project, head: Head, running: Running): Promise<Ran> {
+  const { declared, options, asked, declaration } = running;
+  const notRun = leftOut(await entryStates(project, head, declared, asked));
+  announceLeftOut(notRun);
+  const out = new Set(notRun.map((entry) => entry.id));
+  const owed = declared.filter((entry) => !out.has(entry.id));
+  const carried = await carriedControls(project, head, owed, asked.allControls);
+  const entries = owed.filter((entry) => !carried.has(entry.id));
+  const planned = await planResume(project, head, options, { entries, declaration });
+  const report = await executeRun(project, head, options, {
+    entries,
+    declaration,
+    reuse: planned.reuse,
+    partial: false,
+    carried,
+    order: declared.map((entry) => entry.id),
+    notRun,
+    deep: asked.deep,
+    grace: asked.grace,
+  });
+  return planned.resume === undefined ? report : { ...report, resume: planned.resume };
 }
 
 /** Everything a gate decides for a clean commit, holding the commit's run slot. */
@@ -800,374 +862,231 @@ async function judge(
   project: Project,
   head: Head,
   declared: readonly Declared[],
-  options: GateOptions
+  options: GateOptions,
+  askedAt: string
 ): Promise<GateReport> {
   const { repository, commit, tree } = head;
   const verified = await resolveRevision(repository, VERIFIED_REF, 'commit');
-  const identity = { commit, tree };
-  if (verified === commit) {
-    const basis = 'already-verified';
-    const owed = await owedFor(project);
-    return { outcome: 'verified', basis, pass: true, ...identity, entries: [], pending: [], owed };
-  }
-  if (
-    verified !== undefined &&
-    options.allowRewrite !== true &&
-    !(await isAncestor(repository, verified, commit))
-  ) {
-    throw new FireForgeError(
-      'gate-not-fast-forward',
-      `${VERIFIED_REF} is at ${verified}, which is not an ancestor of ${commit}.`,
-      {
-        exitCode: ExitCode.GIT_ERROR,
-        hint: 'Gate a descendant of the verified commit, or pass --allow-rewrite to move the ref here anyway.',
-      }
-    );
-  }
-
-  let report: Pick<GateReport, 'basis' | 'entries' | 'check' | 'artifacts' | 'resume'>;
-  let resume: GateReport['resume'];
-  const declaration = await inputsHash(project);
-  const found = await readResult(project, commit, tree);
-  // A pass stands only for the gate as declared, with the files it reads as they were.
-  const recorded =
-    found?.pass === true && (found.declaration === undefined || found.declaration === declaration)
-      ? found
-      : undefined;
-  const light =
-    recorded === undefined && verified !== undefined
-      ? await lightRun(project, head, verified)
-      : undefined;
-  if (recorded !== undefined) {
-    info(`This commit passed the gate at ${recorded.finishedAt}; that result stands.`);
-    report = { basis: 'recorded', entries: recorded.entries, artifacts: gateDir(project, commit) };
-  } else if (light !== undefined && light.declared.length === 0) {
-    info(
-      light.documentsOnly
-        ? 'Only documents changed since the verified commit; the check alone decides.'
-        : 'Only documents, control diffs and gate.controls changed since the verified commit, and no control changed; the check alone decides.'
-    );
-    const check = await runCheck(project, { waitMs: options.waitMs, workspace: options.workspace });
-    await requireUnmoved(project, commit);
-    report = {
-      basis: light.documentsOnly ? 'documents' : 'controls',
-      entries: [checkEntry(check)],
-      check,
+  const deepRef = await resolveRevision(repository, DEEP_REF, 'commit');
+  // Every gate that judges a commit keeps the time a deep run is first found owed for it. With
+  // gate.deep declared, a gate that cannot tell where the deep run stands stops: the grace is not
+  // something to switch off by an unreadable record.
+  const due = await deepStatus(project, head, { record: true }).catch((error: unknown) => {
+    if (project.config.gate?.deep !== undefined) throw error;
+    verbose(`Whether a deep run is owed was not read: ${toError(error).message}`);
+    return undefined;
+  });
+  // A deep run of a verified commit still has the deep entries to run, until the deep ref is there too.
+  if (verified === commit && (options.deep !== true || deepRef === commit)) {
+    return {
+      outcome: 'verified',
+      basis: 'already-verified',
+      pass: true,
+      commit,
+      tree,
+      entries: [],
+      pending: [],
+      notOwed: [],
+      owed: await owedFor(project),
+      notRun: [],
+      deep: { ran: false, ...(deepRef === undefined ? {} : { commit: deepRef }) },
     };
-  } else {
-    const entries = light === undefined ? declared : light.declared;
-    if (light !== undefined) {
-      info(
-        `Only documents, control diffs and gate.controls changed since the verified commit; the check, the build and ${light.declared.length} control(s) decide.`
-      );
-    }
-    const planned = await planResume(project, head, options, {
-      entries,
-      declaration,
-      partial: light !== undefined,
-    });
-    resume = planned.resume;
-    report = await executeRun(project, head, options, {
-      entries,
-      declaration,
-      reuse: planned.reuse,
-      partial: light !== undefined,
-    });
   }
+  await requireFastForward(head, verified, options);
+  const scoped = await deepScope(head, deepRef, options, due);
+  const asked: Asked = {
+    verified,
+    deepRef,
+    deep: scoped.deep,
+    allLanes: options.allLanes === true,
+    allControls: options.allControls === true,
+    grace: scoped.why !== undefined,
+  };
+  const declaration = await inputsHash(project);
+  const running = { declared, options, asked, declaration };
+  let report = await recordedRun(project, head, declared, { declaration, askedAt, options, asked });
+  // A recorded result that ran the deep entries moves the deep ref like a run would: the same guard.
+  if (report?.deepRan === true && report.entries.every((entry) => entry.status === 'pass')) {
+    await requireDeepFastForward(head, deepRef, options, false);
+  }
+  if (report === undefined) {
+    // Every control or lane, or the deep entries, were asked for: no shorter run that leaves some out.
+    const whole = asked.allControls || asked.allLanes || asked.deep;
+    const light =
+      verified === undefined || whole ? undefined : await lightRun(project, head, verified);
+    report =
+      light === undefined
+        ? await fullRun(project, head, running)
+        : await partialRun(project, head, running, light);
+  }
+  return conclude(project, head, { verified, deepRef, why: scoped.why }, report);
+}
 
+/** Says, before a run, which declared entries it leaves out. */
+function announceLeftOut(notRun: readonly NotRun[]): void {
+  const lanes = notRun.filter((entry) => entry.state === 'not-owed').map((entry) => entry.id);
+  const deep = notRun.filter((entry) => entry.state === 'deep').length;
+  if (lanes.length > 0) {
+    info(
+      `${lanes.length} lane(s) declare paths that no change since the verified commit matches, and are not run: ${lanes.join(', ')}. "fireforge gate --all-lanes" runs every one.`
+    );
+  }
+  if (deep > 0) {
+    info(`${deep} deep entr${deep === 1 ? 'y is' : 'ies are'} left to "fireforge gate --deep".`);
+  }
+}
+
+/** The scene lanes whose comparison cannot be looked at: unsaved, or passing with none kept for the commit. */
+async function unsavedScenes(
+  project: Project,
+  head: Head,
+  refreshed: RefreshedScenes
+): Promise<RefreshedScenes['unsaved']> {
+  const kept = [
+    ...(await headScenes(project, head)).map((found) => found.lane),
+    ...refreshed.unsaved.map((item) => item.lane),
+  ];
+  const passed = (id: string): boolean =>
+    refreshed.entries.some((e) => e.id === `lane:${id}` && e.status === 'pass');
+  const lost = scenesLanes(project).filter((lane) => !kept.includes(lane.id) && passed(lane.id));
+  return [
+    ...refreshed.unsaved,
+    ...lost.map((lane) => ({ lane: lane.id, why: 'none is kept for this commit' })),
+  ];
+}
+
+/**
+ * What follows the move of the verified ref. What the lanes of the commit
+ * showed is what later commits are compared with, and the deep ref moves when
+ * the deep entries passed as well. In a gate that ran them for the grace and
+ * leaves the deep run owed, the scenes of the deep lanes are not stored: they
+ * become a baseline only with the deep pass that accepts them.
+ *
+ * @returns The commit the deep ref is at
+ */
+async function settle(
+  project: Project,
+  head: Head,
+  deepRef: string | undefined,
+  ran: { entries: readonly GateEntry[]; full: boolean; grace: boolean; deepPass: boolean }
+): Promise<string | undefined> {
+  if (ran.full) {
+    const stored = counted(project, ran.entries, ran.grace && !ran.deepPass);
+    await storeVerifiedScenes(project, head.commit, stored);
+  }
+  // Only after the verified ref: the deep ref never names a commit that is not verified.
+  return ran.deepPass && (await recordDeepPass(head, deepRef)) ? head.commit : deepRef;
+}
+
+/**
+ * What the entries come to: `failed` when one is not a pass, `pending` while
+ * an acceptance the commit owes is not recorded, and otherwise `verified`
+ * once the ref has moved to the commit. A verified gate that ran the deep
+ * entries then moves the deep ref as well. In a gate that ran them only for
+ * the grace (`refs.why`), the landing entries and acceptances decide all of
+ * that, and the deep ref moves when the deep ones passed and are recorded too.
+ */
+async function conclude(
+  project: Project,
+  head: Head,
+  refs: { verified: string | undefined; deepRef: string | undefined; why: string | undefined },
+  report: Ran
+): Promise<GateReport> {
+  const { verified, deepRef } = refs;
+  const identity = { commit: head.commit, tree: head.tree };
   const owed = await owedFor(project);
-  const pass = report.entries.every((entry) => entry.status === 'pass');
-  if (resume !== undefined) report = { ...report, resume };
-  if (!pass) return { outcome: 'failed', pass, ...identity, pending: [], owed, ...report };
+  const grace = refs.why !== undefined;
+  const pass = counted(project, report.entries, grace).every((entry) => entry.status === 'pass');
+  // In a gate that passed, only a deep entry it judged apart can be anything else.
+  const red = pass ? report.entries.filter((e) => e.status !== 'pass').map((e) => e.id) : [];
+  // A lane's comparison made earlier names the baseline that applied then; the one that applies now decides.
+  const full = report.basis === 'run' || report.basis === 'recorded';
+  const refreshed = pass && full ? await refreshScenes(project, head, report.entries) : undefined;
+  const entries = refreshed?.entries ?? report.entries;
+  const lostScenes = refreshed === undefined ? [] : await unsavedScenes(project, head, refreshed);
+  const { notRun = [], deepRan = false, ...ran } = { ...report, entries };
+  const deepAt = (commit: string | undefined, accept: string[] = []): GateReport['deep'] => ({
+    ran: deepRan,
+    ...(deepRan && refs.why !== undefined ? { why: refs.why } : {}),
+    ...(commit === undefined ? {} : { commit }),
+    ...(red.length === 0 ? {} : { red }),
+    ...(accept.length === 0 ? {} : { accept }),
+  });
+  const base = { pass, ...identity, owed, notRun, ...ran };
+  if (!pass) {
+    return { outcome: 'failed', pending: [], notOwed: [], deep: deepAt(deepRef), ...base };
+  }
   // A commit whose product code is the verified commit's shows a person nothing the verified commit did not.
-  const pending =
+  const { notOwed, reopened, unsaved, ...state } =
     report.basis === 'documents' || report.basis === 'controls'
-      ? []
-      : await outstanding(project, head);
-  if (pending.length > 0)
-    return { outcome: 'pending', pass, ...identity, pending, owed, ...report };
-  if (!(await updateRef(repository, VERIFIED_REF, commit, { expect: verified ?? null }))) {
+      ? { pending: [], notOwed: [], reopened: [], unsaved: [], onDeep: [] }
+      : await acceptanceState(project, head, verified ?? null, {
+          deep: deepRan,
+          deepRef: deepRef ?? null,
+          fresh: refreshed?.fresh,
+          unsaved: lostScenes,
+        });
+  for (const entry of reopened) {
+    info(`Acceptance "${entry.id}" was recorded for this tree and is owed again: ${entry.why}.`);
+  }
+  for (const entry of unsaved) info(`Acceptance "${entry.id}" is owed: ${entry.why}.`);
+  // For the grace, an acceptance that stands on a deep entry is owed for the deep ref, as in a deep run.
+  const accept = grace ? state.onDeep : [];
+  const pending = state.pending.filter((id) => !accept.includes(id));
+  if (pending.length > 0) {
+    return { outcome: 'pending', pending, notOwed, deep: deepAt(deepRef, accept), ...base };
+  }
+  // The one place the verified ref moves: compare-and-swap against what it held when the gate started.
+  await requireUnmoved(project, head.commit);
+  if (
+    !(await updateRef(head.repository, VERIFIED_REF, head.commit, { expect: verified ?? null }))
+  ) {
     throw new FireForgeError(
       'gate-ref-moved',
       `${VERIFIED_REF} moved while the gate ran; it was left where the other gate put it.`,
       { exitCode: ExitCode.GIT_ERROR, hint: 'Run "fireforge gate" again.' }
     );
   }
-  return { outcome: 'verified', pass, ...identity, pending, owed, ...report };
+  const deepPass = deepRan && red.length === 0 && accept.length === 0;
+  const deepNow = await settle(project, head, deepRef, { entries, full, grace, deepPass });
+  return { outcome: 'verified', pending, notOwed, deep: deepAt(deepNow, accept), ...base };
 }
+
+/** What `--lane` values name: a glob over the declared `kind:id`s stands for those it matches, anything else for itself. */
+const named = (declared: readonly Declared[], names: readonly string[]): string[] =>
+  names.flatMap((name) => {
+    const ids = declared.map((entry) => entry.id).filter((id) => matchesGlob(id, name));
+    return ids.length === 0 ? [name] : ids;
+  });
 
 /**
  * Runs the gate on the checked-out commit and moves the verified ref when it
- * passed with every acceptance recorded.
+ * passed with every acceptance the commit owes recorded.
  *
  * @param project - The project
  * @param options - See {@link GateOptions}
  * @returns The report; a red gate is a result, not an exception
  * @throws `gate-no-commit` (exit code 4) and `gate-dirty-tree` (exit code 1)
- *   before anything runs; `gate-not-fast-forward` (exit code 4) when the
- *   verified commit is not an ancestor and `allowRewrite` is off;
- *   `gate-tree-moved` (exit code 14) when the working tree or HEAD changed
- *   while the gate ran; `gate-ref-moved` (exit code 4) when another gate
- *   moved the ref meanwhile; `lock-timeout` (exit code 15), also when another
- *   gate on the same commit did not finish in time
+ *   before anything runs; `disk-low` (exit code 14) when a volume the run
+ *   writes to has too little free space to start; `gate-not-fast-forward`
+ *   (exit code 4) when the verified commit is not an ancestor and
+ *   `allowRewrite` is off, and `gate-deep-not-fast-forward` (exit code 4)
+ *   the same for the deep ref of a gate that runs the deep entries; `gate-tree-moved` (exit code 14) when the working
+ *   tree or HEAD changed while the gate ran; `gate-ref-moved` (exit code 4)
+ *   when another gate moved the ref meanwhile; `lock-timeout` (exit code 15),
+ *   also when another gate on the same commit did not finish in time
  */
 export async function runGate(project: Project, options: GateOptions = {}): Promise<GateReport> {
+  const askedAt = new Date().toISOString();
   const declared = declaredEntries(project);
-  if (options.only !== undefined && options.only.length > 0) {
-    return feedback(project, selectEntries(declared, options.only), options);
-  }
-  const head = await cleanHead(project);
-  return withGateRun(project, head.commit, options.waitMs, () =>
-    judge(project, head, declared, options)
-  );
-}
-
-/**
- * The error a command ends with for a report that did not pass: exit code 5
- * when the build or a declared entry is red, as a failed build or test run
- * has, and exit code 1 when only the check is, as `check` has. A report whose
- * every red entry is blocked, because a lock did not come free or the engine
- * changed under it, says nothing about the commit: it ends with the code of
- * that failure (exit code 15 or 14), as the commands that ran the work alone
- * do.
- *
- * @param report - The report
- * @returns Undefined for a report that passed
- */
-export function gateFailure(report: GateReport): FireForgeError | undefined {
-  if (report.pass) return undefined;
-  const failed = report.entries.filter((entry) => entry.status === 'fail');
-  const red = failed.filter((entry) => entry.blocked === undefined).map((entry) => entry.id);
-  const blocked = failed.filter((entry) => entry.blocked !== undefined);
-  const first = blocked[0];
-  if (red.length === 0 && first !== undefined) {
-    const inconclusive = first.blocked === 'inconclusive';
-    return new FireForgeError(
-      inconclusive ? 'gate-inconclusive' : 'lock-timeout',
-      `The gate could not judge the commit: ${blocked.map((entry) => `${entry.id} (${entry.detail})`).join('; ')}.`,
-      {
-        exitCode: inconclusive ? ExitCode.INCONCLUSIVE : ExitCode.LOCK_TIMEOUT,
-        hint:
-          first.hint ??
-          (inconclusive
-            ? 'Run the gate again and leave the engine alone while it runs.'
-            : 'Run the gate again, or pass --wait-lock <seconds> to wait longer.'),
-      }
-    );
-  }
-  const onlyCheck = red.every((id) => id === 'check');
-  return new FireForgeError(
-    onlyCheck ? 'gate-check-failed' : 'gate-failed',
-    `The gate did not pass: ${red.join(', ')}.`,
-    {
-      exitCode: onlyCheck ? ExitCode.GENERAL_ERROR : ExitCode.BUILD_ERROR,
-      hint: 'Fix what each red entry reports above, commit, and run the gate again; "fireforge gate --lane <id>" runs one entry.',
+  // Held from the start, so every wait (another gate of the commit, the outputs, a workspace) is covered.
+  return withHostAwake(project.host, async () => {
+    if (options.only !== undefined && options.only.length > 0) {
+      return feedback(project, selectEntries(declared, named(declared, options.only)), options);
     }
-  );
-}
-
-/**
- * The lines that say which declared controls are owed a run and why.
- *
- * @param owed - From the report or the status
- */
-export function renderOwed(owed: readonly OwedControl[]): string[] {
-  if (owed.length === 0) return [];
-  return [
-    `Controls owed a run (${owed.length}):`,
-    ...owed.map((entry) => `  control:${entry.id}  ${entry.reason}: ${entry.detail}`),
-    'Run them with: fireforge gate --lane "control:*"',
-  ];
-}
-
-/**
- * The report's entries for a person, with what happens next.
- *
- * @param report - The report
- */
-export function renderGate(report: GateReport): string[] {
-  const width = Math.max(...report.entries.map((entry) => entry.id.length), 5);
-  const lines = report.entries.map((entry) => {
-    const time = entry.status === 'skipped' ? '' : formatDuration(entry.durationMs);
-    const status = entry.blocked === undefined ? entry.status : 'blocked';
-    const notes = [
-      ...(entry.reused === true ? [`reused: it ran ${entry.ranAt ?? 'in an earlier run'}`] : []),
-      ...(entry.load === undefined ? [] : [renderLoad(entry.load)]),
-    ];
-    const detail = notes.length === 0 ? entry.detail : `${entry.detail} [${notes.join('; ')}]`;
-    return `${entry.id.padEnd(width)}  ${status.padEnd(7)}  ${time.padStart(6)}  ${detail}`.trimEnd();
+    const head = await cleanHead(project);
+    return withGateRun(project, head.commit, options.waitMs, () =>
+      judge(project, head, declared, options, askedAt)
+    );
   });
-  for (const entry of report.entries) {
-    if (entry.blocked !== undefined && entry.hint !== undefined) {
-      lines.push(`${entry.id}: ${entry.hint}`);
-    }
-  }
-  const reused = report.entries.filter((entry) => entry.reused === true);
-  if (reused.length > 0) {
-    lines.push(
-      `${reused.length} entr${reused.length === 1 ? 'y' : 'ies'} reused from an earlier run of this commit, not run again: ${reused.map((entry) => entry.id).join(', ')}.`
-    );
-  } else if (report.resume?.why !== undefined) {
-    lines.push(`Not resumed: ${report.resume.why}; every entry ran.`);
-  }
-  if (report.artifacts !== undefined) lines.push(`Logs and outputs: ${report.artifacts}`);
-  const short = report.commit?.slice(0, 12) ?? '';
-  if (report.outcome === 'verified') {
-    lines.push(
-      report.basis === 'already-verified'
-        ? `${VERIFIED_REF} is already at ${short}.`
-        : `Gate passed: ${VERIFIED_REF} is now at ${short}.`
-    );
-  } else if (report.outcome === 'pending') {
-    lines.push(`Gate passed for ${short}. It is verified once a person has recorded:`);
-    for (const id of report.pending)
-      lines.push(`  fireforge gate accept ${id} --note "<what you saw>"`);
-    lines.push('Then run "fireforge gate" again; the recorded pass stands and nothing is re-run.');
-  } else if (report.outcome === 'feedback') {
-    lines.push(
-      `${report.pass ? 'Passed' : 'Failed'}. A subset ran on the working tree; nothing was recorded.`
-    );
-  } else if (report.entries.some((entry) => entry.blocked !== undefined)) {
-    lines.push(`Gate could not judge ${short}; ${VERIFIED_REF} stays where it was.`);
-  } else {
-    lines.push(`Gate failed for ${short}; ${VERIFIED_REF} stays where it was.`);
-  }
-  lines.push(...renderOwed(report.owed));
-  return lines;
-}
-
-/** What `gate accept` recorded. */
-export interface AcceptResult {
-  id: string;
-  commit: string;
-  tree: string;
-  acceptance: Acceptance;
-  /** Acceptances the tree still needs. */
-  pending: string[];
-}
-
-/**
- * Records a person's decision for the checked-out commit's tree.
- *
- * @param project - The project
- * @param id - A declared acceptance
- * @param decision - The note, and who decides when not the repository's `user.name` or the login name
- * @throws `invalid-argument` for an undeclared ID, `gate-dirty-tree`,
- *   `gate-evidence-missing` (exit code 1) when a lane the acceptance stands
- *   on has no recorded pass for this tree in this checkout
- */
-export async function acceptGate(
-  project: Project,
-  id: string,
-  decision: { note: string; by?: string | undefined }
-): Promise<AcceptResult> {
-  const declared = project.config.gate?.acceptance ?? [];
-  const entry = declared.find((candidate) => candidate.id === id);
-  if (entry === undefined) {
-    throw usageError(
-      `The gate declares no acceptance "${id}"`,
-      declared.length === 0
-        ? 'fireforge.json declares none under "gate.acceptance".'
-        : `Declared: ${declared.map((candidate) => candidate.id).join(', ')}.`
-    );
-  }
-  const head = await cleanHead(project);
-  const evidence = entry.evidence ?? [];
-  if (evidence.length > 0) {
-    const result = await readResult(project, head.commit, head.tree);
-    const missing = evidence.filter(
-      (name) => result?.entries.find((ran) => ran.id === name)?.status !== 'pass'
-    );
-    if (missing.length > 0) {
-      throw new FireForgeError(
-        'gate-evidence-missing',
-        `"${id}" stands on ${missing.join(', ')}, which ${missing.length === 1 ? 'has' : 'have'} no recorded pass for this commit in this checkout.`,
-        { hint: 'Run "fireforge gate" here first, look at what it produced, then accept.' }
-      );
-    }
-  }
-  const acceptance = {
-    by: decision.by ?? (await getConfig(head.repository, 'user.name')) ?? userInfo().username,
-    at: new Date().toISOString(),
-    note: decision.note,
-    commit: head.commit,
-  };
-  await recordAcceptance(head.repository, head.tree, id, acceptance);
-  return {
-    id,
-    commit: head.commit,
-    tree: head.tree,
-    acceptance,
-    pending: await outstanding(project, head),
-  };
-}
-
-/** Where the verified ref is and what is known about HEAD. */
-export interface GateStatus {
-  head: string;
-  /** Whether the working tree equals HEAD. */
-  clean: boolean;
-  /** The verified commit, or undefined when no gate has passed yet. */
-  verified?: string;
-  /** How HEAD relates to the verified commit. */
-  relation: 'verified' | 'ahead' | 'diverged' | 'unverified';
-  /** Commits on HEAD since the verified one, when HEAD descends from it. */
-  ahead?: number;
-  /** The recorded result of HEAD in this checkout, when it still stands. */
-  result?: { pass: boolean; finishedAt: string; entries: GateEntry[] };
-  /** Recorded and outstanding acceptances of HEAD's tree. */
-  accepted: Record<string, Acceptance>;
-  pending: string[];
-  /** Declared controls with no standing proof in this checkout, each with why. */
-  controls: OwedControl[];
-  /** Gates running in this checkout right now; `onHead` marks the one judging HEAD. */
-  running: (RunningGate & { onHead: boolean })[];
-}
-
-/**
- * Reads where the verified ref is relative to HEAD and what the last gate on
- * HEAD recorded, changing nothing.
- *
- * @param project - The project
- * @throws `gate-no-commit` (exit code 4)
- */
-export async function gateStatus(project: Project): Promise<GateStatus> {
-  const checkedOut = await headCommit(project);
-  const { repository, commit: head, tree } = checkedOut;
-  const verified = await resolveRevision(repository, VERIFIED_REF, 'commit');
-  const descends = verified !== undefined && (await isAncestor(repository, verified, head));
-  const result = await readResult(project, head, tree);
-  const clean = (await status(repository)).length === 0;
-  return {
-    head,
-    clean,
-    ...(verified === undefined ? {} : { verified }),
-    relation:
-      verified === undefined
-        ? 'unverified'
-        : verified === head
-          ? 'verified'
-          : descends
-            ? 'ahead'
-            : 'diverged',
-    ...(descends && verified !== head
-      ? {
-          ahead: Number(
-            (await git(['rev-list', '--count', `${verified}..${head}`], { cwd: repository })).trim()
-          ),
-        }
-      : {}),
-    ...(result === undefined
-      ? {}
-      : {
-          result: { pass: result.pass, finishedAt: result.finishedAt, entries: result.entries },
-        }),
-    accepted: await readAcceptances(repository, tree),
-    pending: await outstanding(project, checkedOut),
-    controls: await owedControls(project, clean ? { tree } : undefined).catch(() => []),
-    running: (await readRunningGates(project).catch(() => [])).map((gate) => ({
-      ...gate,
-      onHead: gate.commit === head,
-    })),
-  };
 }

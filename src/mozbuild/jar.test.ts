@@ -292,6 +292,13 @@ describe('insertJarEntry', () => {
     );
   });
 
+  it('refuses a section whose header is inside a conditional', () => {
+    const text = '#ifdef WIN\na.jar:\n  x/a (a)\n#endif\n';
+    expect(() => insertJarEntry(text, { target: 'x/new', source: 'n' })).toThrow(
+      /inside a preprocessor conditional/
+    );
+  });
+
   it('is a no-op for an existing entry and refuses a different source', () => {
     const text = lines('a.jar:', '  x/a.js (a.js)');
     const same = insertJarEntry(text, { target: 'x/a.js', source: 'a.js' });
@@ -479,6 +486,61 @@ describe('jarReferences', () => {
       ['aboutSupport.xhtml', 'toolkit/content/aboutSupport.xhtml'],
       ['license.html', 'toolkit/content/license.html'],
     ]);
+  });
+
+  it('lists a locale source as the en-US file it names, only when asked', () => {
+    const text = lines(
+      '[localization] @AB_CD@.jar:',
+      '  preview/a.ftl  (../components/a/a.ftl)',
+      '  browser  (%browser/**/*.ftl)',
+      '@AB_CD@.jar:',
+      '  locale/browser/b.properties  (%chrome/browser/b.properties)'
+    );
+    expect(jarReferences('browser/locales/jar.mn', text).map((ref) => ref.token)).toEqual([
+      '../components/a/a.ftl',
+    ]);
+    const refs = jarReferences('browser/locales/jar.mn', text, { locale: true });
+    expect(refs.map((ref) => [ref.kind, ref.token, ref.matcher.exact])).toEqual([
+      ['jar-source', '../components/a/a.ftl', 'browser/components/a/a.ftl'],
+      ['jar-locale-source', '%browser/**/*.ftl', undefined],
+      [
+        'jar-locale-source',
+        '%chrome/browser/b.properties',
+        'browser/locales/en-US/chrome/browser/b.properties',
+      ],
+    ]);
+    const glob = refs[1]?.matcher;
+    expect(glob?.matches('browser/locales/en-US/browser/mybrowser-panel.ftl')).toBe(true);
+    expect(glob?.matches('browser/locales/en-US/browser/preferences/more.ftl')).toBe(true);
+    expect(glob?.matches('browser/locales/en-US/chrome/browser/x.ftl')).toBe(false);
+    expect(glob?.matches('browser/locales/de/browser/x.ftl')).toBe(false);
+  });
+
+  it('reads a locale source from the tree a relativesrcdir line names for its section', () => {
+    const refs = jarReferences(
+      'mobile/android/locales/jar.mn',
+      lines(
+        '@AB_CD@.jar:',
+        '  locale/a.properties  (%chrome/a.properties)',
+        '@AB_CD@.jar:',
+        'relativesrcdir toolkit/locales:',
+        '  locale/b.ftl  (%chrome/global/b.ftl)',
+        '@AB_CD@.jar:',
+        '  locale/c.ftl  (%c.ftl)'
+      ),
+      { locale: true }
+    );
+    expect(refs.map((ref) => ref.matcher.exact)).toEqual([
+      'mobile/android/locales/en-US/chrome/a.properties',
+      'toolkit/locales/en-US/chrome/global/b.ftl',
+      'mobile/android/locales/en-US/c.ftl',
+    ]);
+  });
+
+  it('lists no locale source of an included manifest', () => {
+    expect(
+      jarReferences('a/locales/x.inc.mn', '  locale/a.ftl  (%a.ftl)', { locale: true })
+    ).toEqual([]);
   });
 
   it('lists only the root-relative sources of an included manifest', () => {

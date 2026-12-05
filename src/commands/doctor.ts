@@ -8,7 +8,7 @@ export const doctor = defineCommand({
   summary: 'Diagnose the project and the host',
   description:
     'Checks the configuration, git, the pinned Firefox source, the engine or the workspace ' +
-    'pool, the stored owned changes, interrupted runs, locks, disk space, generated typing ' +
+    'pool, the stored owned changes, interrupted runs, locks, disk space, host speed, generated typing ' +
     'files and the tools externalToolchains declares, and says what to run for anything that ' +
     'is not in order.',
   group: 'Project',

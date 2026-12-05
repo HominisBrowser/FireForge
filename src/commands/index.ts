@@ -31,16 +31,19 @@ import { reset } from './reset.js';
 import { resolve } from './resolve.js';
 import { restore } from './restore.js';
 import { run } from './run.js';
+import { scenes } from './scenes.js';
 import { setup } from './setup.js';
 import { status } from './status.js';
 import { test } from './test.js';
 import { token } from './token.js';
 import { typecheck } from './typecheck.js';
+import { upstream } from './upstream.js';
 import { verify } from './verify.js';
 import { version } from './version.js';
 import { watch } from './watch.js';
 import { wire } from './wire.js';
 import { workspace } from './workspace.js';
+import { worktree } from './worktree.js';
 
 export const commands: readonly Command[] = [
   // Project
@@ -53,6 +56,7 @@ export const commands: readonly Command[] = [
   download,
   bootstrap,
   workspace,
+  worktree,
   // Daily
   status,
   lint,
@@ -63,6 +67,7 @@ export const commands: readonly Command[] = [
   run,
   test,
   gate,
+  scenes,
   watch,
   packageCommand,
   exportCommand,
@@ -76,6 +81,7 @@ export const commands: readonly Command[] = [
   // Source
   override,
   restore,
+  upstream,
   mergeDriver,
   // Authoring
   register,

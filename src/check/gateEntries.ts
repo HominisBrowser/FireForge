@@ -408,7 +408,7 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
         tree: result.tree,
         headed: plan.headed,
         build,
-        dispatches: greenDispatches(result),
+        dispatches: greenDispatches(result, declared.neutral),
       });
     }
     const spread = result.chunks === undefined ? '' : ` in ${result.chunks.length} browsers`;

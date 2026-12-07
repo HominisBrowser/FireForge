@@ -208,8 +208,8 @@ errors name the key path, unknown keys are refused with the nearest known key, a
   verified last, per repository and gate lane).
 - What every worktree of a repository shares lives in git refs under `refs/fireforge/`, each
   moved by compare-and-swap: the verified commit and the commit of the last deep pass, and JSON
-  blobs for the acceptances of a tree, the proofs of the negative controls and the times kept
-  for the deep run.
+  blobs for the acceptances of a tree, the proofs of the negative controls, the passes of the
+  lanes and stress runs that later gates may stand on, and the times kept for the deep run.
 - What is recorded about an engine's content lives beside that engine, in the workspace's state
   directory (`workspaces/<name>/` for a pool workspace, `.fireforge/` for a patch-mode project):
   one file per record (`source-ledger.json`, `furnace-deployment.json`, their journals, test

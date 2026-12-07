@@ -23,7 +23,7 @@ import {
   seedPristine,
   useMachSandbox,
 } from '../testing/engine.js';
-import { readMachLog } from '../testing/firefox.js';
+import { readMachLog, scriptMach } from '../testing/firefox.js';
 import { git } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 
@@ -96,6 +96,30 @@ describe('the daily loop in patch mode', () => {
     },
     60_000
   );
+
+  it('takes a screenshot of the page named after "--", and fails naming the file when none was written', async () => {
+    await seedPristine(host());
+    const project = await makeEngineProject(dir());
+    expect((await cli(project, 'download')).exitCode).toBe(ExitCode.SUCCESS);
+    expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
+    const engine = join(project.root, 'engine');
+    const shot = join(project.root, 'boot.png');
+
+    // The stand-in browser writes nothing, as Firefox does when it takes the file for the page.
+    const missing = await cli(project, 'run', '--screenshot', 'boot.png', '--', 'https://a.test/');
+    expect(missing.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(missing.stderr).toContain(
+      `error[screenshot-missing]: The browser exited 0 without writing the screenshot ${shot}`
+    );
+    const runs = (await readMachLog(engine)).filter((call) => call.args[0] === 'run');
+    expect(runs.at(-1)?.args.slice(-2)).toEqual([`--screenshot=${shot}`, 'https://a.test/']);
+
+    await scriptMach(engine, 'run', { writes: { [shot]: 'picture' } });
+    const taken = await cli(project, 'run', '--screenshot', 'boot.png', '--json');
+    expect(taken.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(taken)).toMatchObject({ exitCode: 0, screenshot: shot });
+    expect(await readFile(shot, 'utf8')).toBe('picture');
+  });
 
   it('takes --jobs and --out only with --release', async () => {
     const project = await makeEngineProject(dir());

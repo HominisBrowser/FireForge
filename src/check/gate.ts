@@ -45,11 +45,14 @@
  *
  * One gate runs on a commit at a time in a checkout. A gate that waited for
  * another gate of its commit reports what that gate recorded, red included,
- * and runs nothing itself.
+ * and runs nothing itself. Of the gates that can move one ref, one runs in
+ * the repository at a time, whichever worktree it runs from, and a running
+ * gate watches the refs it may move at each entry boundary (`gateTurn.ts`).
  *
  * The parts live beside this file: the checked-out commit (`gateHead.ts`),
  * the declared entries (`gateEntries.ts`), running them (`gateRun.ts`),
- * acceptances (`gateAccept.ts`) and `gate status` (`gateStatus.ts`).
+ * acceptances (`gateAccept.ts`), the repository's turns of the refs (`gateTurn.ts`)
+ * and `gate status` (`gateStatus.ts`).
  */
 import { withHostAwake } from '../engine/index.js';
 import { isAncestor, resolveRevision, updateRef } from '../git/index.js';
@@ -75,6 +78,13 @@ import { cleanHead, type Head, requireConsumed, requireUnmoved } from './gateHea
 import { inputsHash } from './gateInputs.js';
 import { entryStates, leftOut, type RunScope, shortRun } from './gateLanes.js';
 import {
+  bringStanding,
+  openPassRecorder,
+  type Standing,
+  standingPasses,
+  standingSources,
+} from './gatePasses.js';
+import {
   buildAndRun,
   checkAndRun,
   decidedCheck,
@@ -89,6 +99,14 @@ import {
   scenesLanes,
   storeVerifiedScenes,
 } from './gateScenes.js';
+import {
+  type ReachedGate,
+  reachedGates,
+  type RefMove,
+  type RefWatch,
+  watchRefs,
+  withGateTurn,
+} from './gateTurn.js';
 import { sampleLoad } from './hostLoad.js';
 import { slowHost } from './hostSpeed.js';
 import { decide } from './hostWatch.js';
@@ -143,6 +161,10 @@ export interface GateOptions {
   deep?: boolean | undefined;
   /** Wait, `waitMs` at most, for the further workspaces the lanes and the controls may run in. */
   waitWorkers?: boolean | undefined;
+  /** Go ahead at once beside a gate of another worktree instead of waiting for the repository's turn of a ref. */
+  allowConcurrent?: boolean | undefined;
+  /** The environment the project was loaded with, for reading the other worktrees. */
+  env?: Readonly<Record<string, string | undefined>> | undefined;
 }
 
 /** What a gate invocation came to. */
@@ -207,6 +229,15 @@ export interface GateReport {
    * deep entry and are not recorded.
    */
   deep: { ran: boolean; why?: string; commit?: string; red?: string[]; accept?: string[] };
+  /** When this gate moved the verified ref: the gates of the other worktrees still running or waiting then. */
+  runningElsewhere?: ReachedGate[];
+  /**
+   * Set on a `failed` gate that also ended early because a ref it would move
+   * left the commit behind: the entries it did not start are `skipped` with
+   * `not started:`. A gate with nothing red that ends so is the error
+   * `gate-ref-moved` instead.
+   */
+  refMoved?: RefMove;
 }
 
 /** What a run, a recorded result or a check contributes to the report. */
@@ -328,9 +359,10 @@ async function lightRun(
  * The entries of an earlier run of the commit that stand again: declared
  * entries that ran and passed in it and whose output is still in the
  * commit's directory, marked as reused with when they originally ran. A
- * control that run only carried did not run in it: whether its proof stands
- * is asked again each time, so it is never taken from a run. With
- * `allControls` no control is taken.
+ * control that run only carried, and a lane that only stood on an earlier
+ * pass, did not run in it: whether the proof or the pass stands is asked
+ * again each time, so neither is taken from a run. With `allControls` no
+ * control is taken.
  */
 async function reusedEntries(
   project: Project,
@@ -344,6 +376,8 @@ async function reusedEntries(
   for (const entry of found.entries) {
     if (entry.status !== 'pass' || !wanted.has(entry.id)) continue;
     if (entry.carried !== undefined) continue;
+    // Whether an earlier pass stands is asked again each time, as a carried control's proof is.
+    if (entry.stood !== undefined) continue;
     if (allControls && entry.id.startsWith('control:')) continue;
     if (!(await hasArtifacts(project, commit, entry))) continue;
     reused.set(entry.id, { ...entry, reused: true, ranAt: entry.ranAt ?? found.at });
@@ -412,6 +446,11 @@ interface RunPlanned {
   partial: boolean;
   /** Controls that are not run because a proof of each stands, as the report shows them. */
   carried?: ReadonlyMap<string, GateEntry>;
+  /**
+   * Entries of `entries` that stand on an earlier pass, unless their output
+   * cannot be brought into the run's directory: then they run.
+   */
+  standing?: ReadonlyMap<string, Standing>;
   /** Every declared entry ID in the order the gate runs them, for the order of the result. */
   order?: readonly string[];
   /** The declared entries the run leaves out. */
@@ -420,6 +459,8 @@ interface RunPlanned {
   deep?: boolean;
   /** Whether they are only because the grace has run out: see {@link counted}. */
   grace?: boolean;
+  /** The refs the gate may move: no entry starts once one has left the commit behind. */
+  watch?: RefWatch;
 }
 
 /** Leases a workspace and runs the check, beside it the build and `entries`, recording each entry as it ends. */
@@ -430,13 +471,20 @@ async function executeRun(
   planned: RunPlanned
 ): Promise<Ran> {
   const { commit, tree } = head;
-  const { entries, declaration, reuse, partial } = planned;
+  const { declaration, reuse, partial } = planned;
   const startedAt = Date.now();
-  const carried = [...(planned.carried?.values() ?? [])];
+  const standing = planned.standing ?? new Map<string, Standing>();
   // Before anything of an earlier run is removed, and before a workspace is leased.
   await preflightEntries(judgedBeforeWait(project));
   await requireDisk(project);
-  const dir = await prepareGateDir(project, commit, { keep: reuse.size > 0 });
+  const dir = await prepareGateDir(project, commit, {
+    keep: reuse.size > 0,
+    spare: standingSources(project, standing),
+  });
+  // An entry whose output cannot be brought here runs after all.
+  const { stood } = await bringStanding(project, head, standing, dir);
+  const entries = planned.entries.filter((entry) => !stood.has(entry.id));
+  const carried = [...(planned.carried?.values() ?? []), ...stood.values()];
   const opened = await openRunRecord(project, {
     commit,
     tree,
@@ -445,8 +493,10 @@ async function executeRun(
     order: ['check', 'build', ...entries.map((entry) => entry.id)],
     carried: [...reuse.values(), ...carried],
   });
+  const passes = openPassRecorder(project, head, declaredEntries(project), dir);
   // A killed run never reaches the check that the checkout did not move, so
-  // a pass is recorded for a later `--resume` only on a checkout still at the commit.
+  // a pass is recorded for a later `--resume`, and for the gates of later
+  // commits, only on a checkout still at the commit.
   const recorder: RunRecorder = {
     begin: (id, workspace) => opened.begin(id, workspace),
     complete: async (entry) => {
@@ -454,9 +504,13 @@ async function executeRun(
         entry.status !== 'pass' ||
         (await cleanHead(project).catch(() => undefined))?.commit === commit;
       await opened.complete(stands ? entry : { ...entry, status: 'skipped' });
+      if (stands && !partial) await passes.record(entry);
+      await planned.watch?.check();
     },
     interrupted: (id, load) => opened.interrupted(id, load),
     close: () => opened.close(),
+    // Each entry boundary looks at the refs the gate may move.
+    halted: async () => planned.watch?.check(),
   };
   // Once the new record holds everything the old result did, the old one can go.
   if (reuse.size > 0 && opened.saved) await dropResult(project, commit);
@@ -789,6 +843,7 @@ interface Running {
   options: GateOptions;
   asked: Asked;
   declaration: string;
+  watch: RefWatch;
 }
 
 /**
@@ -827,6 +882,7 @@ async function partialRun(
     reuse: new Map<string, GateEntry>(),
     partial: true,
     notRun,
+    watch: running.watch,
   });
   const why = 'this commit needs only part of the gate, which always runs';
   return options.resume === true ? { ...report, resume: { reused: [], why } } : report;
@@ -841,31 +897,88 @@ async function fullRun(project: Project, head: Head, running: Running): Promise<
   const owed = declared.filter((entry) => !out.has(entry.id));
   const carried = await carriedControls(project, head, owed, asked.allControls);
   const entries = owed.filter((entry) => !carried.has(entry.id));
-  const planned = await planResume(project, head, options, { entries, declaration });
+  const scope = { ...asked, fresh: options.fresh === true };
+  const standing = await standingPasses(project, head, entries, scope);
+  const planned = await planResume(project, head, options, {
+    entries: entries.filter((entry) => !standing.has(entry.id)),
+    declaration,
+  });
   const report = await executeRun(project, head, options, {
     entries,
     declaration,
     reuse: planned.reuse,
     partial: false,
     carried,
+    standing,
     order: declared.map((entry) => entry.id),
     notRun,
     deep: asked.deep,
     grace: asked.grace,
+    watch: running.watch,
   });
   return planned.resume === undefined ? report : { ...report, resume: planned.resume };
 }
 
-/** Everything a gate decides for a clean commit, holding the commit's run slot. */
+/** The report of a gate of the commit the verified ref is at, which runs nothing. */
+async function alreadyVerified(
+  project: Project,
+  head: Head,
+  deepRef: string | undefined
+): Promise<GateReport> {
+  return {
+    outcome: 'verified',
+    basis: 'already-verified',
+    pass: true,
+    commit: head.commit,
+    tree: head.tree,
+    entries: [],
+    pending: [],
+    notOwed: [],
+    owed: await owedFor(project),
+    notRun: [],
+    deep: { ran: false, ...(deepRef === undefined ? {} : { commit: deepRef }) },
+  };
+}
+
+/** The turns a gate holds while it judges (`gateTurn.ts`). */
+interface Turns {
+  /** A deep run of the commit the verified ref was at: it moves the deep ref alone. */
+  deepOnly: boolean;
+  /** It holds the turn of the deep ref, so it may run the deep entries. */
+  deepTurn: boolean;
+}
+
+/**
+ * The verified commit a deep run that moves the deep ref alone is judged
+ * against: its own commit, which the verified ref was at when the gate began
+ * and which a landing gate may since have advanced it past.
+ *
+ * @throws `gate-ref-moved` (exit code 4) when the ref no longer holds the commit in its history
+ */
+async function stillVerified(head: Head, verified: string | undefined): Promise<string> {
+  if (verified === head.commit) return verified;
+  if (verified !== undefined && (await isAncestor(head.repository, head.commit, verified))) {
+    return head.commit;
+  }
+  throw new FireForgeError(
+    'gate-ref-moved',
+    `${VERIFIED_REF} moved to ${verified ?? '(deleted)'} before this deep run began, which does not descend from ${head.commit}; a deep run that moves only ${DEEP_REF} is one of a verified commit.`,
+    { exitCode: ExitCode.GIT_ERROR, hint: 'Run "fireforge gate --deep" again.' }
+  );
+}
+
+/** Everything a gate decides for a clean commit, holding the commit's run slot and the turns of `turns`. */
 async function judge(
   project: Project,
   head: Head,
   declared: readonly Declared[],
   options: GateOptions,
-  askedAt: string
+  gate: { askedAt: string; turns: Turns }
 ): Promise<GateReport> {
-  const { repository, commit, tree } = head;
-  const verified = await resolveRevision(repository, VERIFIED_REF, 'commit');
+  const { repository, commit } = head;
+  const { askedAt, turns } = gate;
+  const read = await resolveRevision(repository, VERIFIED_REF, 'commit');
+  const verified = turns.deepOnly ? await stillVerified(head, read) : read;
   const deepRef = await resolveRevision(repository, DEEP_REF, 'commit');
   // Every gate that judges a commit keeps the time a deep run is first found owed for it. With
   // gate.deep declared, a gate that cannot tell where the deep run stands stops: the grace is not
@@ -877,22 +990,12 @@ async function judge(
   });
   // A deep run of a verified commit still has the deep entries to run, until the deep ref is there too.
   if (verified === commit && (options.deep !== true || deepRef === commit)) {
-    return {
-      outcome: 'verified',
-      basis: 'already-verified',
-      pass: true,
-      commit,
-      tree,
-      entries: [],
-      pending: [],
-      notOwed: [],
-      owed: await owedFor(project),
-      notRun: [],
-      deep: { ran: false, ...(deepRef === undefined ? {} : { commit: deepRef }) },
-    };
+    return alreadyVerified(project, head, deepRef);
   }
   await requireFastForward(head, verified, options);
-  const scoped = await deepScope(head, deepRef, options, due);
+  // A grace that ran out after this gate chose its turns waits for the next gate, which holds the deep turn.
+  const graced = turns.deepTurn || due === undefined ? due : { ...due, forced: false };
+  const scoped = await deepScope(head, deepRef, options, graced);
   const asked: Asked = {
     verified,
     deepRef,
@@ -902,7 +1005,8 @@ async function judge(
     grace: scoped.why !== undefined,
   };
   const declaration = await inputsHash(project);
-  const running = { declared, options, asked, declaration };
+  const watch = watchRefs(head, { verified, deep: deepRef }, scoped.deep, turns.deepOnly);
+  const running = { declared, options, asked, declaration, watch };
   let report = await recordedRun(project, head, declared, { declaration, askedAt, options, asked });
   // A recorded result that ran the deep entries moves the deep ref like a run would: the same guard.
   if (report?.deepRan === true && report.entries.every((entry) => entry.status === 'pass')) {
@@ -918,7 +1022,12 @@ async function judge(
         ? await fullRun(project, head, running)
         : await partialRun(project, head, running, light);
   }
-  return conclude(project, head, { verified, deepRef, why: scoped.why }, report);
+  return conclude(
+    project,
+    head,
+    { verified, deepRef, why: scoped.why, watch, deepOnly: turns.deepOnly },
+    report
+  );
 }
 
 /** Says, before a run, which declared entries it leaves out. */
@@ -978,6 +1087,27 @@ async function settle(
 }
 
 /**
+ * A ref that left the commit behind while the gate ran ends it. What the
+ * gate judged red is then its result, with the move named beside it; a gate
+ * with nothing red ends `gate-ref-moved`.
+ *
+ * @returns The move, for the report of a red gate
+ * @throws `gate-ref-moved` (exit code 4) when a ref moved and nothing is red
+ */
+async function leftBehind(
+  watch: RefWatch,
+  entries: readonly GateEntry[]
+): Promise<Pick<GateReport, 'refMoved'>> {
+  await watch.check();
+  const refMoved = watch.moved();
+  if (refMoved === undefined) return {};
+  if (!entries.some((entry) => entry.status === 'fail' && entry.blocked === undefined)) {
+    await watch.require();
+  }
+  return { refMoved };
+}
+
+/**
  * What the entries come to: `failed` when one is not a pass, `pending` while
  * an acceptance the commit owes is not recorded, and otherwise `verified`
  * once the ref has moved to the commit. A verified gate that ran the deep
@@ -988,10 +1118,18 @@ async function settle(
 async function conclude(
   project: Project,
   head: Head,
-  refs: { verified: string | undefined; deepRef: string | undefined; why: string | undefined },
+  refs: {
+    verified: string | undefined;
+    deepRef: string | undefined;
+    why: string | undefined;
+    watch: RefWatch;
+    /** A deep run of a verified commit: it moves the deep ref alone. */
+    deepOnly: boolean;
+  },
   report: Ran
 ): Promise<GateReport> {
-  const { verified, deepRef } = refs;
+  const { verified, deepRef, watch } = refs;
+  const moved = await leftBehind(watch, report.entries);
   const identity = { commit: head.commit, tree: head.tree };
   const owed = await owedFor(project);
   const grace = refs.why !== undefined;
@@ -1013,7 +1151,14 @@ async function conclude(
   });
   const base = { pass, ...identity, owed, notRun, ...ran };
   if (!pass) {
-    return { outcome: 'failed', pending: [], notOwed: [], deep: deepAt(deepRef), ...base };
+    return {
+      outcome: 'failed',
+      pending: [],
+      notOwed: [],
+      deep: deepAt(deepRef),
+      ...base,
+      ...moved,
+    };
   }
   // A commit whose product code is the verified commit's shows a person nothing the verified commit did not.
   const { notOwed, reopened, unsaved, ...state } =
@@ -1035,11 +1180,10 @@ async function conclude(
   if (pending.length > 0) {
     return { outcome: 'pending', pending, notOwed, deep: deepAt(deepRef, accept), ...base };
   }
-  // The one place the verified ref moves: compare-and-swap against what it held when the gate started.
+  // The one place the verified ref moves: compare-and-swap against what it held when the gate
+  // started, or the ancestor of the commit it advanced to since.
   await requireUnmoved(project, head.commit);
-  if (
-    !(await updateRef(head.repository, VERIFIED_REF, head.commit, { expect: verified ?? null }))
-  ) {
+  if (!refs.deepOnly && !(await swapVerified(head, watch))) {
     throw new FireForgeError(
       'gate-ref-moved',
       `${VERIFIED_REF} moved while the gate ran; it was left where the other gate put it.`,
@@ -1047,8 +1191,46 @@ async function conclude(
     );
   }
   const deepPass = deepRan && red.length === 0 && accept.length === 0;
-  const deepNow = await settle(project, head, deepRef, { entries, full, grace, deepPass });
+  const deepNow = await settle(project, head, watch.expected(DEEP_REF), {
+    entries,
+    full,
+    grace,
+    deepPass,
+  });
   return { outcome: 'verified', pending, notOwed, deep: deepAt(deepNow, accept), ...base };
+}
+
+/** How often the verified ref is swapped when it advanced on the way to the commit in between. */
+const SWAP_ATTEMPTS = 3;
+
+/**
+ * Moves the verified ref to the commit by compare-and-swap against what the
+ * watch expects it to hold, looking again when it advanced meanwhile.
+ *
+ * @returns Whether it moved
+ * @throws `gate-ref-moved` (exit code 4) when it moved to a commit the gated one does not descend from
+ */
+async function swapVerified(head: Head, watch: RefWatch): Promise<boolean> {
+  for (let attempt = 1; attempt <= SWAP_ATTEMPTS; attempt += 1) {
+    const expect = watch.expected(VERIFIED_REF) ?? null;
+    if (await updateRef(head.repository, VERIFIED_REF, head.commit, { expect })) return true;
+    await watch.require();
+    if ((watch.expected(VERIFIED_REF) ?? null) === expect) return false;
+  }
+  return false;
+}
+
+/**
+ * Whether a gate that holds the verified turn may run the deep entries, and
+ * so takes the deep turn as well: asked for, or the grace has run out. A
+ * state that cannot be read takes the turn.
+ */
+async function runsDeep(project: Project, head: Head, options: GateOptions): Promise<boolean> {
+  if (options.deep === true) return true;
+  return deepStatus(project, head).then(
+    (status) => status.forced,
+    () => true
+  );
 }
 
 /** What `--lane` values name: a glob over the declared `kind:id`s stands for those it matches, anything else for itself. */
@@ -1072,8 +1254,10 @@ const named = (declared: readonly Declared[], names: readonly string[]): string[
  *   `allowRewrite` is off, and `gate-deep-not-fast-forward` (exit code 4)
  *   the same for the deep ref of a gate that runs the deep entries; `gate-tree-moved` (exit code 14) when the working
  *   tree or HEAD changed while the gate ran; `gate-ref-moved` (exit code 4)
- *   when another gate moved the ref meanwhile; `lock-timeout` (exit code 15),
- *   also when another gate on the same commit did not finish in time
+ *   when another gate moved a ref it would move to a commit it does not
+ *   descend from; `lock-timeout` (exit code 15), also when another gate on
+ *   the same commit, or the gate of another worktree holding the
+ *   repository's turn of a ref this gate can move, did not finish in time
  */
 export async function runGate(project: Project, options: GateOptions = {}): Promise<GateReport> {
   const askedAt = new Date().toISOString();
@@ -1084,8 +1268,38 @@ export async function runGate(project: Project, options: GateOptions = {}): Prom
       return feedback(project, selectEntries(declared, named(declared, options.only)), options);
     }
     const head = await cleanHead(project);
-    return withGateRun(project, head.commit, options.waitMs, () =>
-      judge(project, head, declared, options, askedAt)
-    );
+    const turn = { waitMs: options.waitMs, concurrent: options.allowConcurrent, env: options.env };
+    return withGateRun(project, head.commit, options.waitMs, async () => {
+      const verified = await resolveRevision(head.repository, VERIFIED_REF, 'commit');
+      // A gate of the verified commit that runs no deep entry moves nothing and waits for no turn.
+      if (verified === head.commit && options.deep !== true) {
+        return alreadyVerified(
+          project,
+          head,
+          await resolveRevision(head.repository, DEEP_REF, 'commit')
+        );
+      }
+      const judged = async (turns: Turns): Promise<GateReport> => {
+        const report = await judge(project, head, declared, options, { askedAt, turns });
+        if (report.outcome !== 'verified' || report.basis === 'already-verified') return report;
+        if (turns.deepOnly) return report;
+        const reached = await reachedGates(project, head, options.env);
+        return reached.length === 0 ? report : { ...report, runningElsewhere: reached };
+      };
+      // The refs are read once the turns are held, so a move by a gate waited for is judged.
+      if (options.deep === true && verified === head.commit) {
+        return withGateTurn(project, head, [DEEP_REF], turn, () =>
+          judged({ deepOnly: true, deepTurn: true })
+        );
+      }
+      return withGateTurn(project, head, [VERIFIED_REF], turn, async () => {
+        if (!(await runsDeep(project, head, options))) {
+          return judged({ deepOnly: false, deepTurn: false });
+        }
+        return withGateTurn(project, head, [DEEP_REF], turn, () =>
+          judged({ deepOnly: false, deepTurn: true })
+        );
+      });
+    });
   });
 }

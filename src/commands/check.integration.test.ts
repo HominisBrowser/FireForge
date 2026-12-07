@@ -5,7 +5,7 @@
  * workspace a source-mode check takes only when a step needs it.
  */
 import { writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -103,8 +103,8 @@ describe('fireforge check in patch mode', () => {
     expect(red.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(red.stdout).toMatch(/^status +fail .*1 unmanaged$/m);
     expect(red.stdout).toContain(`    unmanaged  ${PANEL}: changed, and no patch holds it`);
-    expect(verdict(red)).toBe(
-      'FIREFORGE-VERDICT: FAIL reason=check-failed failed=status steps=8 passed=2 skipped=5'
+    expect(verdict(red)).toMatch(
+      /^FIREFORGE-VERDICT: FAIL reason=check-failed failed=status steps=8 passed=2 skipped=5 log=\S+status\.log$/
     );
 
     const status = await cli(project, 'check', '--only', 'status', '--json');
@@ -215,6 +215,99 @@ describe('fireforge check in patch mode', () => {
     });
     const only = await cli(project, 'check', '--only', 'record', '--json');
     expect(Object.keys(steps(only))).toEqual(['record']);
+  }, 60_000);
+
+  it('keeps the whole output of a failed step in a log the report and the verdict line name', async () => {
+    // Longer than the lines the report keeps, so only the log still holds the first of them.
+    const noisy = (name: string, exit: number): Record<string, unknown> => ({
+      name,
+      command: [
+        NODE,
+        '-e',
+        `for (let i = 0; i < 100; i++) console.log("${name}-finding-" + i); process.exit(${exit})`,
+      ],
+    });
+    const project = await patchProject({
+      check: { extraSteps: [noisy('audit', 3), noisy('policy', 4), noisy('quiet', 0)] },
+    });
+    const text = async (path: string): Promise<string> => readFile(path, 'utf8');
+    const logPath = (line: string): string =>
+      / (?:whole output: )?(\S+\.log)$/.exec(line)?.[1] ?? '';
+
+    const one = await cli(project, 'check', '--only', 'audit');
+    expect(one.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    // The terminal keeps the last 30 lines, and the line after them names the log.
+    expect(one.stdout).toContain('audit-finding-99');
+    expect(one.stdout).not.toContain('audit-finding-0\n');
+    const named = one.stdout.split('\n').find((line) => line.includes('whole output: ')) ?? '';
+    const only = logPath(named);
+    expect(only).toMatch(/audit\.log$/);
+    expect((await text(only)).split('\n').slice(0, 2)).toEqual([
+      'audit-finding-0',
+      'audit-finding-1',
+    ]);
+    expect(await text(only)).toContain('audit-finding-99');
+    expect(verdict(one)).toBe(
+      `FIREFORGE-VERDICT: FAIL reason=check-failed failed=audit steps=1 passed=0 skipped=0 log=${encodeURI(only)}`
+    );
+
+    // Each failed step has its log: the verdict line names the first and the directory of them all.
+    const two = await cli(
+      project,
+      'check',
+      '--only',
+      'audit',
+      '--only',
+      'policy',
+      '--only',
+      'quiet'
+    );
+    expect(two.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    const fields = Object.fromEntries(
+      verdict(two)
+        .split(' ')
+        .flatMap((pair) => (pair.includes('=') ? [pair.split(/=(.*)/s).slice(0, 2)] : []))
+    ) as Record<string, string>;
+    const auditLog = decodeURIComponent(fields['log'] ?? '');
+    const directory = decodeURIComponent(fields['logs'] ?? '');
+    expect(fields['failed']).toBe('audit,policy');
+    expect(auditLog).toBe(join(directory, 'audit.log'));
+    expect(await text(auditLog)).toContain('audit-finding-0\n');
+    expect(await text(join(directory, 'policy.log'))).toContain('policy-finding-0\n');
+    expect(await exists(join(directory, 'quiet.log'))).toBe(false);
+
+    // The document keeps the report's lines and names the log.
+    const json = await cli(project, 'check', '--only', 'audit', '--json');
+    const audit = steps(json)['audit'] as Step & { log: string };
+    expect(audit.output).toHaveLength(30);
+    expect(audit.output[0]).toBe('audit-finding-70');
+    expect(await text(audit.log)).toContain('audit-finding-0\n');
+    expect(steps(await cli(project, 'check', '--only', 'quiet', '--json'))['quiet']).toMatchObject({
+      log: null,
+    });
+  }, 60_000);
+
+  it('keeps the logs of the newest runs only, by the settings that keep test runs', async () => {
+    const project = await patchProject({
+      check: {
+        extraSteps: [
+          { name: 'audit', command: [NODE, '-e', 'console.log("red"); process.exit(3)'] },
+        ],
+      },
+    });
+    await writeTree(host().root, {
+      'host.json': JSON.stringify({ keepTestRuns: 2, keepRunsHours: 0 }),
+    });
+    const runs = join(project.root, '.fireforge', 'check', 'runs');
+    for (let run = 0; run < 4; run++) {
+      expect((await cli(project, 'check', '--only', 'audit')).exitCode).toBe(
+        ExitCode.GENERAL_ERROR
+      );
+    }
+    expect(await readdir(runs)).toHaveLength(2);
+    // A check that passes makes no directory and drops none.
+    expect((await cli(project, 'check', '--only', 'verify')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await readdir(runs)).toHaveLength(2);
   }, 60_000);
 
   it('reads a step that timed out on an overloaded host as inconclusive, beside a real red too', async () => {

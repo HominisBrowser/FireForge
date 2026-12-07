@@ -232,6 +232,8 @@ describe('runTypecheck', () => {
     expect(report.owned.map((finding) => [finding.path, finding.line, finding.message])).toEqual([
       ['browser/Deep.sys.mjs', 1, failed('the program of browser/Deep.sys.mjs')],
     ]);
+    // A compiler failure is a typecheck error like any other: the command's verdict and exit code follow it.
+    expect(typecheckVerdict(report)).toEqual({ pass: false, errors: 4, warnings: 0 });
   });
 
   it('skips a project that inherits checkJs false, reporting no files checked', async () => {

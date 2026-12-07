@@ -175,6 +175,21 @@ const laneKeys = {
     .describe("Gives the harness a MOZ_UPLOAD_DIR in the run's output directory")
     .default(false),
   machArgs: s.array(machArgument, { min: 1 }).describe('Mach --setpref arguments').optional(),
+  neutral: s
+    .object({
+      env: s
+        .array(s.string({ pattern: /^[A-Z][A-Z0-9_]{0,63}$/, format: 'an env name' }), { min: 1 })
+        .describe("Names of the lane's env that do not change how a test runs")
+        .optional(),
+      uploadDir: s
+        .boolean()
+        .describe('The upload directory does not change how a test runs')
+        .default(false),
+    })
+    .describe(
+      "What of the lane's own env and upload directory does not change how a test runs, so its green can stand as a control's unmutated run"
+    )
+    .optional(),
   validate: validator.optional(),
   browsers: positive
     .describe(
@@ -289,6 +304,21 @@ const scenesSchema = s.object({
     .optional(),
 });
 
+/** What a lane declares neutral that it does not set: a name not in its env, or an upload directory it has none of. */
+function neutralProblem(lane: {
+  env?: Readonly<Record<string, string>> | undefined;
+  uploadDir: boolean;
+  neutral?: { env?: readonly string[] | undefined; uploadDir: boolean } | undefined;
+}): string | undefined {
+  const unknown = (lane.neutral?.env ?? []).find(
+    (name) => lane.env === undefined || !Object.hasOwn(lane.env, name)
+  );
+  if (unknown !== undefined) return `declares ${unknown} neutral, which its env does not set`;
+  return lane.neutral?.uploadDir === true && !lane.uploadDir
+    ? 'declares the upload directory neutral and sets no uploadDir'
+    : undefined;
+}
+
 /** What a lane that asks for several browsers must not also be or name. */
 function splitProblem(lane: {
   browsers?: number | undefined;
@@ -312,14 +342,16 @@ const laneSchema = s
       .describe('Compares the screenshots the lane writes with those of the verified commit')
       .optional(),
   })
-  .refine(splitProblem);
+  .refine(splitProblem)
+  .refine(neutralProblem);
 
 const stressSchema = s
   .object({
     ...laneKeys,
     repeat: positive.describe('How many times the lane runs; every repeat must pass'),
   })
-  .refine(splitProblem);
+  .refine(splitProblem)
+  .refine(neutralProblem);
 
 const gtestSchema = s
   .object({

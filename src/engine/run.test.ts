@@ -86,15 +86,64 @@ describe('runBrowser', () => {
     ).rejects.toMatchObject({ code: 'browser-exited', exitCode: ExitCode.BUILD_ERROR });
   });
 
-  it('takes a screenshot headless in a temporary profile', async () => {
+  it('takes a screenshot headless in a temporary profile, of about:blank when no page is named', async () => {
     const workspace = await builtWorkspace();
     const shot = join(dir(), 'shot.png');
+    await scriptMach(workspace.engineDir, 'run', { writes: { [shot]: 'picture' } });
     const result = await runBrowser(workspace, { screenshot: shot });
     expect(result.screenshot).toBe(shot);
     const args = await lastRun(workspace);
     expect(args.slice(0, 3)).toEqual(['run', '--headless', '-profile']);
-    expect(args.slice(4)).toEqual(['--screenshot', shot]);
+    // The file is joined to the flag: the headless shell reads a bare flag's next argument as the page.
+    expect(args.slice(4)).toEqual([`--screenshot=${shot}`, 'about:blank']);
     expect(existsSync(temporaryProfile(args))).toBe(false);
+  });
+
+  it('takes the screenshot of the page named after "--", and adds none of its own', async () => {
+    const workspace = await builtWorkspace();
+    const shot = join(dir(), 'shot.png');
+    await scriptMach(workspace.engineDir, 'run', { writes: { [shot]: 'picture' } });
+    await runBrowser(workspace, {
+      screenshot: shot,
+      args: ['--window-size', '800,600', 'https://example.org/'],
+    });
+    expect((await lastRun(workspace)).slice(4)).toEqual([
+      `--screenshot=${shot}`,
+      '--window-size',
+      '800,600',
+      'https://example.org/',
+    ]);
+  });
+
+  it('fails when the browser ends without writing the screenshot, and never takes an earlier file for it', async () => {
+    const workspace = await builtWorkspace();
+    const shot = join(dir(), 'shot.png');
+    await writeTree(dir(), { 'shot.png': 'an earlier picture' });
+    await scriptMach(workspace.engineDir, 'run', {
+      stderr: ['Invalid URL passed to loadContentWindow()'],
+      exit: 0,
+    });
+    await expect(runBrowser(workspace, { screenshot: shot })).rejects.toMatchObject({
+      code: 'screenshot-missing',
+      exitCode: ExitCode.BUILD_ERROR,
+      message: `The browser exited 0 without writing the screenshot ${shot}`,
+    });
+    expect(existsSync(shot)).toBe(false);
+    // A browser that aborts is reported the same way: no picture is what the caller asked about.
+    await scriptMach(workspace.engineDir, 'run', { exit: 245 });
+    await expect(runBrowser(workspace, { screenshot: shot })).rejects.toMatchObject({
+      code: 'screenshot-missing',
+      message: `The browser exited 245 without writing the screenshot ${shot}`,
+    });
+  });
+
+  it('refuses a screenshot path that is a directory, and leaves it', async () => {
+    const workspace = await builtWorkspace();
+    await writeTree(dir(), { 'shots/kept.txt': 'kept' });
+    await expect(runBrowser(workspace, { screenshot: join(dir(), 'shots') })).rejects.toMatchObject(
+      { code: 'invalid-argument', exitCode: ExitCode.INVALID_ARGUMENT }
+    );
+    expect(await readFile(join(dir(), 'shots', 'kept.txt'), 'utf8')).toBe('kept');
   });
 });
 

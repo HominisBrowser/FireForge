@@ -29,6 +29,36 @@ const report = (...entries: GateEntry[]): GateReport => ({
   deep: { ran: false },
 });
 
+describe('a red gate that a moved ref also ended', () => {
+  it('names the move after its red, on the verdict line and in the closing lines', () => {
+    const moved: GateReport = {
+      ...report(
+        entry('check'),
+        entry('lane:a', { status: 'fail', detail: 'red' }),
+        entry('lane:b', { status: 'skipped', detail: 'not started: the ref moved' })
+      ),
+      refMoved: {
+        ref: 'refs/fireforge/verified',
+        now: 'c'.repeat(40),
+        why: 'refs/fireforge/verified moved to cccccccccccc while this gate ran, and aaaaaaaaaaaa does not descend from it',
+      },
+    };
+    expect(gateFailure(moved)).toMatchObject({ code: 'gate-failed' });
+    expect(gateVerdict(moved, gateFailure(moved))).toMatchObject({
+      result: 'failed',
+      reason: 'gate-failed',
+      failed: 'lane:a',
+      'ref-moved': 'refs/fireforge/verified',
+    });
+    expect(renderGate(moved)).toContain(
+      'It ended early: refs/fireforge/verified moved to cccccccccccc while this gate ran, and aaaaaaaaaaaa does not descend from it. The entries it did not start are recorded as skipped.'
+    );
+    expect(
+      gateVerdict(report(entry('lane:a', { status: 'fail' })), undefined)['ref-moved']
+    ).toBeUndefined();
+  });
+});
+
 describe('gateFailure', () => {
   it('keeps the exit codes of a product red', () => {
     expect(gateFailure(report(entry('check'), entry('build')))).toBeUndefined();

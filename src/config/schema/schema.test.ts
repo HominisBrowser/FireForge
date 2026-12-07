@@ -705,6 +705,26 @@ describe('gate', () => {
       { lanes: [{ ...lane, env: { OUT: '{lane}/../x' } }] },
       'gate.lanes[0].env: sets OUT to a path outside the run',
     ],
+    [
+      { lanes: [{ ...lane, env: { GUARD: '{artifacts}/g.json' }, neutral: { env: ['OTHER'] } }] },
+      'gate.lanes[0]: declares OTHER neutral, which its env does not set',
+    ],
+    [
+      { lanes: [{ ...lane, neutral: { env: ['GUARD'] } }] },
+      'gate.lanes[0]: declares GUARD neutral, which its env does not set',
+    ],
+    [
+      { stress: [{ ...lane, repeat: 2, neutral: { uploadDir: true } }] },
+      'gate.stress[0]: declares the upload directory neutral and sets no uploadDir',
+    ],
+    [
+      { lanes: [{ ...lane, uploadDir: true, neutral: { machArgs: true } }] },
+      'gate.lanes[0].neutral.machArgs: is not a known key.',
+    ],
+    [
+      { lanes: [{ ...lane, neutral: { env: [] } }] },
+      'gate.lanes[0].neutral.env: must have a length of at least 1 (got 0)',
+    ],
     [{ laneWorkers: 1.5 }, 'gate.laneWorkers: must be an integer'],
     [{ deep: true }, 'gate.deep: must be'],
     [{ deep: { paths: [] } }, 'gate.deep.paths: must have a length of at least 1 (got 0)'],

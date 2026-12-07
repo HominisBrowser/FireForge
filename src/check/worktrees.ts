@@ -186,6 +186,42 @@ async function runningCommands(
   return running;
 }
 
+/** A gate running from another worktree of the repository. */
+export interface WorktreeGate extends RunningGate {
+  /** Top directory of the worktree it runs from. */
+  checkout: string;
+}
+
+/**
+ * The gates running from the other worktrees of the project's repository,
+ * read as `worktree list` reads them: from each worktree's gate locks and
+ * run records, taking no lock and changing nothing. A worktree that holds no
+ * project this version reads runs no gate of it.
+ *
+ * @param project - The project the command runs in
+ * @param env - The environment the project was loaded with
+ */
+export async function gatesElsewhere(
+  project: Project,
+  env: Environment = process.env
+): Promise<WorktreeGate[]> {
+  const repository = project.checkout.worktree;
+  if (repository === undefined) return [];
+  const here = await real(repository);
+  const found: WorktreeGate[] = [];
+  for (const entry of await listWorktrees(repository)) {
+    if (entry.bare || entry.prunable) continue;
+    const path = await real(entry.path);
+    if (path === here || !(await exists(path))) continue;
+    const inside = await projectIn(project, here, path, env);
+    if (inside === undefined) continue;
+    for (const gate of await readRunningGates(inside).catch(() => [])) {
+      found.push({ ...gate, checkout: path });
+    }
+  }
+  return found;
+}
+
 /** Where a worktree's HEAD is relative to the verified commit. */
 async function landing(
   repository: string,

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { dirname } from 'node:path';
+
 import { checkJson, renderCheckSummary, runCheck } from '../check/index.js';
 import { defineCommand, lockWaitMs, opt } from '../cli/command.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
@@ -40,6 +42,11 @@ export const check = defineCommand({
       report.steps.filter((step) => step.status === status).length;
     // Only a check with no red step is inconclusive: a real red stays the verdict.
     const unjudged = report.failed.length === 0 ? report.inconclusive : [];
+    // The logs of the steps the verdict names, in the order it names them.
+    const named = unjudged.length > 0 ? unjudged : report.failed;
+    const logs = report.steps.flatMap((step) =>
+      named.includes(step.name) && step.log !== undefined ? [step.log] : []
+    );
     ctx.out.verdict(report.pass, {
       ...(report.pass
         ? {}
@@ -49,6 +56,9 @@ export const check = defineCommand({
       steps: report.steps.length,
       passed: count('pass'),
       skipped: count('skipped'),
+      // The first named step's log, as `test` names its one log; with several, their directory too.
+      log: logs[0],
+      logs: logs.length > 1 ? dirname(logs[0] ?? '') : undefined,
     });
     if (unjudged.length > 0) {
       throw new FireForgeError(

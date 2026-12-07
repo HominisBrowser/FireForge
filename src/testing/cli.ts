@@ -31,11 +31,15 @@ export const cliJson = (result: CliResult): Record<string, unknown> =>
  * the exit itself) is exercised; use {@link spawnCli} for that.
  *
  * @param args - Arguments after `fireforge`
- * @param options - See {@link ScriptOptions}; `commands` replaces the real command list
+ * @param options - See {@link ScriptOptions}; `commands` replaces the real command list;
+ *   `onStderr` sees each piece of stderr as it is written, for a test that waits on what a running command says
  */
 export async function runCli(
   args: readonly string[],
-  options: ScriptOptions & { commands?: readonly Command[] }
+  options: ScriptOptions & {
+    commands?: readonly Command[];
+    onStderr?: (text: string) => void;
+  }
 ): Promise<CliResult> {
   let stdout = '';
   let stderr = '';
@@ -50,6 +54,7 @@ export async function runCli(
       },
       stderr: (text) => {
         stderr += text;
+        options.onStderr?.(text);
       },
       interactive: false,
     }

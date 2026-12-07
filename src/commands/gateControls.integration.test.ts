@@ -278,6 +278,52 @@ describe('fireforge gate and the baseline of a control', () => {
     expect(await tests(project.engine)).toEqual([A, B, A, B, A, B]);
   }, 300_000);
 
+  it('takes a baseline from a lane whose environment and upload directory it declares neutral, and none when it sets anything else', async () => {
+    const report = { REPORT_JSON: '{artifacts}/report.json' };
+    // Lane a declares all it sets neutral; lane b sets a variable it does not declare.
+    const declared = (neutral: boolean): Record<string, unknown> => ({
+      lanes: [
+        {
+          ...LANE_A,
+          env: report,
+          uploadDir: true,
+          ...(neutral ? { neutral: { env: ['REPORT_JSON'], uploadDir: true } } : {}),
+        },
+        {
+          ...LANE_B,
+          env: { ...report, SUITE_SETTING: 'on' },
+          uploadDir: true,
+          neutral: { env: ['REPORT_JSON'], uploadDir: true },
+        },
+      ],
+      controls: [ONE, TWO],
+    });
+    const project = await patchProject(declared(true));
+    const full = await cli(project, 'gate', '--json');
+    expect(full.exitCode).toBe(ExitCode.SUCCESS);
+    expect(entry(full, 'control:one')).toMatchObject({ control: 'caught', baseline: 'lane:a' });
+    expect(entry(full, 'control:two')).toMatchObject({ control: 'caught', baseline: 'run' });
+    const run = join(project.root, '.fireforge', 'gate', String(json(full)['commit']));
+    expect(await exists(join(run, 'lane-a', 'green.json'))).toBe(true);
+    expect(await exists(join(run, 'lane-b', 'green.json'))).toBe(false);
+    // The lanes, the unmutated run of the file lane b ran, and the mutated runs.
+    expect(await tests(project.engine)).toEqual([A, B, B, A, B]);
+
+    // The same lane without the declaration gives no baseline.
+    const config = JSON.parse(await readFile(join(project.root, 'fireforge.json'), 'utf8')) as {
+      gate: Record<string, unknown>;
+    };
+    config.gate = { ...config.gate, ...declared(false) };
+    await writeFile(join(project.root, 'fireforge.json'), `${JSON.stringify(config, null, 2)}\n`);
+    await commitAll(project.root, 'no neutral declaration');
+    const plain = await cli(project, 'gate', '--all-controls', '--json');
+    expect(plain.exitCode).toBe(ExitCode.SUCCESS);
+    expect(entry(plain, 'control:one')).toMatchObject({ control: 'caught', baseline: 'run' });
+    expect(entry(plain, 'control:two')).toMatchObject({ control: 'caught', baseline: 'run' });
+    const second = join(project.root, '.fireforge', 'gate', String(json(plain)['commit']));
+    expect(await exists(join(second, 'lane-a', 'green.json'))).toBe(false);
+  }, 300_000);
+
   it('runs a control that names a lane the way the lane runs its test, and owes it a run when that way changes', async () => {
     const lane = { ...LANE_A, dispatch: 'standalone', env: { SUITE_SETTING: 'on' } };
     const project = await patchProject({ lanes: [lane], controls: [{ ...ONE, lane: 'a' }, TWO] });

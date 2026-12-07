@@ -559,22 +559,21 @@ describe('the arguments that point a harness at another application', () => {
     binary: 'mine',
   };
 
+  // The paths are built with the host's separator, as the harness receives them.
   it('name the browser binary for mochitest', () => {
     expect(appArguments(app, 'mochitest', [])).toEqual([
-      '--appname=/state/overlays/app-1/Mine.app/Contents/MacOS/mine',
+      `--appname=${join(app.dir, 'Contents', 'MacOS', 'mine')}`,
     ]);
   });
 
   it('name the xpcshell of the bundle, and move an application directory inside the built bundle into it', () => {
+    const xpcshell = `--xpcshell=${join(app.dir, 'Contents', 'MacOS', 'xpcshell')}`;
     expect(
       appArguments(app, 'xpcshell', ['--app-path=/obj/dist/Mine.app/Contents/Resources/browser'])
-    ).toEqual([
-      '--xpcshell=/state/overlays/app-1/Mine.app/Contents/MacOS/xpcshell',
-      '--app-path=/state/overlays/app-1/Mine.app/Contents/Resources/browser',
-    ]);
+    ).toEqual([xpcshell, `--app-path=${join(app.dir, 'Contents', 'Resources', 'browser')}`]);
     // One outside the bundle is what the caller's build has: it stays.
     expect(appArguments(app, 'xpcshell', ['--app-path=/obj/dist/bin/browser'])).toEqual([
-      '--xpcshell=/state/overlays/app-1/Mine.app/Contents/MacOS/xpcshell',
+      xpcshell,
       '--app-path=/obj/dist/bin/browser',
     ]);
   });

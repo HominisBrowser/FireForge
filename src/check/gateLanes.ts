@@ -12,10 +12,21 @@
  * lane was asked for, and when an acceptance the commit may owe stands on
  * the lane. A lane's own tests always count: a change in the directory of
  * one of its `files`, as the checkout holds that directory, owes the lane
- * whatever its `paths` name. A lane without `paths` is always owed.
+ * whatever its `paths` name, and so does a change of a repository file its
+ * validator command or its environment names. A lane without `paths` is
+ * always owed.
  *
  * A deep entry is left out of a landing gate altogether and runs in a deep
  * run. Neither kind of entry left out counts against the commit.
+ *
+ * The same rule, with the commit of an earlier pass of an entry as its base
+ * instead of the verified commit, says whether that pass stands for HEAD
+ * (`owedSincePass`, used by `gatePasses.ts`). Against a pass it also owes
+ * the entry for a change of anything its tests take (`gateTakes.ts`).
+ * Against the verified commit `paths` stays the project's promise of what
+ * reaches the tests from elsewhere; a pass stands in place of a run the
+ * change since the verified commit owes, so it is held to what the tests
+ * read as well.
  */
 import { posix as posixPath, relative } from 'node:path';
 
@@ -32,15 +43,22 @@ import { acceptanceNeeds } from './gateAccept.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { type RangeChange, rangeChange } from './gateRange.js';
+import { namedChange, namedFiles, testTakes } from './gateTakes.js';
 import type { NotRun } from './record.js';
 
 /** Whether a gate runs one declared entry, and why. */
 export interface EntryState {
   /** `kind:id`. */
   id: string;
-  /** `owed`: the gate runs it. `not-owed` and `deep`: it is left out. */
-  state: 'owed' | NotRun['state'];
+  /**
+   * `owed`: the gate runs it. `not-owed` and `deep`: it is left out.
+   * `stood`: owed, and a pass of it at an ancestor stands for HEAD
+   * (`gatePasses.ts`), so the gate does not run it again.
+   */
+  state: 'owed' | 'stood' | NotRun['state'];
   why: string;
+  /** For `stood`: the commit of the pass it stands on. */
+  commit?: string;
 }
 
 /** What a gate knows when it decides what to run. */
@@ -137,6 +155,125 @@ function testDirectory(raw: string): string {
 }
 
 /**
+ * Judges one entry against one base commit, under the rule of
+ * {@link entryStates}. `takes` adds what the entry's tests take
+ * (`gateTakes.ts`), which a pass at the base stands on.
+ */
+type Judge = (
+  entry: Declared,
+  base: { commit: string | undefined; proved: string; landing: string | undefined; takes: boolean }
+) => Promise<EntryState>;
+
+/**
+ * The rule that decides whether an entry with `paths` is owed since a base
+ * commit, with what it reads kept between entries. `landing` is the commit
+ * the acceptances a landing entry may owe are judged against: the verified
+ * commit, or the base itself when an earlier pass is the base.
+ */
+function owedRule(project: Project, head: Head, scope: RunScope): Judge {
+  const ranges = new Map<string, Since>();
+  const sinceBase = async (base: string | undefined): Promise<Since> => {
+    const key = base ?? '';
+    const known = ranges.get(key);
+    if (known !== undefined) return known;
+    const found = await since(project, head, base);
+    ranges.set(key, found);
+    return found;
+  };
+  const needs = new Map<string, Promise<Map<string, string>>>();
+  /** The entries an acceptance the commit may owe stands on, its paths matched against what changed since `landing`. */
+  const neededSince = (landing: string | undefined): Promise<Map<string, string>> => {
+    const key = landing ?? '';
+    const known =
+      needs.get(key) ??
+      (async () => {
+        const verified = await sinceBase(landing);
+        const sinceDeep = await sinceBase(scope.deepRef);
+        return acceptanceNeeds(
+          project,
+          head,
+          {
+            verified: 'change' in verified ? verified.change.paths : undefined,
+            sinceDeep: 'change' in sinceDeep ? sinceDeep.change.paths : undefined,
+          },
+          scope.deep
+        );
+      })();
+    needs.set(key, known);
+    return known;
+  };
+  const engineChanges = new Map<RangeChange, Promise<string[] | undefined>>();
+  /** The changed engine files of a range; undefined when the checkout's roots cannot be read. */
+  const changedInEngine = (change: RangeChange): Promise<string[] | undefined> => {
+    const known =
+      engineChanges.get(change) ??
+      engineFiles(project, head, change.paths).catch((error: unknown) => {
+        verbose(`The engine files of the change were not read: ${toError(error).message}`);
+        return undefined;
+      });
+    engineChanges.set(change, known);
+    return known;
+  };
+  const takenBy = testTakes(project, head);
+  return async (entry, { commit: base, proved, landing, takes }) => {
+    const { id, paths = [] } = entry;
+    const found = await sinceBase(base);
+    if ('unknown' in found) {
+      const why = {
+        none: entry.deep ? 'no deep run has passed yet' : 'no commit is verified yet',
+        diverged: `${proved} is not an ancestor of HEAD`,
+        unreadable: `the change since ${proved} cannot be read`,
+      }[found.unknown];
+      return { id, state: 'owed', why };
+    }
+    const { change } = found;
+    if (change.wide !== undefined) {
+      return { id, state: 'owed', why: `${change.wide} since ${proved}` };
+    }
+    const acceptance = (await neededSince(landing)).get(id);
+    if (acceptance !== undefined) {
+      return { id, state: 'owed', why: `acceptance "${acceptance}" stands on it` };
+    }
+    // Its own tests need no naming: a change beside them owes the lane.
+    const inEngine = await changedInEngine(change);
+    const directories = (entry.tests ?? []).map(testDirectory);
+    const own = inEngine?.find((path) => directories.some((dir) => path.startsWith(dir)));
+    if (inEngine === undefined || own !== undefined) {
+      return {
+        id,
+        state: 'owed',
+        why:
+          own === undefined
+            ? `whether its own tests changed since ${proved} cannot be read`
+            : `${own}, in the directory of its tests, changed since ${proved}`,
+      };
+    }
+    // What its validator and its environment name is read like a file of its tests.
+    const named = namedChange(namedFiles(project, head.repository, id), change.paths);
+    if (named !== undefined) {
+      return {
+        id,
+        state: 'owed',
+        why: `${named}, which its validator or its environment names, changed since ${proved}`,
+      };
+    }
+    const taken =
+      takes && base !== undefined
+        ? await takenBy(entry, { commit: base, proved }, change.paths)
+        : undefined;
+    if (taken !== undefined) return { id, state: 'owed', why: taken };
+    const match = change.paths.find((path) => matchesAnyGlob(path, paths, { basename: true }));
+    return match === undefined
+      ? {
+          id,
+          state: 'not-owed',
+          why: `no path changed since ${proved} (${(base ?? '').slice(0, 12)}) matches its paths (${namedPaths(paths)})`,
+        }
+      : { id, state: 'owed', why: `${match} changed since ${proved}` };
+  };
+}
+
+/**
  * For every declared entry, whether a gate of `head` runs it. Controls are
  * `owed` here unless they are deep: whether a proof of one stands is asked
  * elsewhere.
@@ -152,28 +289,7 @@ export async function entryStates(
   declared: readonly Declared[],
   scope: RunScope
 ): Promise<EntryState[]> {
-  const ranges = new Map<string, Since>();
-  const sinceBase = async (base: string | undefined): Promise<Since> => {
-    const key = base ?? '';
-    const known = ranges.get(key);
-    if (known !== undefined) return known;
-    const found = await since(project, head, base);
-    ranges.set(key, found);
-    return found;
-  };
-  let needed: Map<string, string> | undefined;
-  const engineChanges = new Map<RangeChange, Promise<string[] | undefined>>();
-  /** The changed engine files of a range; undefined when the checkout's roots cannot be read. */
-  const changedInEngine = (change: RangeChange): Promise<string[] | undefined> => {
-    const known =
-      engineChanges.get(change) ??
-      engineFiles(project, head, change.paths).catch((error: unknown) => {
-        verbose(`The engine files of the change were not read: ${toError(error).message}`);
-        return undefined;
-      });
-    engineChanges.set(change, known);
-    return known;
-  };
+  const judge = owedRule(project, head, scope);
   const states: EntryState[] = [];
   for (const entry of declared) {
     const { id, paths } = entry;
@@ -193,68 +309,35 @@ export async function entryStates(
       states.push({ id, state: 'owed', why: 'every lane was asked for (--all-lanes)' });
       continue;
     }
-    const base = entry.deep ? scope.deepRef : scope.verified;
+    const commit = entry.deep ? scope.deepRef : scope.verified;
     const proved = entry.deep ? 'the last deep pass' : 'the verified commit';
-    const found = await sinceBase(base);
-    if ('unknown' in found) {
-      const why = {
-        none: entry.deep ? 'no deep run has passed yet' : 'no commit is verified yet',
-        diverged: `${proved} is not an ancestor of HEAD`,
-        unreadable: `the change since ${proved} cannot be read`,
-      }[found.unknown];
-      states.push({ id, state: 'owed', why });
-      continue;
-    }
-    const { change } = found;
-    if (change.wide !== undefined) {
-      states.push({ id, state: 'owed', why: `${change.wide} since ${proved}` });
-      continue;
-    }
-    if (needed === undefined) {
-      const verified = await sinceBase(scope.verified);
-      const sinceDeep = await sinceBase(scope.deepRef);
-      needed = await acceptanceNeeds(
-        project,
-        head,
-        {
-          verified: 'change' in verified ? verified.change.paths : undefined,
-          sinceDeep: 'change' in sinceDeep ? sinceDeep.change.paths : undefined,
-        },
-        scope.deep
-      );
-    }
-    const acceptance = needed.get(id);
-    if (acceptance !== undefined) {
-      states.push({ id, state: 'owed', why: `acceptance "${acceptance}" stands on it` });
-      continue;
-    }
-    // Its own tests need no naming: a change beside them owes the lane.
-    const inEngine = await changedInEngine(change);
-    const directories = (entry.tests ?? []).map(testDirectory);
-    const own = inEngine?.find((path) => directories.some((dir) => path.startsWith(dir)));
-    if (inEngine === undefined || own !== undefined) {
-      states.push({
-        id,
-        state: 'owed',
-        why:
-          own === undefined
-            ? `whether its own tests changed since ${proved} cannot be read`
-            : `${own}, in the directory of its tests, changed since ${proved}`,
-      });
-      continue;
-    }
-    const match = change.paths.find((path) => matchesAnyGlob(path, paths, { basename: true }));
-    states.push(
-      match === undefined
-        ? {
-            id,
-            state: 'not-owed',
-            why: `no path changed since ${proved} (${(base ?? '').slice(0, 12)}) matches its paths (${namedPaths(paths)})`,
-          }
-        : { id, state: 'owed', why: `${match} changed since ${proved}` }
-    );
+    states.push(await judge(entry, { commit, proved, landing: scope.verified, takes: false }));
   }
   return states;
+}
+
+/**
+ * Whether an entry with `paths` is owed since an earlier commit at which it
+ * passed, under exactly the rule {@link entryStates} applies against the
+ * verified commit: the same wide changes, the same directories of its tests,
+ * the same files its validator and environment name, and the acceptances that
+ * stand on it with their paths matched against what changed since that
+ * commit; and besides, what its test files take (`gateTakes.ts`). The
+ * returned judge reads each range once.
+ *
+ * @param project - The project
+ * @param head - The commit
+ * @param scope - See {@link RunScope}
+ * @returns A judge of one entry against the commit of one of its passes
+ */
+export function owedSincePass(
+  project: Project,
+  head: Head,
+  scope: RunScope
+): (entry: Declared, commit: string) => Promise<EntryState> {
+  const judge = owedRule(project, head, scope);
+  return (entry, commit) =>
+    judge(entry, { commit, proved: 'its pass', landing: commit, takes: true });
 }
 
 /**
@@ -264,6 +347,8 @@ export async function entryStates(
  */
 export function leftOut(states: readonly EntryState[]): NotRun[] {
   return states.flatMap((entry) =>
-    entry.state === 'owed' ? [] : [{ id: entry.id, state: entry.state, why: entry.why }]
+    entry.state === 'owed' || entry.state === 'stood'
+      ? []
+      : [{ id: entry.id, state: entry.state, why: entry.why }]
   );
 }

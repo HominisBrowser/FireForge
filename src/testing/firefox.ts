@@ -54,6 +54,8 @@ export interface MachScript {
   exit?: number;
   /** Seconds to stay alive after the output, for a test that interrupts or times out. */
   sleep?: number;
+  /** Files written after the output, by absolute path, as a program writes what it was asked for. */
+  writes?: Readonly<Record<string, string>>;
   /** Skip what the command would write into the object directory. */
   noArtifacts?: boolean;
   /** Scripts used instead when an argument equals their key, such as one test file per call. */
@@ -415,6 +417,8 @@ def run():
         print(line, flush=True)
     for line in script.get("stderr", []):
         print(line, file=sys.stderr, flush=True)
+    for path, text in (script.get("writes") or {}).items():
+        Path(path).write_text(text, encoding="utf-8")
     if not wait_for(engine, command, script):
         return 3, script
     time.sleep(script.get("sleep", 0))

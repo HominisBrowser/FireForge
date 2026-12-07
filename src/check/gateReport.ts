@@ -12,6 +12,7 @@ import type { OwedControl } from './controls.js';
 import type { GateReport } from './gate.js';
 import type { DeepStatus } from './gateDeep.js';
 import type { EntryState } from './gateLanes.js';
+import { renderReached } from './gateTurn.js';
 import { renderDisturbed } from './hostWatch.js';
 import { renderLoad } from './load.js';
 import { DEEP_REF, type GateEntry, VERIFIED_REF } from './record.js';
@@ -187,7 +188,7 @@ function renderBudget(report: GateReport, budgetMinutes: number | undefined): st
   if (report.basis !== 'run' || budgetMinutes === undefined || total === undefined) return [];
   if (total <= budgetMinutes * 60_000) return [];
   const longest = report.entries
-    .filter((entry) => entry.reused !== true)
+    .filter((entry) => entry.reused !== true && entry.stood === undefined)
     .sort((a, b) => b.durationMs - a.durationMs)
     .slice(0, 3)
     .map((entry) => `${entry.id} (${formatDuration(entry.durationMs)})`);
@@ -198,6 +199,34 @@ function renderBudget(report: GateReport, budgetMinutes: number | undefined): st
 
 /** The shortest wait for a lock an entry's line names. */
 const SHOWN_WAIT_MS = 5_000;
+
+/** The lines that say which entries this gate took from elsewhere instead of running them. */
+function renderNotRunAgain(report: GateReport, carried: number): string[] {
+  const lines: string[] = [];
+  const reused = report.entries.filter((entry) => entry.reused === true);
+  if (reused.length > 0) {
+    lines.push(
+      `${reused.length} entr${reused.length === 1 ? 'y' : 'ies'} reused from an earlier run of this commit, not run again: ${reused.map((entry) => entry.id).join(', ')}.`
+    );
+  } else if (report.resume?.why !== undefined) {
+    lines.push(`Not resumed: ${report.resume.why}; every entry ran.`);
+  }
+  const stood = report.entries.filter((entry) => entry.stood !== undefined);
+  if (stood.length > 0) {
+    const which = stood.map(
+      (entry) => `${entry.id} (at ${entry.stood?.commit.slice(0, 12) ?? ''})`
+    );
+    lines.push(
+      `${stood.length} entr${stood.length === 1 ? 'y' : 'ies'} stood on an earlier pass, not run again: ${which.join(', ')}. Nothing ${stood.length === 1 ? 'it is' : 'they are'} owed by changed since. "fireforge gate --fresh" runs every one.`
+    );
+  }
+  if (carried > 0) {
+    lines.push(
+      `${carried} control(s) not run: each was caught before and none of its inputs changed since. "fireforge gate --all-controls" runs every one.`
+    );
+  }
+  return lines;
+}
 
 /**
  * The report's entries for a person, with what happens next.
@@ -213,13 +242,18 @@ export function renderGate(report: GateReport, budgetMinutes?: number): string[]
   const lines = shown.map((entry) => {
     const waited = entry.waitedMs ?? 0;
     const time =
-      entry.status === 'skipped'
+      entry.status === 'skipped' || entry.stood !== undefined
         ? ''
         : formatDuration(entry.durationMs) +
           (waited > SHOWN_WAIT_MS ? ` (waited ${formatDuration(waited)})` : '');
     const status = entry.blocked === undefined ? entry.status : 'blocked';
     const notes = [
       ...(entry.reused === true ? [`reused: it ran ${entry.ranAt ?? 'in an earlier run'}`] : []),
+      ...(entry.stood === undefined
+        ? []
+        : [
+            `stood on its pass at ${entry.stood.commit.slice(0, 12)} (${entry.stood.at}): ${entry.stood.why}`,
+          ]),
       ...(entry.baseline === undefined ? [] : [`baseline=${entry.baseline}`]),
       ...(entry.via === undefined ? [] : [`via=${entry.via}`]),
       ...(entry.rerun === undefined
@@ -245,19 +279,7 @@ export function renderGate(report: GateReport, budgetMinutes?: number): string[]
       lines.push(`${entry.id}: ${entry.hint}`);
     }
   }
-  const reused = report.entries.filter((entry) => entry.reused === true);
-  if (reused.length > 0) {
-    lines.push(
-      `${reused.length} entr${reused.length === 1 ? 'y' : 'ies'} reused from an earlier run of this commit, not run again: ${reused.map((entry) => entry.id).join(', ')}.`
-    );
-  } else if (report.resume?.why !== undefined) {
-    lines.push(`Not resumed: ${report.resume.why}; every entry ran.`);
-  }
-  if (carried > 0) {
-    lines.push(
-      `${carried} control(s) not run: each was caught before and none of its inputs changed since. "fireforge gate --all-controls" runs every one.`
-    );
-  }
+  lines.push(...renderNotRunAgain(report, carried));
   if (report.waited === true) {
     lines.push(
       `This is what the gate of this commit recorded at ${report.recordedAt ?? 'its end'} while this one waited for it; this invocation ran nothing.` +
@@ -279,6 +301,7 @@ export function renderGate(report: GateReport, budgetMinutes?: number): string[]
         ? `${VERIFIED_REF} is already at ${short}.`
         : `Gate passed: ${VERIFIED_REF} is now at ${short}.`
     );
+    lines.push(...renderReached(report.runningElsewhere ?? [], report.commit ?? ''));
   } else if (report.outcome === 'pending') {
     lines.push(`Gate passed for ${short}. It is verified once a person has recorded:`);
     for (const id of report.pending)
@@ -294,6 +317,11 @@ export function renderGate(report: GateReport, budgetMinutes?: number): string[]
     lines.push(`Gate could not judge ${short}; ${VERIFIED_REF} stays where it was.`);
   } else {
     lines.push(`Gate failed for ${short}; ${VERIFIED_REF} stays where it was.`);
+  }
+  if (report.refMoved !== undefined) {
+    lines.push(
+      `It ended early: ${report.refMoved.why}. The entries it did not start are recorded as skipped.`
+    );
   }
   lines.push(...renderDeepRun(report));
   lines.push(...renderOwed(report.owed));
@@ -343,9 +371,15 @@ export function gateVerdict(
         }),
     commit: report.commit,
     reused: named(picked(report, (entry) => entry.reused === true)),
+    stood: named(
+      report.entries.flatMap((entry) =>
+        entry.stood === undefined ? [] : [`${entry.id}@${entry.stood.commit.slice(0, 12)}`]
+      )
+    ),
     carried: carried === 0 ? undefined : carried,
     rerun: named(picked(report, (entry) => entry.rerun !== undefined)),
     accept: report.pending.length === 0 ? undefined : report.pending.join(','),
+    'ref-moved': report.refMoved?.ref,
     ...leftOutFields(report),
     ...scenesChanged(report),
     'controls-owed': named(report.owed.map((entry) => entry.id)),
@@ -384,8 +418,12 @@ function leftOutFields(report: GateReport): Record<string, string | number | und
 export function renderLanes(lanes: readonly EntryState[], relation: string): string[] {
   if (lanes.length === 0 || relation === 'verified') return [];
   const owed = lanes.filter((entry) => entry.state === 'owed');
+  const stood = lanes.filter((entry) => entry.state === 'stood').length;
   return [
-    `A gate of HEAD runs ${owed.length} of ${lanes.length} lane(s)${owed.length === 0 ? '' : `: ${owed.map((entry) => entry.id).join(', ')}`}.`,
+    `A gate of HEAD runs ${owed.length} of ${lanes.length} lane(s)${owed.length === 0 ? '' : `: ${owed.map((entry) => entry.id).join(', ')}`}` +
+      (stood === 0
+        ? '.'
+        : `; ${stood} stand${stood === 1 ? 's' : ''} on an earlier pass ("fireforge gate --fresh" runs ${stood === 1 ? 'it' : 'them'}).`),
     ...lanes
       .filter((entry) => entry.state !== 'owed')
       .map((entry) => `${entry.state.padEnd(8)}  ${entry.id}: ${entry.why}`),

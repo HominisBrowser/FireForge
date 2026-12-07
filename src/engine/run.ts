@@ -9,13 +9,15 @@
  * lives in the object directory and is never removed.
  */
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import {
   appendText,
+  exists,
   listDir,
   makeTempDir,
+  pathInfo,
   readText,
   readTextIfExists,
   remove,
@@ -60,7 +62,11 @@ export interface RunOptions {
   consoleAllowFile?: string;
   /** Write everything the browser prints to this file. */
   captureConsole?: string;
-  /** Take a screenshot of the first window into this file and exit; implies no window. */
+  /**
+   * Take a screenshot into this file and exit; implies no window. The page is
+   * the first of `args` that is not an option, else about:blank
+   * ({@link screenshotArguments}).
+   */
   screenshot?: string;
   /** How long to wait for the display, in milliseconds. */
   waitMs?: number;
@@ -234,6 +240,44 @@ function reportSmoke(smoke: NonNullable<RunResult['smoke']>, windowSeconds: numb
   if (smoke.errors.length > 10) warn(`  and ${smoke.errors.length - 10} more.`);
 }
 
+/** The page a screenshot shows when the browser's arguments name none. */
+const SCREENSHOT_PAGE = 'about:blank';
+
+/**
+ * The browser arguments of a screenshot into `file`, to go before the
+ * caller's `args`. Firefox's headless shell takes the argument after a bare
+ * `--screenshot` for the page when no other argument names one, and then
+ * writes no file; joined to the flag with `=`, the file cannot be read as the
+ * page. A page is always named: the first of `args` that does not start with
+ * `-` is the caller's, and without one about:blank is added.
+ *
+ * @param file - The absolute path of the picture
+ * @param args - The arguments the caller gives the browser
+ */
+function screenshotArguments(file: string, args: readonly string[]): string[] {
+  const named = args.some((argument) => !argument.startsWith('-'));
+  return [`--screenshot=${file}`, ...(named ? [] : [SCREENSHOT_PAGE])];
+}
+
+/**
+ * Clears the place of a screenshot before the browser starts, so a file found
+ * there afterwards is the one this launch wrote.
+ *
+ * @throws `invalid-argument` (exit code 8) when something other than a file is there
+ */
+async function clearScreenshot(file: string): Promise<void> {
+  const found = await pathInfo(file);
+  if (found === undefined) return;
+  if (found.kind !== 'file') {
+    throw new FireForgeError(
+      'invalid-argument',
+      `The screenshot path ${file} is a ${found.kind}, not a file`,
+      { exitCode: ExitCode.INVALID_ARGUMENT, hint: 'Name a file for the picture.' }
+    );
+  }
+  await remove(file);
+}
+
 async function launch(
   workspace: Workspace,
   options: RunOptions,
@@ -244,9 +288,12 @@ async function launch(
     'run',
     ...(headless ? ['--headless'] : []),
     ...profile.args,
-    ...(options.screenshot === undefined ? [] : ['--screenshot', options.screenshot]),
+    ...(options.screenshot === undefined
+      ? []
+      : screenshotArguments(options.screenshot, options.args ?? [])),
     ...(options.args ?? []),
   ];
+  if (options.screenshot !== undefined) await clearScreenshot(options.screenshot);
   const kept = profile.kept === undefined ? {} : { profile: profile.kept };
   const shot = options.screenshot === undefined ? {} : { screenshot: options.screenshot };
 
@@ -268,6 +315,16 @@ async function launch(
     });
   } finally {
     await capture.close();
+  }
+  if (options.screenshot !== undefined && !(await exists(options.screenshot))) {
+    throw new FireForgeError(
+      'screenshot-missing',
+      `The browser exited ${exit.exitCode} without writing the screenshot ${options.screenshot}`,
+      {
+        exitCode: ExitCode.BUILD_ERROR,
+        hint: 'Its output above names the cause; --capture-console <file> keeps a copy of it.',
+      }
+    );
   }
   if (scan === undefined || smokeExit === undefined) {
     const { exitCode } = exit;
@@ -303,7 +360,9 @@ async function launch(
  * @throws `build-missing` when nothing is built; `smoke-console-errors` (exit
  *   code 12) when a smoke start saw unallowed errors; `smoke-launch-failed`
  *   (exit code 13) when its browser left before the window elapsed;
- *   `browser-exited` (exit code 5) when a plain launch ended abnormally
+ *   `screenshot-missing` (exit code 5) when a screenshot launch ended without
+ *   writing the file; `browser-exited` (exit code 5) when a plain launch
+ *   ended abnormally
  */
 export async function runBrowser(
   workspace: Workspace,
@@ -335,9 +394,14 @@ export async function runBrowser(
     }
   }
   await requireBuilt(workspace);
+  // The browser resolves a relative path against its own directory, not this process's.
+  const launched =
+    options.screenshot === undefined
+      ? options
+      : { ...options, screenshot: resolve(options.screenshot) };
   const profile = await chooseProfile(options);
   try {
-    const body = (): Promise<RunResult> => launch(workspace, options, profile);
+    const body = (): Promise<RunResult> => launch(workspace, launched, profile);
     const headless = options.headless === true || options.screenshot !== undefined;
     return headless
       ? await body()

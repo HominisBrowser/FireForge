@@ -22,7 +22,9 @@ export const run = defineCommand({
     consoleAllow: opt.list('Console line pattern a smoke start accepts', { valueName: 'regex' }),
     consoleAllowFile: opt.path('File of such patterns, one per line'),
     captureConsole: opt.path('Write everything the browser prints to this file'),
-    screenshot: opt.path('Save a screenshot of the first window here and exit'),
+    screenshot: opt.path(
+      'Save a screenshot here and exit: of the page named after "--", else of about:blank'
+    ),
     profile: opt.path('Profile directory to launch with; it is kept'),
     tempProfile: opt.flag('Launch with a fresh profile that is removed afterwards'),
     headless: opt.flag('Launch without a window'),

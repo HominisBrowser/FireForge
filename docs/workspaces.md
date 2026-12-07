@@ -311,11 +311,11 @@ A negative control's mutation that a killed command left applied is not drift: t
 
 ## Landing parallel work
 
-`refs/fireforge/verified`, `refs/fireforge/deep` and the acceptance refs are shared by every worktree of the repository, and `refs/fireforge/verified` moves by compare-and-swap, fast-forward only: whichever gate finishes first moves it, and a gate that finds it moved meanwhile leaves it there (`gate-ref-moved`). So parallel sessions divide the work instead of each gating its own branch to the end:
+`refs/fireforge/verified`, `refs/fireforge/deep` and the acceptance refs are shared by every worktree of the repository, and `refs/fireforge/verified` moves by compare-and-swap, fast-forward only. A gate that can move it waits for the gate running from another worktree, in arrival order, and is then judged against where that gate left the ref; `--allow-concurrent` goes ahead beside it instead, and a running gate whose commit a move left behind starts no further entry and ends `gate-ref-moved` ([gate.md](gate.md#gates-in-several-worktrees)). So parallel sessions divide the work instead of each gating its own branch to the end:
 
 - Builders work in their own worktrees and take feedback from `check`, `test` and `gate --lane <id>`, which run on the working tree, record no gate result and never move the ref ([gate.md](gate.md#feedback-runs)).
 - One integrating session merges the branches into the commit that is to land and runs the full `fireforge gate` on the merged result. A pass moves `refs/fireforge/verified` to that commit.
-- A gate that is running anywhere in the checkout shows in `fireforge gate status`; a second `gate` on the same commit waits for it instead of repeating it ([gate.md](gate.md#a-gate-that-outlives-its-session)).
+- A gate that is running from any worktree of the repository shows in `fireforge gate status`, with the checkout it runs from; a second `gate` on the same commit waits for it instead of repeating it ([gate.md](gate.md#a-gate-that-outlives-its-session)), and a gate of another commit waits for it as well.
 
 A session that must know who holds what reads `fireforge workspace list --json` instead of parsing text: each workspace's lease (PID, checkout, command, since when) and the holders of the display and the build slots ([machine-output.md](machine-output.md#workspace)).
 

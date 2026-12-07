@@ -11,6 +11,7 @@ import {
   gateStatus,
   gateVerdict,
   owedJson,
+  type RefMove,
   renderCheck,
   renderClearing,
   renderDeep,
@@ -20,8 +21,10 @@ import {
   runGate,
   runningEntryJson,
   VERIFIED_REF,
+  type WorktreeGate,
 } from '../check/index.js';
 import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '../cli/command.js';
+import type { JsonObject } from '../kernel/json.js';
 import { loadProject } from '../project/index.js';
 import { workspaceOptions } from './workspace.js';
 
@@ -57,6 +60,64 @@ const accept = defineCommand({
     ctx.out.json({ ...result });
   },
 });
+
+/** The move of a ref that ended a red gate early, as its JSON document shows it. */
+const refMovedJson = (moved: RefMove | undefined): JsonObject | null =>
+  moved === undefined ? null : { ref: moved.ref, commit: moved.now ?? null, why: moved.why };
+
+/** A gate of another worktree as the JSON documents show it. */
+function elsewhereJson(gate: WorktreeGate): JsonObject {
+  return {
+    checkout: gate.checkout,
+    pid: gate.pid,
+    since: gate.since,
+    kind: gate.kind,
+    commit: gate.commit ?? null,
+    entry: gate.entry === undefined ? null : { ...gate.entry },
+    entries: gate.entries.map(runningEntryJson),
+  };
+}
+
+/** The gates of other worktrees a gate's move of the verified ref reached, as its JSON document shows them. */
+const reachedJson = (
+  gates: readonly (WorktreeGate & { descends: boolean | null })[] = []
+): JsonObject[] => gates.map((gate) => ({ ...elsewhereJson(gate), descends: gate.descends }));
+
+/** Where a running gate is at, as the end of a line of `gate status`. */
+function runningAt(running: GateStatus['running'][number] | WorktreeGate): string {
+  const on = running.entries
+    .map(
+      (entry) =>
+        `${entry.id} (entry ${entry.position} of ${entry.total}, since ${entry.since}` +
+        (running.entries.length > 1 && entry.workspace !== undefined
+          ? `, in ${entry.workspace})`
+          : ')')
+    )
+    .join(' and ');
+  return `PID ${running.pid}, since ${running.since}${on === '' ? '' : `, on ${on}`}`;
+}
+
+/** The gates `gate status` found running, in this checkout and then from the other worktrees, as lines. */
+function renderRunning(report: GateStatus): string[] {
+  const short = (commit: string | undefined): string =>
+    commit === undefined ? 'another commit' : commit.slice(0, 12);
+  const what = (running: GateStatus['running'][number] | WorktreeGate, head: boolean): string =>
+    running.kind === 'feedback'
+      ? 'A feedback run of "gate --lane"'
+      : head
+        ? `A gate of HEAD (${short(report.head)})`
+        : `A gate of ${short(running.commit)}`;
+  return [
+    ...report.running.map(
+      (running) =>
+        `${what(running, running.onHead)} is running in this checkout: ${runningAt(running)}.`
+    ),
+    ...report.runningElsewhere.map(
+      (running) =>
+        `${what(running, false)} is running from ${running.checkout}: ${runningAt(running)}.`
+    ),
+  ];
+}
 
 /** The acceptances of `gate status` as lines: recorded, owed again, pending with their scenes, and not owed. */
 function renderAcceptances(report: GateStatus): string[] {
@@ -103,7 +164,8 @@ const status = defineCommand({
   name: 'status',
   summary: 'Show where the verified ref is and what the gate recorded for HEAD',
   description:
-    'Reads where the verified ref is, which gates run in this checkout, what the gate recorded ' +
+    'Reads where the verified ref is, which gates run in this checkout and from the other ' +
+    'worktrees of the repository, what the gate recorded ' +
     'for HEAD, the acceptances (beside a pending one that a scene comparison decides: how many ' +
     'scenes differ, and the page that shows them; beside a recorded one the gate owes again: why), the controls owed, which lanes a gate of HEAD ' +
     'would run, and the deep run: the commit of the last deep pass, how far HEAD is ahead of it, ' +
@@ -111,11 +173,12 @@ const status = defineCommand({
     'was first found owed. ' +
     '--wait first waits while a gate of the checked-out commit or a "gate --lane" feedback run ' +
     'runs in this checkout, then reports: it takes no lock a gate needs and never starts a ' +
-    'gate, so it is the way to wait for a running gate and read its result. The last feedback ' +
+    'gate, so it is the way to wait for a running gate and read its result; it does not wait ' +
+    'for the gates of other worktrees, which it lists. The last feedback ' +
     'run of the checkout is reported with how it ended; it is the result of no commit.',
   options: {
     wait: opt.flag(
-      'Wait while a gate of the checked-out commit or a feedback run runs in this checkout, then report; starts nothing'
+      'Wait while a gate of the checked-out commit or a feedback run runs in this checkout, or a gate waits in line for that commit, then report; starts nothing'
     ),
     ...lockOptions,
   },
@@ -125,6 +188,7 @@ const status = defineCommand({
     const report = await gateStatus(project, {
       wait: opts.wait,
       waitMs: lockWaitMs(opts.waitLock),
+      env: ctx.env,
     });
     const short = (commit: string): string => commit.slice(0, 12);
     const where = {
@@ -134,27 +198,7 @@ const status = defineCommand({
       unverified: `No commit is verified yet; HEAD is ${short(report.head)}.`,
     };
     ctx.out.line(where[report.relation]);
-    for (const running of report.running) {
-      const on = running.entries
-        .map(
-          (entry) =>
-            `${entry.id} (entry ${entry.position} of ${entry.total}, since ${entry.since}` +
-            (running.entries.length > 1 && entry.workspace !== undefined
-              ? `, in ${entry.workspace})`
-              : ')')
-        )
-        .join(' and ');
-      const position = on === '' ? '' : `, on ${on}`;
-      const what =
-        running.kind === 'feedback'
-          ? 'A feedback run of "gate --lane"'
-          : running.onHead
-            ? `A gate of HEAD (${short(report.head)})`
-            : `A gate of ${running.commit === undefined ? 'another commit' : short(running.commit)}`;
-      ctx.out.line(
-        `${what} is running in this checkout: PID ${running.pid}, since ${running.since}${position}.`
-      );
-    }
+    for (const line of renderRunning(report)) ctx.out.line(line);
     if (!report.clean) ctx.out.line('The working tree has uncommitted changes.');
     if (report.died !== undefined) {
       const { pid, startedAt, entries, ended, total } = report.died;
@@ -213,7 +257,9 @@ const status = defineCommand({
         onHead: entry.onHead,
         entry: entry.entry === undefined ? null : { ...entry.entry },
         entries: entry.entries.map(runningEntryJson),
+        checkout: entry.checkout,
       })),
+      runningElsewhere: report.runningElsewhere.map(elsewhereJson),
     });
   },
 });
@@ -254,6 +300,14 @@ export const gate = defineCommand({
     'anything. With worktree.clear set to "after-gate", a full gate that ends verified then ' +
     'removes the landed, clean, idle worktrees and the merged branches as "fireforge worktree ' +
     'clear" does, and says what it removed; nothing that happens there changes the verdict. ' +
+    "A gate takes the repository's turn of each ref it can move before it reads the refs (a " +
+    "deep run of the verified commit takes only the deep ref's, so landing gates and it do not " +
+    'wait for each other): one that finds a gate of ' +
+    'another worktree holding one names that gate and waits for it, in arrival order, then is ' +
+    'judged against where it left the refs; --allow-concurrent goes ahead at once. A running gate ' +
+    'reads the refs it may move at each entry boundary, and once one moved to a commit its own ' +
+    'does not descend from it starts no further entry and ends gate-ref-moved; a gate that moves ' +
+    'the verified ref names the gates of other worktrees still running or waiting. ' +
     '--detach starts the gate as a process of a session of its own that outlives the shell and ' +
     'the session that started it, with its output appended to .fireforge/gate/detached.log, and ' +
     'returns at once; "gate status --wait" follows it.',
@@ -289,6 +343,10 @@ export const gate = defineCommand({
       'Wait, in arrival order and for --wait-lock at most, for the further built workspaces ' +
         'the lanes and the controls may run in, instead of taking only those free at that moment'
     ),
+    allowConcurrent: opt.flag(
+      'Start at once beside a gate that runs from another worktree of the repository, instead ' +
+        'of waiting for it to end; for gates known not to conflict'
+    ),
     detach: opt.flag(
       'Start this gate as a process that outlives the shell that started it, print its PID and ' +
         'the file its output is appended to, and return at once; not with --json'
@@ -298,6 +356,7 @@ export const gate = defineCommand({
   constraints: {
     exclusive: [
       ['lane', 'allowRewrite'],
+      ['lane', 'allowConcurrent'],
       ['lane', 'resume'],
       ['lane', 'fresh'],
       ['lane', 'allControls'],
@@ -342,6 +401,8 @@ export const gate = defineCommand({
       allLanes: opts.allLanes,
       deep: opts.deep,
       waitWorkers: opts.waitWorkers,
+      allowConcurrent: opts.allowConcurrent,
+      env: ctx.env,
       workspace: opts.workspace,
       waitMs: lockWaitMs(opts.waitLock),
     });
@@ -381,6 +442,8 @@ export const gate = defineCommand({
           ? null
           : { reused: report.resume.reused, why: report.resume.why ?? null },
       cleared: cleared === undefined ? null : clearingJson(cleared),
+      runningElsewhere: reachedJson(report.runningElsewhere),
+      refMoved: refMovedJson(report.refMoved),
     });
     const failure = gateFailure(report);
     ctx.out.verdict(report.pass, gateVerdict(report, failure, project.config.gate?.budgetMinutes));

@@ -146,10 +146,23 @@ interface Timing {
 
 /**
  * Runs one entry: timed, watched for a disturbed host, and recorded. The
- * entry is not started on a volume with too little free space.
+ * entry is not started on a volume with too little free space, nor once the
+ * recorder says the run halted.
  */
 async function timed(id: string, body: () => Promise<Judged>, timing: Timing): Promise<GateEntry> {
   const { project, workspace, artifacts, recorder, setAside, headed } = timing;
+  // An entry the run may no longer start ends as skipped, recorded like any other.
+  const halted = await recorder?.halted?.();
+  if (halted !== undefined) {
+    const skipped: GateEntry = {
+      id,
+      status: 'skipped',
+      detail: `not started: ${halted}`,
+      durationMs: 0,
+    };
+    await recorder?.complete(skipped);
+    return skipped;
+  }
   const startedAt = Date.now();
   const startLoad = sampleLoad();
   step(`Gate: ${id}`);
@@ -416,7 +429,13 @@ export async function buildAndRun(
       continue;
     }
     if (built.status !== 'pass') {
-      const detail = built.blocked === undefined ? 'the build failed' : 'the build could not run';
+      // A build the run did not start says why; the entries after it were not started for the same reason.
+      const detail =
+        built.status === 'skipped'
+          ? built.detail
+          : built.blocked === undefined
+            ? 'the build failed'
+            : 'the build could not run';
       results.push({ id: entry.id, status: 'skipped', detail, durationMs: 0 });
       continue;
     }

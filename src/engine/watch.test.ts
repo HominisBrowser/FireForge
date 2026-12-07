@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { execFile } from 'node:child_process';
-import { chmod } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, readdir, symlink } from 'node:fs/promises';
 import { delimiter, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -47,14 +48,30 @@ describe.skipIf(process.platform === 'win32')('watch', () => {
   it('runs mach watch with the watchman directory first on PATH', async () => {
     const workspace = await builtWorkspace();
     const bin = await fakeWatchman('echo 2026.01.01.00');
-    const base = (process.env['PATH'] ?? '').split(delimiter).filter(Boolean);
+    // The stand-in comes last, behind the host's own directories, so the
+    // test shows it moved to the front. A directory in which the host
+    // itself has a watchman is left out: that one would be found first,
+    // and how fast it answers is the host's business. The interpreters mach
+    // runs under may live in such a directory, so they are linked beside.
+    const host = (process.env['PATH'] ?? '').split(delimiter).filter(Boolean);
+    const withWatchman = host.filter((entry) => existsSync(join(entry, 'watchman')));
+    const tools = join(dir(), 'host-tools');
+    await mkdir(tools);
+    for (const entry of withWatchman) {
+      for (const name of await readdir(entry)) {
+        if (/^python[0-9.]*$/.test(name) && !existsSync(join(tools, name))) {
+          await symlink(join(entry, name), join(tools, name));
+        }
+      }
+    }
+    const base = [tools, ...host.filter((entry) => !withWatchman.includes(entry))];
     const env = { PATH: [...base, bin].join(delimiter) };
     await watch(workspace, { env });
     const call = (await readMachLog(workspace.engineDir)).at(-1);
     expect(call?.args).toEqual(['watch']);
     const path = call?.env['PATH']?.split(delimiter) ?? [];
-    expect(path[0]).toBe(dirname(await findWatchman(env)));
-    expect(path).toContain(bin);
+    expect(dirname(await findWatchman(env))).toBe(bin);
+    expect(path[0]).toBe(bin);
     expect(path.filter((entry) => entry === path[0])).toHaveLength(1);
   });
 

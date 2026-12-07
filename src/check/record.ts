@@ -158,6 +158,20 @@ const entrySchema = s.object({
       source: s.enum(['shared', 'local']),
     })
     .optional(),
+  /**
+   * Set on a lane or stress run that was not run because a pass of it at an
+   * ancestor stands: it passed on `commit`, and nothing it is owed by changed
+   * between that commit and the gated one (`why`).
+   */
+  stood: s
+    .object({
+      commit: s.string({ min: 1 }),
+      tree: s.string({ min: 1 }),
+      /** When it passed (ISO). */
+      at: s.string(),
+      why: s.string(),
+    })
+    .optional(),
   /** The host load around an entry that was red, blocked or interrupted; informs, judges nothing. */
   load: loadSchema.optional(),
   /**
@@ -307,7 +321,10 @@ export async function recordedDurations(project: Project): Promise<Map<string, n
   for (const result of results.sort((a, b) => a.finishedAt.localeCompare(b.finishedAt))) {
     for (const entry of result.entries) {
       if (entry.status === 'skipped' || entry.blocked !== undefined) continue;
-      if (entry.carried === undefined) times.set(entry.id, entry.durationMs);
+      // A carried control and an entry that stood on an earlier pass ran nothing in that run.
+      if (entry.carried === undefined && entry.stood === undefined) {
+        times.set(entry.id, entry.durationMs);
+      }
     }
   }
   return times;
@@ -374,6 +391,8 @@ export interface RunRecorder {
   interrupted(id: string, load: GateLoad | undefined): Promise<void>;
   /** The run ended and its result is recorded: the record of the work in flight goes. */
   close(): Promise<void>;
+  /** Asked before an entry starts: why it must not start, or undefined when it may. */
+  halted?(): Promise<string | undefined>;
 }
 
 /** What a run tells {@link openRunRecord} about itself. */
@@ -779,6 +798,19 @@ export interface RunningGate {
 }
 
 /**
+ * How many gates wait in line for the run slot of `commit` in this checkout,
+ * read without joining the line. The slot is shared by the commits with the
+ * same two leading characters, and a ticket does not say its commit, so a
+ * gate of such a commit counts too.
+ *
+ * @param project - The project
+ * @param commit - The commit
+ */
+export async function queuedRuns(project: Project, commit: string): Promise<number> {
+  return (await readLockStatus(commitLock(project, commit))).waiting;
+}
+
+/**
  * The gates running in this checkout right now, read from the locks without
  * taking or changing any.
  *
@@ -898,12 +930,13 @@ export async function readFeedbackEnds(project: Project): Promise<FeedbackEnd[]>
  *
  * @param project - The project
  * @param commit - The commit about to be gated
- * @param options - `keep` leaves the commit's own directory as it is, for a run that resumes one
+ * @param options - `keep` leaves the commit's own directory as it is, for a run that resumes one;
+ *   `spare` names other commits whose directories the run reads, which are not dropped
  */
 export async function prepareGateDir(
   project: Project,
   commit: string,
-  options: { keep?: boolean } = {}
+  options: { keep?: boolean; spare?: readonly string[] } = {}
 ): Promise<string> {
   const root = gateRoot(project);
   const { keepGateRuns, keepRunsHours } = await readHostConfig(project.host);
@@ -912,6 +945,7 @@ export async function prepareGateDir(
     if (entry.kind !== 'directory' || entry.name === commit || !COMMIT_NAME.test(entry.name)) {
       continue;
     }
+    if (options.spare?.includes(entry.name) === true) continue;
     dated.push({
       name: entry.name,
       mtimeMs: (await pathInfo(join(root, entry.name)))?.mtimeMs,

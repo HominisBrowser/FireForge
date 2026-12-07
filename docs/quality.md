@@ -221,6 +221,8 @@ The `controls` step judges each `gate.controls` entry as the gate and `fireforge
 
 A step's row (and, for a red one, its output) is written to stdout when the step ends, whether stdout is a terminal or a file, so the rows come in the order the steps finish and the closing summary line comes last; the `--json` document is written once, at the end. Steps run side by side unless one is ordered after another. The steps that need an engine (typecheck, component validation, extra steps declaring `engine`) share one workspace, leased when the first of them starts. A step with nothing to run is reported as skipped; `check.failOnSkipped` makes that a failure.
 
+A failed or inconclusive step's whole output is written to `<step>.log` in a directory of the run, `check/runs/<id>/` in the project's state directory (`.fireforge/` in patch mode), the first time a step needs it, so a passing check leaves nothing. The row of the step ends with `whole output: <path>`, and the verdict line names the log of the first red step as `log=` (`logs=` names the directory when several have one). This matters for an extra step, whose report keeps its last 30 lines. A check keeps the runs of the last `keepRunsHours` hours and, beyond that, its newest `keepTestRuns`, the settings that keep test runs ([configuration.md](configuration.md#host-configuration)), counted over the runs of one project; a log that cannot be written is reported once and the step keeps its result.
+
 `--only <step>` runs only the named steps and `--skip <step>` leaves steps out; both repeat. `check.skip` leaves built-in steps out for good.
 
 Per-step policy lives in the `check` section:

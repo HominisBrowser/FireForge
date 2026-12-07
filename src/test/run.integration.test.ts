@@ -297,41 +297,46 @@ describe('runTests', () => {
     expect(runReport(result).document['files']).toMatchObject([{ test: A, tasks }]);
   });
 
-  it('ends the browser tree once the harness reports the application timed out, and reports the file as timed out', async () => {
-    const ws = await makeTestWorkspace(dir());
-    const started = harnessScript([A]);
-    // The harness gives up on the first file and then spends its time failing to kill what is
-    // left: the stand-in stays alive past the line, as a harness waiting on a hung child does.
-    await scriptMach(ws.engineDir, 'mochitest', {
-      stdout: [
-        ' 0:00.24 SUITE_START: mochitest-browser - running 1 tests',
-        ` 0:01.00 TEST_START: ${A}`,
-        ` 6:11.00 TEST-UNEXPECTED-TIMEOUT | ${A} | application timed out after 370 seconds with no output`,
-        "Can't trigger Breakpad, just killing process",
-      ],
-      rawLog: [(started.rawLog ?? [])[0], (started.rawLog ?? [])[1]],
-      sleep: 20,
-    });
-    const result = await runRequest(ws, { paths: [A], dispatch: 'one-browser' });
-    const [dispatch] = result.dispatches;
-    // 128 + SIGKILL: the stand-in did not come to its own end after 20 seconds.
-    expect(dispatch?.exitCode).toBe(137);
-    expect(result.pass).toBe(false);
-    expect(dispatch?.files).toMatchObject([
-      {
-        test: A,
-        started: true,
-        finished: false,
-        unexpected: true,
-        status: 'TIMEOUT',
-        timedOut: true,
-        message: 'application timed out after 370 seconds with no output',
-      },
-    ]);
-    expect(runReport(result).lines.join('\n')).toContain(
-      `${A}: TIMEOUT (expected OK) - application timed out after 370 seconds with no output`
-    );
-  }, 30_000);
+  // Ending the tree on the harness's line takes a process group, which Windows does not have.
+  it.skipIf(process.platform === 'win32')(
+    'ends the browser tree once the harness reports the application timed out, and reports the file as timed out',
+    async () => {
+      const ws = await makeTestWorkspace(dir());
+      const started = harnessScript([A]);
+      // The harness gives up on the first file and then spends its time failing to kill what is
+      // left: the stand-in stays alive past the line, as a harness waiting on a hung child does.
+      await scriptMach(ws.engineDir, 'mochitest', {
+        stdout: [
+          ' 0:00.24 SUITE_START: mochitest-browser - running 1 tests',
+          ` 0:01.00 TEST_START: ${A}`,
+          ` 6:11.00 TEST-UNEXPECTED-TIMEOUT | ${A} | application timed out after 370 seconds with no output`,
+          "Can't trigger Breakpad, just killing process",
+        ],
+        rawLog: [(started.rawLog ?? [])[0], (started.rawLog ?? [])[1]],
+        sleep: 20,
+      });
+      const result = await runRequest(ws, { paths: [A], dispatch: 'one-browser' });
+      const [dispatch] = result.dispatches;
+      // 128 + SIGKILL: the stand-in did not come to its own end after 20 seconds.
+      expect(dispatch?.exitCode).toBe(137);
+      expect(result.pass).toBe(false);
+      expect(dispatch?.files).toMatchObject([
+        {
+          test: A,
+          started: true,
+          finished: false,
+          unexpected: true,
+          status: 'TIMEOUT',
+          timedOut: true,
+          message: 'application timed out after 370 seconds with no output',
+        },
+      ]);
+      expect(runReport(result).lines.join('\n')).toContain(
+        `${A}: TIMEOUT (expected OK) - application timed out after 370 seconds with no output`
+      );
+    },
+    30_000
+  );
 
   it('retries a recognized harness crash and reports it once the retries are spent', async () => {
     const ws = await makeTestWorkspace(dir());

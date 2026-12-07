@@ -390,6 +390,29 @@ describe('buildAndRun in several workspaces', () => {
   });
 });
 
+describe('buildAndRun once the run has halted', () => {
+  it('gives the entries after a build that was not started the reason it was not, not a failed build', async () => {
+    const ran = vi.fn(() => Promise.resolve(judged('tree')));
+    const why = 'refs/fireforge/verified moved to 0123456789ab while this gate ran';
+    const recorder = {
+      begin: () => Promise.resolve(),
+      complete: () => Promise.resolve(),
+      interrupted: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+      halted: () => Promise.resolve(why),
+    } as unknown as RunRecorder;
+    const entries = await gate([lane('a', ran), lane('b', ran)], { recorder });
+    expect(ran).not.toHaveBeenCalled();
+    expect(entries.map(({ id, status, detail }) => ({ id, status, detail }))).toEqual(
+      ['build', 'lane:a', 'lane:b'].map((id) => ({
+        id,
+        status: 'skipped',
+        detail: `not started: ${why}`,
+      }))
+    );
+  });
+});
+
 describe('the entry of the check', () => {
   const report = (
     failed: string[],

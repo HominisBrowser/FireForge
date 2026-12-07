@@ -63,12 +63,12 @@ const HostConfigShape = {
   keepRunsHours: s
     .int({ min: 0 })
     .describe(
-      'Hours a test run log and a gate run are kept at least, beyond the counts below; 0 keeps by count alone'
+      'Hours a test run log, a check run log and a gate run are kept at least, beyond the counts below; 0 keeps by count alone'
     )
     .default(24),
   keepTestRuns: s
     .int({ min: 1 })
-    .describe('Test runs a workspace keeps whatever their age')
+    .describe('Test runs a workspace keeps, and check runs a project keeps, whatever their age')
     .default(10),
   keepGateRuns: s
     .int({ min: 1 })

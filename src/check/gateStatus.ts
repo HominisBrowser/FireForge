@@ -26,6 +26,7 @@ import { type DeepStatus, deepStatus } from './gateDeep.js';
 import { declaredEntries, deepEntryIds } from './gateEntries.js';
 import { dirtyPaths, type Head, headCommit } from './gateHead.js';
 import { type EntryState, entryStates, shortRun } from './gateLanes.js';
+import { markStanding, standingPasses } from './gatePasses.js';
 import { headScenes } from './gateScenes.js';
 import {
   type Acceptance,
@@ -33,6 +34,7 @@ import {
   type EndedRun,
   type FeedbackEnd,
   type GateEntry,
+  queuedRuns,
   readAcceptances,
   readEndedRun,
   readFeedbackEnds,
@@ -41,6 +43,7 @@ import {
   type RunningGate,
   VERIFIED_REF,
 } from './record.js';
+import { gatesElsewhere, type WorktreeGate } from './worktrees.js';
 
 /** Where the verified ref is and what is known about HEAD. */
 export interface GateStatus {
@@ -82,13 +85,19 @@ export interface GateStatus {
    * The declared lanes and stress runs, each with whether a gate of HEAD runs
    * it: `owed`, `not-owed` (its `paths` match no change since the verified
    * commit, the commit needs only part of the gate, or it is verified
-   * already), or `deep`.
+   * already), `stood` (owed, and a pass at an ancestor stands for HEAD, so
+   * a gate of HEAD that is not `--fresh` does not run it), or `deep`.
    */
   lanes: EntryState[];
   /** Where the deep run stands for HEAD. */
   deep: DeepStatus;
-  /** Gates running in this checkout right now; `onHead` marks the one judging HEAD. */
-  running: (RunningGate & { onHead: boolean })[];
+  /** Gates running in this checkout right now, with its top directory; `onHead` marks the one judging HEAD. */
+  running: (RunningGate & { onHead: boolean; checkout: string })[];
+  /**
+   * Gates running from the other worktrees of the repository, each with its
+   * checkout: those waiting for a turn of the repository's refs included.
+   */
+  runningElsewhere: WorktreeGate[];
   /** The last feedback run of each feedback directory of this checkout, when it is over. */
   feedback: FeedbackEnd[];
   /** How long the status waited for a running gate of HEAD and the feedback runs, in milliseconds, when it was asked to wait. */
@@ -160,8 +169,9 @@ export async function detachGate(
 
 /**
  * Waits while a full gate of `commit` or a feedback run runs in this
- * checkout. It reads the run's lock and its record; it holds nothing a gate
- * waits for.
+ * checkout, or a gate waits in line for the run slot of `commit`, which then
+ * runs or reports what the one before it recorded. It reads the run's lock,
+ * its line and its record; it holds nothing a gate waits for.
  *
  * @returns How long it waited, in milliseconds
  * @throws `lock-timeout` (exit code 15) when the run still runs after `waitMs`
@@ -170,17 +180,22 @@ async function waitForGate(project: Project, commit: string, waitMs: number): Pr
   const startedAt = Date.now();
   let lastProgress: number | undefined;
   for (;;) {
+    // The line is read first: a gate leaves it only once it holds the slot, so none falls between the two reads.
+    const queued = await queuedRuns(project, commit).catch(() => 0);
     const running = (await readRunningGates(project).catch(() => [])).find(
       (gate) => gate.kind === 'feedback' || gate.commit === commit
     );
     const waited = Date.now() - startedAt;
-    if (running === undefined || isShuttingDown()) return waited;
-    const what = running.kind === 'feedback' ? 'feedback run' : `gate of ${commit.slice(0, 12)}`;
-    const where = `${what} (${describeRunning(running.pid, running.since, running.entries)})`;
+    if ((running === undefined && queued === 0) || isShuttingDown()) return waited;
+    const what = running?.kind === 'feedback' ? 'feedback run' : `gate of ${commit.slice(0, 12)}`;
+    const where =
+      running === undefined
+        ? `${what} waiting in line for its run slot`
+        : `running ${what} (${describeRunning(running.pid, running.since, running.entries)})`;
     if (waited >= waitMs) {
       throw new FireForgeError(
         'lock-timeout',
-        `${waitMs > 0 ? `Timed out after ${formatDuration(waitMs)} waiting for` : 'Not waiting for'} the running ${where}.`,
+        `${waitMs > 0 ? `Timed out after ${formatDuration(waitMs)} waiting for` : 'Not waiting for'} the ${where}.`,
         {
           exitCode: ExitCode.LOCK_TIMEOUT,
           hint: 'Wait for that run to end, or allow a longer wait with --wait-lock <seconds>.',
@@ -190,7 +205,7 @@ async function waitForGate(project: Project, commit: string, waitMs: number): Pr
     if (lastProgress === undefined || Date.now() - lastProgress >= PROGRESS_EVERY_MS) {
       lastProgress = Date.now();
       info(
-        `Waiting for the running ${where}: ` +
+        `Waiting for the ${where}: ` +
           `${formatDuration(waited)} of up to ${formatDuration(waitMs)}. Nothing is started.`
       );
     }
@@ -239,12 +254,17 @@ async function laneStates(
       : 'only documents, control diffs and gate.controls changed since the verified commit';
     return lanes.map((entry) => ({ id: entry.id, state: 'not-owed', why }));
   }
-  return entryStates(project, head, lanes, {
-    verified,
-    deepRef: deep.commit ?? undefined,
-    deep: deep.forced,
-    allLanes: false,
-  });
+  const scope = { verified, deepRef: deep.commit ?? undefined, deep: deep.forced, allLanes: false };
+  const states = await entryStates(project, head, lanes, scope);
+  // What a plain gate of HEAD would not run again: the owed entries an earlier pass stands for.
+  const owed = new Set(states.filter((entry) => entry.state === 'owed').map((entry) => entry.id));
+  const standing = await standingPasses(
+    project,
+    head,
+    lanes.filter((entry) => owed.has(entry.id)),
+    { ...scope, fresh: false }
+  );
+  return markStanding(states, standing);
 }
 
 /**
@@ -255,13 +275,18 @@ async function laneStates(
  * @param project - The project
  * @param options - `wait` first waits while a gate of HEAD's commit or a
  *   feedback run runs in this checkout, `waitMs` at most (default as long as
- *   a run takes)
+ *   a run takes); it does not wait for the gates of other worktrees, which
+ *   are listed. `env`, the environment the project was loaded with
  * @throws `gate-no-commit` (exit code 4); `lock-timeout` (exit code 15) when
  *   a run that was waited for still runs after `waitMs`
  */
 export async function gateStatus(
   project: Project,
-  options: { wait?: boolean | undefined; waitMs?: number | undefined } = {}
+  options: {
+    wait?: boolean | undefined;
+    waitMs?: number | undefined;
+    env?: Readonly<Record<string, string | undefined>> | undefined;
+  } = {}
 ): Promise<GateStatus> {
   const waitedMs =
     options.wait === true
@@ -351,7 +376,9 @@ export async function gateStatus(
     running: (await readRunningGates(project).catch(() => [])).map((gate) => ({
       ...gate,
       onHead: gate.commit === head,
+      checkout: repository,
     })),
+    runningElsewhere: await gatesElsewhere(project, options.env).catch(() => []),
     // Read after the running ones, so a run that ends in between is in one of the two.
     feedback: await readFeedbackEnds(project),
     ...(waitedMs === undefined ? {} : { waitedMs }),

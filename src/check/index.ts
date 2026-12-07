@@ -20,7 +20,13 @@ export {
 } from './gateReport.js';
 export { diffScenes, renderScenes } from './gateScenes.js';
 export { detachGate, type GateStatus, gateStatus } from './gateStatus.js';
+export type { RefMove } from './gateTurn.js';
 export { readCallMs } from './hostSpeed.js';
 export { DEEP_REF, runningEntryJson, VERIFIED_REF } from './record.js';
 export { clearAfterGate, clearingJson, clearWorktrees, renderClearing } from './worktreeClear.js';
-export { listProjectWorktrees, type WorktreeCommand, type WorktreeRow } from './worktrees.js';
+export {
+  listProjectWorktrees,
+  type WorktreeCommand,
+  type WorktreeGate,
+  type WorktreeRow,
+} from './worktrees.js';

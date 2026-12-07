@@ -134,9 +134,15 @@ describe('fireforge gate beside a running gate of its commit', () => {
     expect(impatient.stderr).toContain('on lane:a (entry 3 of 4');
 
     const second = cli(project, 'gate', '--json');
-    const waiter = cli(project, 'gate', 'status', '--wait', '--json');
-    // The second gate holds a place in line; the status only reads, so it shows nowhere.
+    let said = '';
+    const waiter = runCli(['gate', 'status', '--wait', '--json'], {
+      cwd: project.root,
+      env: { FIREFORGE_HOME: host().root },
+      onStderr: (text) => (said += text),
+    });
+    // The second gate holds a place in line; the status only reads, so it shows only in what it says.
     await queued(project, commit, 1);
+    await until(() => Promise.resolve(said.includes('Nothing is started')));
     await writeFile(join(lane, 'go'), '');
 
     const done = await first;
@@ -171,6 +177,48 @@ describe('fireforge gate beside a running gate of its commit', () => {
     expect(resumed.exitCode).toBe(ExitCode.BUILD_ERROR);
     expect(await tests(project.engine)).toEqual([A, B, B]);
     expect(await refAt(project)).toBe('');
+  }, 180_000);
+
+  it('waits for a gate of its commit that waits in line for the run slot', async () => {
+    const project = await patchProject({ lanes: [LANE_A] });
+    const commit = await head(project);
+    // Something other than a gate holds the slot, so the gate behind it is in line and not running.
+    const slot = await acquireLock(
+      join(project.root, '.fireforge', 'gate', `.lock-${commit.slice(0, 2)}`),
+      { info: { command: 'test' } }
+    );
+    let released = false;
+    const release = async (): Promise<void> => {
+      if (!released) await slot.release();
+      released = true;
+    };
+    try {
+      const gate = cli(project, 'gate', '--json');
+      await queued(project, commit, 1);
+
+      const impatient = await cli(project, 'gate', 'status', '--wait', '--wait-lock', '0');
+      expect(impatient.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+      expect(impatient.stderr).toContain(
+        `Not waiting for the gate of ${commit.slice(0, 12)} waiting in line for its run slot.`
+      );
+
+      let said = '';
+      const waiter = runCli(['gate', 'status', '--wait', '--json'], {
+        cwd: project.root,
+        env: { FIREFORGE_HOME: host().root },
+        onStderr: (text) => (said += text),
+      });
+      await until(() => Promise.resolve(said.includes('Nothing is started')));
+      await release();
+      expect((await gate).exitCode).toBe(ExitCode.SUCCESS);
+      const waited = await waiter;
+      expect(waited.exitCode).toBe(ExitCode.SUCCESS);
+      // It reports the run the queued gate made, not the state before it.
+      expect(json(waited)).toMatchObject({ running: [], result: { pass: true } });
+      expect(await refAt(project)).toBe(commit);
+    } finally {
+      await release();
+    }
   }, 180_000);
 
   it('says in the report that it ran nothing', async () => {

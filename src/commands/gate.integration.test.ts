@@ -352,28 +352,65 @@ describe('fireforge gate in patch mode', () => {
     expect(await refAt(project)).toBe(side);
   }, 120_000);
 
-  it('leaves the ref where a concurrent gate put it', async () => {
-    const project = await patchProject(
-      { lanes: [LANE_A] },
-      {
-        check: {
-          extraSteps: [
-            {
-              name: 'another-gate',
-              command: ['git', 'update-ref', REF, 'HEAD~1'],
-            },
-          ],
-        },
-      }
-    );
+  /**
+   * A project whose lane a, as it passes, moves the verified ref to `target`
+   * as a gate of another worktree would while this one runs; lane b runs after it.
+   */
+  const racedProject = (target: string): Promise<{ root: string; engine: string }> =>
+    patchProject({
+      lanes: [
+        { ...LANE_A, validate: { command: ['node', 'tools/move.mjs', REF, target] } },
+        LANE_B,
+      ],
+    });
+  const MOVE =
+    'import { execFileSync } from "node:child_process";\n' +
+    'execFileSync("git", ["update-ref", process.argv[2], process.argv[3]]);\n';
+
+  it('leaves the ref where a concurrent gate put it, and starts no entry after', async () => {
+    const project = await racedProject('refs/heads/side');
     const first = await head(project);
-    await writeTree(project.root, { 'tools/script.mjs': 'export {};\n' });
-    await commitAll(project.root, 'a tool');
+    const main = (await git(project.root, ['branch', '--show-current'])).trim();
+    await git(project.root, ['checkout', '--quiet', '-b', 'side']);
+    await writeTree(project.root, { 'tools/side.mjs': 'export {};\n' });
+    const side = await commitAll(project.root, 'another line of work');
+    await git(project.root, ['checkout', '--quiet', main]);
+    await writeTree(project.root, { 'tools/move.mjs': MOVE });
+    const commit = await commitAll(project.root, 'a tool');
+    expect(await head(project)).not.toBe(first);
     const raced = await cli(project, 'gate');
     expect(raced.exitCode).toBe(ExitCode.GIT_ERROR);
-    expect(raced.stderr).toContain('moved while the gate ran');
+    expect(raced.stderr).toContain(
+      `${REF} moved to ${side.slice(0, 12)} while this gate ran, and ${commit.slice(0, 12)} does not descend from it: no further entry starts`
+    );
+    expect(raced.stderr).toContain(
+      `moved while the gate ran: it is at ${side}, which ${commit} does not descend from`
+    );
     expect(verdict(raced)).toBe('FIREFORGE-VERDICT: FAIL reason=gate-ref-moved');
-    expect(await refAt(project)).toBe(first);
+    expect(await refAt(project)).toBe(side);
+    // Lane b was not started, and the entries that ended stay recorded.
+    expect(await tests(project.engine)).toEqual([A]);
+    const result = JSON.parse(
+      await readFile(join(project.root, '.fireforge', 'gate', commit, 'result.json'), 'utf8')
+    ) as { entries: { id: string; status: string }[] };
+    expect(result.entries.map((entry) => [entry.id, entry.status])).toEqual([
+      ['check', 'pass'],
+      ['build', 'pass'],
+      ['lane:a', 'pass'],
+      ['lane:b', 'skipped'],
+    ]);
+  }, 120_000);
+
+  it('goes on when a concurrent gate advanced the ref to an ancestor of its commit', async () => {
+    const project = await racedProject('HEAD~1');
+    await writeTree(project.root, { 'tools/move.mjs': MOVE });
+    const commit = await commitAll(project.root, 'a tool');
+    const passed = await cli(project, 'gate', '--json');
+    expect(passed.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(passed)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(passed.stderr).not.toContain('while this gate ran');
+    expect(await refAt(project)).toBe(commit);
+    expect(await tests(project.engine)).toEqual([A, B]);
   }, 120_000);
 
   it('says in its help that --lane is feedback only', async () => {
@@ -958,7 +995,7 @@ describe('fireforge gate and negative controls', () => {
       [
         ...['schemaVersion', 'head', 'clean', 'verified', 'relation', 'ahead', 'accepted'],
         ...['pending', 'reopened', 'notOwed', 'controls', 'scenes', 'lanes', 'deep', 'running'],
-        ...['waitedMs', 'died', 'feedback', 'result'],
+        ...['runningElsewhere', 'waitedMs', 'died', 'feedback', 'result'],
       ].sort()
     );
     expect((await cli(project, 'gate', 'status')).stdout).toContain('Controls owed a run (1):');
@@ -1018,6 +1055,16 @@ describe('fireforge gate and negative controls', () => {
       'one'
     );
     const edited = await commitAll(project.root, 'edit a control');
+    const passesAt = async (): Promise<string> =>
+      (
+        await git(project.root, [
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          'refs/fireforge/passes',
+        ]).catch(() => '')
+      ).trim();
+    const passes = await passesAt();
     const light = await cli(project, 'gate', '--json');
     expect(light.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(light)).toMatchObject({
@@ -1034,8 +1081,9 @@ describe('fireforge gate and negative controls', () => {
     expect((await tests(project.engine)).length - laneRuns).toBeLessThanOrEqual(2);
     const run = join(project.root, '.fireforge', 'gate', edited);
     expect(await exists(join(run, 'control-one', 'results.json'))).toBe(true);
-    // A partial run stands for nothing but itself: no recorded result for the commit.
+    // A partial run stands for nothing but itself: no recorded result for the commit, and no pass.
     expect(await exists(join(run, 'result.json'))).toBe(false);
+    expect(await passesAt()).toBe(passes);
     expect(json(await cli(project, 'gate', 'status', '--json'))['controls']).toEqual([]);
 
     // A control added by fireforge.json alone runs, and nothing else does.

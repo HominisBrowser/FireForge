@@ -410,6 +410,28 @@ describe('greenDispatches', () => {
     expect(greenDispatches(lane(both, { coverageDir: '/tmp/cov' }))).toEqual([]);
   });
 
+  it('takes a run whose environment and upload directory its lane declares neutral, and nothing else it sets', () => {
+    const both = [ran(A), ran(B)];
+    const set = { env: { GUARD: '/out/guard.json', SUITE_SETTING: 'on' }, uploadDir: '/out/up' };
+    const neutral = { env: ['GUARD', 'SUITE_SETTING'], uploadDir: true };
+    expect(greenDispatches(lane(both, set), neutral)).toEqual([planned(A), planned(B)]);
+    // A name the declaration leaves out, an upload directory it does not name, and mach arguments in any case.
+    expect(greenDispatches(lane(both, set), { ...neutral, env: ['GUARD'] })).toEqual([]);
+    expect(greenDispatches(lane(both, set), { env: neutral.env })).toEqual([]);
+    expect(greenDispatches(lane(both, { ...set, machArgs: ['--setpref=a=b'] }), neutral)).toEqual(
+      []
+    );
+    // The chunks of a split run are held to the same: each has its own upload directory.
+    const chunks = [
+      { index: 1, tests: [], dispatches: [planned(A), planned(B)], uploadDir: '/c1' },
+    ];
+    expect(greenDispatches(lane(both, { chunks }))).toEqual([]);
+    expect(greenDispatches(lane(both, { chunks }), { uploadDir: true })).toEqual([
+      planned(A),
+      planned(B),
+    ]);
+  });
+
   it('asks every repetition of a stress run to have passed', () => {
     const twice = { repeat: 2 };
     expect(greenDispatches(lane([ran(A, 1), ran(B, 1), ran(A, 2), ran(B, 2)], twice))).toHaveLength(

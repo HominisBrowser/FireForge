@@ -133,8 +133,12 @@ const engineOf = (root: Root, path: string): string => {
 /**
  * The test files a manifest of the checkout lists and the checkout holds, by
  * engine path, with the repository path each is held at.
+ *
+ * @param repository - The repository's top directory
+ * @param tree - The tree read
+ * @param roots - The roots of the checkout, their directories as repository paths
  */
-async function ownedTests(
+export async function ownedTests(
   repository: string,
   tree: string,
   roots: readonly Root[]
@@ -165,8 +169,12 @@ async function ownedTests(
  * The tests a declared `test` or a mapped `tests` entry selects: a glob by
  * the owned tests it matches, a directory or a manifest by the owned tests
  * below it, a file as itself (the project may not hold it).
+ *
+ * @param spec - The declared path, glob, directory or manifest
+ * @param owned - From {@link ownedTests}
+ * @throws What the test planner throws for a path it refuses
  */
-function selectTests(spec: string, owned: ReadonlyMap<string, string>): string[] {
+export function selectTests(spec: string, owned: ReadonlyMap<string, string>): string[] {
   const path = normalizeRequest(spec);
   if (isGlob(path)) {
     const pattern = globToRegExp(path);

@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.64.0
+
+Gates of several worktrees no longer undo each other, and a red gate no longer costs a whole gate on the fix. A gate waits for a gate of another worktree that could move the same ref, and a running gate stops as soon as a ref moves under it instead of finding out at its end. A lane that passed in full at an ancestor is not run again on a fix or merge commit that cannot have touched it. A lane can say that its environment and upload directory leave it a control's unmutated run. `fireforge check` keeps the whole output of a failed step, and `fireforge run --screenshot` takes a picture again.
+
+Windows is a smoke-test platform: the suite runs there in CI, now in shards of its own, and no gate or browser run of this release was proven on it.
+
+### Upgrading from 0.63
+
+- Move every worktree of a repository to 0.64 together: a 0.63 gate takes no turn, so a 0.64 gate does not wait for it. It still sees that gate's ref move at its next entry boundary.
+- Passes are recorded from 0.64 on, with the host's operating system and architecture. The first gate after the upgrade has none to stand on, and a pass made by another FireForge build never stands.
+- A lane spread over browsers with `uploadDir` no longer gives a control's baseline unless it declares `neutral.uploadDir`; the same holds for each `env` variable, as before. Declare `neutral` on the lanes whose `env` and upload directory do not change what a test does.
+- A documents-only gate waits for a full gate running from another worktree. `--allow-concurrent` goes ahead beside it.
+- Push `refs/fireforge/passes` with the verified ref where passes should reach other checkouts of the same system.
+- A parser that matches the verdict lines exactly sees new keys: `stood=` and `ref-moved=` on a gate's line, `log=` and `logs=` on a check's line.
+- `.git/fireforge/` holds the turn locks (`gate-turn`, `gate-turn-deep`), and `.fireforge/check/runs/` appears after a red check.
+- `fireforge run --screenshot` fails with `screenshot-missing` (exit 5) where it ended `browser-exited` before; name the page to load after `--`.
+
+### Gate
+
+- A gate that can move `refs/fireforge/verified` takes the repository's gate turn before it reads the refs: a gate running from another worktree is named in one line (checkout, commit, PID, entries) and waited for in arrival order (`--wait-lock`, `lock-timeout`, exit 15). The waiting gate is then judged against where that gate left the ref, so a commit left behind is refused with `gate-not-fast-forward` before any work.
+- Each ref has a turn of its own (`.git/fireforge/gate-turn-deep` for the deep ref). A deep run of the verified commit and landing gates do not wait for each other; a deep run that can move the verified ref still waits for them.
+- `--allow-concurrent` goes ahead at once beside a gate of another worktree instead of waiting for it.
+- A running gate reads the refs it may move at each entry boundary. A ref that advanced to an ancestor of its commit is no conflict, and the gate still verifies. A ref moved anywhere else is said at once with the commit it now holds; no further entry starts (`skipped`, `not started: …`), what ended is recorded for the commit, and the gate ends `gate-ref-moved`. With a red entry it reports that red instead (exit 5, or 1 for the check alone) and names the move (`refMoved`, `ref-moved=`).
+- `gate status` lists the gates running from every worktree of the repository: `runningElsewhere` in `--json`, and `checkout` on each `running` entry. `gate status --wait` waits for the checkout's own gate, also while that gate waits in line for HEAD's run slot.
+- A gate that moves the verified ref names, in its closing lines and in `runningElsewhere` of its document, the gates of other worktrees still running or waiting, each with whether its commit still descends from the new verified commit.
+- A lane or stress run with `paths` that passed in full at an ancestor is not run again when nothing it is owed by changed since that pass: the `not-owed` rule with the pass's commit as base, and besides nothing its test files take (read as `test --affected` reads it) and no file its `validate.command` or `env` names. Where that cannot be read, the entry runs.
+- A pass counts only when made by the same FireForge build, pin, entry declaration, operating system and architecture, in a full run in the gate's own engine on a checkout still at the commit. Passes are kept in `refs/fireforge/passes` for every worktree. A gate that ends red or ends early keeps the entries that passed in full.
+- The entry's line, the summary, the verdict line (`stood=<id>@<commit>`) and `gate status --json` (state `stood`, with `commit`) name what stood, and both choose the pass by one function. `--fresh` and `--all-lanes` run every entry.
+- A scenes lane, or a lane an acceptance names as evidence, stands only with its output: it is copied into the new run and checked by digest, and its scenes are compared there with the verified commit. Deep entries keep their own rule.
+- A file named in a lane's `validate.command` or `env` makes the lane owed when it changes, also against the verified commit, so a validator script needs no entry in `paths`.
+- `neutral: { env, uploadDir }` on a lane or stress run names the environment variables and the upload directory that do not change what a test does. Such an entry can give a control's baseline (`baseline=lane:<id>`). `machArgs` always disqualify it.
+- Lanes not started because the ref moved before the build say that, not "the build failed".
+
+### Check, typecheck and run
+
+- `fireforge check` writes the whole output of a failed or inconclusive step to `check/runs/<id>/<step>.log` in the project's state directory, where an extra step's report keeps only its last 30 lines. The step's row ends with `whole output: <path>`, the verdict line has `log=<path>` (and `logs=<directory>` when several steps have logs), and each step of `--json` carries `log` (`null` when there is none). Check runs are kept by `keepTestRuns` and `keepRunsHours`.
+- `fireforge run --screenshot <file>` takes a picture again. It passes `--screenshot=<file>` and names a page: the first argument after `--` that does not start with `-`, otherwise `about:blank`. Before, Firefox's headless shell loaded the file path as the page, wrote nothing and aborted. A file already at the path is removed first, a directory there is refused, and a browser that ends without writing the file fails the command with `screenshot-missing` (exit 5).
+- The test of the typecheck compiler failure also pins that it counts as an error of the run (0.62.0 already reports it on the file being checked).
+
+### Maintenance
+
+- CI runs the Windows suite as a job of its own in five shards (`windows-suite (1/5)` to `(5/5)`), because the whole suite no longer fits one 30-minute job there. `smoke (windows-latest)` keeps only the build and the smoke steps, and the ruleset does not require the new contexts until they are added to `scripts/setup-rulesets.sh`.
+- Fixed: three failures of FireForge's own suite on Windows (paths in the overlay arguments, and the harness-timeout tree kill, which needs a process group and is skipped there).
+- Tests that ordered their steps by elapsed time wait on state: the pool's waiter test, the merge-commit test of earlier passes and the `gate status --wait` test. The watch test no longer reaches a watchman the host has installed.
+
 ## 0.63.0
 
 Commands on one host wait on each other far less, and a gate runs less of what a change cannot affect. A UI build takes no build slot and runs beside a quiet lane, one workspace runs several browsers at once under a host-wide browser budget, a control's proof falls only with what its test takes, a builder can run the tests a change affects, and `check` judges every declared control before a gate starts. The documents under `docs/` describe each feature in full.

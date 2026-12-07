@@ -41,6 +41,7 @@ import {
 import type { Project } from '../project/index.js';
 import { lintTokens, measureCoverage, type TokenSettings, tokenSettings } from '../tokens/index.js';
 import { renderTypecheckReport, runTypecheck, typecheckVerdict } from '../typecheck/index.js';
+import { type CheckLogs, checkLogs } from './checkLogs.js';
 import { judgeControls } from './controls.js';
 import { sampleLoad } from './hostLoad.js';
 import { attributeLoad, hostLoad, renderLoad } from './load.js';
@@ -55,7 +56,7 @@ const UNPREPARED = new Set([
   'materialize-pin-mismatch',
   'rollback-failed',
 ]);
-/** Lines of a failed extra step's output kept in the report. */
+/** Lines of a failed extra step's output kept in the report; the log holds the rest. */
 const OUTPUT_TAIL = 30;
 
 /** How one step ended. */
@@ -69,8 +70,10 @@ export interface StepResult {
   durationMs: number;
   /** For a skipped step: `config` when the project or the invocation left it out, `unavailable` when it has nothing to run. */
   skipped?: 'config' | 'unavailable';
-  /** What a failed step reported, for a person. */
+  /** What a failed step reported, for a person: all of it, but for an extra step, whose last lines. */
   output: string[];
+  /** The file holding the whole output of a failed or inconclusive step that reported any. */
+  log?: string;
 }
 
 /** The result of a check. */
@@ -106,9 +109,9 @@ export interface CheckOptions {
 
 /** What a step's body reports; a thrown error is a failure with its message. */
 type Outcome =
-  | { pass: boolean; detail: string; output?: string[] }
+  | { pass: boolean; detail: string; output?: string[]; full?: string }
   | { unavailable: string }
-  | { inconclusive: string; output: string[] };
+  | { inconclusive: string; output: string[]; full?: string };
 
 interface Step {
   name: string;
@@ -335,7 +338,8 @@ async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome>
     timeoutIsResult: true,
     processGroup: true,
   });
-  const lines = tailLines(`${result.stdout}\n${result.stderr}`.trim(), OUTPUT_TAIL);
+  const full = `${result.stdout}\n${result.stderr}`.trim();
+  const lines = tailLines(full, OUTPUT_TAIL);
   if (result.timedOut) {
     const detail = `timed out after ${step.timeout}s`;
     // The judgement of the gate's load note: load above the CPU count, or a git call above the host's limit.
@@ -345,12 +349,12 @@ async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome>
       (Math.max(load.start ?? 0, load.end ?? 0) > (load.cpus ?? Infinity) ||
         (load.callMs ?? 0) > (load.limitMs ?? Infinity));
     return starved
-      ? { inconclusive: `${detail}; ${renderLoad(load)}`, output: lines }
-      : { pass: false, detail, output: lines };
+      ? { inconclusive: `${detail}; ${renderLoad(load)}`, output: lines, full }
+      : { pass: false, detail, output: lines, full };
   }
   return result.exitCode === 0
     ? { pass: true, detail: '' }
-    : { pass: false, detail: `exit ${result.exitCode}`, output: lines };
+    : { pass: false, detail: `exit ${result.exitCode}`, output: lines, full };
 }
 
 /** The steps the invocation selected, and the rows of those it left out by name. */
@@ -410,7 +414,16 @@ function selectSteps(
   };
 }
 
-async function runStep(step: Step): Promise<StepResult> {
+/** The result with the log of its whole output, for a step that is not a pass and reported any. */
+async function withLog(result: StepResult, logs: CheckLogs, full?: string): Promise<StepResult> {
+  if (result.status !== 'fail' && result.status !== 'inconclusive') return result;
+  const text = full ?? result.output.join('\n');
+  if (text.trim() === '') return result;
+  const log = await logs.write(result.name, text);
+  return log === undefined ? result : { ...result, log };
+}
+
+async function runStep(step: Step, logs: CheckLogs): Promise<StepResult> {
   const startedAt = Date.now();
   const base = { name: step.name, kind: step.kind };
   try {
@@ -427,16 +440,24 @@ async function runStep(step: Step): Promise<StepResult> {
       };
     }
     if ('inconclusive' in outcome) {
-      const { inconclusive: detail, output } = outcome;
-      return { ...base, status: 'inconclusive', detail, durationMs, output };
+      const { inconclusive: detail, output, full } = outcome;
+      return await withLog(
+        { ...base, status: 'inconclusive', detail, durationMs, output },
+        logs,
+        full
+      );
     }
-    return {
-      ...base,
-      status: outcome.pass ? 'pass' : 'fail',
-      detail: outcome.detail,
-      durationMs,
-      output: outcome.pass ? [] : (outcome.output ?? []),
-    };
+    return await withLog(
+      {
+        ...base,
+        status: outcome.pass ? 'pass' : 'fail',
+        detail: outcome.detail,
+        durationMs,
+        output: outcome.pass ? [] : (outcome.output ?? []),
+      },
+      logs,
+      outcome.pass ? undefined : outcome.full
+    );
   } catch (error: unknown) {
     // A lock that never came says nothing about the project: the check did not run.
     if (
@@ -449,19 +470,23 @@ async function runStep(step: Step): Promise<StepResult> {
     }
     const failure = toError(error);
     const hint = error instanceof FireForgeError ? error.hint : undefined;
-    return {
-      ...base,
-      status: 'fail',
-      detail: failure.message.split('\n')[0] ?? '',
-      durationMs: Date.now() - startedAt,
-      output: [failure.message, ...(hint === undefined ? [] : [hint])],
-    };
+    return withLog(
+      {
+        ...base,
+        status: 'fail',
+        detail: failure.message.split('\n')[0] ?? '',
+        durationMs: Date.now() - startedAt,
+        output: [failure.message, ...(hint === undefined ? [] : [hint])],
+      },
+      logs
+    );
   }
 }
 
 /** Runs the steps in waves: each wave is every step whose `after` steps have finished. */
 async function runSteps(
   steps: readonly Step[],
+  logs: CheckLogs,
   done: (result: StepResult) => void
 ): Promise<StepResult[]> {
   const selected = new Set(steps.map((step) => step.name));
@@ -472,7 +497,7 @@ async function runSteps(
       step.after.every((name) => !selected.has(name) || finished.has(name))
     );
     const results = await mapLimit(ready, CONCURRENCY, async (step) => {
-      const result = await runStep(step);
+      const result = await runStep(step, logs);
       done(result);
       return result;
     });
@@ -529,7 +554,7 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
     const width = rowWidth([...steps, ...excluded]);
     const report = (result: StepResult): void => options.onStep?.(renderStep(result, width));
     for (const row of excluded) report(row);
-    const results = [...(await runSteps(steps, report)), ...excluded];
+    const results = [...(await runSteps(steps, checkLogs(project), report)), ...excluded];
     const order = new Map(
       [...CHECK_STEPS, ...(project.config.check.extraSteps ?? []).map((step) => step.name)].map(
         (name, index) => [name, index]
@@ -581,6 +606,7 @@ function renderStep(step: StepResult, width: number): string[] {
   return [
     `${step.name.padEnd(width)}  ${step.status.padEnd(7)}  ${time.padStart(6)}  ${step.detail}`.trimEnd(),
     ...step.output.map((line) => `    ${line}`),
+    ...(step.log === undefined ? [] : [`    whole output: ${step.log}`]),
   ];
 }
 
@@ -634,6 +660,7 @@ export function checkJson(report: CheckReport): JsonObject {
       durationMs: step.durationMs,
       skipped: step.skipped ?? null,
       output: step.output,
+      log: step.log ?? null,
     })),
   };
 }

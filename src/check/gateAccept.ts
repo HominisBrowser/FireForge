@@ -473,10 +473,15 @@ export async function acceptGate(
         { hint: 'Run "fireforge gate" here again, look at what it produced, then accept.' }
       );
     }
-    // A control that was carried did not run: there is nothing of it to have looked at.
+    // A control that was carried did not run: there is nothing of it to have looked at. A lane
+    // that stood on an earlier pass counts only with that pass's output brought here.
     const ran = (name: string): boolean => {
       const entry = result?.entries.find((candidate) => candidate.id === name);
-      return entry?.status === 'pass' && entry.carried === undefined;
+      return (
+        entry?.status === 'pass' &&
+        entry.carried === undefined &&
+        (entry.stood === undefined || entry.artifacts !== undefined)
+      );
     };
     const missing = evidence.filter((name) => !ran(name));
     if (missing.length > 0) {

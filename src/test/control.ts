@@ -814,15 +814,37 @@ export interface GreenRun {
   dispatches: PlannedDispatch[];
 }
 
-/** Whether a plan sets nothing that changes how its tests run, beside the window and the repetitions. */
-const runsPlain = (plan: TestPlan): boolean =>
-  plan.shuffle === undefined &&
-  (plan.machArgs ?? []).length === 0 &&
-  Object.keys(plan.env ?? {}).length === 0 &&
-  plan.uploadDir === undefined &&
-  plan.coverageDir === undefined &&
-  plan.throttle !== true &&
-  (plan.profileFiles ?? []).length === 0;
+/**
+ * What a lane declares does not change how a test runs (`neutral` of a gate
+ * lane): names of its environment, and whether its upload directory is one.
+ */
+export interface NeutralSettings {
+  env?: readonly string[] | undefined;
+  uploadDir?: boolean | undefined;
+}
+
+/**
+ * Whether a plan sets nothing that changes how its tests run, beside the
+ * window and the repetitions: no environment and no upload directory but
+ * what `neutral` names, in the plan and in each of its chunks, and no mach
+ * argument, shuffle, coverage, throttle or profile file.
+ */
+const runsPlain = (plan: TestPlan, neutral: NeutralSettings = {}): boolean => {
+  const envNeutral = (env: Readonly<Record<string, string>> | undefined): boolean =>
+    Object.keys(env ?? {}).every((name) => neutral.env?.includes(name) === true);
+  const uploadNeutral = (dir: string | undefined): boolean =>
+    dir === undefined || neutral.uploadDir === true;
+  return (
+    plan.shuffle === undefined &&
+    (plan.machArgs ?? []).length === 0 &&
+    envNeutral(plan.env) &&
+    uploadNeutral(plan.uploadDir) &&
+    (plan.chunks ?? []).every((chunk) => envNeutral(chunk.env) && uploadNeutral(chunk.uploadDir)) &&
+    plan.coverageDir === undefined &&
+    plan.throttle !== true &&
+    (plan.profileFiles ?? []).length === 0
+  );
+};
 
 const sameDispatch = (
   a: Pick<PlannedDispatch, 'suite' | 'paths'>,
@@ -851,15 +873,20 @@ const ranClean = (ran: DispatchResult): boolean =>
  * The invocations of a run that can stand as the unmutated run of a control:
  * none unless the run passed as a whole on an engine that did not move and
  * ran its tests the way a control runs them (no environment, pref, upload
- * directory, coverage or profile file of its own), and then those that
- * passed in every repetition, at the first attempt, with every file run to
- * its end and nothing unexpected.
+ * directory, coverage or profile file of its own, beside the environment
+ * names and the upload directory `neutral` declares do not change how a
+ * test runs), and then those that passed in every repetition, at the first
+ * attempt, with every file run to its end and nothing unexpected.
  *
  * @param result - A finished run
+ * @param neutral - What of the run's settings its lane declares neutral; default none
  */
-export function greenDispatches(result: TestRunResult): PlannedDispatch[] {
+export function greenDispatches(
+  result: TestRunResult,
+  neutral: NeutralSettings = {}
+): PlannedDispatch[] {
   const { plan } = result;
-  if (!result.pass || result.engineMoved !== undefined || !runsPlain(plan)) return [];
+  if (!result.pass || result.engineMoved !== undefined || !runsPlain(plan, neutral)) return [];
   return plan.dispatches.filter((planned) => {
     const runs = result.dispatches.filter((ran) => sameDispatch(ran, planned));
     return runs.length === plan.repeat && runs.every(ranClean);

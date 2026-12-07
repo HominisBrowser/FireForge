@@ -18,6 +18,7 @@ import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engi
 import { readMachLog, SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
 import { git } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { build } from './build.js';
 import { pinKey } from './pin.js';
 import {
@@ -707,18 +708,27 @@ describe('waiting for a workspace', () => {
       leaseWorkspace(project, { name }, () => new Promise<void>(keep));
     const alpha = hold('alpha', (resolve) => (releaseAlpha = resolve));
     const beta = hold('beta', (resolve) => (releaseBeta = resolve));
-    await sleep(50);
+    const held = async (name: string): Promise<boolean> =>
+      (await readLockStatus(workspaceLockPath(project.host, name))).holders.length > 0;
+    await waitUntil(
+      async () => (await held('alpha')) && (await held('beta')),
+      'both workspaces to be held'
+    );
+    const waiting = async (count: number): Promise<boolean> =>
+      (await readPoolWaiters(project.host)).length === count;
     const order: string[] = [];
     const named = leaseWorkspace(project, { name: 'alpha', waitMs: 20_000 }, () => {
       order.push('named alpha');
       return Promise.resolve();
     });
-    await sleep(150);
+    await waitUntil(() => waiting(1), 'the command naming alpha to wait in line');
     const any = leaseWorkspace(project, { waitMs: 20_000 }, (workspace) => {
       order.push(`any ${workspace.name}`);
       return Promise.resolve();
     });
-    await sleep(150);
+    // Both wait in line before beta comes free, the later one behind the earlier.
+    await waitUntil(() => waiting(2), 'the later command to wait in line behind it');
+    expect(order).toEqual([]);
     releaseBeta();
     await any;
     expect(order).toEqual(['any beta']);

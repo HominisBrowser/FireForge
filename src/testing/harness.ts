@@ -40,7 +40,7 @@ export const TEST_ENGINE_FILES: FileTree = {
   'testing/mochitest/runtests.py':
     'log.info("%s port %d already in use, falling back to port %d")\n("httpPort", 8888)\nself._port_in_use(port)\n',
   '.mach-state/record-env':
-    'FIREFORGE_TEST_RUN FIREFORGE_TEST_ENGINE XPCSHELL_TEST_PROFILE_DIR SUITE_SETTING\n',
+    'FIREFORGE_TEST_RUN FIREFORGE_TEST_ENGINE TMPDIR TEMP TMP SUITE_SETTING\n',
 };
 
 /**
@@ -51,15 +51,17 @@ export const TEST_ENGINE_FILES: FileTree = {
  *
  * @param directory - The test's temporary directory
  * @param config - Keys merged into `fireforge.json`
+ * @param files - Engine files added to those of the tests
  */
 export async function makeTestWorkspace(
   directory: string,
-  config: Readonly<Record<string, unknown>> = {}
+  config: Readonly<Record<string, unknown>> = {},
+  files: FileTree = {}
 ): Promise<Workspace> {
   const project = await makeEngineProject(directory, {
     config: { test: { mochitestPorts: 'auto' }, ...config },
   });
-  const workspace = await makeProjectEngine(project, TEST_ENGINE_FILES);
+  const workspace = await makeProjectEngine(project, { ...TEST_ENGINE_FILES, ...files });
   await build(workspace);
   return workspace;
 }

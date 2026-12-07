@@ -334,6 +334,30 @@ const BENIGN_TRACEBACK_CONTEXT = /telemetry|glean/i;
 const TRACEBACK = /Traceback \(most recent call last\)/;
 const NO_OUTPUT_TIMEOUT = /timed out after \d+(?:\.\d+)? seconds with no output/i;
 const FOCUS_STALL = /must wait for focus/i;
+/**
+ * The harness giving up on a browser that stopped answering: its own line,
+ * with the file it was running when mochitest names one.
+ */
+const APPLICATION_TIMEOUT = harnessLine(
+  String.raw`(?:TEST-UNEXPECTED-TIMEOUT[ \t]*\|[ \t]*(\S+)[ \t]*\|[ \t]*)?(?:application[ \t]+)?timed out after (\d+(?:\.\d+)?) seconds with no output`,
+  'i'
+);
+
+/**
+ * Whether a line is the harness reporting that the application timed out,
+ * which it follows with kills that a hung browser can make take a quarter of
+ * an hour.
+ *
+ * @param line - One output line
+ * @returns The seconds it waited and the file it names, or undefined for any other line
+ */
+export function parseApplicationTimeout(
+  line: string
+): { seconds: number; test: string | undefined } | undefined {
+  const match = APPLICATION_TIMEOUT.exec(line);
+  if (match === null) return undefined;
+  return { seconds: Number(match[2]), test: match[1] };
+}
 const SHUTDOWN_REENTRY = /Application shut down \(without crashing\) in the middle of a test/i;
 
 /**

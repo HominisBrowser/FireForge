@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { GateConfig, GateLane } from '../config/index.js';
 import type { Workspace } from '../engine/index.js';
 import { inTurns } from '../kernel/turns.js';
 import type { Project } from '../project/index.js';
-import { declaredEntries, type RunContext } from './gateEntries.js';
+import { declaredEntries, laneBrowsers, type RunContext } from './gateEntries.js';
 
 const state = vi.hoisted(() => ({
   exclusive: false,
@@ -100,6 +101,48 @@ beforeEach(() => {
   state.events = [];
   state.validating = undefined;
   state.reason = undefined;
+});
+
+describe('laneBrowsers', () => {
+  const gate = (browsers?: number): GateConfig => ({ browsers }) as unknown as GateConfig;
+  const lane = (keys: Record<string, unknown> = {}): GateLane =>
+    ({ id: 'a', files: ['a.js'], headed: false, quiet: false, ...keys }) as unknown as GateLane;
+
+  it('gives a lane one browser unless the gate allows more, and then the gate`s number or its own lower one', () => {
+    expect(laneBrowsers(undefined, lane())).toBe(1);
+    expect(laneBrowsers(gate(), lane({ browsers: 4 }))).toBe(1);
+    expect(laneBrowsers(gate(4), lane())).toBe(4);
+    expect(laneBrowsers(gate(4), lane({ browsers: 2 }))).toBe(2);
+    expect(laneBrowsers(gate(4), lane({ browsers: 1 }))).toBe(1);
+    expect(laneBrowsers(gate(2), lane({ browsers: 6 }))).toBe(2);
+  });
+
+  it('keeps a lane whose output is judged in one browser unless the lane itself asks for more', () => {
+    const validate = { command: ['node', 'tools/validate.mjs', '{artifacts}'] };
+    expect(laneBrowsers(gate(4), lane({ validate }))).toBe(1);
+    expect(laneBrowsers(gate(4), lane({ scenes: { dir: '{lane}/captures' } }))).toBe(1);
+    expect(laneBrowsers(gate(4), lane({ validate, browsers: 3 }))).toBe(3);
+  });
+
+  it('gives no number to a headed or a quiet lane, which runs alone in its workspace', () => {
+    expect(laneBrowsers(gate(4), lane({ headed: true }))).toBeUndefined();
+    expect(laneBrowsers(gate(4), lane({ quiet: true }))).toBeUndefined();
+    const declared = declaredEntries({
+      config: {
+        gate: {
+          browsers: 4,
+          lanes: [lane(), lane({ id: 'q', quiet: true })],
+          gtest: [{ id: 'native', filters: ['Suite.*'], deep: false }],
+        },
+      },
+    } as unknown as Project);
+    // Only the lane that can share its workspace says how many browsers it takes of it.
+    expect(declared.map((entry) => [entry.id, typeof entry.browsers])).toEqual([
+      ['lane:a', 'function'],
+      ['lane:q', 'undefined'],
+      ['gtest:native', 'undefined'],
+    ]);
+  });
 });
 
 describe('a declared lane', () => {

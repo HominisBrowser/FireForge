@@ -9,7 +9,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import { holdBrowserSlot, type Workspace } from '../engine/index.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
 import { makeTestWorkspace } from '../testing/harness.js';
@@ -85,6 +85,23 @@ describe('planGtest', () => {
 });
 
 describe('runGtest', () => {
+  it('takes one of the host`s browser slots for its process, and starts none while every slot is taken', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await writeTree(ws.project.host.root, { 'host.json': JSON.stringify({ browserSlots: 1 }) });
+    await scriptMach(ws.engineDir, 'gtest', gtestScript(['Layers.Clip']));
+    const taken = await holdBrowserSlot(ws.project.host, { waitMs: 0 });
+    await expect(runGtest(ws, { filters: ['Layers.*'] }, { waitMs: 0 })).rejects.toMatchObject({
+      code: 'lock-timeout',
+      message: expect.stringContaining('the browser slots lock') as string,
+    });
+    expect(await calls(ws, 'gtest')).toEqual([]);
+    await taken.release();
+    expect(await runGtest(ws, { filters: ['Layers.*'] }, { waitMs: 0 })).toMatchObject({
+      pass: true,
+    });
+    expect(await calls(ws, 'gtest')).toHaveLength(1);
+  });
+
   it('builds the gtest variant, runs the filter in one process and judges each test', async () => {
     const ws = await makeTestWorkspace(dir());
     await scriptMach(ws.engineDir, 'gtest', gtestScript(['Layers.Clip', 'Layers.Radius']));

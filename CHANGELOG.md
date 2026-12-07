@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.63.0
+
+Commands on one host wait on each other far less, and a gate runs less of what a change cannot affect. A UI build takes no build slot and runs beside a quiet lane, one workspace runs several browsers at once under a host-wide browser budget, a control's proof falls only with what its test takes, a builder can run the tests a change affects, and `check` judges every declared control before a gate starts. The documents under `docs/` describe each feature in full.
+
+Windows is a smoke-test platform: the suite runs there in CI, and no gate or browser run of this release was proven on it.
+
+### Upgrading from 0.62
+
+- Move every checkout on a host to 0.63 together: the browser budget and the retention of run directories only hold when every command on the host counts the same way.
+- `fireforge check` has a new step `controls`. A project with `check.failOnSkipped` and no `gate.controls` fails on the skipped step: add `controls` to `check.skip`. An `assertions` label of a declared control that names neither a function of its test nor a message the test or what it loads can write is now a finding.
+- A control's proof depends on fewer files, so the first gate after the upgrade judges every proof again by the new inputs; a proof whose inputs read differently is owed once.
+- Test run logs and gate run records are kept by age with a count floor (`keepRunsHours`, default 24, beside `keepTestRuns` and `keepGateRuns` in `host.json`). A host that relied on the count alone keeps more for a day.
+- A run of xpcshell tests gets a temporary directory of its own (`TMPDIR`, `TEMP`, `TMP`); `XPCSHELL_TEST_PROFILE_DIR`, which the harness never read, is no longer set.
+- A browser that stops answering is ended once the harness reports `application timed out`, and its file is reported as timed out (`timedOut` in the results) instead of holding the run.
+- `fireforge test` with `--affected` and nothing affected exits 0 (`affected=0 note=nothing-affected`); with neither paths, `--affected` nor `--gtest` it exits 8 as before.
+- In a gate, `check` runs beside the build and the lanes. Its tools are load beside the lanes: a lane that times itself and is not declared `quiet` may need to be. A check that ends with an error (not a red step) now ends the gate after the build and the entries at work, where it ended the gate before the build.
+- Output a script may branch on: `via=overlay|engine` on a control's verdict line and in its records, for a control that asked for a clone; `pref-pinned=<name>[,<name>]` on the verdict line of `test` and in a gate lane's line; `browsers=`, `chunk=` and `chunk-log=` on the verdict line of a run spread over browsers; `affected=<n>` first on the verdict line of `test --affected`; `scenes-small` in a lane's scene counts; `host.browsers` in `workspace list --json`; `pristineOrphans` in `workspace renew --json`.
+
+### Gate
+
+Waiting:
+
+- A UI build (`mach build faster`) takes neither the build slot nor the quiet lock, and runs beside a quiet lane.
+- A compile takes the quiet lock before its build slot, so it never holds a slot while it waits for a quiet lane. When the two are not free, a compile that `build`, `run` or `test` starts gives its workspace back while it waits, so other commands can lease it; it takes the workspace again, brought back to the checkout, before it compiles.
+- A gate builds a further workspace whose build compiles nothing, and leaves out only one whose build would compile sources. A gate waiting for its workers (`--wait-workers`) goes on waiting after it left a workspace out; the line says which workspaces it does not take, so another command takes one of them at once.
+- `gate.browsers` lets one workspace of a gate run several browsers at once: lanes and stress runs are cut into chunks (a lane's `browsers` caps it, `1` opts out) and run beside each other up to that number. Headed, quiet and native test entries run alone in their workspace. Default 1.
+- A lane spread over browsers gives each chunk its own output directory (`chunk-<k>`): `{artifacts}` names it, `{lane}` names the lane's own, a validator that names `{artifacts}` runs once per chunk, and a red chunk is named with its log in the lane's line. The time such an entry waited (`waitedMs`) counts only the time none of its browsers was at work.
+- `check` runs beside the build and the lanes of a gate. A full run and a controls-only run start `check` together with component deployment, the build and the lanes. The verdict is unchanged: a red check fails the gate (`gate-check-failed`, exit 1 when it alone is red) and nothing is verified. The check stays the first entry of the result, and its lines are printed as one block when it ends. The controls and `quiet` entries start once the check has ended. The staging file of a write another command has under way in the engine (a build replacing `mozconfig`) is no unmanaged change to `status`, which the check would otherwise report red beside a build.
+- Fixed: two component deployments of one process into one workspace follow each other instead of the second waiting for the first's deployment lock.
+- A gate entry with a window notes the least time since the host's last input (macOS) beside the load of a red, treats input during the entry as a disturbance, and runs such a red once more as it does for sleep.
+
+Controls:
+
+- A declared control's proof falls with what its test takes, not with its whole directory: the part of the directory's manifests that applies to the test, what that part installs, the scripts it loads (`head.js`, `head` entries, `loadSubScript` targets followed statically) and the files they name. A test added to the manifest, another test's table, or a head the test does not load no longer makes every control of the directory owed. Whatever cannot be read statically keeps the directory-wide inputs.
+- A control on one component's file depends on that component, the fragments it includes and the components it names, not on every component.
+- `gate.controlBaseline` (`invocation` by default, `file`, `run`): under `file` a lane that ran a control's test file among others in one browser or call stands as the control's baseline, in lane order; `run` makes every control run its own baseline.
+- `fireforge check` judges every declared negative control without a workspace in the step `controls`: the diff reads, its paths are engine files, its hunks fit, its test exists.
+- `fireforge control new <path>` writes a negative-control diff from the working tree (one asserted replacement or a neutered file), checks it the way `test --control` does, and never edits the checkout.
+- A load from the running test's directory is placed among the support files installed beside the tests, and a load addressed by a top-level constant or passed into a `SpecialPowers.spawn` callback is followed, instead of counting the whole directory.
+- A `moz.build` change counts for a control only where an entry can reach its test (a manifest list entry in its directory or above) or a module its diff patches. A module added to or removed from a list no longer owes the controls of tests that only import it.
+- A `furnace.json` change counts only where it can reach the patched component; validation, token and typing keys and entries of unreached components that deploy elsewhere do not.
+- Each owed control says which of its inputs changed and of what kind (its test, a manifest's own table or shared part, a loaded or named script, a support file, `moz.build`, `furnace.json`, a component, or the fallback with its reason). `scripts/replay-proofs.mjs` counts owed controls by cause per commit and over a range, as text and `--json`.
+- Proof judgements and `--affected` read each directory and each script once per run.
+- The declared controls are judged eight at once, in the `controls` step of `check` and before a gate waits for a workspace; findings and refusals keep the declared order.
+- `gate.controlOverlay` (`off` by default, `on`) and `fireforge test --control <diff> --overlay <off|on>`: a negative control whose mutation changes only files the build installs into the application as links runs against a copy-on-write clone of the built macOS application bundle with the mutated files in place of their links. The engine is not written, nothing is built and nothing is put back, and a workspace of a gate runs up to `gate.browsers` such controls at once. Every other control, and every platform or volume without clones, runs in the engine as before; a full copy is never made. Only `caught` is taken from a clone: any other outcome runs once more in the engine. The way is recorded as `via=overlay|engine` on the verdict line, in the gate's entry, the results document and the control record.
+
+Scenes:
+
+- A scene that differs below the changed threshold is listed as a small difference in `scenes.html` and counted (`scenes-small`); a difference that is dense in one region counts as changed (64 pixels and 5 percent of their box).
+- `gate.lanes[].scenes.renames` compares a scene renamed and changed at once as one changed row; entries that do not apply are findings.
+- A lane that fails its validator writes its scene comparison, and no longer leaves the previous run's behind as the only one.
+
+### Tests
+
+- `fireforge test --browsers <n>` (and `test.browsers`) spreads the tests over up to `n` headless browsers at work at once in the one workspace the command holds. Each browser works through a chunk of the files with its own Marionette port, temporary folder, test list, upload directory and log; the run keeps one verdict. Default 1.
+- `fireforge test --affected [--since <rev>] [--list]` runs the test files the change since `<rev>` (default: the merge base of HEAD and the verified commit) can affect, found without a workspace: files that changed, files whose manifest part, support files, heads and loaded scripts changed (the rule a control's proof uses), files a declared control that patches a changed file selects, and files a project maps with the new `test.affected` (a list of `{ paths, tests }`). `--list` prints them with the reason each is in and runs nothing; `--json` gives the same as data. A manifest change lists only the tests whose part differs (a new table lists only its test; `[DEFAULT]` lists all), and a `moz.build` change only the tests it can reach. It is feedback for builders; the gate's lanes remain the judge.
+- `fireforge test` and a gate lane name a `--mach-arg --setpref` that a selected mochitest's manifest pins to another value: a warning, and `pref-pinned=` on the verdict line or the lane's line.
+- Fixed: two xpcshell runs at once no longer share one profile folder.
+- Fixed: two test runs of one process that asked for the shared port locks in the same instant could refuse each other with `lock-timeout` when the run did not wait.
+
+### Workspaces and the host
+
+- `host.json` takes `browserSlots`, a budget of test browsers at work at once on the host, over every project and checkout: each browser of a `fireforge test`, a control, a lane or a native test run holds one slot and waits in line when none is free. A gate lane declared `quiet` takes every slot, so no other browser runs beside it. Without the key nothing counts browsers.
+- `workspace renew` and `--dry-run` name pristine repositories that no workspace and no worktree uses; `--prune-pristine` removes them.
+- A source archive download that stalls or breaks is continued with a range request (up to three transfers per command, and by a later command), held to the same file by `If-Range`; the checksum still decides. The body of a transfer is held from the moment its answer is read: a runtime that collects an unread response could end it early, and the download then failed its checksum as an empty file.
+
+### Build, Furnace and check
+
+- A `moz.build` that only lists other test manifests or script modules no longer needs a full build: a UI build regenerates the build backend (`mach build-backend`) and installs them.
+- `furnace remove` also removes the component's `customElements.js` entry and `jar.mn` lines, and `--dry-run` lists them.
+- `fireforge check` writes each step's row when the step ends, also when stdout is a file or a pipe; the summary follows.
+
+### Maintenance
+
+- Fixed: sixteen test failures of FireForge's own suite on Windows (paths, regular expressions built from paths, git configuration values with backslashes, executable bits, process identity, signals). `userExcludesFile` returns a native path; `checkoutLacks` takes any path over 1,024 characters as a list the shell did not split, on every host.
+- github/codeql-action 4.39.4 to 4.39.5.
+
 ## 0.62.0
 
 Parallel sessions on one host stop reddening and delaying each other, and a gate spends its time on what a change can affect. Browser runs get ports of their own, the wait for a workspace is in arrival order, static checks get workspaces of their own, the lanes and controls of one gate run in several workspaces, a caught negative control is not run again while its inputs stand, slow entries move to a deep run, and a host that sleeps, fills its disk or is overloaded blocks an entry instead of failing it. The documents under `docs/` describe each feature in full.

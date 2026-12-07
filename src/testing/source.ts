@@ -71,13 +71,15 @@ export async function createSourceFixture(
 ): Promise<SourceFixture> {
   const repo = join(directory, 'pristine');
   await writeTree(repo, options.pristine ?? PRISTINE_FILES);
-  await chmodAll(
-    repo,
-    EXECUTABLE.filter((path) => (options.pristine ?? PRISTINE_FILES)[path] !== undefined)
+  const executable = EXECUTABLE.filter(
+    (path) => (options.pristine ?? PRISTINE_FILES)[path] !== undefined
   );
-  const commit = await initRepo(repo);
+  await chmodAll(repo, executable);
+  const commit = await initRepo(repo, {}, { executable });
   const pristine = { repo, commit };
   const root = join(directory, 'project');
+  // Project files written as executable, committed as such on a host whose files carry no bit.
+  const executables = new Set<string>();
   const config = {
     ...MINIMAL_CONFIG,
     mode: 'source',
@@ -100,11 +102,12 @@ export async function createSourceFixture(
     write: async (files, writeOptions = {}) => {
       await writeTree(root, files);
       await chmodAll(root, writeOptions.executable ?? []);
+      for (const path of writeOptions.executable ?? []) executables.add(path);
     },
     remove: async (...paths) => {
       for (const path of paths) await rm(join(root, path), { recursive: true, force: true });
     },
-    commit: (message = 'change') => commitAll(root, message),
+    commit: (message = 'change') => commitAll(root, message, { executable: [...executables] }),
     advance: async (files, removed = []) => {
       await writeTree(repo, files);
       for (const path of removed) await rm(join(repo, path), { recursive: true, force: true });

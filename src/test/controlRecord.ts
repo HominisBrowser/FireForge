@@ -84,6 +84,10 @@ const runSchema = s.object({
    * `stress:<id>` (that entry of the same gate passed them), or `recorded`.
    */
   baseline: s.string().optional(),
+  /** For a control that asked for a clone of the application: how the mutation of the judged run reached the browser. */
+  via: s.enum(['overlay', 'engine']).optional(),
+  /** For a control that asked for a clone of the application and was judged in the engine: why. */
+  overlay: s.string().optional(),
   /** Whether the mutated run had a window. */
   headed: s.boolean().optional(),
   /**
@@ -148,6 +152,7 @@ async function diffIdentity(
 function isPlainPlan(plan: TestPlan): boolean {
   return (
     (plan.dispatch ?? 'shards') === 'shards' &&
+    plan.chunks === undefined &&
     plan.repeat === 1 &&
     plan.shuffle === undefined &&
     (plan.exclude ?? []).length === 0 &&
@@ -285,6 +290,12 @@ export interface ControlRunInput {
   share?: 'now' | 'later';
 }
 
+/** How the mutation of a control that asked for a clone reached the browser, as the record keeps it. */
+const wayOf = (result: ControlResult): Pick<ControlRun, 'via' | 'overlay'> => ({
+  ...(result.via === undefined ? {} : { via: result.via }),
+  ...(result.overlay === undefined ? {} : { overlay: result.overlay }),
+});
+
 /**
  * Appends a control run to the record, dropping the oldest beyond the bounds,
  * and shares a caught run of a declared control on a clean committed tree as
@@ -324,6 +335,7 @@ export async function recordControlRun(
       ...(input.result.seen === undefined ? {} : { seen: input.result.seen }),
       ...(input.result.why === undefined ? {} : { why: input.result.why }),
       ...(input.result.baselineFrom === undefined ? {} : { baseline: input.result.baselineFrom }),
+      ...wayOf(input.result),
       ...(input.result.mutated === undefined
         ? {}
         : {

@@ -113,6 +113,21 @@ async function ran(
   });
 }
 
+/** The controls owed once `files` are committed, each with its changed inputs. */
+async function owedBy(
+  f: SourceFixture,
+  files: Record<string, string | Buffer>
+): Promise<Record<string, string[]>> {
+  await f.write(files);
+  await f.commit(Object.keys(files).join(', '));
+  return Object.fromEntries(
+    (await owedControls(await f.load(), await head(f.root))).map((entry) => [
+      entry.id,
+      (entry.inputs ?? []).map((input) => input.path),
+    ])
+  );
+}
+
 const owedIds = async (f: SourceFixture): Promise<string[]> =>
   (await owedControls(await f.load(), await head(f.root))).map(
     (entry) => `${entry.id}:${entry.reason}`
@@ -240,6 +255,128 @@ describe('controlStandings', () => {
         detail: expect.stringContaining('furnace.json') as string,
       },
     ]);
+  });
+
+  it('counts the patched component, what it includes and the components it names, not every component', async () => {
+    const badge = (name: string): object => ({
+      description: name,
+      targetPath: `toolkit/content/widgets/${name}`,
+      register: true,
+      localized: false,
+    });
+    const furnace = JSON.parse(FURNACE) as { custom: Record<string, object> };
+    const twoComponents = JSON.stringify({
+      ...furnace,
+      custom: {
+        ...furnace.custom,
+        'moz-badge': badge('moz-badge'),
+        'moz-label': badge('moz-label'),
+      },
+    });
+    const f = await fixture();
+    await f.write({
+      'furnace.json': twoComponents,
+      'components/custom/moz-chip/moz-chip.mjs': 'html`<moz-badge></moz-badge>`;\n',
+      'components/custom/moz-chip/moz-chip.css': 'a\n/* @fireforge-include base.css */\n',
+      'components/shared/base.css': '/* @fireforge-include deeper.css */\n',
+      'components/shared/deeper.css': 'p {}\n',
+      'components/shared/unused.css': 'q {}\n',
+      'components/custom/moz-badge/moz-badge.css': 'b {}\n',
+      'components/custom/moz-label/moz-label.css': 'l {}\n',
+    });
+    await f.commit('three components');
+    await ran(await f.load(), CONTROL);
+    await ran(await f.load(), CHIP);
+    // Another component that nothing of the chip names, and a fragment it does not include.
+    expect(
+      await owedBy(f, {
+        'components/custom/moz-label/moz-label.css': 'l { color: red }\n',
+        'components/shared/unused.css': 'q { color: red }\n',
+      })
+    ).toEqual({});
+    // The component the chip names, a fragment it includes and one that fragment includes.
+    for (const path of [
+      'components/custom/moz-badge/moz-badge.css',
+      'components/shared/base.css',
+      'components/shared/deeper.css',
+    ]) {
+      const kept = path.endsWith('base.css') ? '/* @fireforge-include deeper.css */\n' : '';
+      expect(await owedBy(f, { [path]: `${kept}/* edited */\n` })).toEqual({ chip: [path] });
+      await ran(await f.load(), CHIP);
+    }
+    // Once the chip names the label, the label counts too.
+    const mjs = 'components/custom/moz-chip/moz-chip.mjs';
+    expect(
+      await owedBy(f, { [mjs]: 'html`<moz-badge></moz-badge><moz-label></moz-label>`;\n' })
+    ).toEqual({ chip: [mjs] });
+    await ran(await f.load(), CHIP);
+    expect(await owedBy(f, { 'components/custom/moz-label/moz-label.css': 'l {}\n' })).toEqual({
+      chip: ['components/custom/moz-label/moz-label.css'],
+    });
+  });
+
+  it('counts a furnace.json change only where it can reach the patched component', async () => {
+    const entry = (name: string, extra: object = {}): object => ({
+      description: name,
+      targetPath: `toolkit/content/widgets/${name}`,
+      register: true,
+      localized: false,
+      ...extra,
+    });
+    const base = JSON.parse(FURNACE) as Record<string, unknown> & {
+      custom: Record<string, object>;
+    };
+    const furnace = (
+      custom: Record<string, object> = {},
+      top: Record<string, unknown> = {}
+    ): string =>
+      JSON.stringify({
+        ...base,
+        ...top,
+        custom: {
+          ...base.custom,
+          'moz-badge': entry('moz-badge'),
+          'moz-label': entry('moz-label'),
+          ...custom,
+        },
+      });
+    const f = await fixture();
+    await f.write({
+      'furnace.json': furnace(),
+      'components/custom/moz-chip/moz-chip.mjs': 'html`<moz-badge></moz-badge>`;\n',
+      'components/custom/moz-badge/moz-badge.css': 'b {}\n',
+      'components/custom/moz-label/moz-label.css': 'l {}\n',
+    });
+    await f.commit('three components');
+    await ran(await f.load(), CONTROL);
+    await ran(await f.load(), CHIP);
+    // A key no deployment reads, and the entry of a component the chip does not reach: nothing is owed.
+    expect(
+      await owedBy(f, {
+        'furnace.json': furnace(
+          { 'moz-label': entry('moz-label', { description: 'a label', register: false }) },
+          { runtimeVariables: ['--moz-chip-width'], validationExceptions: [] }
+        ),
+      })
+    ).toEqual({});
+    // The entry of a component the chip names, of the chip itself, one that now deploys where one it names does,
+    // and a key a deployment reads: each owes the chip.
+    for (const [custom, top] of [
+      [{ 'moz-badge': entry('moz-badge', { localized: true }) }, {}],
+      [{ 'moz-chip': { ...(base.custom['moz-chip'] ?? {}), register: false } }, {}],
+      [
+        { 'moz-label': entry('moz-label', { targetPath: 'toolkit/content/widgets/moz-badge' }) },
+        {},
+      ],
+      [{}, { ftlBasePath: 'toolkit/locales/en-US/toolkit/other' }],
+    ] as [Record<string, object>, Record<string, unknown>][]) {
+      // Each from the three components as committed, proven.
+      await owedBy(f, { 'furnace.json': furnace() });
+      await ran(await f.load(), CHIP);
+      expect(await owedBy(f, { 'furnace.json': furnace(custom, top) })).toEqual({
+        chip: ['furnace.json'],
+      });
+    }
   });
 
   it('makes every component an input of a control on a shared fragment', async () => {
@@ -603,16 +740,6 @@ describe('controlStandings and the directory of the test', () => {
     return owedControls(await f.load(), await head(f.root));
   }
 
-  /** The IDs of the controls owed once `files` are committed, and each one's changed inputs. */
-  async function owedBy(
-    f: SourceFixture,
-    files: Record<string, string | Buffer>
-  ): Promise<Record<string, string[]>> {
-    return Object.fromEntries(
-      (await after(f, files)).map((entry) => [entry.id, (entry.inputs ?? []).map((i) => i.path)])
-    );
-  }
-
   const proveAgain = async (f: SourceFixture, controls = [CONTROL, BESIDE]): Promise<void> => {
     for (const control of controls) await ran(await f.load(), control);
     expect(await owedIds(f)).toEqual([]);
@@ -623,30 +750,214 @@ describe('controlStandings and the directory of the test', () => {
     beside: [path],
   });
 
-  it('counts a manifest of the directory whole, whatever part of it changed', async () => {
+  it('counts the part of a manifest of the directory that applies to the test', async () => {
     const f = await besideFixture();
     const path = `${DIR}/browser.toml`;
-    // Another test added to the manifest, another test given keys, the defaults, the entry of one test.
-    const edits = [
+    // Another test added to the manifest, another test given keys, a comment: no control's part changed.
+    for (const edit of [
       `${TOML}\n["browser_new.js"]\nskip-if = ["debug"]\n`,
       TOML.replace('tags = "slow"', 'tags = "fast"\nrun-if = ["opt"]'),
+      TOML.replace('[DEFAULT]', '# the defaults\n[DEFAULT]'),
+    ]) {
+      expect(await owedBy(f, { [path]: edit })).toEqual({});
+    }
+    // The test's own table, and its removal from the manifest: that control only.
+    expect(
+      await owedBy(f, {
+        [path]: TOML.replace('["browser_manifest.js"]', '["browser_manifest.js"]\ntags = "x"'),
+      })
+    ).toEqual({ manifest: [path] });
+    await proveAgain(f);
+    expect(await owedBy(f, { [path]: TOML.replace('["browser_beside.js"]\n', '') })).toEqual({
+      beside: [path],
+    });
+    await proveAgain(f);
+    // The defaults, an include, the keys before the first table, and a manifest that does not read: every control.
+    for (const edit of [
       TOML.replace('[DEFAULT]', '[DEFAULT]\nprefs = ["a=1"]'),
-      TOML.replace('["browser_manifest.js"]', '["browser_manifest.js"]\ntags = "x"'),
-      // A manifest that does not parse, and one that includes another.
-      `${TOML}skip-if = [\n  "debug",\n`,
       `${TOML}\n["include:more.toml"]\n`,
-    ];
-    for (const edit of edits) {
+      `subsuite = "a11y"\n${TOML}`,
+      `${TOML}skip-if = [\n  "debug",\n`,
+      `${TOML}this line is no key\n`,
+    ]) {
       expect(await owedBy(f, { [path]: edit })).toEqual(both(path));
       await proveAgain(f);
     }
     expect(await owedBy(f, { [path]: TOML })).toEqual(both(path));
   });
 
+  it('counts what the test loads, and not the other files of its directory', async () => {
+    const loading: Record<string, string> = {
+      [`${DIR}/browser.toml`]: TOML.replace(
+        '["browser_beside.js"]',
+        '["browser_beside.js"]\nhead = "head_beside.js"'
+      ),
+      [`${DIR}/browser_beside.js`]:
+        'add_task(async function beside() { Services.scriptloader.loadSubScript(getRootDirectory(gTestPath) + "head_chained.js", this); });\n',
+      [`${DIR}/head_beside.js`]:
+        'Services.scriptloader.loadSubScript("chrome://mochitests/content/browser/browser/shared/head_far.js", this);\n',
+      [`${DIR}/head_chained.js`]: 'const DATA = "file_data.json";\n',
+      [`${DIR}/file_data.json`]: '{}\n',
+      'src/browser/shared/head_far.js': 'loadSubScript(`${dir}head_farther.js`);\n',
+      [`${DIR}/head_farther.js`]: '// loaded through a head outside the directory\n',
+    };
+    const f = await besideFixture(loading);
+    // The head of the directory: every test of it loads that.
+    expect(await owedBy(f, { [`${DIR}/head.js`]: '// edited\n' })).toEqual(both(`${DIR}/head.js`));
+    await proveAgain(f);
+    // A head its table names, what that loads by its harness address, and on through that one, a script the
+    // test loads by a name it ends with, and a file one of them names: each edited with what it loads kept.
+    let round = 0;
+    for (const path of [
+      `${DIR}/head_beside.js`,
+      'src/browser/shared/head_far.js',
+      `${DIR}/head_farther.js`,
+      `${DIR}/head_chained.js`,
+      `${DIR}/file_data.json`,
+    ]) {
+      round++;
+      const edited = `${loading[path] ?? ''}// edited ${round}\n`;
+      expect(await owedBy(f, { [path]: edited })).toEqual({ beside: [path] });
+      await proveAgain(f);
+    }
+    // A head nothing loads, a helper only another test loads, a file of a subdirectory no one reaches.
+    expect(
+      await after(f, {
+        [`${DIR}/head_lonely.js`]: '// edited\n',
+        [`${DIR}/head_other.js`]: '// edited\n',
+        [`${DIR}/data/unread.txt`]: 'new\n',
+      })
+    ).toEqual([]);
+  });
+
+  it("places a name loaded from the running test's directory among the support files installed beside it", async () => {
+    // A shared head loads its companions from the running test's directory; the manifest installs them there
+    // from the shared directory, under their own names.
+    const shared = 'src/browser/shared';
+    const loading: Record<string, string> = {
+      [`${DIR}/browser.toml`]: TOML.replace(
+        'support-files = ["head.js", "file_page.html", "browser_listed.js"]',
+        'support-files = ["head.js", "file_page.html", "browser_listed.js", "../shared/head_input.js", "!/browser/shared/head_shared.js"]'
+      ).replace(
+        '["browser_other.js"]',
+        '["browser_other.js"]\nsupport-files = ["../shared/head_paint.js"]'
+      ),
+      [`${DIR}/head.js`]:
+        'Services.scriptloader.loadSubScript("chrome://mochitests/content/browser/browser/shared/head_shared.js", this);\n',
+      [`${shared}/head_shared.js`]:
+        'Services.scriptloader.loadSubScript(getRootDirectory(gTestPath) + "head_input.js", this);\n',
+      [`${shared}/head_input.js`]: '// what the shared head loads beside the running test\n',
+      [`${shared}/head_paint.js`]: "// installed beside the tests by another test's table\n",
+    };
+    const f = await besideFixture(loading, [BESIDE]);
+    const input = `${shared}/head_input.js`;
+    expect(await owedBy(f, { [input]: `${loading[input] ?? ''}// edited\n` })).toEqual({
+      beside: [input],
+    });
+    await proveAgain(f, [BESIDE]);
+    // What the test does not load: a head of the directory nothing loads, a file installed it does not read.
+    expect(
+      await after(f, {
+        [`${DIR}/head_lonely.js`]: '// edited\n',
+        [`${shared}/head_paint.js`]: '// edited\n',
+      })
+    ).toEqual([]);
+    // A name installed by no manifest and held by no file of the directory still cannot be placed.
+    const missing = await besideFixture(
+      {
+        ...loading,
+        [`${shared}/head_shared.js`]:
+          'Services.scriptloader.loadSubScript(getRootDirectory(gTestPath) + "head_gone.js", this);\n',
+      },
+      [BESIDE]
+    );
+    const lonely = `${DIR}/head_lonely.js`;
+    expect(await owedBy(missing, { [lonely]: '// edited\n' })).toEqual({ beside: [lonely] });
+  });
+
+  it('follows a load whose address a top-level constant of a loaded script holds', async () => {
+    // The head names where a harness lies once, and the harness loads its parts by the same constant.
+    const harness = 'src/browser/harness';
+    const files: Record<string, string> = {
+      [`${DIR}/head.js`]: [
+        'const HARNESS = "chrome://mochitests/content/browser/browser/harness/";',
+        'Services.scriptloader.loadSubScript(HARNESS + "head_capture.js", this);',
+        '',
+      ].join('\n'),
+      [`${harness}/head_capture.js`]:
+        'Services.scriptloader.loadSubScript(HARNESS + "head_capture_more.js", this);\n',
+      [`${harness}/head_capture_more.js`]: '// a part of the harness\n',
+      [`${harness}/head_unloaded.js`]: '// what the harness does not load\n',
+    };
+    const f = await besideFixture(files);
+    const more = `${harness}/head_capture_more.js`;
+    expect(await owedBy(f, { [more]: '// edited\n' })).toEqual(both(more));
+    await proveAgain(f);
+    expect(
+      await after(f, {
+        [`${DIR}/head_lonely.js`]: '// edited\n',
+        [`${harness}/head_unloaded.js`]: '// edited\n',
+      })
+    ).toEqual([]);
+    // A harness that binds the name itself, here as a parameter, cannot be followed.
+    const shadowed = await besideFixture(
+      {
+        ...files,
+        [`${harness}/head_capture.js`]:
+          'function load(HARNESS) { loadSubScript(HARNESS + "head_capture_more.js", this); }\n',
+      },
+      [BESIDE]
+    );
+    const lonely = `${DIR}/head_lonely.js`;
+    expect(await owedBy(shadowed, { [lonely]: '// edited\n' })).toEqual({ beside: [lonely] });
+  });
+
+  it('follows a load in a spawned function by the string the spawn passes it', async () => {
+    const harness = 'src/browser/harness';
+    const files: Record<string, string> = {
+      [`${DIR}/head.js`]: [
+        'const FACTS = "chrome://mochitests/content/browser/browser/harness/head_facts.js";',
+        'async function facts(browser) {',
+        '  return SpecialPowers.spawn(browser, [FACTS], async (url) => {',
+        '    Services.scriptloader.loadSubScript(url, {});',
+        '  });',
+        '}',
+        '',
+      ].join('\n'),
+      [`${harness}/head_facts.js`]: '// loaded in the content process\n',
+    };
+    const f = await besideFixture(files);
+    const facts = `${harness}/head_facts.js`;
+    expect(await owedBy(f, { [facts]: '// edited\n' })).toEqual(both(facts));
+    await proveAgain(f);
+    expect(await after(f, { [`${DIR}/head_lonely.js`]: '// edited\n' })).toEqual([]);
+  });
+
+  it('counts the whole directory when what the test loads cannot be placed', async () => {
+    const lonely = `${DIR}/head_lonely.js`;
+    const cases: Record<string, string>[] = [
+      // A name assembled at run time.
+      { [`${DIR}/browser_beside.js`]: 'loadSubScript(HELPERS[0]);\n' },
+      { [`${DIR}/browser_beside.js`]: 'loadSubScript(`${dir}${name}`);\n' },
+      // A name that ends in no file of the directory.
+      { [`${DIR}/browser_beside.js`]: 'loadSubScript(dir + "head_missing.js");\n' },
+      // A test that does not parse.
+      { [`${DIR}/browser_beside.js`]: 'add_task(async function ( {\n' },
+      // A test no manifest of the directory lists.
+      { [`${DIR}/browser.toml`]: TOML.replace('["browser_beside.js"]\n', '') },
+    ];
+    for (const files of cases) {
+      const f = await besideFixture(files, [BESIDE]);
+      expect(await owedBy(f, { [lonely]: '// edited\n' })).toEqual({ beside: [lonely] });
+    }
+  });
+
   it('owes a control with the input named, and the first three in its detail', async () => {
     const f = await besideFixture();
     const path = `${DIR}/browser.toml`;
-    expect(await after(f, { [path]: `${TOML}\n["browser_new.js"]\n` })).toEqual([
+    expect(
+      await after(f, { [path]: TOML.replace('[DEFAULT]', '[DEFAULT]\nprefs = ["a=1"]') })
+    ).toEqual([
       {
         id: 'manifest',
         reason: 'tree-changed',
@@ -665,10 +976,10 @@ describe('controlStandings and the directory of the test', () => {
     await proveAgain(f);
     // In the order git lists them.
     const heads = [
+      `${DIR}/browser_listed.js`,
+      `${DIR}/browser_loaded.js`,
       `${DIR}/file_page.html`,
       `${DIR}/head.js`,
-      `${DIR}/head_lonely.js`,
-      `${DIR}/head_other.js`,
     ];
     const entries = await after(
       f,
@@ -752,8 +1063,8 @@ describe('controlStandings and the directory of the test', () => {
       );
       await proveAgain(f);
     }
-    // Not what has no way to reach the test: a file that is no manifest of an ancestor, a manifest below the
-    // directory of a test beside it that is not its own, or a manifest above the source root.
+    // Not what has no way to reach the test: a file that is no manifest of an ancestor, a file of a
+    // subdirectory the test does not reach, or a manifest above the source root.
     expect(
       await after(f, {
         'src/browser/data.toml': 'a = 1\n',
@@ -761,10 +1072,54 @@ describe('controlStandings and the directory of the test', () => {
         'moz.build': '# the top of the repository\n',
         'browser.toml': '["x.js"]\n',
       })
-    ).toMatchObject([
-      { id: 'manifest', inputs: [{ path: 'src/browser/test/data/ignored.js' }] },
-      { id: 'beside', inputs: [{ path: 'src/browser/test/data/ignored.js' }] },
-    ]);
+    ).toEqual([]);
+  });
+
+  it('counts a moz.build change only where it can reach the test or the patched module', async () => {
+    const here = `${DIR}/moz.build`;
+    const above = 'src/browser/moz.build';
+    const build: Record<string, string> = {
+      [here]: 'BROWSER_CHROME_MANIFESTS += ["browser.toml"]\n',
+      [above]: [
+        'DIRS += ["test"]',
+        'EXTRA_JS_MODULES += [',
+        '    "Thing.sys.mjs",',
+        ']',
+        'BROWSER_CHROME_MANIFESTS += ["other/browser.toml"]',
+        '',
+      ].join('\n'),
+      'controls/beside.diff': diffOf('src/browser/Thing.sys.mjs', 'a', 'b'),
+      'src/browser/Thing.sys.mjs': 'a\n',
+    };
+    const f = await besideFixture(build);
+    const withModule = (name: string): string =>
+      (build[above] ?? '').replace('    "Thing.sys.mjs",', `    "${name}",\n    "Thing.sys.mjs",`);
+    // A module another file is, and a manifest of another directory: neither reaches either test.
+    expect(
+      await after(f, {
+        [above]: withModule('Other.sys.mjs').replace('other/browser.toml', 'else/browser.toml'),
+        [here]: `${build[here] ?? ''}EXTRA_JS_MODULES += ["Here.sys.mjs"]\n`,
+      })
+    ).toEqual([]);
+    // The manifest of the tests' own directory listed again: both. The module the diff patches: its control.
+    expect(
+      await owedBy(f, { [here]: 'BROWSER_CHROME_MANIFESTS += ["browser.toml", "more.toml"]\n' })
+    ).toEqual(both(here));
+    await proveAgain(f);
+    expect(
+      await owedBy(f, { [above]: withModule('Other.sys.mjs').replace('"Thing.sys.mjs",', '') })
+    ).toEqual({ beside: [above] });
+    await proveAgain(f);
+    // A statement that is no such list, and a list moved into a block: both, whatever they name.
+    expect(
+      await owedBy(f, { [above]: withModule('Other.sys.mjs').replace('["test"]', '["test", "x"]') })
+    ).toEqual(both(above));
+    await proveAgain(f);
+    expect(
+      await owedBy(f, {
+        [here]: 'if CONFIG["OS"] == "mac":\n    BROWSER_CHROME_MANIFESTS += ["browser.toml"]\n',
+      })
+    ).toEqual(both(here));
   });
 
   it('counts the files a manifest of the directory installs from outside it', async () => {
@@ -804,7 +1159,7 @@ describe('controlStandings and the directory of the test', () => {
 
   it('counts the whole source root where an installed path climbs out of the engine', async () => {
     const f = await besideFixture({
-      [`${DIR}/browser.toml`]: `${TOML}support-files = ["../../../../../x.js"]\n`,
+      [`${DIR}/browser.toml`]: TOML.replace('[DEFAULT]', '[DEFAULT]\ntail = "../../../../../x.js"'),
     });
     expect(await owedBy(f, { 'src/anywhere/file.txt': 'x\n' })).toEqual(
       both('src/anywhere/file.txt')
@@ -812,6 +1167,13 @@ describe('controlStandings and the directory of the test', () => {
     // Not beyond the source root.
     await proveAgain(f);
     expect(await owedBy(f, { 'docs/guide.txt': 'more\n' })).toEqual({});
+    // In the table of another test it installs nothing for these two.
+    const path = `${DIR}/browser.toml`;
+    expect(await owedBy(f, { [path]: `${TOML}support-files = ["../../../../../x.js"]\n` })).toEqual(
+      both(path)
+    );
+    await proveAgain(f);
+    expect(await owedBy(f, { 'src/anywhere/file.txt': 'y\n' })).toEqual({});
   });
 
   it('counts the whole source root where the value of an installed path was not read', async () => {
@@ -854,11 +1216,15 @@ describe('controlStandings and the directory of the test', () => {
       'manifest-form': [sibling],
     });
     await proveAgain(f, controls);
-    // A file of the directory that is no test: every form.
+    // A file of the directory that no test loads: every form that selects from the directory, and the test whose
+    // file is no file, so nothing says what it loads; not a regular test that does not reach it.
     const helper = `${DIR}/head_lonely.js`;
-    expect(Object.keys(await owedBy(f, { [helper]: '// edited\n' }))).toEqual(
-      controls.map((entry) => entry.id)
-    );
+    expect(Object.keys(await owedBy(f, { [helper]: '// edited\n' }))).toEqual([
+      'glob',
+      'directory',
+      'manifest-form',
+      'cases',
+    ]);
     await proveAgain(f, controls);
     // Beneath a name that looks like a test: the test that is no file says nothing of what it reads, so a test inside counts too.
     for (const inner of ['test_inner.js', 'head_inner.js']) {
@@ -900,37 +1266,41 @@ describe('controlStandings and the directory of the test', () => {
     ]);
   });
 
-  it('counts everything under the source root when a directory cannot be read', async () => {
-    // A directory with a line break in its name cannot be named to git's blob reader.
-    const place = 'src/browser/odd\nname';
-    const odd = {
-      id: 'odd',
-      diff: 'controls/odd.diff',
-      test: 'browser/odd\nname/browser_odd.js',
-      assertions: ['the odd test loads'],
-    };
-    const made = await createSourceFixture(dir(), {
-      config: { gate: { documents: ['docs/**'], controls: [odd] } },
-    });
-    await made.write({
-      'controls/odd.diff': diffOf('src/browser/manifest.txt', 'first', 'FIRST'),
-      'src/browser/manifest.txt': 'first\n',
-      [`${place}/browser.toml`]: '["browser_odd.js"]\n',
-      [`${place}/browser_odd.js`]: 'add_task(async function odd() {});\n',
-    });
-    await made.commit('a control in an odd directory');
-    await ran(await made.load(), odd);
-    expect(await owedIds(made)).toEqual([]);
-    const path = `${place}/browser.toml`;
-    expect(
-      await after(made, { [path]: '["browser_odd.js"]\n\n["browser_new.js"]\n' })
-    ).toMatchObject([{ id: 'odd', inputs: [{ path }], inputCount: 1 }]);
-    await ran(await made.load(), odd);
-    // A test beside the odd one, which a readable directory would leave out.
-    expect(
-      await after(made, { [`${place}/browser_new.js`]: 'add_task(async function fresh() {});\n' })
-    ).toMatchObject([{ id: 'odd', inputs: [{ path: `${place}/browser_new.js` }] }]);
-  });
+  // A directory with a line break in its name cannot be named to git's blob reader. Windows
+  // refuses a line break in any file name, so no such directory can exist there.
+  it.skipIf(process.platform === 'win32')(
+    'counts everything under the source root when a directory cannot be read',
+    async () => {
+      const place = 'src/browser/odd\nname';
+      const odd = {
+        id: 'odd',
+        diff: 'controls/odd.diff',
+        test: 'browser/odd\nname/browser_odd.js',
+        assertions: ['the odd test loads'],
+      };
+      const made = await createSourceFixture(dir(), {
+        config: { gate: { documents: ['docs/**'], controls: [odd] } },
+      });
+      await made.write({
+        'controls/odd.diff': diffOf('src/browser/manifest.txt', 'first', 'FIRST'),
+        'src/browser/manifest.txt': 'first\n',
+        [`${place}/browser.toml`]: '["browser_odd.js"]\n',
+        [`${place}/browser_odd.js`]: 'add_task(async function odd() {});\n',
+      });
+      await made.commit('a control in an odd directory');
+      await ran(await made.load(), odd);
+      expect(await owedIds(made)).toEqual([]);
+      const path = `${place}/browser.toml`;
+      expect(
+        await after(made, { [path]: '["browser_odd.js"]\n\n["browser_new.js"]\n' })
+      ).toMatchObject([{ id: 'odd', inputs: [{ path }], inputCount: 1 }]);
+      await ran(await made.load(), odd);
+      // A test beside the odd one, which a readable directory would leave out.
+      expect(
+        await after(made, { [`${place}/browser_new.js`]: 'add_task(async function fresh() {});\n' })
+      ).toMatchObject([{ id: 'odd', inputs: [{ path: `${place}/browser_new.js` }] }]);
+    }
+  );
 
   it('judges a proof record that names no inputs under the same rule, and takes none of another FireForge', async () => {
     const made = await createSourceFixture(dir(), {

@@ -23,6 +23,7 @@ import {
   realpath,
   rename,
   rm,
+  stat,
   statfs,
   symlink,
   utimes,
@@ -360,33 +361,31 @@ export async function writeAll(
 }
 
 /**
- * Writes a stream of chunks to a file atomically: the target appears only
- * once the stream has ended without error.
+ * Writes a stream of chunks to a file that may stay incomplete: what was
+ * written before the stream failed stays, flushed, so a later call can
+ * continue it. The caller owns the file and decides when it is whole.
  *
  * @param path - The file
  * @param chunks - The content
- * @returns The number of bytes written
+ * @param options - `restart` empties the file first; otherwise the chunks are appended
+ * @returns The number of bytes written by this call
  */
-export async function writeFileFromStream(
+export async function appendFileFromStream(
   path: string,
-  chunks: AsyncIterable<Uint8Array>
+  chunks: AsyncIterable<Uint8Array>,
+  options: { restart: boolean }
 ): Promise<number> {
+  await ensureDir(dirname(path));
+  const handle = await open(path, options.restart ? 'w' : 'a');
   let bytes = 0;
-  await publish(
-    path,
-    async (temp) => {
-      const handle = await open(temp, 'wx');
-      try {
-        for await (const chunk of chunks) {
-          bytes += await writeAll(handle, chunk);
-        }
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-    },
-    {}
-  );
+  try {
+    for await (const chunk of chunks) {
+      bytes += await writeAll(handle, chunk);
+    }
+  } finally {
+    await handle.sync().catch(() => undefined);
+    await handle.close();
+  }
   return bytes;
 }
 
@@ -618,6 +617,22 @@ export async function supportsClone(directory: string): Promise<boolean> {
   } finally {
     await remove(probe).catch(() => undefined);
     await remove(`${probe}.clone`).catch(() => undefined);
+  }
+}
+
+/**
+ * Whether two existing paths lie on one volume: a copy-on-write clone shares
+ * blocks, so it can only be made beside its source. A path that cannot be
+ * read is on no volume.
+ *
+ * @param a - An existing path
+ * @param b - Another existing path
+ */
+export async function sameVolume(a: string, b: string): Promise<boolean> {
+  try {
+    return (await stat(a)).dev === (await stat(b)).dev;
+  } catch {
+    return false;
   }
 }
 

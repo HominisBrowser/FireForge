@@ -17,6 +17,10 @@
  *
  *  - compiled sources and build definitions reach the browser only through a
  *    full build, so they are compared with the last full build;
+ *  - a `moz.build` that differs from the last full build's only in the test
+ *    manifests and script modules it lists is installed by a UI build once
+ *    the build backend is regenerated: it is compared with the last build of
+ *    any kind, and makes a UI build run `mach build-backend` first;
  *  - packaged front-end files are compared with the last build of any kind,
  *    and do not count while the object directory serves them by symlink;
  *  - a `jar.mn` needs a full build only when the build backend has never
@@ -41,6 +45,7 @@ import {
 import { exists, readTextIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { mozBuildChangesInstallsOnly } from '../mozbuild/index.js';
 import { defineStateSection, readStateIfReadable, updateState } from '../project/index.js';
 import { deliveryOf, readInstallIndex } from './installManifests.js';
 import { renderMozconfig } from './mozconfig.js';
@@ -89,6 +94,11 @@ export type BuildStaleness =
       paths: string[];
       /** The smallest build that makes the workspace fresh. */
       needs: BuildKind;
+      /**
+       * A UI build must regenerate the build backend first: a `moz.build`
+       * changed only in the test manifests or script modules it lists.
+       */
+      backend?: true;
       /** One sentence saying why, for a message. */
       why: string;
     };
@@ -294,7 +304,10 @@ export function readBuildBaseline(
   return readStateIfReadable(workspace, baselineSection, unreadable);
 }
 
-function stale(needs: BuildKind, why: string, paths: string[] = []): BuildStaleness {
+/** A stale answer of {@link buildStaleness}. */
+type StaleBuild = Extract<BuildStaleness, { state: 'stale' }>;
+
+function stale(needs: BuildKind, why: string, paths: string[] = []): StaleBuild {
   return { state: 'stale', paths: [...paths].sort(), needs, why };
 }
 
@@ -401,7 +414,14 @@ async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
       ? sinceFull
       : await changedPaths(engineDir, baseline.tree, now);
 
-  const compiled = sinceFull.filter((path) => buildInputClass(path) === 'full');
+  const installsOnly = await installListsOnly(
+    engineDir,
+    sinceFull.filter((path) => path.slice(path.lastIndexOf('/') + 1) === 'moz.build'),
+    baseline.fullTree
+  );
+  const compiled = sinceFull.filter(
+    (path) => buildInputClass(path) === 'full' && !installsOnly.has(path)
+  );
   const jars = await escalatingJars(
     engineDir,
     sinceFull.filter((path) => buildInputClass(path) === 'jar'),
@@ -417,7 +437,9 @@ async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
       ...jars,
     ]);
   }
+  const backend = sinceLast.filter((path) => installsOnly.has(path));
   const frontEnd = [
+    ...backend,
     ...sinceLast.filter((path) => buildInputClass(path) === 'jar'),
     ...(await unserved(
       workspace,
@@ -427,11 +449,38 @@ async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
       })
     )),
   ];
-  return frontEnd.length === 0
-    ? { state: 'fresh' }
-    : stale(
-        'ui',
-        `${frontEnd.length} file(s) a UI build installs changed since the last build`,
-        frontEnd
-      );
+  if (frontEnd.length === 0) return { state: 'fresh' };
+  const ui = stale(
+    'ui',
+    `${frontEnd.length} file(s) a UI build installs changed since the last build${backend.length === 0 ? '' : `, ${backend.length} of them moz.build listing only test manifests or script modules anew, for which the build backend is regenerated first`}`,
+    frontEnd
+  );
+  return backend.length === 0 ? ui : { ...ui, backend: true };
+}
+
+/**
+ * The changed `moz.build` files that differ from the last full build's only
+ * in the test manifests and script modules they list. A file the last full
+ * build did not have, one removed since, or one whose text cannot be read is
+ * none of them.
+ */
+async function installListsOnly(
+  engineDir: string,
+  mozbuilds: readonly string[],
+  fullTree: string
+): Promise<Set<string>> {
+  const only = new Set<string>();
+  if (mozbuilds.length === 0) return only;
+  const built = await readBlobs(
+    engineDir,
+    mozbuilds.map((path) => `${fullTree}:${path}`)
+  );
+  for (const path of mozbuilds) {
+    const before = built.get(`${fullTree}:${path}`)?.toString('utf8');
+    const after = await readTextIfExists(join(engineDir, path));
+    if (before !== undefined && after !== undefined && mozBuildChangesInstallsOnly(before, after)) {
+      only.add(path);
+    }
+  }
+  return only;
 }

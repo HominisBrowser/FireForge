@@ -117,7 +117,7 @@ const list = defineCommand({
         `waiting ${index + 1}  ${waiter.pin}  PID ${waiter.pid}  ${waiter.command ?? 'a command'}${wanted}  ${waiter.checkout}  since ${waiter.since}`
       );
     }
-    const { display, build, quiet } = await readHostLocks(host);
+    const { display, build, quiet, browsers } = await readHostLocks(host);
     ctx.out.json({
       engine:
         engine === undefined
@@ -137,6 +137,12 @@ const list = defineCommand({
           waiting: build.waiting,
         },
         quiet: { ...lockDocument(quiet), waiting: quiet.waiting },
+        browsers: {
+          slots: browsers.slots ?? null,
+          inUse: browsers.holders.length + browsers.unidentified,
+          ...lockDocument(browsers),
+          waiting: browsers.waiting,
+        },
       },
       workspaces: pool.map((workspace) => ({
         name: workspace.name,
@@ -298,10 +304,16 @@ const renew = defineCommand({
     'old workspace, then creates and builds a workspace on the current Firefox for each built ' +
     'one it removed, under the same name, one after another, within "maxWorkspaces" and ' +
     '"minFreeGb" of host.json. A static one is only removed. A pristine repository that no ' +
-    'workspace left in the pool and no worktree uses is removed too. It names every old ' +
-    'workspace it left and why, and exits 0 when nothing is old.',
+    'workspace left in the pool and no worktree uses is removed too. With --prune-pristine it ' +
+    'also removes every pristine repository that serves no workspace and no worktree, whatever ' +
+    'it served (the dry run names them either way): a repository records no project, so ' +
+    'without the flag they are only named. It names every old workspace it left and why, and ' +
+    'exits 0 when nothing is old.',
   options: {
     dryRun: opt.flag('Say what would be removed, left and created, and change nothing'),
+    prunePristine: opt.flag(
+      'Also remove the pristine repositories no workspace and no worktree of the repository uses'
+    ),
     build: opt.flag(
       'Build each replacement now; --no-build creates them and leaves the builds for later',
       { negatable: true, default: true }
@@ -314,6 +326,7 @@ const renew = defineCommand({
     const report = await renewWorkspaces(project, {
       dryRun: opts.dryRun,
       build: opts.build,
+      prunePristine: opts.prunePristine,
       waitMs: lockWaitMs(opts.waitLock),
       say: (line) => {
         ctx.out.line(line);
@@ -335,6 +348,7 @@ const renew = defineCommand({
         reason: entry.reason,
       })),
       pristineRemoved: report.pristineRemoved,
+      pristineOrphans: report.pristineOrphans,
       created: report.created.map((entry) => ({
         name: entry.name,
         path: entry.path,

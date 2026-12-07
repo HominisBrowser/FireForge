@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { engineLockPath, workspaceLockPath } from '../engine/index.js';
+import { engineLockPath, holdBrowserSlot, workspaceLockPath } from '../engine/index.js';
 import { ExitCode } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
 import { hostPaths, type Project } from '../project/index.js';
@@ -114,6 +114,14 @@ describe('fireforge workspace', () => {
           waiting: 0,
         },
         quiet: { leased: false, leases: [], unidentifiedHolders: 0, waiting: 0 },
+        browsers: {
+          slots: null,
+          inUse: 0,
+          leased: false,
+          leases: [],
+          unidentifiedHolders: 0,
+          waiting: 0,
+        },
       },
       workspaces: [],
       unreadable: [],
@@ -216,7 +224,7 @@ describe('fireforge workspace list --json, lease state', () => {
     await seedPristine(project.host);
     await cli(project, 'workspace', 'add', 'alpha');
     await cli(project, 'workspace', 'add', 'beta');
-    await writeFile(join(project.host.root, 'host.json'), '{"buildSlots":2}');
+    await writeFile(join(project.host.root, 'host.json'), '{"buildSlots":2,"browserSlots":3}');
     const state = async (): Promise<Record<string, unknown>> =>
       json(await cli(project, 'workspace', 'list', '--json'));
 
@@ -235,6 +243,7 @@ describe('fireforge workspace list --json, lease state', () => {
       limit: 2,
       info: { command: 'build' },
     });
+    const browser = await holdBrowserSlot(project.host, { info: { command: 'test' } });
     try {
       const busy = await state();
       const beta = (busy['workspaces'] as Record<string, unknown>[])[1];
@@ -287,10 +296,27 @@ describe('fireforge workspace list --json, lease state', () => {
           waiting: 0,
         },
         quiet: { leased: false, leases: [], unidentifiedHolders: 0, waiting: 0 },
+        browsers: {
+          slots: 3,
+          inUse: 1,
+          leased: true,
+          leases: [
+            {
+              pid: process.pid,
+              mode: 'shared',
+              since: expect.any(String) as string,
+              checkout: null,
+              command: 'test',
+            },
+          ],
+          unidentifiedHolders: 0,
+          waiting: 0,
+        },
       });
       // Reading changed nothing: the same holders show again, and nobody lost a lock.
       expect(await state()).toEqual(busy);
     } finally {
+      await browser.release();
       await slot.release();
       await display.release();
       await lease.release();

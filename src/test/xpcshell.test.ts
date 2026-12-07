@@ -3,17 +3,12 @@ import { mkdir, readdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { exists } from '../kernel/fs.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import {
-  appPathArguments,
-  PROFILE_ENV,
-  repairStaleInstallLink,
-  withProfileDir,
-} from './xpcshell.js';
+import { appPathArguments, repairStaleInstallLink, TEMP_ENV, withRunTempDir } from './xpcshell.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -104,20 +99,51 @@ describe('appPathArguments', () => {
   });
 });
 
-describe('withProfileDir', () => {
-  it('gives each invocation its own profile and removes it, keeping one the caller set', async () => {
+describe('withRunTempDir', () => {
+  it('gives each invocation a temporary directory of its own under every name the harness reads, and removes it', async () => {
     let seen = '';
-    await withProfileDir({}, async (env) => {
-      seen = env[PROFILE_ENV] ?? '';
+    await withRunTempDir({ KEPT: 'yes' }, async (env) => {
+      seen = env['TMPDIR'] ?? '';
+      expect(TEMP_ENV.map((name) => env[name])).toEqual([seen, seen, seen]);
+      expect(env['KEPT']).toBe('yes');
+      expect(seen.startsWith(tmpdir())).toBe(true);
       expect(await exists(seen)).toBe(true);
     });
-    expect(seen.startsWith(tmpdir()) || seen.includes('fireforge-xpcshell-profile-')).toBe(true);
     expect(await exists(seen)).toBe(false);
-    await withProfileDir({ [PROFILE_ENV]: '/kept' }, (env) => {
-      expect(env[PROFILE_ENV]).toBe('/kept');
-      return Promise.resolve();
-    });
   });
+
+  it('gives invocations that overlap different directories', async () => {
+    const seen: string[] = [];
+    let release = (): void => undefined;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runs = [0, 1].map(() =>
+      withRunTempDir({}, async (env) => {
+        seen.push(env['TMPDIR'] ?? '');
+        await hold;
+      })
+    );
+    await vi.waitFor(() => {
+      expect(seen).toHaveLength(2);
+    });
+    expect(new Set(seen).size).toBe(2);
+    release();
+    await Promise.all(runs);
+  });
+
+  it.each(TEMP_ENV)(
+    'uses the directory the caller set in %s as it is, and leaves it',
+    async (name) => {
+      const kept = join(dir(), 'kept');
+      await mkdir(kept);
+      await withRunTempDir({ [name]: kept }, (env) => {
+        expect(env).toEqual({ [name]: kept });
+        return Promise.resolve();
+      });
+      expect(await exists(kept)).toBe(true);
+    }
+  );
 });
 
 describe('repairStaleInstallLink', () => {

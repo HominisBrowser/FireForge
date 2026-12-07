@@ -96,6 +96,22 @@ export interface Installed {
  */
 export function installedBy(manifest: string, text: string): Installed {
   const { paths, unread } = installedPaths(manifest, text);
+  return installedFrom(manifest, paths, unread);
+}
+
+/**
+ * Where paths a manifest installs point, read as {@link installedBy} reads
+ * them, for paths already taken from the manifest.
+ *
+ * @param manifest - Engine path of the manifest
+ * @param paths - The paths as written
+ * @param unread - Whether a value that should have named paths was not read
+ */
+export function installedFrom(
+  manifest: string,
+  paths: readonly string[],
+  unread: boolean
+): Installed {
   const prefixes = new Set<string>();
   let everything = unread;
   for (const written of paths) {

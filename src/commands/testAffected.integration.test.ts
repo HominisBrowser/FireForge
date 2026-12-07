@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: EUPL-1.2
+/**
+ * `fireforge test --affected` through the CLI: the listing needs no workspace,
+ * and a run goes through the same command as the paths it found.
+ */
+import { readdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+import { VERIFIED_REF } from '../check/index.js';
+import { ExitCode } from '../kernel/errors.js';
+import { hostPaths, type SourceProject } from '../project/index.js';
+import { type CliResult, runCli } from '../testing/cli.js';
+import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { readMachLog } from '../testing/firefox.js';
+import { git } from '../testing/git.js';
+import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
+import { useTempDir } from '../testing/temp.js';
+
+const dir = useTempDir();
+useMachSandbox();
+
+const DIR = 'browser/base/content/test/affected';
+const Z = `${DIR}/browser_z.js`;
+const Y = `${DIR}/browser_y.js`;
+const A = TEST_PATHS.browserA;
+const home = (): string => join(dir(), 'home');
+const verdictLine = (stdout: string): string => stdout.trimEnd().split('\n').at(-1) ?? '';
+
+const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
+  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: home() } });
+
+/** A source project, committed by its fixture, holding two new tests, with the verified ref at its commit. */
+async function project(): Promise<SourceProject> {
+  await seedPristine(hostPaths({ FIREFORGE_HOME: home() }), {
+    ...TEST_ENGINE_FILES,
+    '.mach-state/script-mochitest.json': JSON.stringify({
+      byArg: {
+        [Z]: harnessScript([Z]),
+        [Y]: harnessScript([Y]),
+        [A]: harnessScript([A]),
+      },
+    }),
+  });
+  const made = await makeSourceProject(dir(), {
+    config: { test: { mochitestPorts: 'auto' } },
+    files: {
+      [`src/${DIR}/browser.toml`]: '["browser_z.js"]\n\n["browser_y.js"]\n',
+      [`src/${Z}`]: 'add_task(async function z() {});\n',
+      [`src/${Y}`]: 'add_task(async function y() {});\n',
+      'docs/guide.txt': 'words\n',
+    },
+  });
+  await git(made.root, ['update-ref', VERIFIED_REF, 'HEAD']);
+  return made;
+}
+
+/** Whether any workspace of the host's pool exists. */
+const pool = async (): Promise<string[]> =>
+  readdir(hostPaths({ FIREFORGE_HOME: home() }).workspaces).catch(() => []);
+
+describe('fireforge test --affected', () => {
+  it('lists the affected files with their reasons, and with --json, leasing no workspace', async () => {
+    const made = await project();
+    await writeFile(join(made.root, 'src', Z), 'add_task(async function z() { ok(true); });\n');
+    const listed = await cli(made, 'test', '--affected', '--list');
+    expect(listed.exitCode).toBe(ExitCode.SUCCESS);
+    expect(listed.stdout).toContain(`${Z}  (changed)`);
+    expect(listed.stdout).not.toContain(Y);
+    expect(verdictLine(listed.stdout)).toBe('FIREFORGE-VERDICT: PASS affected=1 note=list');
+    const json = await cli(made, 'test', '--affected', '--list', '--json');
+    expect(json.exitCode).toBe(ExitCode.SUCCESS);
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      schemaVersion: 1,
+      pass: true,
+      affected: { changed: 1, tests: [{ path: Z, reasons: [{ kind: 'changed' }] }], notes: [] },
+    });
+    expect(await pool()).toEqual([]);
+    expect(await readMachLog(join(made.root, 'engine')).catch(() => [])).toEqual([]);
+  }, 60_000);
+
+  it('passes with a line that says so when the change affects no test, leasing no workspace', async () => {
+    const made = await project();
+    await writeFile(join(made.root, 'docs/guide.txt'), 'other words\n');
+    for (const args of [['--list'], []]) {
+      const run = await cli(made, 'test', '--affected', ...args);
+      expect(run.exitCode).toBe(ExitCode.SUCCESS);
+      expect(run.stdout).toContain('No test file is affected by the 1 path(s) changed since');
+    }
+    const plain = await cli(made, 'test', '--affected');
+    expect(verdictLine(plain.stdout)).toBe(
+      'FIREFORGE-VERDICT: PASS affected=0 note=nothing-affected'
+    );
+    expect(JSON.parse((await cli(made, 'test', '--affected', '--json')).stdout)).toMatchObject({
+      verdict: 'pass',
+      pass: true,
+      affected: { tests: [] },
+    });
+    expect(await pool()).toEqual([]);
+  }, 60_000);
+
+  it('refuses without a verified commit and asks for --since, which then names where the change starts', async () => {
+    const made = await project();
+    await git(made.root, ['update-ref', '-d', VERIFIED_REF]);
+    const refused = await cli(made, 'test', '--affected', '--list');
+    expect(refused.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(refused.stdout).toContain('--since');
+    expect(verdictLine(refused.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=affected-base-missing'
+    );
+    const since = await cli(made, 'test', '--affected', '--list', '--since', 'HEAD');
+    expect(since.exitCode).toBe(ExitCode.SUCCESS);
+    expect(await pool()).toEqual([]);
+  }, 60_000);
+
+  it('takes --since and --list only with --affected, and not with --gtest, a control or no path at all', async () => {
+    const made = await project();
+    for (const args of [
+      ['test', Z, '--since', 'HEAD'],
+      ['test', Z, '--list'],
+      ['test'],
+      ['test', '--affected', '--gtest', 'Layers.*'],
+      ['test', '--affected', '--control', 'c.diff', '--expect', 'x'],
+    ]) {
+      expect((await cli(made, ...args)).exitCode, args.join(' ')).toBe(ExitCode.INVALID_ARGUMENT);
+    }
+  }, 60_000);
+
+  it('runs what it found as the paths would, and with paths of its own runs the union', async () => {
+    const made = await project();
+    await writeFile(join(made.root, 'src', Z), 'add_task(async function z() { ok(true); });\n');
+    const run = await cli(made, 'test', '--affected', '--json');
+    expect(run.exitCode).toBe(ExitCode.SUCCESS);
+    expect(JSON.parse(run.stdout)).toMatchObject({
+      verdict: 'pass',
+      tests: [{ path: Z }],
+      affected: { tests: [{ path: Z }] },
+    });
+    const engine = join(home(), 'workspaces', 'w1', 'engine');
+    expect((await readMachLog(engine)).map((call) => call.args[0])).toEqual(['build', 'mochitest']);
+    const plain = await cli(made, 'test', '--affected', '--no-build');
+    expect(verdictLine(plain.stdout)).toMatch(/^FIREFORGE-VERDICT: PASS affected=1 /);
+    // The union: a path of its own beside the file the change affects.
+    const union = await cli(made, 'test', '--affected', A, '--no-build', '--json');
+    expect(union.exitCode).toBe(ExitCode.SUCCESS);
+    expect(
+      (JSON.parse(union.stdout) as { tests: { path: string }[] }).tests.map((test) => test.path)
+    ).toEqual([Z, A]);
+  }, 120_000);
+});

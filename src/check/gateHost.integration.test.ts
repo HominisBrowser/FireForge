@@ -22,12 +22,23 @@ import type * as HostWatch from './hostWatch.js';
 
 /** What the host did during each successive run of an entry, by entry ID; a run not listed saw nothing. */
 const hostDid = vi.hoisted(() => new Map<string, HostWatch.Disturbance[][]>());
+/** The least idle time each successive run of an entry reads, by entry ID; an entry with none reads nothing. */
+const hostIdle = vi.hoisted(() => new Map<string, number[]>());
+/** Whether the watch of an entry's latest run was asked to watch for input, by entry ID. */
+const inputWatched = vi.hoisted(() => new Map<string, boolean>());
 
 vi.mock('./hostWatch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof HostWatch>();
-  const decide: typeof actual.decide = (id, work, red, between) =>
+  const decide: typeof actual.decide = (id, work, red, between, readers) =>
     actual.decide(id, work, red, between, {
-      watch: () => ({ stop: () => Promise.resolve(hostDid.get(id)?.shift() ?? []) }),
+      ...(readers?.input === true ? { input: true } : {}),
+      watch: (options) => {
+        inputWatched.set(id, options?.input === true);
+        return {
+          stop: () => Promise.resolve(hostDid.get(id)?.shift() ?? []),
+          leastIdle: () => (options?.input === true ? hostIdle.get(id)?.shift() : undefined),
+        };
+      },
       back: () => Promise.resolve(true),
     });
   return { ...actual, decide };
@@ -42,6 +53,8 @@ const dir = useTempDir();
 useMachSandbox();
 beforeEach(() => {
   hostDid.clear();
+  hostIdle.clear();
+  inputWatched.clear();
 });
 
 const { browserA: A, browserB: B } = TEST_PATHS;
@@ -49,6 +62,7 @@ const REF = 'refs/fireforge/verified';
 const LOST: HostWatch.Disturbance[] = [{ kind: 'network-lost', after: 1500, seconds: 40 }];
 const SLEPT: HostWatch.Disturbance[] = [{ kind: 'suspended', after: 60, seconds: 600 }];
 const DARK: HostWatch.Disturbance[] = [{ kind: 'display-asleep', after: 30 }];
+const TYPED: HostWatch.Disturbance[] = [{ kind: 'input', after: 12, seconds: 0 }];
 
 const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
 
@@ -82,7 +96,11 @@ const recorded = async (project: { root: string }): Promise<Record<string, Entry
  * without a new commit. With `redB`, the test file of lane `b` fails an
  * assertion in every run, and its log says when the file ended.
  */
-async function project(redsOfA: number, redB = false): Promise<{ root: string; engine: string }> {
+async function project(
+  redsOfA: number,
+  redB = false,
+  headedA = false
+): Promise<{ root: string; engine: string }> {
   await seedPristine(host(), {
     ...TEST_ENGINE_FILES,
     '.mach-state/script-mochitest.json': JSON.stringify({
@@ -107,6 +125,7 @@ async function project(redsOfA: number, redB = false): Promise<{ root: string; e
           {
             id: 'a',
             files: [A],
+            ...(headedA ? { headed: true } : {}),
             validate: { command: ['node', 'tools/judge.mjs', '.fireforge/reds-a'] },
           },
           { id: 'b', files: [B] },
@@ -139,7 +158,8 @@ describe('fireforge gate on a host that was disturbed', () => {
     const made = await project(1);
     hostDid.set('lane:a', [LOST]);
     const result = await cli(made, 'gate');
-    expect(result.exitCode).toBe(ExitCode.SUCCESS);
+    // The gate's own lines say which entry was red when this is not a pass.
+    expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(ExitCode.SUCCESS);
     expect(result.stderr).toContain(
       'Gate: lane:a was red while the network went away 25m 0s in for 40s, which says nothing about the commit; it runs once more.'
     );
@@ -177,6 +197,46 @@ describe('fireforge gate on a host that was disturbed', () => {
     const status = json(await cli(made, 'gate', 'status', '--json'));
     expect(status['result']).toMatchObject({ pass: true });
     expect(await tests(made.engine)).toEqual([A, A, B]);
+  }, 240_000);
+
+  it('runs a headed lane that was red while input reached the host once more, and records what it saw', async () => {
+    const made = await project(1, false, true);
+    hostDid.set('lane:a', [TYPED]);
+    const result = await cli(made, 'gate');
+    expect(result.exitCode).toBe(ExitCode.SUCCESS);
+    expect(result.stderr).toContain(
+      'Gate: lane:a was red while input reached the host 12s in, which says nothing about the commit; it runs once more.'
+    );
+    expect((await recorded(made))['lane:a']).toMatchObject({
+      status: 'pass',
+      rerun: { disturbed: TYPED },
+    });
+    // Input is watched for the headed lane and for no other entry.
+    expect(inputWatched.get('lane:a')).toBe(true);
+    expect(inputWatched.get('lane:b')).toBe(false);
+    expect(inputWatched.get('build')).toBe(false);
+    expect(await tests(made.engine)).toEqual([A, A, B]);
+  }, 240_000);
+
+  it('notes the least time since the last input on a headed red nobody disturbed, and runs it no more than once', async () => {
+    const made = await project(1, false, true);
+    hostIdle.set('lane:a', [480]);
+    const result = await cli(made, 'gate');
+    expect(result.exitCode).toBe(ExitCode.BUILD_ERROR);
+    const entry = (await recorded(made))['lane:a'];
+    expect(entry).toMatchObject({ status: 'fail', load: { idle: 480 } });
+    expect(entry?.['rerun']).toBeUndefined();
+    expect(result.stdout).toContain("least time since the host's last input while it ran: 480 s");
+    expect(await tests(made.engine)).toEqual([A, B]);
+  }, 240_000);
+
+  it('watches no input for a lane without a window', async () => {
+    const made = await project(1);
+    hostIdle.set('lane:a', [3]);
+    const result = await cli(made, 'gate');
+    expect(result.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(inputWatched.get('lane:a')).toBe(false);
+    expect((await recorded(made))['lane:a']?.['load']).not.toHaveProperty('idle');
   }, 240_000);
 
   it('lets a red stand whose failing test file had ended before the network went away', async () => {

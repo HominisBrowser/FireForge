@@ -121,6 +121,63 @@ describe('fireforge gate and the baseline of a control', () => {
       ) as { runs: Record<string, unknown>[] }
     ).runs;
 
+  it('takes a lane that ran the test among others as the baseline only under controlBaseline "file", and none under "run"', async () => {
+    // One script for a run of A alone, another for a run of A and B together in one browser.
+    const together = (reds: Readonly<Record<string, string>> = {}): MachScript => ({
+      ...harnessScript([A], reds),
+      byArg: { [B]: harnessScript([A, B], reds) },
+    });
+    const mutation = await scratchMutation(
+      join(dir(), 'scratch'),
+      together(),
+      together({ [A]: 'one holds' }),
+      'one'
+    );
+    await seed(together());
+    const lane = { id: 'ab', files: [A, B], dispatch: 'one-browser' };
+    /** A gate in a project of its own under the rule, and the runs of A alone it made beside the lane. */
+    const gateUnder = async (rule: string | undefined): Promise<[Entry | undefined, string[]]> => {
+      const project = await makeEngineProject(
+        dir(),
+        {
+          config: {
+            test: { mochitestPorts: 'auto' },
+            gate: {
+              lanes: [lane],
+              controls: [ONE],
+              ...(rule === undefined ? {} : { controlBaseline: rule }),
+            },
+          },
+          files: { '.gitignore': 'engine/\n.fireforge/\n', 'tools/one.diff': mutation },
+        },
+        `project-${rule ?? 'default'}`
+      );
+      expect((await cli(project, 'download')).exitCode).toBe(ExitCode.SUCCESS);
+      await initRepo(project.root);
+      const result = await cli(project, 'gate', '--json');
+      // The gate's own lines say which entry was red when this is not a pass.
+      expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(ExitCode.SUCCESS);
+      // The lane ran A and B in one browser; what follows are the control's own runs of A alone.
+      const ran = await tests(join(project.root, 'engine'));
+      expect(ran.slice(0, 2)).toEqual([A, B]);
+      return [entry(result, 'control:one'), ran.slice(2)];
+    };
+
+    // The default: an invocation of exactly the control's file, which this lane is not.
+    expect(await gateUnder(undefined)).toEqual([
+      expect.objectContaining({ control: 'caught', baseline: 'run' }),
+      [A, A],
+    ]);
+    expect(await gateUnder('file')).toEqual([
+      expect.objectContaining({ control: 'caught', baseline: 'lane:ab' }),
+      [A],
+    ]);
+    expect(await gateUnder('run')).toEqual([
+      expect.objectContaining({ control: 'caught', baseline: 'run' }),
+      [A, A],
+    ]);
+  }, 400_000);
+
   it('takes the green of a lane of the same gate as the baseline, and runs the baseline no lane ran', async () => {
     const project = await patchProject({ lanes: [LANE_A], controls: [ONE, TWO] });
     const full = await cli(project, 'gate', '--json');
@@ -561,7 +618,7 @@ describe('fireforge gate and controls in several workspaces', () => {
     const full = await cli(project, 'gate', '--lane', 'control:*', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     expect(full.stderr).toMatch(
-      /^Gate: workspace "w2" runs no controls of this gate: it would take a full build first \(.*\)\.$/m
+      /^Gate: workspace "w2" runs no controls of this gate: its build would compile sources first \(.*\)\.$/m
     );
     expect(full.stderr).not.toContain('at once');
     expect(entry(full, 'control:two')).toMatchObject({ control: 'caught' });

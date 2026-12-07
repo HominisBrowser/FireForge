@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { ownIdentity } from '../kernel/process/index.js';
 import { useTempDir } from '../testing/temp.js';
 import { arrivedBefore, joinPoolQueue, readPoolQueue, readPoolWaiters } from './poolQueue.js';
 
@@ -58,12 +59,14 @@ describe('the line for a workspace', () => {
       needs: 'build',
       workspace: 'w1',
     });
+    // A ticket records its writer's start where the platform has a process identity to read.
+    const identity = await ownIdentity();
     expect(await readPoolQueue(host(), PIN)).toEqual([
       {
         ticket: early?.ticket,
         pin: PIN,
         pid: process.pid,
-        start: expect.any(String) as string,
+        ...(identity === undefined ? {} : { start: identity.start }),
         checkout: '/work/early',
         since: '1970-01-01T00:00:01.000Z',
         needs: 'build',

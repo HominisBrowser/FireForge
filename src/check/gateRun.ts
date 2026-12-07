@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Running the entries of a gate in a held workspace: the check, component
- * deployment and the build, then the declared entries, every one timed,
- * watched and recorded as it ends. The lanes, stress runs and native test
+ * Running the entries of a gate in a held workspace: the check, and beside
+ * it component deployment and the build, then the declared entries, every
+ * one timed, watched and recorded as it ends. The check only reads the
+ * engine source, which neither the build nor a lane changes, so it runs
+ * while they do; a control, which changes the engine, and a quiet entry,
+ * which measures a host at rest, start once the check has ended. The lanes, stress runs and native test
  * entries run as one block (`gateQueue.ts`), the negative controls as the
  * next (`gateWorkers.ts`), each in further workspaces too when some are
  * free, and the smoke starts in turn after them. A block ends only when
@@ -22,7 +25,7 @@ import { captureWorktree } from '../git/index.js';
 import { ExitCode, FireForgeError, invariant, toError } from '../kernel/errors.js';
 import { ensureDir, move, remove } from '../kernel/fs.js';
 import { COMMAND_WAIT_MS, tallyingWaits } from '../kernel/lock.js';
-import { info, step } from '../kernel/log.js';
+import { info, logWhole, step } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import { inTurns } from '../kernel/turns.js';
 import { deployComponents } from '../mode/index.js';
@@ -37,7 +40,7 @@ import { runQueue } from './gateQueue.js';
 import { isInterrupt, type SpareRun } from './gateSpares.js';
 import { runControls } from './gateWorkers.js';
 import { type LoadSample, sampleLoad } from './hostLoad.js';
-import { decide, type Decided, hostNotes, interrupted } from './hostWatch.js';
+import { decide, type Decided, HEADED_READERS, hostNotes, interrupted } from './hostWatch.js';
 import { attributeLoad, hostLoad, renderLoad } from './load.js';
 import {
   type Blocked,
@@ -122,6 +125,7 @@ function finish(
     ...(hint === undefined ? {} : { hint }),
     ...(outcome.control === undefined ? {} : { control: outcome.control }),
     ...(outcome.baseline === undefined ? {} : { baseline: outcome.baseline }),
+    ...(outcome.via === undefined ? {} : { via: outcome.via }),
     ...(outcome.scenes === undefined ? {} : { scenes: outcome.scenes }),
     ...(load === undefined ? {} : { load }),
   };
@@ -134,6 +138,8 @@ interface Timing {
   /** The entry's directory of outputs, relative to the run's. */
   artifacts?: string | undefined;
   recorder?: RunRecorder | undefined;
+  /** The entry runs with a window: input at the host is watched, and counts. */
+  headed?: boolean | undefined;
   /** Keeps the output of a first run the host disturbed, and says where. */
   setAside?: (() => Promise<string | undefined>) | undefined;
 }
@@ -143,7 +149,7 @@ interface Timing {
  * entry is not started on a volume with too little free space.
  */
 async function timed(id: string, body: () => Promise<Judged>, timing: Timing): Promise<GateEntry> {
-  const { project, workspace, artifacts, recorder, setAside } = timing;
+  const { project, workspace, artifacts, recorder, setAside, headed } = timing;
   const startedAt = Date.now();
   const startLoad = sampleLoad();
   step(`Gate: ${id}`);
@@ -179,7 +185,8 @@ async function timed(id: string, body: () => Promise<Judged>, timing: Timing): P
           !ran.outcome.pass && ran.outcome.blocked === undefined && (ran.outcome.failed ?? true),
         async () => {
           kept = await setAside?.();
-        }
+        },
+        headed === true ? HEADED_READERS : undefined
       )
     ));
   } catch (error: unknown) {
@@ -187,7 +194,9 @@ async function timed(id: string, body: () => Promise<Judged>, timing: Timing): P
     throw error;
   }
   const { outcome, hint } = decided.result;
-  const load = outcome.pass ? undefined : await attributeLoad(startLoad, hostLoad(project.host));
+  const sampled = outcome.pass ? undefined : await attributeLoad(startLoad, hostLoad(project.host));
+  const load =
+    outcome.pass || decided.idle === undefined ? sampled : { ...sampled, idle: decided.idle };
   const entry = {
     ...finish(id, artifacts, startedAt, outcome, { hint, load, waitedMs }),
     ...hostNotes(decided, (ran) => ran.outcome.detail, kept),
@@ -244,6 +253,27 @@ function requireResults(entries: readonly Declared[], results: readonly GateEntr
 /** Where the output of a run the host disturbed is kept, in the run's directory. */
 const DISTURBED_DIR = 'disturbed';
 
+/** What a spare workspace is asked for, by the lanes and by the controls alike. */
+function sparesFor(
+  project: Project,
+  context: Pick<RunContext, 'waitMs' | 'waitWorkers' | 'source' | 'head'>,
+  reference: string
+): SpareRun {
+  const { waitMs } = context;
+  return {
+    project,
+    waitMs,
+    ...(context.waitWorkers === true ? { spareWaitMs: waitMs ?? COMMAND_WAIT_MS } : {}),
+    // A full gate judges one commit: a workspace prepared while the checkout moved is no workspace for it.
+    ...(context.source === 'gate' && context.head !== undefined
+      ? { guard: spareGuard(project, context.head.commit) }
+      : {}),
+    hasRoom: async (where) => (await lowDisk(project, where)) === undefined,
+    reference,
+    engineTree: (where) => captureWorktree(where.engineDir),
+  };
+}
+
 /** Deploys the components and builds the held workspace, as the entry `build`. */
 function buildEntry(
   project: Project,
@@ -280,7 +310,7 @@ export async function buildAndRun(
   context: Omit<RunContext, 'session' | 'turns'>,
   dir: string
 ): Promise<GateEntry[]> {
-  const { workspace, waitMs, recorder, reuse } = context;
+  const { workspace, recorder, reuse } = context;
   const built = await buildEntry(project, context);
   const results = [built];
   // The gate's own workspace is the reference for every other: its engine, as the build left it.
@@ -296,6 +326,7 @@ export async function buildAndRun(
     const output = join(dir, artifacts);
     const aside = `${DISTURBED_DIR}/${artifacts}`;
     let cleared = false;
+    if (entry.quiet === true) await context.afterCheck?.(entry.id);
     return timed(
       entry.id,
       async () => {
@@ -318,6 +349,7 @@ export async function buildAndRun(
         workspace: where,
         artifacts,
         recorder,
+        headed: entry.headed,
         // The output of a run the host disturbed is kept beside the one that decides.
         setAside: async () => {
           try {
@@ -331,19 +363,7 @@ export async function buildAndRun(
       }
     );
   };
-  // What a spare workspace is asked for, by the lanes and by the controls alike.
-  const spares: SpareRun = {
-    project,
-    waitMs,
-    ...(context.waitWorkers === true ? { spareWaitMs: waitMs ?? COMMAND_WAIT_MS } : {}),
-    // A full gate judges one commit: a workspace prepared while the checkout moved is no workspace for it.
-    ...(context.source === 'gate' && context.head !== undefined
-      ? { guard: spareGuard(project, context.head.commit) }
-      : {}),
-    hasRoom: async (where) => (await lowDisk(project, where)) === undefined,
-    reference,
-    engineTree: (where) => captureWorktree(where.engineDir),
-  };
+  const spares = sparesFor(project, context, reference);
   /** The entries of `kind` that follow each other from `index`, and what each came to: run in this gate, or taken from an earlier run. */
   const runBlock = async (
     index: number,
@@ -377,6 +397,7 @@ export async function buildAndRun(
       continue;
     }
     if (built.status === 'pass' && isControl(entry)) {
+      await context.afterCheck?.('the controls');
       // The controls that follow each other run as one block, which leaves every build restored.
       index = await runBlock(index, isControl, async (owed) =>
         runControls(owed, {
@@ -477,7 +498,7 @@ export async function withLoadNote(
  * @param recorder - Where the run records its progress
  * @returns The entry, and the report when the check ran
  */
-export async function checkInRun(
+async function checkInRun(
   project: Project,
   workspace: Workspace,
   waitMs: number | undefined,
@@ -516,4 +537,50 @@ export async function checkInRun(
   const checked = await withLoadNote(decidedCheck(decided, startedAt), startLoad, project.host);
   await recorder.complete(checked);
   return { check, checked };
+}
+
+/**
+ * Runs the check and, beside it, component deployment, the build and
+ * `entries` ({@link buildAndRun}). The check's lines are held back and
+ * written as one block when it ends, apart from those of the build and the
+ * lanes. A red check stops nothing, as a red entry stops none after it; a
+ * check that throws (it could not run, or an interrupt) is thrown once the
+ * build and the entries at work have ended.
+ *
+ * @param project - The project
+ * @param entries - The declared entries to run, in order
+ * @param context - The held workspace and what the run records
+ * @param dir - The run's directory of outputs
+ * @returns The check's report and entry, and the entries of {@link buildAndRun}
+ * @throws What the check threw, else what {@link buildAndRun} threw
+ */
+export async function checkAndRun(
+  project: Project,
+  entries: readonly Declared[],
+  context: Omit<RunContext, 'session' | 'turns' | 'afterCheck'> & { recorder: RunRecorder },
+  dir: string
+): Promise<{ check: CheckReport | undefined; checked: GateEntry; entries: GateEntry[] }> {
+  const { workspace, waitMs, recorder } = context;
+  const checking = logWhole(() => checkInRun(project, workspace, waitMs, recorder));
+  let ended = false;
+  const settled = checking.then(
+    () => {
+      ended = true;
+    },
+    () => {
+      ended = true;
+    }
+  );
+  const afterCheck = async (who: string): Promise<void> => {
+    if (ended) return;
+    info(`Gate: ${who} held until the check has ended.`);
+    await settled;
+  };
+  const [checked, ran] = await Promise.allSettled([
+    checking,
+    buildAndRun(project, entries, { ...context, afterCheck }, dir),
+  ]);
+  if (checked.status === 'rejected') throw checked.reason;
+  if (ran.status === 'rejected') throw ran.reason;
+  return { ...checked.value, entries: ran.value };
 }

@@ -13,7 +13,7 @@ import { exists } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { formatDuration } from '../kernel/time.js';
 import { unpackagedChanges } from './audit.js';
-import { withBuildSlot, withQuiet } from './hostLocks.js';
+import { holdCompileLocks, type HostHold, withCompileLocks } from './hostLocks.js';
 import { machFailure, type MachResult, runMach } from './mach.js';
 import { writeMozconfig } from './mozconfig.js';
 import { discardMovedObjdir } from './objdir.js';
@@ -39,7 +39,7 @@ export interface BuildOptions {
   ui?: boolean | undefined;
   /** Parallel compile jobs; default `build.jobs`, else mach's choice. */
   jobs?: number | undefined;
-  /** How long to wait for a host build slot, in milliseconds (default: as long as a build takes). */
+  /** How long to wait for each host lock a compile takes, in milliseconds (default: as long as a build takes). */
   waitMs?: number | undefined;
 }
 
@@ -86,41 +86,153 @@ function describeStaleness(staleness: { why: string; paths: readonly string[] })
   return `${staleness.why}${sample === '' ? '' : ` (${sample}${staleness.paths.length > 5 ? ', ...' : ''})`}`;
 }
 
+/** A build as chosen: which, why a UI build was escalated, and whether a UI build regenerates the backend first. */
+interface ChosenBuild {
+  kind: BuildKind;
+  escalated?: string;
+  backend?: true;
+}
+
 /** The build that is correct for what was asked: a UI build only when nothing needs more. */
-async function chooseBuild(
-  workspace: Workspace,
-  ui: boolean
-): Promise<{ kind: BuildKind; escalated?: string }> {
+async function chooseBuild(workspace: Workspace, ui: boolean): Promise<ChosenBuild> {
   if (!ui) return { kind: 'full' };
   const staleness = await buildStaleness(workspace);
-  if (staleness.state === 'fresh' || staleness.needs === 'ui') return { kind: 'ui' };
+  if (staleness.state === 'fresh') return { kind: 'ui' };
+  if (staleness.needs === 'ui') {
+    return { kind: 'ui', ...(staleness.backend === true ? { backend: true } : {}) };
+  }
   const escalated = describeStaleness(staleness);
   warn(`Running a full build instead of a UI build: ${escalated}.`);
   return { kind: 'full', escalated };
 }
 
 /**
- * Builds the workspace's engine.
+ * Builds the workspace's engine. A UI build takes no host lock; a compile
+ * holds the quiet lock and a build slot, taken without holding the lease
+ * while it waits when the workspace may be given back (see `compileLocks`).
  *
  * @param workspace - The workspace
  * @param options - See {@link BuildOptions}
  * @throws `build-failed` (exit code 5) when mach fails, `mozconfig-invalid`
- *   (exit code 2), `lock-timeout` (exit code 15) when no build slot came free
+ *   (exit code 2), `lock-timeout` (exit code 15) when the quiet lock, a build
+ *   slot or a workspace given back did not come free
  */
 export async function build(
   workspace: Workspace,
   options: BuildOptions = {}
 ): Promise<BuildResult> {
+  let locks: HostHold | undefined;
+  try {
+    let discardedObjdirOf: string | undefined;
+    let chosen: ChosenBuild;
+    for (;;) {
+      await writeMozconfig(workspace);
+      discardedObjdirOf = (await discardMovedObjdir(workspace)) ?? discardedObjdirOf;
+      chosen = await chooseBuild(workspace, options.ui === true);
+      if (chosen.kind === 'ui' || locks !== undefined) break;
+      const taken = await compileLocks(workspace, options.waitMs);
+      locks = taken.locks;
+      // Given back and taken again: the engine was brought to the checkout anew, so the build is chosen anew.
+      if (!taken.retaken) break;
+    }
+    if (chosen.kind === 'ui' && locks !== undefined) {
+      await locks.release();
+      locks = undefined;
+    }
+    return await runBuild(workspace, { ...chosen, discardedObjdirOf, jobs: options.jobs });
+  } finally {
+    await locks?.release();
+  }
+}
+
+/** The host locks a compile holds, and whether the lease was given back to wait for them. */
+interface CompileLocks {
+  locks: HostHold;
+  /** The workspace was given back meanwhile and taken again. */
+  retaken: boolean;
+}
+
+const COMPILE_INFO = (workspace: Workspace): Readonly<Record<string, string>> => ({
+  command: 'build',
+  checkout: workspace.project.root,
+  workspace: workspace.name,
+});
+
+/** The compile locks if they are free right now, else nothing held. */
+async function compileLocksNow(workspace: Workspace): Promise<HostHold | undefined> {
+  try {
+    return await holdCompileLocks(workspace.project.host, {
+      waitMs: 0,
+      info: COMPILE_INFO(workspace),
+    });
+  } catch (error: unknown) {
+    if (error instanceof FireForgeError && error.code === 'lock-timeout') return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Takes the host locks a compile holds, the quiet lock and a build slot,
+ * without holding a workspace another command could use while it waits for
+ * them. When they are not free now and the lease may be given back
+ * (`Workspace.lease`), it is: the wait for the locks holds no lease, and the
+ * lease is taken again only without a wait while the locks are held; when it
+ * is taken meanwhile, the locks go back and the wait is for the lease alone.
+ * A workspace that cannot be given back waits for the locks with its lease,
+ * as a patch-mode engine does.
+ */
+async function compileLocks(
+  workspace: Workspace,
+  waitMs: number | undefined
+): Promise<CompileLocks> {
+  const now = await compileLocksNow(workspace);
+  if (now !== undefined) return { locks: now, retaken: false };
+  const { host } = workspace.project;
+  const hold = { waitMs, info: COMPILE_INFO(workspace) };
+  const lease = workspace.lease;
+  if (lease === undefined || !(await lease.giveBack())) {
+    return { locks: await holdCompileLocks(host, hold), retaken: false };
+  }
+  info(
+    `Workspace "${workspace.name}" is given back while this build waits for the host's quiet lock and a build slot.`
+  );
+  for (;;) {
+    const locks = await holdCompileLocks(host, hold);
+    let retaken: boolean;
+    try {
+      retaken = await lease.retake(false);
+    } catch (error: unknown) {
+      await locks.release();
+      throw error;
+    }
+    if (retaken) return { locks, retaken: true };
+    await locks.release();
+    info(`Workspace "${workspace.name}" was taken meanwhile; waiting for it again.`);
+    await lease.retake(true);
+    const again = await compileLocksNow(workspace);
+    if (again !== undefined) return { locks: again, retaken: true };
+    if (!(await lease.giveBack())) {
+      return { locks: await holdCompileLocks(host, hold), retaken: true };
+    }
+  }
+}
+
+/** Runs the chosen build, the locks it needs already held, and records it. */
+async function runBuild(
+  workspace: Workspace,
+  chosen: ChosenBuild & {
+    discardedObjdirOf: string | undefined;
+    jobs: number | undefined;
+  }
+): Promise<BuildResult> {
   const { project } = workspace;
-  await writeMozconfig(workspace);
-  const discardedObjdirOf = await discardMovedObjdir(workspace);
+  const { kind, escalated, discardedObjdirOf } = chosen;
   if (discardedObjdirOf !== undefined) {
     warn(
       `The object directory of workspace "${workspace.name}" was configured for ${discardedObjdirOf}, ` +
         `not ${workspace.engineDir}. A build cannot be moved to another path, so it was removed and this is a full build from nothing.`
     );
   }
-  const { kind, escalated } = await chooseBuild(workspace, options.ui === true);
   const previous = await readBuildBaseline(workspace);
 
   if (kind === 'full' && !(await exists(workspace.objDir))) {
@@ -131,30 +243,25 @@ export async function build(
       );
     }
   }
-  const jobs = options.jobs ?? project.config.build?.jobs;
+  const jobs = chosen.jobs ?? project.config.build?.jobs;
   const args =
     kind === 'ui'
       ? ['build', 'faster']
       : ['build', ...(jobs === undefined ? [] : ['-j', String(jobs)])];
   const startedAt = Date.now();
-  // A compile holds the quiet lock shared, inside its slot, so a quiet gate entry never runs beside one.
-  const { result, snapshot } = await withBuildSlot(project.host, options.waitMs, () =>
-    withQuiet(
-      project.host,
-      {
-        mode: 'shared',
-        waitMs: options.waitMs,
-        info: { command: 'build', checkout: project.root },
-      },
-      async () => {
-        const taken = await snapshotEngine(workspace);
-        // Left in place by a build that fails or is killed: the output it replaced is no build any record vouches for.
-        await markBuilding(workspace, kind);
-        info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
-        return { result: await runMach(workspace, args), snapshot: taken };
-      }
-    )
-  );
+  const snapshot = await snapshotEngine(workspace);
+  // Left in place by a build that fails or is killed: the output it replaced is no build any record vouches for.
+  await markBuilding(workspace, kind);
+  if (kind === 'ui' && chosen.backend === true) {
+    // A moz.build lists other test manifests or script modules: the backend that installs them is regenerated first.
+    info(`Running mach build-backend in workspace "${workspace.name}".`);
+    const regenerated = await runMach(workspace, ['build-backend']);
+    if (regenerated.exitCode !== 0) {
+      throw buildFailure('mach build-backend', regenerated, Date.now() - startedAt);
+    }
+  }
+  info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
+  const result = await runMach(workspace, args);
   const durationMs = Date.now() - startedAt;
   if (result.exitCode !== 0) throw buildFailure(`mach ${args.join(' ')}`, result, durationMs);
 
@@ -254,19 +361,13 @@ export async function buildGtestVariant(
   const jobs = project.config.build?.jobs;
   const args = ['build', ...(jobs === undefined ? [] : ['-j', String(jobs)]), 'recurse_gtest'];
   const startedAt = Date.now();
-  const result = await withBuildSlot(project.host, options.waitMs, () =>
-    withQuiet(
-      project.host,
-      {
-        mode: 'shared',
-        waitMs: options.waitMs,
-        info: { command: 'build', checkout: project.root },
-      },
-      () => {
-        info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
-        return runMach(workspace, args);
-      }
-    )
+  const result = await withCompileLocks(
+    project.host,
+    { waitMs: options.waitMs, info: COMPILE_INFO(workspace) },
+    () => {
+      info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
+      return runMach(workspace, args);
+    }
   );
   if (result.exitCode === 0) return;
   const failure = buildFailure(`mach ${args.join(' ')}`, result, Date.now() - startedAt);

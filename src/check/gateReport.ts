@@ -100,23 +100,27 @@ export function owedJson(owed: readonly OwedControl[]): JsonObject[] {
 
 /**
  * The verdict line's `scenes-changed`: the scenes that differ, over every
- * lane whose scenes were compared, and `scenes-renamed` when some only took
- * another name. Absent when no lane compared any.
+ * lane whose scenes were compared, `scenes-renamed` when some only took
+ * another name and `scenes-small` when some differ by too little to count as
+ * changed. Absent when no lane compared any.
  *
  * @param report - The report
  */
 function scenesChanged(report: GateReport): {
   'scenes-changed'?: number;
   'scenes-renamed'?: number;
+  'scenes-small'?: number;
 } {
   const compared = report.entries.flatMap((entry) =>
     entry.scenes?.baseline === undefined ? [] : [entry.scenes]
   );
   if (compared.length === 0) return {};
   const renamed = compared.reduce((sum, scenes) => sum + scenes.counts.renamed, 0);
+  const small = compared.reduce((sum, scenes) => sum + scenes.counts.small, 0);
   return {
     'scenes-changed': compared.reduce((sum, scenes) => sum + scenes.differing, 0),
     ...(renamed === 0 ? {} : { 'scenes-renamed': renamed }),
+    ...(small === 0 ? {} : { 'scenes-small': small }),
   };
 }
 
@@ -217,6 +221,7 @@ export function renderGate(report: GateReport, budgetMinutes?: number): string[]
     const notes = [
       ...(entry.reused === true ? [`reused: it ran ${entry.ranAt ?? 'in an earlier run'}`] : []),
       ...(entry.baseline === undefined ? [] : [`baseline=${entry.baseline}`]),
+      ...(entry.via === undefined ? [] : [`via=${entry.via}`]),
       ...(entry.rerun === undefined
         ? []
         : [

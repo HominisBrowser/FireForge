@@ -76,7 +76,7 @@ import { inputsHash } from './gateInputs.js';
 import { entryStates, leftOut, type RunScope, shortRun } from './gateLanes.js';
 import {
   buildAndRun,
-  checkInRun,
+  checkAndRun,
   decidedCheck,
   lowDisk,
   showFirstCheck,
@@ -422,7 +422,7 @@ interface RunPlanned {
   grace?: boolean;
 }
 
-/** Leases a workspace and runs the check, the build and `entries`, recording each entry as it ends. */
+/** Leases a workspace and runs the check, beside it the build and `entries`, recording each entry as it ends. */
 async function executeRun(
   project: Project,
   head: Head,
@@ -484,7 +484,6 @@ async function executeRun(
         await requireUnmoved(project, commit);
         await requireConsumed(workspace, commit);
       });
-      const { check, checked } = await checkInRun(project, workspace, options.waitMs, recorder);
       const context = {
         workspace,
         waitMs: options.waitMs,
@@ -495,7 +494,7 @@ async function executeRun(
         reuse,
         proofs,
       };
-      return { check, checked, entries: await buildAndRun(project, entries, context, dir) };
+      return checkAndRun(project, entries, context, dir);
     }
   );
   try {

@@ -57,6 +57,8 @@ import {
   describe,
   freeAtPool,
   listWorkspaces,
+  pendingJournals,
+  type Place,
   place,
   poolError,
   type PoolWorkspace,
@@ -80,7 +82,7 @@ import {
   type WorkspaceNeed,
 } from './poolQueue.js';
 import { renewOnDemand } from './poolRenew.js';
-import { type Workspace, workspaceAt, type WorkspaceWait } from './workspace.js';
+import { type LeaseHandle, type Workspace, workspaceAt, type WorkspaceWait } from './workspace.js';
 
 /** How a command leases a pool workspace. */
 export interface LeaseOptions extends WorkspaceWait {
@@ -103,6 +105,18 @@ export interface LeaseOptions extends WorkspaceWait {
    * unbuilt one goes to a command that began waiting later.
    */
   built?: boolean | undefined;
+  /**
+   * Workspaces never to take. Said in the line as well, so a free one of them
+   * goes to a command that began waiting later.
+   */
+  except?: readonly string[] | undefined;
+  /**
+   * Lets the command give the lease back while it waits for a host lock and
+   * take it again (`Workspace.lease`); `prepare` runs again on each retake.
+   * Off unless asked for: a command whose work in the workspace outlives what
+   * `prepare` makes holds its lease throughout.
+   */
+  giveBack?: boolean | undefined;
 }
 
 /** Whether a command with this need may work in the workspace: a static one is never built in. */
@@ -184,7 +198,10 @@ async function candidates(project: Project, options: LeaseOptions): Promise<Pool
     ({ unreadable } = pool);
     return preference(
       pool.workspaces.filter(
-        (workspace) => workspace.pin === key && options.accept?.(workspace) !== false
+        (workspace) =>
+          workspace.pin === key &&
+          options.except?.includes(workspace.name) !== true &&
+          options.accept?.(workspace) !== false
       ),
       project.checkout.key,
       needs
@@ -214,9 +231,10 @@ async function candidates(project: Project, options: LeaseOptions): Promise<Pool
   );
 }
 
-/** Whether a waiter could work in a workspace: it named none or this one, its need allows it, and it is built when the waiter takes only such. */
+/** Whether a waiter could work in a workspace: it named none or this one and did not rule this one out, its need allows it, and it is built when the waiter takes only such. */
 const couldUse = (waiter: QueuedWaiter, workspace: PoolWorkspace): boolean =>
   (waiter.workspace === undefined || waiter.workspace === workspace.name) &&
+  waiter.except?.includes(workspace.name) !== true &&
   (waiter.built !== true || workspace.built) &&
   serves(workspace, waiter.needs);
 
@@ -384,6 +402,9 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
       ...(options.command === undefined ? {} : { command: options.command }),
       ...(options.name === undefined ? {} : { workspace: options.name }),
       ...(options.built === true ? { built: true } : {}),
+      ...(options.except === undefined || options.except.length === 0
+        ? {}
+        : { except: [...options.except] }),
     });
   try {
     for (;;) {
@@ -475,38 +496,81 @@ export async function leaseWorkspace<T>(
   options: LeaseOptions,
   body: (workspace: Workspace) => Promise<T>
 ): Promise<T> {
-  const { workspace: leased, lock } = await takeLease(project, options);
+  const first = await takeLease(project, options);
+  // The lease as it stands: given back and taken again while the body runs.
+  const held: { lock: HeldLock | undefined } = { lock: first.lock };
+  const name = first.workspace.name;
+  const at = place(project.host, name);
   try {
-    const at = place(project.host, leased.name);
-    await updateState(at, workspaceRecord, (record) =>
-      record === undefined
-        ? undefined
-        : {
-            ...record,
-            lessee: {
-              checkout: project.checkout.key,
-              root: project.root,
-              at: new Date().toISOString(),
+    const handle: LeaseHandle | undefined =
+      options.giveBack === true
+        ? {
+            async giveBack() {
+              const { lock } = held;
+              if (lock === undefined) return true;
+              const open = await pendingJournals(at.dir);
+              if (open.length > 0) {
+                verbose(`Workspace "${name}" is kept: it holds ${open.join(', ')}.`);
+                return false;
+              }
+              held.lock = undefined;
+              await lock.release();
+              return true;
+            },
+            async retake(wait) {
+              if (held.lock !== undefined) return true;
+              const taking: Taking = {
+                project,
+                options,
+                needs: options.needs ?? 'build',
+                staticTried: true,
+              };
+              const taken = wait
+                ? await takeLease(project, { ...options, name })
+                : await tryLease(taking, name);
+              if (taken === undefined) return false;
+              held.lock = taken.lock;
+              await claim(project, at);
+              await options.prepare?.(workspace);
+              return true;
             },
           }
-    );
-    const repository = project.checkout.commonDir;
-    await updateState(
-      at,
-      workspaceUser,
-      () => (repository === undefined ? undefined : { repository }),
-      { replaceUnreadable: true }
-    );
+        : undefined;
+    await claim(project, at);
     const workspace = workspaceAt(project, {
-      name: leased.name,
+      name,
       kind: 'pool',
       engineDir: at.engineDir,
       stateDir: at.dir,
       stateFile: at.paths.state,
+      lease: handle,
     });
     await options.prepare?.(workspace);
     return await body(workspace);
   } finally {
-    await lock.release();
+    await held.lock?.release();
   }
+}
+
+/** Records the checkout as the workspace's lessee, and its repository as one the workspace served. */
+async function claim(project: Project, at: Place): Promise<void> {
+  await updateState(at, workspaceRecord, (record) =>
+    record === undefined
+      ? undefined
+      : {
+          ...record,
+          lessee: {
+            checkout: project.checkout.key,
+            root: project.root,
+            at: new Date().toISOString(),
+          },
+        }
+  );
+  const repository = project.checkout.commonDir;
+  await updateState(
+    at,
+    workspaceUser,
+    () => (repository === undefined ? undefined : { repository }),
+    { replaceUnreadable: true }
+  );
 }

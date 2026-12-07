@@ -432,7 +432,7 @@ describe('fireforge gate and lanes in several workspaces', () => {
     expect(await recorded(project, commit)).toEqual([]);
   }, 400_000);
 
-  it('gives a spare a UI build that catches up, runs nothing in one that would take a full build, and verifies either way', async () => {
+  it('gives a spare the build that catches up when it compiles nothing, runs nothing in one whose build would compile sources, and verifies either way', async () => {
     const project = await sourceProject({ laneWorkers: 2, lanes: [LANE_A, LANE_B] });
     const builds = async (name: string): Promise<string[][]> =>
       (await readMachLog(engineOf(name)))
@@ -453,6 +453,28 @@ describe('fireforge gate and lanes in several workspaces', () => {
     expect((await builds('w2'))[before]).toEqual(['build', 'faster']);
     expect(await tests('w2')).toEqual([B]);
 
+    // A moz.build that lists one more script module: no source is compiled, so the spare is built and works.
+    const mozbuild = 'browser/base/moz.build';
+    expect((await cli(project, 'override', mozbuild)).exitCode).toBe(ExitCode.SUCCESS);
+    const listedText = `${await readFile(join(project.root, 'src', mozbuild), 'utf8')}\nEXTRA_JS_MODULES += ["Extra.sys.mjs"]\n`;
+    await writeTree(project.root, { [`src/${mozbuild}`]: listedText });
+    await commitAll(project.root, 'a script module listed');
+    const listedBefore = (await readMachLog(engineOf('w2'))).length;
+    const listed = await cli(project, 'gate', '--json');
+    expect(listed.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(listed)).toMatchObject({ outcome: 'verified' });
+    expect(listed.stderr).not.toContain('runs no lanes of this gate');
+    expect(listed.stderr).toContain('Gate: workspace "w2" gets a UI build before it runs lanes.');
+    expect(listed.stderr).toContain('2 entries run in 2 workspaces at once');
+    expect(
+      (await readMachLog(engineOf('w2')))
+        .slice(listedBefore)
+        .filter((call) => call.args[0]?.startsWith('build') === true)
+        .map((call) => call.args.join(' '))
+    ).toEqual(['build-backend', 'build faster']);
+    // One more lane ran in the spare; which one the two workspaces decide between them.
+    expect(await tests('w2')).toHaveLength(2);
+
     // A compiled source: the gate's own workspace gets its full build, a second one is not worth it.
     await writeTree(project.root, {
       'src/toolkit/components/example/native.cpp': `${HEADER}int native() { return 1; }\n`,
@@ -465,7 +487,7 @@ describe('fireforge gate and lanes in several workspaces', () => {
       full.stderr.split('\n').filter((line) => line.includes('runs no lanes of this gate'))
     ).toEqual([
       expect.stringMatching(
-        /^Gate: workspace "w2" runs no lanes of this gate: it would take a full build first \(.*\)\.$/
+        /^Gate: workspace "w2" runs no lanes of this gate: its build would compile sources first \(.*\)\.$/
       ),
     ]);
     expect(full.stderr).not.toContain('at once');
@@ -476,7 +498,7 @@ describe('fireforge gate and lanes in several workspaces', () => {
       'lane:b pass',
     ]);
     // The spare ran nothing and was not built in full for it.
-    expect(await tests('w2')).toEqual([B]);
+    expect(await tests('w2')).toHaveLength(2);
     expect((await builds('w2')).filter((args) => args.length === 1)).toHaveLength(1);
     await noHolders();
   }, 400_000);
@@ -862,46 +884,53 @@ describe('fireforge gate with lanes in several workspaces, interrupted', () => {
     for (const child of children.splice(0)) child.kill('SIGKILL');
   });
 
-  it('stops the lanes of both workspaces, and leaves each as an interrupted gate leaves its one', async () => {
-    const project = await sourceProject(
-      // The third lane is queued behind the two at work, and an interrupt must not start it.
-      { laneWorkers: 2, lanes: [LANE_A, LANE_B, { id: 'c', files: [B] }] },
-      harness({ hold: [A, B] })
-    );
-    const commit = await head(project);
-    const child = startCli(['gate'], { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-    children.push(child);
-    await atWork([A, B]);
-    child.kill('SIGINT');
-    const ended = await child.result;
-    expect(ended.exitCode).toBe(ExitCode.USER_CANCELLED);
-    expect(ended.stdout).toContain('FAIL reason=killed signal=SIGINT');
+  // Windows has no SIGINT to deliver: `kill('SIGINT')` ends the process outright, so no handler runs.
+  it.skipIf(process.platform === 'win32')(
+    'stops the lanes of both workspaces, and leaves each as an interrupted gate leaves its one',
+    async () => {
+      const project = await sourceProject(
+        // The third lane is queued behind the two at work, and an interrupt must not start it.
+        { laneWorkers: 2, lanes: [LANE_A, LANE_B, { id: 'c', files: [B] }] },
+        harness({ hold: [A, B] })
+      );
+      const commit = await head(project);
+      const child = startCli(['gate'], { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
+      children.push(child);
+      await atWork([A, B]);
+      child.kill('SIGINT');
+      const ended = await child.result;
+      expect(ended.exitCode).toBe(ExitCode.USER_CANCELLED);
+      expect(ended.stdout).toContain('FAIL reason=killed signal=SIGINT');
 
-    // Neither harness call ran to its end, and no process of either is left holding a workspace.
-    expect(await calls()).toEqual([]);
-    await noHolders();
-    expect(await exists(go(A))).toBe(false);
-    // The queued lane never started, in either workspace.
-    expect(await tests('w1')).toEqual([A]);
-    expect(await tests('w2')).toEqual([B]);
-    expect(ended.stderr).not.toContain('Gate: lane:c');
-    // No lane is recorded as judged, and neither engine holds a change waiting to be undone.
-    expect(await recorded(project, commit)).toEqual(['check', 'build']);
-    for (const name of ['w1', 'w2']) {
-      expect(await readdir(join(host().workspaces, name, 'journals')).catch(() => [])).toEqual([]);
-    }
+      // Neither harness call ran to its end, and no process of either is left holding a workspace.
+      expect(await calls()).toEqual([]);
+      await noHolders();
+      expect(await exists(go(A))).toBe(false);
+      // The queued lane never started, in either workspace.
+      expect(await tests('w1')).toEqual([A]);
+      expect(await tests('w2')).toEqual([B]);
+      expect(ended.stderr).not.toContain('Gate: lane:c');
+      // No lane is recorded as judged, and neither engine holds a change waiting to be undone.
+      expect(await recorded(project, commit)).toEqual(['check', 'build']);
+      for (const name of ['w1', 'w2']) {
+        expect(await readdir(join(host().workspaces, name, 'journals')).catch(() => [])).toEqual(
+          []
+        );
+      }
 
-    // The next gate of the commit runs both lanes and verifies.
-    await release(A, B);
-    const next = await cli(project, 'gate', '--json');
-    expect(next.exitCode).toBe(ExitCode.SUCCESS);
-    expect(json(next)).toMatchObject({ outcome: 'verified' });
-    expect(entries(next).map((each) => `${each.id} ${String(each['status'])}`)).toEqual([
-      'check pass',
-      'build pass',
-      'lane:a pass',
-      'lane:b pass',
-      'lane:c pass',
-    ]);
-  }, 400_000);
+      // The next gate of the commit runs both lanes and verifies.
+      await release(A, B);
+      const next = await cli(project, 'gate', '--json');
+      expect(next.exitCode).toBe(ExitCode.SUCCESS);
+      expect(json(next)).toMatchObject({ outcome: 'verified' });
+      expect(entries(next).map((each) => `${each.id} ${String(each['status'])}`)).toEqual([
+        'check pass',
+        'build pass',
+        'lane:a pass',
+        'lane:b pass',
+        'lane:c pass',
+      ]);
+    },
+    400_000
+  );
 });

@@ -14,13 +14,13 @@ import { basename, dirname, join } from 'node:path';
 
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import {
+  appendFileFromStream,
   ensureDir,
   listDir,
   makeTempDir,
   move,
   pathInfo,
   remove,
-  writeFileFromStream,
 } from '../kernel/fs.js';
 import { hashFile } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
@@ -74,6 +74,10 @@ export interface DownloadOptions {
   fetch?: typeof fetch;
   /** Receives one line per phase and per progress step. */
   onProgress?: (message: string) => void;
+  /** Delay before the second attempt of a request or a transfer; it grows quadratically (default 1 000). */
+  retryDelayMs?: number;
+  /** How long without data ends a transfer (default 30 000). */
+  stallMs?: number;
 }
 
 function downloadError(
@@ -99,6 +103,8 @@ export interface RetryOptions {
   timeoutMs?: number;
   /** Delay before the second attempt; it grows quadratically (default 1 000). */
   retryDelayMs?: number;
+  /** Headers of every attempt. */
+  headers?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -134,7 +140,10 @@ export async function fetchWithRetry<T>(
       return await Promise.race([
         deadline,
         (async (): Promise<T> => {
-          const response = await request(url, { signal: controller.signal });
+          const response = await request(url, {
+            signal: controller.signal,
+            ...(options.headers === undefined ? {} : { headers: options.headers }),
+          });
           if (RETRYABLE_STATUS.has(response.status)) {
             throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
           }
@@ -163,12 +172,11 @@ const STALL_MS = 30_000;
 
 /** The body's chunks, failing when none arrives within `stallMs`. */
 async function* unstalled(
-  body: ReadableStream<Uint8Array>,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
   url: string,
   stallMs: number,
   onChunk: (bytes: number) => void
 ): AsyncGenerator<Uint8Array> {
-  const reader = body.getReader();
   try {
     for (;;) {
       let timer: NodeJS.Timeout | undefined;
@@ -178,7 +186,7 @@ async function* unstalled(
             downloadError(
               'download-failed',
               `The download of ${url} stalled: no data for ${Math.round(stallMs / 1000)} seconds`,
-              'Retry the command; the transfer starts over.'
+              'Retry the command; the part already received is kept and continued where the server allows.'
             )
           );
         }, stallMs);
@@ -189,7 +197,7 @@ async function* unstalled(
           throw downloadError(
             'download-failed',
             `The download of ${url} failed: ${toError(error).message}`,
-            'Check the network connection and retry; the transfer starts over.',
+            'Check the network connection and retry; the part already received is kept and continued where the server allows.',
             error
           );
         })
@@ -205,13 +213,82 @@ async function* unstalled(
   }
 }
 
-/** Downloads the archive to `target`, which appears only once the transfer is complete. */
-async function downloadArchive(
+/** Transfers of one archive that are tried, each continuing what the one before kept. */
+const TRANSFERS = 3;
+
+/** Whose bytes a kept partial archive holds, and the validator the server gave with them. */
+const PartRecord = s.object({ url: s.string(), validator: s.string() });
+
+/** What a response offers to `If-Range`: a strong ETag, else Last-Modified. */
+function validatorOf(response: Response): string | undefined {
+  const etag = response.headers.get('etag');
+  if (etag !== null && !etag.startsWith('W/')) return etag;
+  return response.headers.get('last-modified') ?? undefined;
+}
+
+/**
+ * The partial archive a failed transfer kept, when it can be continued: it
+ * is this archive's, and the server named a validator that `If-Range` can
+ * hold the continuation to.
+ */
+async function keptPart(
   archive: SourceArchive,
-  target: string,
+  part: string
+): Promise<{ offset: number; validator: string } | undefined> {
+  let record: Infer<typeof PartRecord> | undefined;
+  try {
+    record = await readJsonIfExists(`${part}.json`, PartRecord);
+  } catch {
+    return undefined;
+  }
+  const info = await pathInfo(part);
+  if (record === undefined || record.url !== archive.url) return undefined;
+  if (info?.kind !== 'file' || info.size === 0) return undefined;
+  return { offset: info.size, validator: record.validator };
+}
+
+async function discardPart(part: string): Promise<void> {
+  await remove(part);
+  await remove(`${part}.json`);
+}
+
+/** The total a `Content-Range: bytes <from>-<to>/<total>` header gives, when it starts at `offset`. */
+function rangeTotal(response: Response, offset: number): number | undefined {
+  const match = /^bytes (\d+)-\d+\/(\d+)$/.exec(response.headers.get('content-range') ?? '');
+  return match?.[1] === String(offset) ? Number(match[2]) : undefined;
+}
+
+/** How the server answered a request for the archive or for the rest of it. */
+type Answer =
+  /** The kept bytes do not belong to the file the server holds now. */
+  | { kind: 'unfit' }
+  | {
+      kind: 'body';
+      /**
+       * The body, already locked to this reader. A body that nothing reads
+       * yet is cancelled by the runtime once its response is collected, and
+       * then ends as if the server had sent nothing.
+       */
+      body: ReadableStreamDefaultReader<Uint8Array>;
+      /** Where the body starts in the archive: the kept bytes it continues, or 0. */
+      offset: number;
+      /** The archive's size when the answer says it, else the body's length, else 0. */
+      total: number;
+      validator: string | undefined;
+    };
+
+/** Requests the archive, or the rest of it after `kept`, and reads the answer. */
+async function requestArchive(
+  archive: SourceArchive,
+  kept: { offset: number; validator: string } | undefined,
   options: DownloadOptions
-): Promise<number> {
-  const response = await fetchWithRetry(archive.url, (reply) => Promise.resolve(reply), options);
+): Promise<Answer> {
+  const response = await fetchWithRetry(archive.url, (reply) => Promise.resolve(reply), {
+    ...options,
+    ...(kept === undefined
+      ? {}
+      : { headers: { range: `bytes=${kept.offset}-`, 'if-range': kept.validator } }),
+  });
   if (response.status === 404) {
     throw downloadError(
       'version-not-found',
@@ -219,26 +296,83 @@ async function downloadArchive(
       'Check firefox.version, firefox.product and firefox.candidate in fireforge.json.'
     );
   }
+  const continued =
+    kept !== undefined && response.status === 206 ? rangeTotal(response, kept.offset) : undefined;
+  const refused = response.status === 416 || (response.status === 206 && continued === undefined);
+  if (kept !== undefined && refused) {
+    void response.body?.cancel().catch(() => undefined);
+    return { kind: 'unfit' };
+  }
   if (!response.ok || response.body === null) {
     throw downloadError(
       'download-failed',
       `Could not download ${archive.url}: HTTP ${response.status} ${response.statusText}`.trim()
     );
   }
-  const total = Number(response.headers.get('content-length') ?? 0);
-  let received = 0;
-  let reported = 0;
-  return writeFileFromStream(
-    target,
-    unstalled(response.body, archive.url, STALL_MS, (bytes) => {
-      received += bytes;
-      const tenth = total > 0 ? Math.floor((received / total) * 10) : 0;
-      if (tenth > reported) {
-        reported = tenth;
-        options.onProgress?.(`Downloading ${archive.filename}: ${tenth * 10}%`);
-      }
-    })
-  );
+  return {
+    kind: 'body',
+    body: response.body.getReader(),
+    offset: continued === undefined ? 0 : (kept?.offset ?? 0),
+    total: continued ?? Number(response.headers.get('content-length') ?? 0),
+    validator: validatorOf(response),
+  };
+}
+
+/**
+ * Downloads the archive to `target`, which appears only once the transfer is
+ * complete. What a transfer received before it failed is kept beside the
+ * target, and the next transfer asks for the rest with a range request held
+ * to the same file by `If-Range`; a server that answers with the whole file
+ * instead is read from the start. The digest check that follows decides
+ * whether the parts make the archive that was pinned or published.
+ */
+async function downloadArchive(
+  archive: SourceArchive,
+  target: string,
+  options: DownloadOptions
+): Promise<number> {
+  const part = `${target}.part`;
+  let resumable = true;
+  for (let transfer = 1; ; transfer += 1) {
+    const kept = resumable ? await keptPart(archive, part) : undefined;
+    const answer = await requestArchive(archive, kept, options);
+    if (answer.kind === 'unfit') {
+      await discardPart(part);
+      resumable = false;
+      continue;
+    }
+    const { offset, total, validator } = answer;
+    if (offset > 0) options.onProgress?.(`Resuming ${archive.filename} at ${offset} bytes`);
+    else if (validator === undefined) await remove(`${part}.json`);
+    else await writeJson(`${part}.json`, { url: archive.url, validator });
+    let received = offset;
+    let reported = 0;
+    try {
+      await appendFileFromStream(
+        part,
+        unstalled(answer.body, archive.url, options.stallMs ?? STALL_MS, (bytes) => {
+          received += bytes;
+          const tenth = total > 0 ? Math.floor((received / total) * 10) : 0;
+          if (tenth > reported) {
+            reported = tenth;
+            options.onProgress?.(`Downloading ${archive.filename}: ${tenth * 10}%`);
+          }
+        }),
+        { restart: offset === 0 }
+      );
+    } catch (error: unknown) {
+      const interrupted = error instanceof FireForgeError && error.code === 'download-failed';
+      if (!interrupted || validator === undefined || transfer >= TRANSFERS) throw error;
+      warn(
+        `${error.message}; continuing from what was received (transfer ${transfer} of ${TRANSFERS}).`
+      );
+      await sleep((options.retryDelayMs ?? 1_000) * transfer ** 2);
+      continue;
+    }
+    await move(part, target);
+    await remove(`${part}.json`);
+    return received;
+  }
 }
 
 type PublishedDigest = { sha256: string } | { sha256: undefined; reason: string };

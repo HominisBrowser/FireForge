@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { type Affected, affectedJson, affectedTests, renderAffected } from '../check/index.js';
 import { arg, defineCommand, lockWaitMs, opt, usageError } from '../cli/command.js';
+import type { Out, VerdictFields } from '../cli/output.js';
 import { withHostAwake } from '../engine/index.js';
+import { info, warn } from '../kernel/log.js';
 import {
   checkoutEngine,
   checkoutLacks,
@@ -8,13 +11,16 @@ import {
   mutationRoots,
   withWorkspace,
 } from '../mode/index.js';
-import { loadProject } from '../project/index.js';
+import { loadProject, type Project } from '../project/index.js';
 import {
   cleanCheckout,
   controlReport,
+  describeLostPref,
   envAssignments,
   gtestReport,
   heldReport,
+  type LostPref,
+  lostPrefs,
   planGtest,
   planTests,
   preflightControl,
@@ -30,9 +36,98 @@ import {
   runReport,
   runTests,
   type TestReport,
+  type TestRequest,
   writeResults,
 } from '../test/index.js';
 import { workspaceOptions } from './workspace.js';
+
+/** The files a change affects, as the paths a run takes. */
+const affectedPaths = (found: Affected | undefined): string[] =>
+  found === undefined ? [] : found.tests.map((test) => test.path);
+
+/** The report of a run that starts no harness: the listing of what is affected, or a change that affects nothing. */
+function idleReport(
+  found: Affected | undefined,
+  listing: boolean,
+  requested: readonly string[]
+): TestReport | undefined {
+  if (found === undefined || !(listing || requested.length === 0)) return undefined;
+  const fields = { note: listing ? 'list' : 'nothing-affected' };
+  return {
+    lines: [],
+    document: { verdict: 'pass', pass: true, tests: [], ...fields },
+    pass: true,
+    fields,
+  };
+}
+
+/** The options that shape what a plan holds and how it is cut. */
+interface PlanOptions {
+  standalone: boolean;
+  shard: boolean;
+  headed: boolean;
+  browsers: number | undefined;
+  repeat: number;
+  shuffle: number | undefined;
+  machArg: readonly string[];
+  env: readonly string[];
+  coverage: string | undefined;
+  throttle: boolean;
+}
+
+/** What `planTests` is asked for. */
+function requestOf(
+  opts: PlanOptions,
+  paths: readonly string[],
+  profileFiles: readonly string[],
+  configuredBrowsers: number
+): TestRequest {
+  return {
+    paths,
+    dispatch: opts.standalone ? 'standalone' : opts.shard ? 'shards' : 'one-browser',
+    headed: opts.headed,
+    // The project's number is for runs that can be split: a window or a coverage run is one browser.
+    browsers:
+      opts.browsers ?? (opts.headed || opts.coverage !== undefined ? 1 : configuredBrowsers),
+    repeat: opts.repeat,
+    ...(opts.shuffle === undefined ? {} : { shuffle: opts.shuffle }),
+    machArgs: opts.machArg,
+    env: envAssignments(opts.env),
+    ...(opts.coverage === undefined ? {} : { coverageDir: opts.coverage }),
+    ...(opts.throttle ? { throttle: true } : {}),
+    ...(profileFiles.length === 0 ? {} : { profileFiles }),
+  };
+}
+
+/** Finds what the change affects and tells the person: the notes and the count on stderr, the files on stdout. */
+async function announceAffected(
+  out: Out,
+  project: Project,
+  since: string | undefined
+): Promise<Affected> {
+  const found = await affectedTests(project, since === undefined ? {} : { since });
+  for (const note of found.notes) warn(note);
+  info(
+    `${found.tests.length} test file(s) affected by the ${found.changed} path(s) changed since ${found.since}.`
+  );
+  for (const line of renderAffected(found)) out.line(line);
+  return found;
+}
+
+/** The fields of the verdict line: the count of affected files first, the run's own after. */
+function verdictFields(
+  report: TestReport,
+  found: Affected | undefined,
+  lost: readonly LostPref[]
+): VerdictFields {
+  return {
+    ...(found === undefined ? {} : { affected: found.tests.length }),
+    ...report.fields,
+    ...(lost.length === 0
+      ? {}
+      : { 'pref-pinned': [...new Set(lost.map((pref) => pref.name))].join(',') }),
+  };
+}
 
 export const test = defineCommand({
   name: 'test',
@@ -46,6 +141,9 @@ export const test = defineCommand({
     'assertion message or the name of the test function that fails; --allow names a red the ' +
     'mutation may also produce. With --control and --expect-green the tests must stay green with ' +
     'the diff applied instead. ' +
+    'With --affected it also runs the test files that what differs between --since (default: the ' +
+    'merge base of HEAD and the verified commit) and the working tree can affect, found without a ' +
+    'workspace; --list prints them with their reasons and runs nothing. ' +
     'A build that does not match the engine is built first.',
   group: 'Daily',
   args: {
@@ -67,6 +165,10 @@ export const test = defineCommand({
     standalone: opt.flag(
       'Run each mochitest file in an invocation of its own that tells the harness it runs standalone'
     ),
+    browsers: opt.integer(
+      'Spread the tests over up to this many headless browsers at work at once, each with a chunk of the files (default: test.browsers, else 1)',
+      { min: 1 }
+    ),
     repeat: opt.integer('Run everything this many times; every run must pass', {
       min: 1,
       default: 1,
@@ -87,6 +189,16 @@ export const test = defineCommand({
       'Copy this project file or directory into the test profile (mochitest); repeat for each',
       { valueName: 'path' }
     ),
+    affected: opt.flag(
+      'Also run the test files the change since --since can affect: the tests that changed, take a file that changed, are selected by a control that patches one, or are mapped by test.affected'
+    ),
+    since: opt.string(
+      'With --affected: the revision the change is counted from (default: the merge base of HEAD and refs/fireforge/verified)',
+      { valueName: 'rev' }
+    ),
+    list: opt.flag(
+      'With --affected: print the affected test files, each with why it is in, and run nothing'
+    ),
     gtest: opt.list(
       'Run the native googletest cases this filter selects (Suite.Name, * and ?); repeat for more',
       { valueName: 'filter' }
@@ -106,6 +218,11 @@ export const test = defineCommand({
     expectGreen: opt.flag(
       'With --control: the tests must stay green with the diff applied, the fixed half of a race proof'
     ),
+    overlay: opt.enum(
+      ['off', 'on'],
+      'With --control: "on" lays the mutation over a copy-on-write clone of the built application where the build allows it, instead of mutating the engine (default: gate.controlOverlay, else off)',
+      { valueName: 'way' }
+    ),
     ...workspaceOptions,
   },
   constraints: {
@@ -113,11 +230,16 @@ export const test = defineCommand({
       ['shard', 'standalone'],
       ['expectGreen', 'expect'],
       ['expectGreen', 'allow'],
+      ['gtest', 'paths'],
+      ['control', 'affected'],
+      ['expectGreen', 'overlay'],
       ...(
         [
+          'affected',
           'shard',
           'standalone',
           'headed',
+          'browsers',
           'shuffle',
           'coverage',
           'control',
@@ -126,8 +248,14 @@ export const test = defineCommand({
         ] as const
       ).map((option) => ['gtest', option] as const),
     ],
-    oneOf: [['paths', 'gtest']],
-    requires: { expect: ['control'], allow: ['control'], expectGreen: ['control'] },
+    requires: {
+      expect: ['control'],
+      allow: ['control'],
+      expectGreen: ['control'],
+      since: ['affected'],
+      list: ['affected'],
+      overlay: ['control'],
+    },
   },
   json: true,
   verdict: true,
@@ -140,11 +268,20 @@ export const test = defineCommand({
     };
     const extra = opts.results === undefined ? {} : { results: opts.results };
     let report: TestReport | undefined;
+    let found: Affected | undefined;
+    // The command-line prefs a manifest of the plan overrides, read once the plan exists.
+    let lost: readonly LostPref[] = [];
     if (opts.control !== undefined && !opts.expectGreen && opts.expect.length === 0) {
       throw usageError('--control requires --expect or --expect-green');
     }
+    if (paths.length === 0 && opts.gtest.length === 0 && !opts.affected) {
+      throw usageError('One of <paths>, --affected, --gtest is required');
+    }
     try {
       const project = await loadProject(ctx.cwd, ctx.env);
+      // What the change affects, found from the repository alone, before any wait for a workspace.
+      if (opts.affected) found = await announceAffected(ctx.out, project, opts.since);
+      const requested = [...paths, ...affectedPaths(found)];
       const gtest =
         opts.gtest.length === 0
           ? undefined
@@ -172,65 +309,64 @@ export const test = defineCommand({
       }
       // A path the checkout's engine does not hold is refused before the wait for a workspace.
       if (gtest === undefined) {
-        await refuseMissingPaths(paths, (named) => checkoutLacks(project, named));
+        await refuseMissingPaths(requested, (named) => checkoutLacks(project, named));
       }
       // What the control runs against, read before the workspace is brought to the checkout.
       const against = opts.control === undefined ? undefined : await cleanCheckout(project);
+      // A listing, or a change that affects no test file: nothing to run, so no workspace.
+      const idle = idleReport(found, opts.list, requested);
       // Held from before the lease, so preparing the workspace is covered too.
-      report = await withHostAwake(project.host, () =>
-        withWorkspace(
-          project,
-          { command: 'test', workspace: opts.workspace, waitMs },
-          async (workspace) => {
-            // The project's components first, so a --build builds what the project holds now.
-            await deployComponents(workspace, { waitMs });
-            if (gtest !== undefined)
-              return gtestReport(await runGtest(workspace, gtest, run), extra);
-            const plan = await planTests(workspace.engineDir, {
-              paths,
-              dispatch: opts.standalone ? 'standalone' : opts.shard ? 'shards' : 'one-browser',
-              headed: opts.headed,
-              repeat: opts.repeat,
-              ...(opts.shuffle === undefined ? {} : { shuffle: opts.shuffle }),
-              machArgs: opts.machArg,
-              env: envAssignments(opts.env),
-              ...(opts.coverage === undefined ? {} : { coverageDir: opts.coverage }),
-              ...(opts.throttle ? { throttle: true } : {}),
-              ...(profileFiles.length === 0 ? {} : { profileFiles }),
-            });
-            if (opts.control === undefined)
-              return runReport(await runTests(workspace, plan, run), extra);
-            const roots = await mutationRoots(project);
-            // The claim is about the mutated engine alone: no unmutated run, and nothing recorded as a control.
-            if (opts.expectGreen)
-              return heldReport(
-                await runHeld(workspace, plan, { diff: opts.control, roots }, run),
-                extra
+      report =
+        idle ??
+        (await withHostAwake(project.host, () =>
+          withWorkspace(
+            project,
+            { command: 'test', workspace: opts.workspace, waitMs, giveBack: true },
+            async (workspace) => {
+              // The project's components first, so a --build builds what the project holds now.
+              await deployComponents(workspace, { waitMs });
+              if (gtest !== undefined)
+                return gtestReport(await runGtest(workspace, gtest, run), extra);
+              const plan = await planTests(
+                workspace.engineDir,
+                requestOf(opts, requested, profileFiles, workspace.project.config.test.browsers)
               );
-            const result = await runControl(
-              workspace,
-              plan,
-              {
+              lost = await lostPrefs(workspace.engineDir, plan.tests, opts.machArg);
+              for (const pref of lost) warn(describeLostPref(pref));
+              if (opts.control === undefined)
+                return runReport(await runTests(workspace, plan, run), extra);
+              const roots = await mutationRoots(project);
+              // The claim is about the mutated engine alone: no unmutated run, and nothing recorded as a control.
+              if (opts.expectGreen)
+                return heldReport(
+                  await runHeld(workspace, plan, { diff: opts.control, roots }, run),
+                  extra
+                );
+              const result = await runControl(
+                workspace,
+                plan,
+                {
+                  diff: opts.control,
+                  expect: opts.expect,
+                  allow: opts.allow,
+                  roots,
+                  overlay: opts.overlay ?? project.config.gate?.controlOverlay ?? 'off',
+                },
+                run
+              );
+              await recordControlRun(project, {
+                source: 'test',
                 diff: opts.control,
+                tests: paths,
                 expect: opts.expect,
                 allow: opts.allow,
-                roots,
-              },
-              run
-            );
-            await recordControlRun(project, {
-              source: 'test',
-              diff: opts.control,
-              tests: paths,
-              expect: opts.expect,
-              allow: opts.allow,
-              result,
-              against,
-            });
-            return controlReport(result, extra);
-          }
-        )
-      );
+                result,
+                against,
+              });
+              return controlReport(result, extra);
+            }
+          )
+        ));
     } catch (error: unknown) {
       for (const line of refusalLines(error)) ctx.out.line(line);
       ctx.out.verdict(false, refusalVerdict(error));
@@ -238,8 +374,10 @@ export const test = defineCommand({
     }
     if (opts.results !== undefined) await writeResults(opts.results, report.document);
     for (const line of report.lines) ctx.out.line(line);
-    ctx.out.json(report.document);
-    ctx.out.verdict(report.pass, report.fields);
+    ctx.out.json(
+      found === undefined ? report.document : { ...report.document, affected: affectedJson(found) }
+    );
+    ctx.out.verdict(report.pass, verdictFields(report, found, lost));
     if (report.failure !== undefined) throw report.failure;
   },
 });

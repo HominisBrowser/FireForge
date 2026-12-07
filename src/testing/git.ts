@@ -61,15 +61,36 @@ export async function gitBytes(
   return (await pending).stdout;
 }
 
+/** What a commit records beyond the files' own modes. */
+export interface CommitOptions {
+  /**
+   * Paths committed as executable whatever the file system says: a Windows
+   * file carries no executable bit for git to read.
+   */
+  executable?: readonly string[];
+}
+
 /**
  * Stages everything and commits it.
  *
  * @param cwd - The repository
  * @param message - The commit message
+ * @param options - See {@link CommitOptions}
  * @returns The new commit's hash
  */
-export async function commitAll(cwd: string, message: string): Promise<string> {
+export async function commitAll(
+  cwd: string,
+  message: string,
+  options: CommitOptions = {}
+): Promise<string> {
   await git(cwd, ['add', '-A']);
+  if (options.executable !== undefined && options.executable.length > 0) {
+    // A path a later change removed is no longer in the index, and git refuses to name it.
+    const tracked = (await git(cwd, ['ls-files', '-z', '--', ...options.executable]))
+      .split('\0')
+      .filter((path) => path !== '');
+    if (tracked.length > 0) await git(cwd, ['update-index', '--chmod=+x', '--', ...tracked]);
+  }
   await git(cwd, ['commit', '--allow-empty', '-m', message]);
   return (await git(cwd, ['rev-parse', 'HEAD'])).trim();
 }
@@ -81,9 +102,14 @@ export async function commitAll(cwd: string, message: string): Promise<string> {
  *
  * @param directory - The directory; created if absent
  * @param files - Contents of the first commit
+ * @param options - See {@link CommitOptions}
  * @returns The first commit's hash
  */
-export async function initRepo(directory: string, files: FileTree = {}): Promise<string> {
+export async function initRepo(
+  directory: string,
+  files: FileTree = {},
+  options: CommitOptions = {}
+): Promise<string> {
   await writeTree(directory, files);
   await git(directory, ['init', '--initial-branch', 'main']);
   await git(directory, ['config', 'user.email', 'fireforge@example.test']);
@@ -91,5 +117,5 @@ export async function initRepo(directory: string, files: FileTree = {}): Promise
   await git(directory, ['config', 'core.autocrlf', 'false']);
   await git(directory, ['config', 'core.eol', 'lf']);
   await git(directory, ['config', 'commit.gpgsign', 'false']);
-  return commitAll(directory, 'initial');
+  return commitAll(directory, 'initial', options);
 }

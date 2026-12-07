@@ -14,6 +14,13 @@
  * says nothing about the tests. Every line of output goes to the run's log under the workspace
  * state, which keeps the latest runs.
  *
+ * A plan split over browsers runs its chunks side by side, each as the whole
+ * run is without the split: one harness at a time, with a run marker, ports,
+ * a temporary folder, a test list, an upload directory and a log of its own.
+ * A run that a caller starts beside another one in the same workspace gets
+ * the same; such runs prepare the engine one at a time and spare each
+ * other's processes and directories.
+ *
  * The run is judged as a whole: every dispatch of every repetition must
  * pass, the engine must not have changed under the harness and every
  * browser must have started (otherwise the result is inconclusive), and a
@@ -23,7 +30,9 @@ import { join, resolve } from 'node:path';
 
 import {
   type BuildKind,
+  buildStaleness,
   ensureBuilt,
+  holdBrowserSlot,
   interruptedBuild,
   readBuildBaseline,
   runMach,
@@ -33,46 +42,49 @@ import {
 } from '../engine/index.js';
 import { captureWorktree, changedPaths } from '../git/index.js';
 import { toError } from '../kernel/errors.js';
-import {
-  appendText,
-  copyFile,
-  ensureDir,
-  listDir,
-  readTextIfExists,
-  remove,
-  writeFile,
-} from '../kernel/fs.js';
-import { hash, randomId } from '../kernel/hash.js';
+import { copyFile, ensureDir, makeTempDir, readTextIfExists, remove } from '../kernel/fs.js';
+import { hash } from '../kernel/hash.js';
 import { info, warn } from '../kernel/log.js';
 import { run } from '../kernel/process/index.js';
 import { s } from '../kernel/schema.js';
-import type { InTurn } from '../kernel/turns.js';
+import { type InTurn, inTurns } from '../kernel/turns.js';
 import { defineStateSection, readStateIfReadable, updateState } from '../project/index.js';
 import {
   createMarkerTracker,
   type HarnessVerdict,
   isSilentSegfault,
   judgeDispatch,
+  parseApplicationTimeout,
   type StartMarkers,
   testsStarted,
 } from './classify.js';
 import {
   ENGINE_MARKER,
   harnessFallsBack,
+  markRunLive,
   openRunPorts,
   reapLeftovers,
   RUN_MARKER,
   type RunPorts,
   sweepRun,
 } from './host.js';
-import { type PlannedDispatch, refusal, shuffled, type Suite, type TestPlan } from './plan.js';
+import { appArguments, pruneOverlays, type RunApp } from './overlay.js';
+import {
+  type PlannedChunk,
+  type PlannedDispatch,
+  refusal,
+  shuffled,
+  type Suite,
+  type TestPlan,
+  type Validator,
+} from './plan.js';
 import { type AssertionFailure, type RawTestLog, readRawTestLog, type TaskTime } from './rawLog.js';
-import { appPathArguments, repairStaleInstallLink, withProfileDir } from './xpcshell.js';
+import { type LogSink, logSink, openRunDirectory } from './runDirectory.js';
+import { type SideBySide, sideBySide, under } from './sideBySide.js';
+import { appPathArguments, repairStaleInstallLink, withRunTempDir } from './xpcshell.js';
 
 /** Retries of a dispatch the harness itself failed. */
 const HARNESS_RETRIES = 2;
-/** Runs whose logs a workspace keeps. */
-const KEPT_RUNS = 10;
 
 /** Why a run is not a pass, most structural first. */
 export type FailureReason =
@@ -130,12 +142,17 @@ export interface FileResult {
   failures: AssertionFailure[];
   /** What the harness said when the file itself ended unexpectedly. */
   message?: string;
+  /** The harness reported the application timed out while this file ran, and the browser's process tree was ended at once. */
+  timedOut?: true;
 }
 
 /** One mach invocation and its verdict. */
 export interface DispatchResult {
   run: number;
+  /** Its place among the plan's invocations of one repetition, from 1. */
   index: number;
+  /** The chunk of a split run it belongs to, from 1. */
+  chunk?: number;
   suite: Suite;
   paths: string[];
   exitCode: number;
@@ -147,13 +164,32 @@ export interface DispatchResult {
   files: FileResult[];
 }
 
+/** How one chunk of a split run ended. */
+export interface ChunkResult {
+  /** Its place among the chunks, from 1. */
+  index: number;
+  /** Whether every invocation of the chunk passed and its validator, when it has one, accepted. */
+  pass: boolean;
+  /** Why the chunk is not a pass, from its own invocations and its own validator. */
+  reason?: FailureReason;
+  /** How many test files the chunk holds. */
+  tests: number;
+  /** The output of this chunk's browser alone. */
+  log: string;
+  /** The exit status of the chunk's validator, when it ran. */
+  validateExit?: number;
+}
+
 /** How a test run ended. */
 export interface TestRunResult {
   pass: boolean;
   reason?: FailureReason;
   plan: TestPlan;
+  /** Every invocation, by repetition and then by place in the plan. */
   dispatches: DispatchResult[];
-  /** The run's complete output. */
+  /** How each chunk of a split run ended, in chunk order; absent for a run that is not split. */
+  chunks?: ChunkResult[];
+  /** The run's complete output; of a split run, every line with its chunk before it. */
   log: string;
   /** The engine state the run tested: a tree of its working tree. */
   tree: string;
@@ -167,7 +203,7 @@ export interface TestRunResult {
   harnessStartup?: HarnessStartup;
   /** The Marionette port the run's mochitest dispatches used last. */
   marionettePort?: number;
-  /** The validator's exit status, when one ran. */
+  /** The validator's exit status, when one ran; of several, the first that is not 0. */
   validateExit?: number;
 }
 
@@ -181,6 +217,21 @@ export interface RunOptions {
   keepLog?: string;
   /** Holds the turn of the validator, from its start to its end, for a caller whose runs share files. */
   validating?: InTurn;
+  /**
+   * Another run of this command may be at work in the workspace at the same
+   * time: the run's harnesses get a temporary folder and a test list of their
+   * own, as the chunks of a split run always do.
+   */
+  beside?: boolean;
+  /** The ports the harness binds when it is given none; the harness's own by default. */
+  harnessPorts?: { marionette: number; servers: readonly number[] };
+  /**
+   * The application the harnesses start in place of the one the build left:
+   * a clone of it that holds a mutation. Such a run says nothing about the
+   * engine's own tree, so a pass of it is not recorded as the workspace's
+   * green.
+   */
+  app?: RunApp;
 }
 
 /** The workspace's last green run: what it tested and how, on which engine tree and build. */
@@ -225,6 +276,12 @@ export function planKey(plan: TestPlan): string {
       profileFiles: plan.profileFiles ?? [],
       env: Object.entries(plan.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
       validate: plan.validate ?? null,
+      // Absent for a plan that is not split, whose key is then what it always was.
+      chunks: plan.chunks?.map((chunk) => ({
+        dispatches: chunk.dispatches.length,
+        env: Object.entries(chunk.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+        validate: chunk.validate ?? null,
+      })),
     })
   );
 }
@@ -301,67 +358,13 @@ async function recordGreen(
   );
 }
 
-/** The run's directory under the workspace state, after pruning older runs. */
-export async function openRunDirectory(workspace: Workspace): Promise<{ dir: string; id: string }> {
-  const root = join(workspace.stateDir, 'test-runs');
-  const id = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '')}-${randomId().slice(0, 8)}`;
-  const previous = (await listDir(root)).filter((entry) => entry.kind === 'directory');
-  for (const entry of previous.slice(0, Math.max(0, previous.length - KEPT_RUNS + 1))) {
-    await remove(join(root, entry.name)).catch(() => undefined);
-  }
-  const dir = join(root, id);
-  await ensureDir(dir);
-  return { dir, id };
-}
-
-/**
- * Appends lines to a file in arrival order, one write per burst. The file is
- * a copy for a person to read, so a write that fails does not fail the run:
- * it is reported once, and nothing further is written to a file that would
- * have a hole in it.
- */
-export function logSink(path: string): {
-  line: (line: string) => void;
-  close: () => Promise<void>;
-} {
-  let buffer = '';
-  let failed = false;
-  let writing: Promise<void> = Promise.resolve();
-  const write = (text: string, first: boolean): void => {
-    writing = writing
-      .then(() => {
-        if (failed) return undefined;
-        return first ? writeFile(path, text, { durable: false }) : appendText(path, text);
-      })
-      .catch((error: unknown) => {
-        failed = true;
-        warn(`The run's output is incomplete in ${path}: ${toError(error).message}`);
-      });
-  };
-  write('', true);
-  const flush = (): void => {
-    const text = buffer;
-    buffer = '';
-    if (text !== '') write(text, false);
-  };
-  return {
-    line(line) {
-      if (buffer === '') queueMicrotask(flush);
-      buffer += `${line}\n`;
-    },
-    async close() {
-      flush();
-      await writing;
-    },
-  };
-}
-
 /** Pairs each planned path with what the raw log, or else the stream, says about it. */
 function fileResults(
   paths: readonly string[],
   raw: RawTestLog | undefined,
   streamedStarts: readonly string[],
-  where: { run: number; dispatch: number }
+  where: { run: number; dispatch: number },
+  timeout?: Attempt['timeout']
 ): FileResult[] {
   const same = (id: string, path: string): boolean =>
     id === path || id.endsWith(`/${path}`) || path.endsWith(`/${id}`);
@@ -409,21 +412,124 @@ function fileResults(
       ...(result.message === undefined ? {} : { message: result.message }),
     });
   }
+  if (timeout !== undefined) {
+    // The file the harness names, else the one that was running: started and not ended.
+    const running = files.filter((file) => file.planned && file.started && !file.finished);
+    const named = running.find(
+      (file) => timeout.test !== undefined && same(timeout.test, file.test)
+    );
+    const target = named ?? running.at(-1);
+    if (target !== undefined) {
+      target.timedOut = true;
+      target.unexpected = true;
+      target.status = 'TIMEOUT';
+      target.expected ??= 'OK';
+      target.message = `application timed out after ${timeout.seconds} seconds with no output`;
+    }
+  }
   return files;
 }
 
-/** Everything one run's dispatches share. */
+/** What one browser of a run works through: the whole plan, or one chunk of a split one. */
+interface Part {
+  /** The chunk's place, from 1; undefined for a run that is not split. */
+  chunk: number | undefined;
+  dispatches: readonly PlannedDispatch[];
+  /** How many of the plan's invocations of one repetition stand before its first. */
+  offset: number;
+  /** How many test files it holds. */
+  tests: number;
+  env: Readonly<Record<string, string>>;
+  uploadDir: string | undefined;
+  /** The validator of this chunk alone. */
+  validate: Validator | undefined;
+}
+
+/**
+ * Where a chunk's harness writes its artifacts: where the chunk says, or a
+ * directory of its own under the one the run was given. The harnesses of two
+ * chunks rewrite files of the same names there.
+ */
+function chunkUploadDir(plan: TestPlan, chunk: PlannedChunk): string | undefined {
+  if (chunk.uploadDir !== undefined) return chunk.uploadDir;
+  if (chunk.env?.['MOZ_UPLOAD_DIR'] !== undefined) return undefined;
+  const given = plan.uploadDir ?? plan.env?.['MOZ_UPLOAD_DIR'] ?? process.env['MOZ_UPLOAD_DIR'];
+  return given === undefined || given === '' ? undefined : join(given, `chunk-${chunk.index}`);
+}
+
+/** The parts of a plan: its chunks, or the plan as one part. */
+function partsOf(plan: TestPlan): Part[] {
+  if (plan.chunks === undefined) {
+    return [
+      {
+        chunk: undefined,
+        dispatches: plan.dispatches,
+        offset: 0,
+        tests: plan.tests.length,
+        env: plan.env ?? {},
+        uploadDir: plan.uploadDir,
+        validate: undefined,
+      },
+    ];
+  }
+  let offset = 0;
+  return plan.chunks.map((chunk) => {
+    const part: Part = {
+      chunk: chunk.index,
+      dispatches: chunk.dispatches,
+      offset,
+      tests: chunk.tests.length,
+      env: chunk.env ?? plan.env ?? {},
+      uploadDir: chunkUploadDir(plan, chunk),
+      validate: chunk.validate,
+    };
+    offset += chunk.dispatches.length;
+    return part;
+  });
+}
+
+/** Everything the dispatches of one part of a run share. */
 interface RunContext {
   workspace: Workspace;
   plan: TestPlan;
+  part: Part;
   dir: string;
+  /** The marker of this part's harness processes: the run's, or the run's with the chunk. */
   id: string;
   log: (line: string) => void;
-  /** The ports the run holds; undefined for a run without a browser. */
+  /** Put before what the operator sees of this part; empty for a run that is not split. */
+  tag: string;
+  /** The ports the part holds; undefined for one without a browser. */
   ports: RunPorts | undefined;
+  /**
+   * The temporary folder of this part's harnesses, when the workspace is
+   * shared with another browser: the profiles a harness makes lie in it.
+   */
+  temp: string | undefined;
+  /** The application the harnesses start in place of the built one. */
+  app: RunApp | undefined;
   failurePatterns: RegExp[];
   reaped: number;
 }
+
+/**
+ * The name of the test list a mochitest harness of this part writes into the
+ * object directory and its browser reads back. The harness's default is one
+ * name for every run of the engine, so two harnesses at once would read each
+ * other's list.
+ */
+const testListName = (context: RunContext): string => `fireforge-tests-${context.id}.json`;
+
+/** Where the harness keeps that list. */
+const testListPath = (context: RunContext): string =>
+  join(context.workspace.objDir, '_tests', 'testing', 'mochitest', testListName(context));
+
+/** The environment that makes a directory the temporary folder of a harness and everything it starts. */
+const tempEnvironment = (temp: string): Record<string, string> => ({
+  TMPDIR: temp,
+  TMP: temp,
+  TEMP: temp,
+});
 
 async function machArguments(
   context: RunContext,
@@ -433,14 +539,17 @@ async function machArguments(
   const { plan, workspace } = context;
   const caller = plan.machArgs ?? [];
   const coverage = plan.coverageDir === undefined ? [] : [`--jscov-dir-prefix=${plan.coverageDir}`];
+  const { app } = context;
   if (dispatch.suite === 'mochitest') {
     return [
       'mochitest',
       ...(plan.headed ? [] : ['--headless']),
       `--log-raw=${rawLog}`,
+      ...(app === undefined ? [] : appArguments(app, 'mochitest', [])),
       ...(dispatch.restart ? ['--restart-between-tests'] : []),
       ...(plan.shuffle === undefined ? [] : ['--shuffle']),
       ...(context.ports?.marionetteArgs() ?? []),
+      ...(context.temp === undefined ? [] : [`--testrun-manifest-file=${testListName(context)}`]),
       ...(plan.profileFiles ?? []).map((file) => `--extra-profile-file=${file}`),
       ...coverage,
       ...caller,
@@ -457,7 +566,7 @@ async function machArguments(
     return [
       'xpcshell-test',
       `--log-raw=${rawLog}`,
-      ...appPath,
+      ...(app === undefined ? appPath : appArguments(app, 'xpcshell', appPath)),
       ...coverage,
       ...caller,
       ...dispatch.paths,
@@ -470,11 +579,12 @@ function harnessEnvironment(
   context: RunContext,
   dispatch: PlannedDispatch
 ): Record<string, string> {
-  const { plan, workspace } = context;
+  const { plan, part, workspace } = context;
   return {
-    ...plan.env,
-    ...(plan.uploadDir === undefined ? {} : { MOZ_UPLOAD_DIR: plan.uploadDir }),
+    ...part.env,
+    ...(part.uploadDir === undefined ? {} : { MOZ_UPLOAD_DIR: part.uploadDir }),
     ...(dispatch.suite === 'generic' && !plan.headed ? { MOZ_HEADLESS: '1' } : {}),
+    ...(context.temp === undefined ? {} : tempEnvironment(context.temp)),
     [RUN_MARKER]: context.id,
     [ENGINE_MARKER]: workspace.engineDir,
   };
@@ -486,6 +596,8 @@ interface Attempt {
   output: string;
   markers: StartMarkers;
   launches: number;
+  /** The harness's report that the application timed out, when it gave one. */
+  timeout?: { seconds: number; test: string | undefined; line: string };
 }
 
 /** One attempt of one dispatch: mach run to the end, its helpers swept. */
@@ -500,6 +612,7 @@ async function attemptDispatch(
   const execute = async (env: Record<string, string>): Promise<Attempt> => {
     const output: string[] = [];
     const markers = createMarkerTracker();
+    let timeout: Attempt['timeout'];
     // A browser harness checks its ports and binds them a moment later: one start at a time.
     const started =
       dispatch.suite === 'xpcshell' ? undefined : await context.ports?.guardStart(dispatch.suite);
@@ -507,7 +620,15 @@ async function attemptDispatch(
       const result = await runMach(workspace, args, {
         env,
         hints: false,
+        ...(context.tag === '' ? {} : { tag: context.tag }),
         ...(plan.throttle === true ? { background: true } : {}),
+        // A hung browser makes the harness spend 30 seconds on each process it cannot kill.
+        stopWhen: (line) => {
+          const reported = parseApplicationTimeout(line);
+          if (reported === undefined || timeout !== undefined) return false;
+          timeout = { ...reported, line: line.trim() };
+          return true;
+        },
         onLine: (line) => {
           output.push(line);
           markers.line(line);
@@ -524,20 +645,25 @@ async function attemptDispatch(
         output: output.join('\n'),
         markers: markers.markers(),
         launches: 1,
+        ...(timeout === undefined || !result.stopped ? {} : { timeout }),
       };
     } finally {
       started?.();
+      // A harness that was killed leaves its list behind.
+      if (context.temp !== undefined && dispatch.suite === 'mochitest') {
+        await remove(testListPath(context)).catch(() => undefined);
+      }
     }
   };
   const env = harnessEnvironment(context, dispatch);
   if (dispatch.suite !== 'xpcshell') return execute(env);
-  return withProfileDir(env, async (profiled) => {
-    const first = await execute(profiled);
+  return withRunTempDir(env, async (scoped) => {
+    const first = await execute(scoped);
     if (first.exitCode === 0 || !(await repairStaleInstallLink(workspace.objDir, first.output))) {
       return first;
     }
     await remove(rawLog);
-    return { ...(await execute(profiled)), launches: 2 };
+    return { ...(await execute(scoped)), launches: 2 };
   });
 }
 
@@ -568,20 +694,24 @@ async function runDispatch(
       return {
         run: where.run,
         index: where.index,
+        ...(context.part.chunk === undefined ? {} : { chunk: context.part.chunk }),
         suite: dispatch.suite,
         paths: dispatch.paths,
         exitCode: outcome.exitCode,
         attempts: launches,
         verdict,
         silentSegfault: isSilentSegfault(outcome.exitCode, outcome.output),
-        files: fileResults(dispatch.paths, raw, outcome.markers.started, {
-          run: where.run,
-          dispatch: where.index,
-        }),
+        files: fileResults(
+          dispatch.paths,
+          raw,
+          outcome.markers.started,
+          { run: where.run, dispatch: where.index },
+          outcome.timeout
+        ),
       };
     }
     warn(
-      `The harness failed before giving a test result (${verdict.signature?.reason ?? 'unrecognized'}: ` +
+      `${context.tag}The harness failed before giving a test result (${verdict.signature?.reason ?? 'unrecognized'}: ` +
         `${verdict.signature?.line ?? ''}); running the dispatch again (attempt ${attempt + 1} of ${HARNESS_RETRIES + 1}).`
     );
     // Whoever took the port may keep it: the next attempt gets another one.
@@ -687,14 +817,21 @@ export function describeInconclusive(result: TestRunResult): string {
  * backend lists every test file it installs under `_tests`; a file a commit
  * added is in none of its lists until the backend is generated again, and a
  * harness handed it finds a manifest naming a file that is not there. A
- * test file never makes a build stale, so no build does this.
+ * test file never makes a build stale, so no build does this. The backend
+ * rewrites what a running harness reads, so `idle` is awaited before it is
+ * generated.
  */
-async function installNewTests(workspace: Workspace, plan: TestPlan): Promise<void> {
+async function installNewTests(
+  workspace: Workspace,
+  plan: TestPlan,
+  idle: () => Promise<void>
+): Promise<void> {
   const paths = plan.dispatches
     .filter((entry) => entry.suite !== 'generic')
     .flatMap((entry) => entry.paths);
   const unknown = await testsUnknownToBuild(workspace.engineDir, workspace.objDir, paths);
   if (unknown.length === 0) return;
+  await idle();
   info(
     `The build does not know ${unknown.length} planned test file(s) yet (${unknown.slice(0, 3).join(', ')}${unknown.length > 3 ? ', ...' : ''}); generating the test backend so the harness installs them.`
   );
@@ -706,6 +843,62 @@ async function installNewTests(workspace: Workspace, plan: TestPlan): Promise<vo
       'Run "fireforge build" and then the tests again.'
     );
   }
+}
+
+/**
+ * What the runs of this process do in one engine. A gate runs several beside
+ * each other in one workspace: they prepare one at a time, and a preparation
+ * that changes the object directory (a build, a new test backend) first waits
+ * until no harness of another run reads it.
+ */
+interface EngineUse {
+  preparing: InTurn;
+  /** One promise per run from the end of its preparation, settled when its last harness has ended. */
+  harnesses: Set<Promise<void>>;
+}
+
+const engineUses = new Map<string, EngineUse>();
+
+/**
+ * Prepares the engine for a run, in this process's turn for it, and counts
+ * the run among those whose harnesses read the engine.
+ *
+ * @returns The build that ran, and what the run calls once its last harness has ended
+ */
+async function prepareEngine(
+  workspace: Workspace,
+  plan: TestPlan,
+  options: RunOptions
+): Promise<{ built: BuildKind | undefined; ended: () => void }> {
+  const use = engineUses.get(workspace.engineDir) ?? { preparing: inTurns(), harnesses: new Set() };
+  engineUses.set(workspace.engineDir, use);
+  const idle = async (what: string): Promise<void> => {
+    if (use.harnesses.size === 0) return;
+    info(
+      `Waiting for the other test runs of this workspace to end their harnesses: ${what} changes what they read.`
+    );
+    await Promise.all(use.harnesses);
+  };
+  return use.preparing(async () => {
+    // The check is made twice only where another run is at work.
+    if (use.harnesses.size > 0 && (await buildStaleness(workspace)).state !== 'fresh') {
+      await idle('a build');
+    }
+    const built = (await ensureBuilt(workspace, options))?.kind;
+    await installNewTests(workspace, plan, () => idle('a new test backend'));
+    let ended: () => void = () => undefined;
+    const harnesses = new Promise<void>((settle) => {
+      ended = settle;
+    });
+    use.harnesses.add(harnesses);
+    return {
+      built,
+      ended: () => {
+        use.harnesses.delete(harnesses);
+        ended();
+      },
+    };
+  });
 }
 
 /**
@@ -721,14 +914,19 @@ export function validatorEnvironment(workspace: Workspace): Record<string, strin
   };
 }
 
-async function runValidator(workspace: Workspace, plan: TestPlan): Promise<number | undefined> {
-  if (plan.validate === undefined) return undefined;
-  const [program, ...args] = plan.validate.command;
+async function runValidator(
+  workspace: Workspace,
+  validate: Validator | undefined,
+  env: Readonly<Record<string, string>>,
+  what: string
+): Promise<number | undefined> {
+  if (validate === undefined) return undefined;
+  const [program, ...args] = validate.command;
   if (program === undefined) return undefined;
-  info(`Validating the harness output: ${plan.validate.command.join(' ')}`);
+  info(`Validating ${what}: ${validate.command.join(' ')}`);
   const result = await run(program, args, {
-    cwd: plan.validate.cwd,
-    env: { ...plan.env, ...validatorEnvironment(workspace) },
+    cwd: validate.cwd,
+    env: { ...env, ...validatorEnvironment(workspace) },
     onLine: (line) => {
       info(line);
     },
@@ -737,16 +935,16 @@ async function runValidator(workspace: Workspace, plan: TestPlan): Promise<numbe
 }
 
 async function dispatchAll(context: RunContext): Promise<DispatchResult[]> {
-  const { plan } = context;
+  const { plan, part } = context;
   const order =
     plan.shuffle === undefined
-      ? plan.dispatches
+      ? part.dispatches
       : [
           ...shuffled(
-            plan.dispatches.filter((entry) => entry.suite === 'mochitest'),
+            part.dispatches.filter((entry) => entry.suite === 'mochitest'),
             plan.shuffle
           ),
-          ...plan.dispatches.filter((entry) => entry.suite !== 'mochitest'),
+          ...part.dispatches.filter((entry) => entry.suite !== 'mochitest'),
         ];
   const results: DispatchResult[] = [];
   for (let repetition = 1; repetition <= plan.repeat; repetition += 1) {
@@ -756,18 +954,226 @@ async function dispatchAll(context: RunContext): Promise<DispatchResult[]> {
           ? (dispatch.paths[0] ?? '')
           : `${dispatch.paths.length} ${dispatch.suite} files`;
       info(
-        `Dispatch ${index + 1}/${order.length}${plan.repeat > 1 ? ` of run ${repetition}/${plan.repeat}` : ''}: ${label}`
+        `${context.tag}Dispatch ${index + 1}/${order.length}${plan.repeat > 1 ? ` of run ${repetition}/${plan.repeat}` : ''}: ${label}`
       );
-      results.push(await runDispatch(context, dispatch, { run: repetition, index: index + 1 }));
+      results.push(
+        await runDispatch(context, dispatch, { run: repetition, index: part.offset + index + 1 })
+      );
     }
   }
   return results;
 }
 
 /** Makes the upload directory the harness environment names: the harness writes into it before any test could make it. */
-async function makeUploadDir(workspace: Workspace, plan: TestPlan): Promise<void> {
-  const upload = plan.uploadDir ?? plan.env?.['MOZ_UPLOAD_DIR'] ?? process.env['MOZ_UPLOAD_DIR'];
+async function makeUploadDir(workspace: Workspace, part: Part): Promise<void> {
+  const upload = part.uploadDir ?? part.env['MOZ_UPLOAD_DIR'] ?? process.env['MOZ_UPLOAD_DIR'];
   if (upload !== undefined && upload !== '') await ensureDir(resolve(workspace.engineDir, upload));
+}
+
+/** What the parts of one run share. */
+interface RunShared {
+  workspace: Workspace;
+  plan: TestPlan;
+  dir: string;
+  id: string;
+  /** Writes a line of the run's log. */
+  line: (line: string) => void;
+  /** Whether each part's harnesses get a temporary folder and a test list of their own. */
+  apart: boolean;
+  waitMs: number;
+  /** How long a browser waits for the host: a browser slot, the display. Undefined waits as a command does. */
+  hostWaitMs: number | undefined;
+  /** Whether the run shows a browser window, which takes the display. */
+  windowed: boolean;
+  failurePatterns: RegExp[];
+  harnessPorts: RunOptions['harnessPorts'];
+  app: RunApp | undefined;
+}
+
+/**
+ * The browsers of this process take their ports one at a time: two that ask
+ * for a shared lock in the same instant meet in its gate, and one that does
+ * not wait would be refused for the other.
+ */
+const openingPorts = inTurns();
+
+/** What one part of a run gave. */
+interface PartOutcome {
+  part: Part;
+  dispatches: DispatchResult[];
+  reaped: number;
+  /** The Marionette port its mochitest dispatches used last. */
+  marionette: number | undefined;
+  /** The chunk's own log. */
+  log: string | undefined;
+}
+
+/**
+ * Runs one part of a run to its end with one browser at a time: under a run
+ * marker, ports and, where the workspace is shared, a temporary folder, a
+ * test list and a log that no other part has.
+ */
+async function runPart(shared: RunShared, part: Part): Promise<PartOutcome> {
+  const { workspace, plan, dir } = shared;
+  const chunked = part.chunk !== undefined;
+  const id = chunked ? `${shared.id}-c${part.chunk}` : shared.id;
+  const tag = chunked ? `[chunk ${part.chunk}] ` : '';
+  const log = chunked ? join(dir, `chunk-${part.chunk}.log`) : undefined;
+  const own = log === undefined ? undefined : logSink(log);
+  const live = chunked ? markRunLive(id) : undefined;
+  const host = { engineDir: workspace.engineDir, objDir: workspace.objDir };
+  let ports: RunPorts | undefined;
+  let temp: string | undefined;
+  try {
+    await makeUploadDir(workspace, part);
+    if (shared.apart) temp = await makeTempDir('fireforge-browser-');
+    const context: RunContext = {
+      workspace,
+      plan,
+      part,
+      dir,
+      id,
+      log:
+        own === undefined
+          ? shared.line
+          : (line) => {
+              own.line(line);
+              shared.line(`${tag}${line}`);
+            },
+      tag,
+      ports: undefined,
+      temp,
+      app: shared.app,
+      failurePatterns: shared.failurePatterns,
+      reaped: 0,
+    };
+    if (part.dispatches.some((entry) => entry.suite !== 'xpcshell')) {
+      const runtests = await readTextIfExists(
+        join(workspace.engineDir, 'testing/mochitest/runtests.py')
+      );
+      ports = await openingPorts(() =>
+        openRunPorts(host, {
+          locks: workspace.project.host.locks,
+          ports: workspace.project.config.test.mochitestPorts,
+          fallback: harnessFallsBack(runtests),
+          waitMs: shared.waitMs,
+          mochitest: part.dispatches.some((entry) => entry.suite === 'mochitest'),
+          generic: part.dispatches.some((entry) => entry.suite === 'generic'),
+          holder: { checkout: workspace.project.root, command: 'test', workspace: workspace.name },
+          ...(shared.harnessPorts === undefined ? {} : { harnessPorts: shared.harnessPorts }),
+        })
+      );
+      context.ports = ports;
+    }
+    const dispatches = await dispatchAll(context);
+    return { part, dispatches, reaped: context.reaped, marionette: ports?.marionette, log };
+  } finally {
+    await ports?.release();
+    live?.();
+    if (temp !== undefined) await remove(temp).catch(() => undefined);
+    await own?.close();
+  }
+}
+
+/**
+ * Runs one part holding what its browser takes of the host: one of the
+ * browser slots, where the host counts them, and then the display for a
+ * window. The slot comes first, as it does for a quiet run that holds them
+ * all, so that no browser waits for a slot while it holds the display or a
+ * port another is waiting for.
+ */
+function runPartOnHost(shared: RunShared, part: Part, beside?: SideBySide): Promise<PartOutcome> {
+  const { project, name } = shared.workspace;
+  return (beside?.part ?? under)(
+    () =>
+      holdBrowserSlot(project.host, {
+        waitMs: shared.hostWaitMs,
+        info: { command: 'test', checkout: project.root, workspace: name },
+      }),
+    () =>
+      shared.windowed
+        ? withDisplay(project.host, shared.hostWaitMs, () => runPart(shared, part))
+        : runPart(shared, part)
+  );
+}
+
+/**
+ * Runs the parts of a run: the chunks of a split plan side by side, each
+ * with a browser of its own, unless the run holds the harness ports as they
+ * are, which only one browser can bind at a time.
+ */
+async function runParts(shared: RunShared, parts: readonly Part[]): Promise<PartOutcome[]> {
+  if (parts.length > 1 && (await holdsPortsExclusively(shared.workspace, shared.plan))) {
+    info(
+      `The run holds the harness ports as they are, so its ${parts.length} chunks run one after another.`
+    );
+    const outcomes: PartOutcome[] = [];
+    for (const part of parts) outcomes.push(await runPartOnHost(shared, part));
+    return outcomes;
+  }
+  const beside = parts.length > 1 ? sideBySide() : undefined;
+  // Every part runs to its end before a refusal of one is thrown: none is left writing behind the run.
+  const settled = await Promise.allSettled(
+    parts.map((part) => runPartOnHost(shared, part, beside))
+  );
+  beside?.ended();
+  const outcomes: PartOutcome[] = [];
+  for (const entry of settled) {
+    if (entry.status === 'rejected') throw entry.reason;
+    outcomes.push(entry.value);
+  }
+  return outcomes;
+}
+
+/** Judges each chunk by its own invocations and runs its own validator, when the run is green so far. */
+async function judgeChunks(
+  workspace: Workspace,
+  outcomes: readonly PartOutcome[],
+  validate: boolean
+): Promise<ChunkResult[]> {
+  const chunks: ChunkResult[] = [];
+  for (const { part, dispatches, log } of outcomes) {
+    if (part.chunk === undefined || log === undefined) continue;
+    const dispatched = worstReason(dispatches.map((entry) => dispatchReason(entry.verdict)));
+    const validateExit = validate
+      ? await runValidator(
+          workspace,
+          part.validate,
+          part.env,
+          `the harness output of chunk ${part.chunk}`
+        )
+      : undefined;
+    const reason = dispatched ?? ((validateExit ?? 0) === 0 ? undefined : 'validate');
+    chunks.push({
+      index: part.chunk,
+      pass: reason === undefined,
+      ...(reason === undefined ? {} : { reason }),
+      tests: part.tests,
+      log,
+      ...(validateExit === undefined ? {} : { validateExit }),
+    });
+  }
+  return chunks;
+}
+
+/**
+ * Runs the validators of a run whose harnesses all exited clean: each chunk's
+ * own, every one of them so that each chunk has its verdict, and then the
+ * plan's, which judges the run as a whole, when no chunk was rejected.
+ *
+ * @returns The chunks as judged, and the first exit status that is not 0, else 0 when a validator ran
+ */
+async function validateRun(
+  workspace: Workspace,
+  plan: TestPlan,
+  outcomes: readonly PartOutcome[]
+): Promise<{ chunks: ChunkResult[]; validateExit: number | undefined }> {
+  const chunks = await judgeChunks(workspace, outcomes, true);
+  const exits = chunks.map((chunk) => chunk.validateExit);
+  const rejected = exits.find((exit) => exit !== undefined && exit !== 0);
+  if (rejected !== undefined) return { chunks, validateExit: rejected };
+  const whole = await runValidator(workspace, plan.validate, plan.env ?? {}, 'the harness output');
+  return { chunks, validateExit: whole ?? exits.find((exit) => exit !== undefined) };
 }
 
 /**
@@ -781,85 +1187,92 @@ async function makeUploadDir(workspace: Workspace, plan: TestPlan): Promise<void
  * @throws `build-stale` when the build does not match and `build` is off,
  *   `test-install-failed` when a new test file could not be installed,
  *   `port-busy` when a foreign process holds a harness port past the wait,
- *   `build-failed` and `lock-timeout` from the build, the display lock, a
- *   port another FireForge run holds and the host's turn to start a harness
+ *   `build-failed` and `lock-timeout` from the build, a browser slot of the
+ *   host, the display lock, a port another FireForge run holds and the host's
+ *   turn to start a harness
  */
 export async function runTests(
   workspace: Workspace,
   plan: TestPlan,
   options: RunOptions = {}
 ): Promise<TestRunResult> {
-  const built = (await ensureBuilt(workspace, options))?.kind;
-  await installNewTests(workspace, plan);
-  await makeUploadDir(workspace, plan);
-  const { dir, id } = await openRunDirectory(workspace);
-  const log = join(dir, 'output.log');
-  const sink = logSink(log);
-  const config = workspace.project.config.test;
-  const host = { engineDir: workspace.engineDir, objDir: workspace.objDir };
-  const waitMs = options.waitMs ?? 0;
-  let ports: RunPorts | undefined;
+  const { built, ended } = await prepareEngine(workspace, plan, options);
+  let live: (() => void) | undefined;
+  let sink: LogSink | undefined;
+  let log: string | undefined;
   try {
-    const context: RunContext = {
+    const { dir, id } = await openRunDirectory(workspace);
+    live = markRunLive(id);
+    log = join(dir, 'output.log');
+    sink = logSink(log);
+    const parts = partsOf(plan);
+    const shared: RunShared = {
       workspace,
       plan,
       dir,
       id,
-      log: sink.line,
-      ports: undefined,
-      failurePatterns: (config.harnessFailurePatterns ?? []).map((pattern) => new RegExp(pattern)),
-      reaped: await reapLeftovers(host),
+      line: sink.line,
+      apart: plan.chunks !== undefined || options.beside === true,
+      waitMs: options.waitMs ?? 0,
+      hostWaitMs: options.waitMs,
+      windowed: plan.headed && plan.dispatches.some((entry) => entry.suite !== 'xpcshell'),
+      harnessPorts: options.harnessPorts,
+      app: options.app,
+      failurePatterns: (workspace.project.config.test.harnessFailurePatterns ?? []).map(
+        (pattern) => new RegExp(pattern)
+      ),
     };
-    const browser = plan.dispatches.some((entry) => entry.suite !== 'xpcshell');
-    if (browser) {
-      const runtests = await readTextIfExists(
-        join(workspace.engineDir, 'testing/mochitest/runtests.py')
-      );
-      ports = await openRunPorts(host, {
-        locks: workspace.project.host.locks,
-        ports: config.mochitestPorts,
-        fallback: harnessFallsBack(runtests),
-        waitMs,
-        mochitest: plan.dispatches.some((entry) => entry.suite === 'mochitest'),
-        generic: plan.dispatches.some((entry) => entry.suite === 'generic'),
-        holder: { checkout: workspace.project.root, command: 'test', workspace: workspace.name },
-      });
-      context.ports = ports;
-    }
+    const reaped = await reapLeftovers({
+      engineDir: workspace.engineDir,
+      objDir: workspace.objDir,
+    });
+    // Once no process of a killed run is left to read it, the clone that run made goes too.
+    await pruneOverlays(workspace);
     const tree = await captureWorktree(workspace.engineDir);
-    const body = (): Promise<DispatchResult[]> => dispatchAll(context);
-    const dispatches =
-      plan.headed && browser
-        ? await withDisplay(workspace.project.host, options.waitMs, body)
-        : await body();
+    const outcomes = await runParts(shared, parts);
+    ended();
+    const dispatches = outcomes
+      .flatMap((outcome) => outcome.dispatches)
+      .sort((a, b) => a.run - b.run || a.index - b.index);
     const after = await captureWorktree(workspace.engineDir);
     const engineMoved =
       after === tree ? undefined : await changedPaths(workspace.engineDir, tree, after);
     let reason = engineMoved === undefined ? runReason(dispatches) : 'inconclusive';
-    const harnessStartup = harnessStartupOf(dispatches, ports?.marionette);
+    const startup = outcomes
+      .map((outcome) => harnessStartupOf(outcome.dispatches, outcome.marionette))
+      .find((entry) => entry !== undefined);
     const validating: InTurn = options.validating ?? ((body) => body());
-    const validateExit =
-      reason === undefined ? await validating(() => runValidator(workspace, plan)) : undefined;
+    const { chunks, validateExit } =
+      reason === undefined
+        ? await validating(() => validateRun(workspace, plan, outcomes))
+        : { chunks: await judgeChunks(workspace, outcomes, false), validateExit: undefined };
     if (validateExit !== undefined && validateExit !== 0) reason = 'validate';
-    if (reason === undefined) await recordGreen(workspace, plan, tree, dispatches);
+    if (reason === undefined && options.app === undefined) {
+      await recordGreen(workspace, plan, tree, dispatches);
+    }
+    const marionette = outcomes
+      .map((outcome) => outcome.marionette)
+      .findLast((port) => port !== undefined);
     return {
       pass: reason === undefined,
       ...(reason === undefined ? {} : { reason }),
       plan,
       dispatches,
+      ...(plan.chunks === undefined ? {} : { chunks }),
       log,
       tree,
       ...(built === undefined ? {} : { built }),
-      reaped: context.reaped,
+      reaped: reaped + outcomes.reduce((sum, outcome) => sum + outcome.reaped, 0),
       ...(engineMoved === undefined ? {} : { engineMoved }),
-      ...(harnessStartup === undefined ? {} : { harnessStartup }),
-      ...(ports?.marionette === undefined ? {} : { marionettePort: ports.marionette }),
+      ...(startup === undefined ? {} : { harnessStartup: startup }),
+      ...(marionette === undefined ? {} : { marionettePort: marionette }),
       ...(validateExit === undefined ? {} : { validateExit }),
     };
   } finally {
-    await ports?.release();
-    await sink.close();
-    if (options.keepLog !== undefined) {
+    ended();
+    live?.();
+    await sink?.close();
+    if (options.keepLog !== undefined && log !== undefined) {
       await copyFile(log, options.keepLog).catch((error: unknown) => {
         warn(
           `Could not keep the run's output at ${options.keepLog ?? ''}: ${toError(error).message}`

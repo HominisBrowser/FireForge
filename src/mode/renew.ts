@@ -46,6 +46,12 @@ export interface RenewOptions {
   dryRun?: boolean | undefined;
   /** False creates the replacements and leaves their builds to a later command (default true). */
   build?: boolean | undefined;
+  /**
+   * Also remove the pristine repositories no workspace and no checkout of the
+   * repository uses, whatever they served. Off by default: a repository
+   * records no project, so another project of the host may still need one.
+   */
+  prunePristine?: boolean | undefined;
   /** How long to wait for a build slot and for the pool lock, in milliseconds. */
   waitMs?: number | undefined;
   /** Told each thing as it happens, one line each. */
@@ -68,6 +74,8 @@ export interface RenewReport {
   removed: PoolWorkspace[];
   left: OldWorkspace[];
   pristineRemoved: string[];
+  /** Orphan pristine repositories named and left, since removing them was not asked for. */
+  pristineOrphans: string[];
   created: RenewedWorkspace[];
   /** Replacements the host's limits refused, each with the refusal. */
   notCreated: { name: string; reason: string }[];
@@ -184,7 +192,8 @@ export async function renewWorkspaces(
   const say = options.say ?? ((): void => undefined);
   const dryRun = options.dryRun === true;
   const pin = pinKey(project.config.firefox);
-  const plan = await removeOldWorkspaces(project, { dryRun: true });
+  const prune = options.prunePristine === true;
+  const plan = await removeOldWorkspaces(project, { dryRun: true, pruneOrphans: prune });
   const replacing = (removed: readonly PoolWorkspace[]): PoolWorkspace[] =>
     removed.filter((workspace) => workspace.built && workspace.static !== true);
   if (
@@ -201,7 +210,9 @@ export async function renewWorkspaces(
       }
     );
   }
-  const done = dryRun ? plan : await removeOldWorkspaces(project, { waitMs: options.waitMs });
+  const done = dryRun
+    ? plan
+    : await removeOldWorkspaces(project, { waitMs: options.waitMs, pruneOrphans: prune });
   const report: RenewReport = { pin, ...done, created: [], notCreated: [] };
   const replaced = replacing(done.removed);
   for (const workspace of done.removed) {
@@ -210,6 +221,13 @@ export async function renewWorkspaces(
   }
   for (const name of done.pristineRemoved) {
     say(`${dryRun ? 'Would remove' : 'Removed'} the pristine repository ${name}.`);
+  }
+  for (const name of done.pristineOrphans) {
+    say(
+      `The pristine repository ${name} serves no workspace and no checkout of this repository, and was left: ` +
+        'a repository records no project, so another project of this host may still need it. ' +
+        '"fireforge workspace renew --prune-pristine" removes it; "fireforge download" imports it again.'
+    );
   }
   for (const entry of done.left) {
     say(`Left workspace "${entry.workspace.name}" (${entry.workspace.pin}): ${entry.reason}.`);
@@ -225,7 +243,9 @@ export async function renewWorkspaces(
     for (const entry of report.notCreated) {
       say(`Would not create "${entry.name}": ${entry.reason}.`);
     }
-    if (done.removed.length > 0) say('This was a dry run: nothing was changed.');
+    if (done.removed.length + done.pristineRemoved.length > 0) {
+      say('This was a dry run: nothing was changed.');
+    }
     return report;
   }
   await replace(project, replaced, options, report);

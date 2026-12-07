@@ -8,6 +8,7 @@ import { type JsonObject, writeJson } from '../kernel/json.js';
 import type { GreenSummaryRejection, HarnessVerdict, IncompleteRun } from './classify.js';
 import { type ControlResult, describeLabels, type MutatedRun } from './control.js';
 import {
+  type ChunkResult,
   dispatchReason,
   type DispatchResult,
   type FileResult,
@@ -59,6 +60,13 @@ const startupDecides = (result: TestRunResult): boolean =>
   result.harnessStartup !== undefined;
 
 /**
+ * The chunks of a split run that are not a pass. A run whose engine moved
+ * names none: nothing of it was judged, whatever its chunks did.
+ */
+const redChunks = (result: TestRunResult): ChunkResult[] =>
+  result.engineMoved === undefined ? (result.chunks ?? []).filter((chunk) => !chunk.pass) : [];
+
+/**
  * Whether a dispatch's summary counted files and no assertion: xpcshell runs
  * several files in parallel and then logs one result per file, so the
  * harness's `Ran N checks` is the number of files.
@@ -73,7 +81,9 @@ const countsFiles = (dispatch: DispatchResult): boolean =>
  * counts of a single dispatch (`files=` in place of `checks=` when the
  * harness counted files only), `shards=` and `runs=` of several, where an
  * incomplete run stopped, `note=harness-startup` and the `port=` of a browser
- * that could not start, and where its log and results are.
+ * that could not start, and where its log and results are. A run split over
+ * browsers says how many (`browsers=`), which chunks are not a pass
+ * (`chunk=`) and where the output of the first of them alone is (`chunk-log=`).
  *
  * @param result - The run
  * @param extra - Further fields: `results=`, `control=`
@@ -94,6 +104,7 @@ export function verdictFields(
   const skippedTasks = result.dispatches
     .flatMap((dispatch) => dispatch.files)
     .flatMap((file) => file.skippedTasks ?? []).length;
+  const red = redChunks(result);
   const fields: VerdictFields = {
     reason: result.reason,
     note: startupDecides(result)
@@ -114,6 +125,9 @@ export function verdictFields(
     ...incompleteFields(deciding?.verdict.incomplete),
     shuffle: result.plan.shuffle,
     'orphans-reaped': result.reaped > 0 ? result.reaped : undefined,
+    browsers: result.chunks?.length,
+    chunk: red.length > 0 ? red.map((chunk) => chunk.index).join(',') : undefined,
+    'chunk-log': red[0]?.log,
     log: result.log,
     ...extra,
   };
@@ -145,6 +159,7 @@ function controlVerdictFields(
             : `control-${control.outcome}`,
       baseline: control.baselineFrom,
       control: control.outcome,
+      via: control.via,
       'control-red': control.outcome === 'wrong-red' ? redNames(control) : undefined,
       'control-restore-build': control.restoreBuild,
     },
@@ -245,9 +260,13 @@ function resultsDocument(result: TestRunResult): JsonObject {
     log: result.log,
     tree: result.tree,
     tests: result.plan.tests.map((test) => ({ ...test })),
+    ...(result.chunks === undefined
+      ? {}
+      : { chunks: result.chunks.map((chunk) => ({ ...chunk })) }),
     dispatches: result.dispatches.map((dispatch) => ({
       run: dispatch.run,
       index: dispatch.index,
+      ...(dispatch.chunk === undefined ? {} : { chunk: dispatch.chunk }),
       suite: dispatch.suite,
       paths: dispatch.paths,
       exitCode: dispatch.exitCode,
@@ -301,6 +320,8 @@ function controlDocument(control: ControlResult): JsonObject {
     targets: control.targets,
     ...(control.seen === undefined ? {} : { seen: control.seen.map((red) => ({ ...red })) }),
     ...(control.restoreBuild === undefined ? {} : { restoreBuild: control.restoreBuild }),
+    ...(control.via === undefined ? {} : { via: control.via }),
+    ...(control.overlay === undefined ? {} : { overlay: control.overlay }),
     ...(control.baselineFrom === undefined ? {} : { baselineFrom: control.baselineFrom }),
     ...(control.baseline === undefined ? {} : { baseline: resultsDocument(control.baseline) }),
     ...(control.mutated === undefined ? {} : { mutated: resultsDocument(control.mutated) }),
@@ -493,7 +514,15 @@ function renderRun(result: TestRunResult): string[] {
         ? (dispatch.paths[0] ?? '')
         : `${dispatch.paths.length} ${dispatch.suite} files`;
     const where = result.plan.repeat > 1 ? `run ${dispatch.run}, ` : '';
-    lines.push(...dispatchLines(dispatch, `${where}${files}`));
+    const chunk = dispatch.chunk === undefined ? '' : `chunk ${dispatch.chunk}, `;
+    lines.push(...dispatchLines(dispatch, `${chunk}${where}${files}`));
+  }
+  for (const chunk of redChunks(result)) {
+    const why =
+      chunk.reason === 'validate'
+        ? `its validator rejected what its harness produced (exit ${chunk.validateExit ?? 0})`
+        : `reason=${chunk.reason ?? ''}`;
+    lines.push(`Chunk ${chunk.index} did not pass (${why}); its output alone is ${chunk.log}`);
   }
   const { skipped, all } = skippedFiles(result.dispatches);
   if (skipped.length > 0) {
@@ -510,7 +539,8 @@ function renderRun(result: TestRunResult): string[] {
   if (startupDecides(result)) {
     lines.push('A browser that could not start is not a test result: the run is inconclusive.');
   }
-  if (result.validateExit !== undefined && result.validateExit !== 0) {
+  const byChunk = (result.chunks ?? []).some((chunk) => chunk.reason === 'validate');
+  if (result.validateExit !== undefined && result.validateExit !== 0 && !byChunk) {
     lines.push(`The validator rejected what the harness produced (exit ${result.validateExit}).`);
   }
   return lines;
@@ -562,7 +592,17 @@ function renderControl(control: ControlResult): string[] {
     ...(control.baseline === undefined
       ? []
       : ['Without the mutation:', ...renderRun(control.baseline)]),
-    ...(control.mutated === undefined ? [] : ['With the mutation:', ...renderRun(control.mutated)]),
+    ...(control.mutated === undefined
+      ? []
+      : [
+          control.via === 'overlay'
+            ? 'With the mutation, over a clone of the application:'
+            : 'With the mutation:',
+          ...renderRun(control.mutated),
+        ]),
+    ...(control.overlay === undefined
+      ? []
+      : [`The control ran in the engine: ${control.overlay}.`]),
   ];
   return [...runs, CONTROL_OUTCOMES[control.outcome].line(control.why ?? '')];
 }

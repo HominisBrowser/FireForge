@@ -19,6 +19,7 @@ export {
   settleControls,
 } from './control.js';
 export { controlDiffPaths, preflightControl } from './controlDiff.js';
+export { type Mutation, writeControlDiff } from './controlNew.js';
 export { type ControlProof, CONTROLS_REF, readControlProofs } from './controlProofs.js';
 export {
   cleanCheckout,
@@ -40,6 +41,7 @@ export {
   type TestPlan,
   type TestRequest,
 } from './plan.js';
+export { describeLostPref, type LostPref, lostPrefs } from './prefPins.js';
 export {
   buildIdentity,
   describeInconclusive,

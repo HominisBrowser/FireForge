@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { execFile } from 'node:child_process';
-import { readdir, readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
@@ -32,8 +33,17 @@ const lastRun = async (workspace: Workspace): Promise<string[]> =>
   (await readMachLog(workspace.engineDir)).filter((call) => call.args[0] === 'run').at(-1)?.args ??
   [];
 
-const runProfiles = async (): Promise<string[]> =>
-  (await readdir(tmpdir())).filter((name) => name.startsWith('fireforge-run-profile-'));
+/**
+ * The temporary profile a run was started in. A test judges that one profile
+ * and never the listing of the shared temporary directory, which other
+ * processes of the host change while it runs.
+ */
+function temporaryProfile(args: readonly string[]): string {
+  const profile = args[args.indexOf('-profile') + 1] ?? '';
+  expect(basename(profile)).toMatch(/^fireforge-run-profile-/);
+  expect(dirname(profile)).toBe(tmpdir());
+  return profile;
+}
 
 describe('runBrowser', () => {
   it('refuses when nothing is built', async () => {
@@ -78,14 +88,13 @@ describe('runBrowser', () => {
 
   it('takes a screenshot headless in a temporary profile', async () => {
     const workspace = await builtWorkspace();
-    const before = await runProfiles();
     const shot = join(dir(), 'shot.png');
     const result = await runBrowser(workspace, { screenshot: shot });
     expect(result.screenshot).toBe(shot);
     const args = await lastRun(workspace);
     expect(args.slice(0, 3)).toEqual(['run', '--headless', '-profile']);
     expect(args.slice(4)).toEqual(['--screenshot', shot]);
-    expect(await runProfiles()).toEqual(before);
+    expect(existsSync(temporaryProfile(args))).toBe(false);
   });
 });
 
@@ -93,7 +102,6 @@ describe('runBrowser', () => {
 describe.skipIf(process.platform === 'win32')('a smoke start', () => {
   it('passes when the browser is still running at the deadline, in a removed temporary profile', async () => {
     const workspace = await builtWorkspace();
-    const before = await runProfiles();
     await scriptMach(workspace.engineDir, 'run', {
       stdout: [LAUNCH, 'console.log: started', 'console.warn: harmless'],
       sleep: 60,
@@ -103,7 +111,7 @@ describe.skipIf(process.platform === 'win32')('a smoke start', () => {
     const args = await lastRun(workspace);
     expect(args[2]).toBe('-profile');
     expect(args).not.toContain('-purgecaches');
-    expect(await runProfiles()).toEqual(before);
+    expect(existsSync(temporaryProfile(args))).toBe(false);
   });
 
   it('does not take a launcher warning for the browser having started', async () => {

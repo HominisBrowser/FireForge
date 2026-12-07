@@ -19,3 +19,4 @@ export {
 export { commandNamesRoot } from './listing.js';
 export { backgroundCommand } from './priority.js';
 export { findExecutable, onProcessGroup, run, runBytes } from './spawn.js';
+export type { ProcessOwnership } from './tree.js';

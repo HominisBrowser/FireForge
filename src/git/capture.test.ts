@@ -11,6 +11,9 @@ import { initRepository, listTree, status } from './index.js';
 
 const dir = useTempDir();
 
+/** The mode git records for a file made executable: Windows files carry no executable bit to read. */
+const EXECUTABLE_MODE = process.platform === 'win32' ? '100644' : '100755';
+
 /** The files of a repository's capture directory. */
 async function kept(repo: string): Promise<string[]> {
   const directory = join(repo, '.git', 'fireforge');
@@ -77,7 +80,7 @@ describe('the default capture, kept index', () => {
     const listing = await paths(repo, stepped);
     expect(listing).toEqual(
       expect.arrayContaining([
-        '100755 run.sh',
+        `${EXECUTABLE_MODE} run.sh`,
         '120000 link',
         '100644 deep/er/still/f.txt',
         '100644 dir/new name.txt',

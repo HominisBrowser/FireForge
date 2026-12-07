@@ -344,6 +344,22 @@ export async function isAncestor(
 }
 
 /**
+ * The best common ancestor of two commits.
+ *
+ * @param cwd - The repository
+ * @param a - A commit
+ * @param b - A commit
+ * @returns Undefined when the two share no history
+ */
+export async function mergeBase(cwd: string, a: string, b: string): Promise<string | undefined> {
+  const args = ['merge-base', '--end-of-options', a, b];
+  const result = await gitResult(args, { cwd });
+  if (result.exitCode === 0) return result.stdout.toString('utf8').trim();
+  if (result.exitCode === 1) return undefined;
+  throw gitFailure(args, result, cwd);
+}
+
+/**
  * The repository's object format, which fixes the length of its ids.
  *
  * @param cwd - The repository

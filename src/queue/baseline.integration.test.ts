@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { exists } from '../kernel/fs.js';
+import { exists, tempPathFor } from '../kernel/fs.js';
 import { transaction } from '../kernel/journal.js';
 import { git } from '../testing/git.js';
 import { createPatchProject, type PatchFixture } from '../testing/patch-project.js';
@@ -64,6 +64,16 @@ describe('queueStatus', () => {
       ['browser/untracked.js', 'unmanaged', []],
       [SERVICE, 'clean', ['003-ui-cleanup.patch']],
     ]);
+  });
+
+  it('leaves out the staging file of a write that another command has under way', async () => {
+    const fixture = await imported();
+    const staged = tempPathFor(join(fixture.engine, 'mozconfig'));
+    const nested = tempPathFor(join(fixture.engine, 'browser', 'moz.configure'));
+    await writeFile(staged, 'half written\n');
+    await writeFile(nested, 'half written\n');
+    const status = await queueStatus(await fixture.project());
+    expect(status.paths.filter((path) => path.state === 'unmanaged')).toEqual([]);
   });
 
   it('compares binary files by content, whatever bytes they hold', async () => {

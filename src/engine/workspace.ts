@@ -38,6 +38,38 @@ export interface Workspace {
   readonly paths: { readonly state: string; readonly stateDir: string };
   /** The project whose source the engine holds: its configuration and `configs/` drive the build. */
   readonly project: Project;
+  /**
+   * The pool lease the command holds this workspace by, when the command lets
+   * it be given back while it waits for a host lock. Absent for a patch-mode
+   * engine and for a lease that must be held throughout.
+   */
+  readonly lease?: LeaseHandle | undefined;
+}
+
+/**
+ * A pool lease that can be given back for a while and taken again, so a
+ * command waiting for a host lock holds no workspace another command could
+ * use meanwhile. What the engine holds while it is given back is another
+ * command's business: taking it again brings it back to the checkout.
+ */
+export interface LeaseHandle {
+  /**
+   * Lets the workspace go. It refuses, and keeps the lease, while the engine
+   * holds a change only this command can undo (an open journal in the
+   * workspace, such as a negative control's mutation).
+   *
+   * @returns Whether the lease was given back
+   */
+  giveBack(): Promise<boolean>;
+  /**
+   * Takes the same workspace again and brings it back to the checkout, as the
+   * lease first did.
+   *
+   * @param wait - Wait in the line for it; false takes it only if it is free now
+   * @returns Whether it was taken; with `wait` it is taken or this throws
+   * @throws `lock-timeout` (exit code 15) when a wait expires, and what preparing it throws
+   */
+  retake(wait: boolean): Promise<boolean>;
 }
 
 /**
@@ -48,9 +80,12 @@ export interface Workspace {
  */
 export function workspaceAt(
   project: Project,
-  place: Pick<Workspace, 'name' | 'kind' | 'engineDir' | 'stateDir'> & { stateFile: string }
+  place: Pick<Workspace, 'name' | 'kind' | 'engineDir' | 'stateDir' | 'lease'> & {
+    stateFile: string;
+  }
 ): Workspace {
   return {
+    ...(place.lease === undefined ? {} : { lease: place.lease }),
     name: place.name,
     kind: place.kind,
     engineDir: place.engineDir,

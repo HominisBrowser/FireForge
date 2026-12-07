@@ -104,6 +104,12 @@ export function renderLoad(load: GateLoad): string {
   if (load.others !== undefined && load.others.length > 0) {
     parts.push(`other FireForge commands at work: ${load.others.map(renderOther).join(', ')}`);
   }
+  if (load.idle !== undefined) {
+    parts.push(
+      `least time since the host's last input while it ran: ${load.idle} s` +
+        (load.idle < 60 ? ' (someone may have been at the host)' : '')
+    );
+  }
   if (load.callMs !== undefined && load.limitMs !== undefined && load.callMs > load.limitMs) {
     parts.push(`host slow: a git call takes ${load.callMs} ms (limit ${load.limitMs})`);
   }

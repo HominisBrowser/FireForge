@@ -28,6 +28,7 @@ const document = (parts: Partial<ScenesDocument> = {}): ScenesDocument => ({
     added: 1,
     removed: 1,
     renamed: 0,
+    small: 0,
     volatile: 1,
   },
   differing: 5,
@@ -39,6 +40,8 @@ const document = (parts: Partial<ScenesDocument> = {}): ScenesDocument => ({
   added: ['fresh'],
   removed: ['gone'],
   renamed: [],
+  small: [],
+  findings: [],
   volatile: [{ name: 'about', kind: 'changed', ratio: 0.004, box: [0, 0, 1, 1] }],
   page: join(OUT, 'scenes.html'),
   ...parts,
@@ -64,7 +67,7 @@ describe('renderScenesPage', () => {
 
   it('shows changed scenes first with their figures, and the volatile ones folded away last', () => {
     expect(page).toContain(
-      '6 scenes compared with 7750c016a7f8: 2 changed, 1 resized, 1 added, 1 removed, 0 renamed, 1 volatile, 1 the same.'
+      '6 scenes compared with 7750c016a7f8: 2 changed, 1 resized, 1 added, 1 removed, 0 renamed, 0 small, 1 volatile, 1 the same.'
     );
     const order = ['id="changed"', 'broken', 'menu &lt;open&gt;', 'id="resized"', 'id="added"'];
     const places = [...order, 'id="removed"', '<details id="volatile">'].map((text) =>
@@ -146,6 +149,67 @@ describe('sceneOf', () => {
   });
 });
 
+describe('renderScenesPage with small differences', () => {
+  const small = [
+    { name: 'label', ratio: 0.0001, pixels: 49, box: [5, 5, 7, 7], size: [1000, 1000] },
+  ];
+  const page = renderScenesPage(
+    document({ counts: { ...document().counts, small: 1 }, small }),
+    OUT
+  );
+
+  it('lists them after the scenes that differ, with the region outlined, and counts them', () => {
+    expect(page).toContain('<h2 id="small">Small differences (1)</h2>');
+    expect(page).toContain(
+      'small difference: 0.01% of the pixels differ (49), within 7×7 at 5,5; 1000×1000'
+    );
+    expect(page.indexOf('id="small"')).toBeGreaterThan(page.indexOf('id="removed"'));
+    expect(page).toContain('0 renamed, 1 small, 1 volatile');
+    expect(page).toContain('<a href="#small">Small differences (1)</a>');
+    expect(page.match(/<img /g)).toHaveLength(12);
+  });
+
+  it('states the rule that tells a small difference from a change', () => {
+    expect(page).toContain(
+      'at least 64 of them differ and fill 5% or more of the rectangle holding them'
+    );
+  });
+});
+
+describe('renderScenesPage with renamed scenes', () => {
+  const page = renderScenesPage(
+    document({
+      changed: [
+        {
+          name: 'menu',
+          from: 'menu-old',
+          ratio: 0.25,
+          pixels: 50,
+          box: [5, 2, 10, 4],
+          size: [20, 10],
+        },
+      ],
+      resized: [],
+      added: [],
+      removed: [],
+      findings: ['The rename of a to b does not apply: b was not written.'],
+    }),
+    OUT
+  );
+
+  it('shows the picture of the old name before the one of the new name, and says so', () => {
+    expect(page).toContain(`src="${pathToFileURL(join(STORE, 'menu-old.png')).href}"`);
+    expect(page).toContain('src="captures/menu.png"');
+    expect(page).toContain('renamed from menu-old; 25% of the pixels differ (50)');
+  });
+
+  it('states a rename that did not apply', () => {
+    expect(page).toContain(
+      '<p class="finding">The rename of a to b does not apply: b was not written.</p>'
+    );
+  });
+});
+
 describe('renderScenesPage with variants', () => {
   const page = renderScenesPage(
     document({
@@ -158,6 +222,7 @@ describe('renderScenesPage with variants', () => {
         added: 1,
         removed: 0,
         renamed: 1,
+        small: 0,
         volatile: 1,
       },
       differing: 3,
@@ -213,7 +278,7 @@ describe('renderScenesPage with variants', () => {
 
   it('counts the pictures as without variants, and the rows beside them', () => {
     expect(page).toContain(
-      '2 changed, 0 resized, 1 added, 0 removed, 1 renamed, 1 volatile, 3 the same; 3 differ in 2 row(s).</p>'
+      '2 changed, 0 resized, 1 added, 0 removed, 1 renamed, 0 small, 1 volatile, 3 the same; 3 differ in 2 row(s).</p>'
     );
     expect(page).toContain('<h2 id="changed">Rows that differ (2)</h2>');
     expect(page).toContain('<summary>Volatile (1)</summary>');

@@ -6,7 +6,7 @@
  * script the stand-in follows, which is what a real mutation does to the
  * behaviour a test observes.
  */
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
@@ -25,6 +25,7 @@ import {
   writeScriptMutation,
 } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { runControl } from './control.js';
 import { startTurn } from './host.js';
 import { planTests, type TestRequest } from './plan.js';
@@ -35,6 +36,7 @@ import {
   runTests,
   type TestRunResult,
 } from './run.js';
+import { openRunDirectory } from './runDirectory.js';
 import { controlReport, runReport } from './verdict.js';
 
 const dir = useTempDir();
@@ -137,7 +139,7 @@ describe('runTests', () => {
     expect([first.at(-1), last.at(-1)]).toEqual([A, B]);
   });
 
-  it('runs xpcshell files in one invocation with a profile of their own', async () => {
+  it('runs xpcshell files in one invocation with a temporary directory of their own', async () => {
     const ws = await makeTestWorkspace(dir());
     await scriptMach(ws.engineDir, 'xpcshell-test', xpcshell([X, Y]));
     const upload = join(dir(), 'uploads', 'new');
@@ -151,9 +153,44 @@ describe('runTests', () => {
     const call = (await readMachLog(ws.engineDir)).at(-1);
     expect(call?.args.slice(-2)).toEqual([X, Y]);
     expect(call?.args).not.toContain('--headless');
-    expect(call?.env['XPCSHELL_TEST_PROFILE_DIR']).toContain('fireforge-xpcshell-profile-');
+    expect(call?.env['TMPDIR']).toContain('fireforge-xpcshell-');
+    expect(call?.env['TEMP']).toBe(call?.env['TMPDIR']);
+    expect(call?.env['TMP']).toBe(call?.env['TMPDIR']);
     expect(call?.env['SUITE_SETTING']).toBe('on');
+    // The directory belongs to the run: it is gone when the run is.
+    expect(await exists(call?.env['TMPDIR'] ?? '')).toBe(false);
   });
+
+  it('gives two xpcshell runs at once temporary directories of their own, so the harness profiles do not meet', async () => {
+    const hosts = [join(dir(), 'one'), join(dir(), 'two')];
+    const spaces = await Promise.all(hosts.map((host) => makeTestWorkspace(host)));
+    const gates = hosts.map((host) => join(host, 'go'));
+    await Promise.all(
+      spaces.map((ws, at) =>
+        scriptMach(ws.engineDir, 'xpcshell-test', {
+          ...xpcshell([X, Y]),
+          waitFor: gates[at] ?? '',
+        })
+      )
+    );
+    const runs = spaces.map((ws) => runRequest(ws, { paths: [TEST_PATHS.xpcshellDir] }));
+    const started = async (ws: Workspace): Promise<string> =>
+      (await readMachLog(ws.engineDir)).find((call) => call.args[0] === 'xpcshell-test')?.env[
+        'TMPDIR'
+      ] ?? '';
+    await waitUntil(
+      async () => (await Promise.all(spaces.map(started))).every((path) => path !== ''),
+      'both xpcshell harnesses to start'
+    );
+    // Both are at work now: neither directory can be the other's, and each exists while its run does.
+    const [first = '', second = ''] = await Promise.all(spaces.map(started));
+    expect(first).not.toBe(second);
+    expect(await exists(first)).toBe(true);
+    expect(await exists(second)).toBe(true);
+    await Promise.all(gates.map((gate) => writeFile(gate, '')));
+    expect((await Promise.all(runs)).map((result) => result.pass)).toEqual([true, true]);
+    expect([await exists(first), await exists(second)]).toEqual([false, false]);
+  }, 120_000);
 
   it('counts a file the harness skipped as skipped, and ends a run of only skipped files as no-tests', async () => {
     const ws = await makeTestWorkspace(dir());
@@ -259,6 +296,42 @@ describe('runTests', () => {
     expect(result.dispatches[0]?.files[0]?.tasks).toEqual(tasks);
     expect(runReport(result).document['files']).toMatchObject([{ test: A, tasks }]);
   });
+
+  it('ends the browser tree once the harness reports the application timed out, and reports the file as timed out', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const started = harnessScript([A]);
+    // The harness gives up on the first file and then spends its time failing to kill what is
+    // left: the stand-in stays alive past the line, as a harness waiting on a hung child does.
+    await scriptMach(ws.engineDir, 'mochitest', {
+      stdout: [
+        ' 0:00.24 SUITE_START: mochitest-browser - running 1 tests',
+        ` 0:01.00 TEST_START: ${A}`,
+        ` 6:11.00 TEST-UNEXPECTED-TIMEOUT | ${A} | application timed out after 370 seconds with no output`,
+        "Can't trigger Breakpad, just killing process",
+      ],
+      rawLog: [(started.rawLog ?? [])[0], (started.rawLog ?? [])[1]],
+      sleep: 20,
+    });
+    const result = await runRequest(ws, { paths: [A], dispatch: 'one-browser' });
+    const [dispatch] = result.dispatches;
+    // 128 + SIGKILL: the stand-in did not come to its own end after 20 seconds.
+    expect(dispatch?.exitCode).toBe(137);
+    expect(result.pass).toBe(false);
+    expect(dispatch?.files).toMatchObject([
+      {
+        test: A,
+        started: true,
+        finished: false,
+        unexpected: true,
+        status: 'TIMEOUT',
+        timedOut: true,
+        message: 'application timed out after 370 seconds with no output',
+      },
+    ]);
+    expect(runReport(result).lines.join('\n')).toContain(
+      `${A}: TIMEOUT (expected OK) - application timed out after 370 seconds with no output`
+    );
+  }, 30_000);
 
   it('retries a recognized harness crash and reports it once the retries are spent', async () => {
     const ws = await makeTestWorkspace(dir());
@@ -557,6 +630,70 @@ describe('runTests', () => {
     expect(await buildIdentity(ws)).not.toBe(identity);
     expect(await isRecordedGreen(ws, plan)).toBe(false);
     await expect(runTests(ws, plan)).rejects.toMatchObject({ code: 'build-stale' });
+  });
+});
+
+describe('the logs of earlier runs', () => {
+  const HOURS = 3_600_000;
+
+  /** Makes run directories `ages` hours old, oldest name first, and returns their names. */
+  async function seedRuns(ws: Workspace, ages: readonly number[]): Promise<string[]> {
+    const root = join(ws.stateDir, 'test-runs');
+    const names = ages.map((_, index) => `run-${String(index).padStart(2, '0')}`);
+    for (const [index, name] of names.entries()) {
+      await mkdir(join(root, name), { recursive: true });
+      const at = new Date(Date.now() - (ages[index] ?? 0) * HOURS);
+      await utimes(join(root, name), at, at);
+    }
+    return names;
+  }
+
+  const kept = async (ws: Workspace): Promise<string[]> =>
+    (await readdir(join(ws.stateDir, 'test-runs'))).filter((name) => name.startsWith('run-'));
+
+  it('keeps every run of the last day however many there are, and drops what is both old and past the count', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await writeFile(
+      join(ws.project.host.root, 'host.json'),
+      JSON.stringify({ keepTestRuns: 3, keepRunsHours: 24 })
+    );
+    // Oldest first: two runs older than a day, then five inside it.
+    const names = await seedRuns(ws, [60, 40, 20, 10, 5, 2, 1]);
+    await openRunDirectory(ws);
+    expect(await kept(ws)).toEqual(names.slice(2));
+  });
+
+  it('keeps the newest runs of the count when all are older than the age, and counts the new run among them', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await writeFile(
+      join(ws.project.host.root, 'host.json'),
+      JSON.stringify({ keepTestRuns: 3, keepRunsHours: 24 })
+    );
+    const names = await seedRuns(ws, [90, 80, 70, 60, 50]);
+    const { id } = await openRunDirectory(ws);
+    expect(await kept(ws)).toEqual(names.slice(-2));
+    expect(await readdir(join(ws.stateDir, 'test-runs'))).toContain(id);
+  });
+
+  it('keeps by count alone when the age is 0', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await writeFile(
+      join(ws.project.host.root, 'host.json'),
+      JSON.stringify({ keepTestRuns: 2, keepRunsHours: 0 })
+    );
+    const names = await seedRuns(ws, [3, 2, 1]);
+    await openRunDirectory(ws);
+    expect(await kept(ws)).toEqual(names.slice(-1));
+  });
+
+  it('defaults to a day and ten runs without a host file', async () => {
+    const plain = await makeTestWorkspace(dir());
+    const young = await seedRuns(
+      plain,
+      Array.from({ length: 14 }, (_, i) => 14 - i)
+    );
+    await openRunDirectory(plain);
+    expect(await kept(plain)).toEqual(young);
   });
 });
 

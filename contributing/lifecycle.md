@@ -41,6 +41,7 @@ Feature modules do not register shutdown handlers of their own for files, childr
 
 - Every child process is started through `kernel/process` (`run`, `runBytes`), with an argument vector, never a shell string. That is how the interrupt pipeline knows it.
 - A child that runs in its own process group (`mach`) gets the signal forwarded and is escalated to SIGKILL after its grace; the process does not exit while a child's teardown is still running.
+- A command that knows from a child's output that its harness has given up (`runMach`'s `stopWhen`, used by `test` on the harness's "application timed out" line) ends the child's whole group at once with SIGKILL through the group's ownership token, so the identity rules below still decide which processes are signalled; the normal teardown then runs as for any exit.
 - A captured child (one whose output FireForge reads, such as `git`) gets no signal. The `stop` phase waits for it up to its bound; one still running then skips undo and release, as an overrun does.
 - Process identity is the pid plus its start time from the kernel (`kernel/process/identity.ts`). A pid alone never grants authority to signal a process or to call a lock holder alive.
 - A descendant that left the process group is signalled only when its command line names a directory this run owns (`kernel/process/tree.ts`). `mach` runs hold the workspace until every process of the run is gone, and `test` sweeps helpers by the run marker in their environment.
@@ -53,7 +54,7 @@ All locks go through `kernel/lock.ts`: exclusive, shared, or shared with a holde
 - A holder is identified by pid and start time. It stays a holder while any process group it started under the lock still runs, so a build that outlives a killed FireForge does not overlap the next one.
 - Waiters queue and are served in arrival order. A waiter prints progress after 5 seconds and then every minute, and gives up after its wait (`--wait-lock`, `FIREFORGE_WAIT_LOCK`, default two hours) with `lock-timeout`, exit 15.
 - Locks are not reentrant. Take each lock once, at the outermost point that needs it.
-- The locks in use: the engine lock of a patch-mode project (`.fireforge/locks/engine`, exclusive for writers, shared for `check` and dry runs), one lease lock per pool workspace, the pool lock, the pristine import lock per pin, the host `display` lock, the host `build` lock (shared, limited by `buildSlots`), the host `quiet` lock (shared by compiles, exclusive for a quiet gate entry), the test port and harness-start locks, and the locks over the state document, the source tree, Furnace edits and `fireforge.json` edits.
+- The locks in use: the engine lock of a patch-mode project (`.fireforge/locks/engine`, exclusive for writers, shared for `check` and dry runs), one lease lock per pool workspace, the pool lock, the pristine import lock per pin, the host `display` lock, the host `build` lock (shared, limited by `buildSlots`), the host `quiet` lock (shared by compiles, exclusive for a quiet gate entry; a compile takes it before its build slot, and a UI build takes neither), the host `browsers` lock (taken only when `host.json` sets `browserSlots`: shared and limited by it for each test browser at work, exclusive for a quiet gate entry, which takes it after the quiet lock; a browser takes its slot before the display and its ports and never while it holds one of them), the test port and harness-start locks, and the locks over the state document, the source tree, Furnace edits and `fireforge.json` edits.
 - A command that can wait on a lock takes `--wait-lock`; one that cannot wait does not.
 
 ## Multi-file changes
@@ -68,7 +69,7 @@ Anything that changes more than one file (the patch queue, the engine during imp
 - Journals live where `doctor` looks for them: as `*.journal` files, or under `journals/`, in the project's `.fireforge/` or a pool workspace's directory.
 - Paths are absolute.
 
-`temporaryTransaction` journals the same way and undoes the body's changes when it returns as well as when it fails: a negative control's mutation is one.
+`temporaryTransaction` journals the same way and undoes the body's changes when it returns as well as when it fails: a negative control's mutation is one. A control laid over a clone of the built application (`test/overlay.ts`) journals nothing: it writes only into the clone, which is removed when the run ends and, after a kill, by the next test run of the workspace.
 
 A single-file write uses the atomic replace in `kernel/fs.ts` and needs no journal. Two commands write several files without one, and git is their undo: `setup` writes each file once, into a directory that holds no project; `migrate --to-source` puts `fireforge.json` back and removes the source roots it wrote when the conversion fails, and removes `patches/` and installs the merge driver only after it succeeded.
 

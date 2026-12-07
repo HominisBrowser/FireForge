@@ -59,6 +59,8 @@ const WaiterRecord = s.object(
     workspace: s.string().optional(),
     /** The command takes only a workspace that is built. */
     built: s.boolean().optional(),
+    /** Workspaces the command does not take, so nobody behind it waits on its account for one of them. */
+    except: s.array(s.string()).optional(),
   },
   { unknownKeys: 'keep' }
 );

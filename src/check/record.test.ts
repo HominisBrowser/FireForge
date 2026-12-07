@@ -59,7 +59,8 @@ describe('what a running gate keeps', () => {
     const names = ['01', '02', '03', '04', '05', '06'].map(commit);
     for (const [index, name] of names.entries()) {
       await mkdir(join(root, name), { recursive: true });
-      const at = new Date(Date.now() - (names.length - index) * 60_000);
+      // Older than the day the host keeps every run for, so only the count decides.
+      const at = new Date(Date.now() - 30 * 3_600_000 - (names.length - index) * 60_000);
       await utimes(join(root, name), at, at);
     }
     const kept = async (): Promise<string[]> =>
@@ -79,6 +80,30 @@ describe('what a running gate keeps', () => {
       await prepareGateDir(project, fresh);
     });
     expect(await kept()).toEqual(names.slice(2));
+  });
+
+  it('keeps every run of the last day beyond the count, and the count of older ones', async () => {
+    const project = await makeEngineProject(dir());
+    await mkdir(project.host.root, { recursive: true });
+    await writeFile(
+      join(project.host.root, 'host.json'),
+      JSON.stringify({ keepGateRuns: 2, keepRunsHours: 24 })
+    );
+    const root = join(project.paths.stateDir, 'gate');
+    // Oldest first: three runs past a day, then six inside it (more than the five a checkout kept).
+    const hours = [90, 80, 70, 8, 6, 4, 3, 2, 1];
+    const names = hours.map((_, index) => commit(String(index + 1).padStart(2, '0')));
+    for (const [index, name] of names.entries()) {
+      await mkdir(join(root, name), { recursive: true });
+      const at = new Date(Date.now() - (hours[index] ?? 0) * 3_600_000);
+      await utimes(join(root, name), at, at);
+    }
+    const fresh = commit('ff');
+    await withGateRun(project, fresh, 0, async () => {
+      await prepareGateDir(project, fresh);
+    });
+    const left = (await readdir(root)).filter((name) => /^[0-9a-f]{40}$/.test(name)).sort();
+    expect(left).toEqual(names.slice(3));
   });
 
   it('gives a feedback run that finds the directory in use another one, and leaves what the directory holds', async () => {

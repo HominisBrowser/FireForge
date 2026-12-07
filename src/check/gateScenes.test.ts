@@ -164,14 +164,20 @@ describe('refreshScenes', () => {
 });
 
 describe('sceneSuffix', () => {
-  it('counts renamed scenes apart from the ones that differ, and only when there are any', () => {
+  it('counts renamed and small scenes apart from the ones that differ, and only when there are any', () => {
     const counts = { before: 3, after: 3, same: 1, changed: 1, resized: 0, added: 0, removed: 0 };
     const scenes = { baseline: 'b'.repeat(40), differing: 1 };
-    expect(sceneSuffix({ ...scenes, counts: { ...counts, renamed: 0, volatile: 0 } })).toBe(
-      ', scenes-changed=1'
-    );
-    expect(sceneSuffix({ ...scenes, counts: { ...counts, renamed: 2, volatile: 0 } })).toBe(
-      ', scenes-changed=1, scenes-renamed=2'
-    );
+    expect(
+      sceneSuffix({ ...scenes, counts: { ...counts, renamed: 0, small: 0, volatile: 0 } })
+    ).toBe(', scenes-changed=1');
+    expect(
+      sceneSuffix({ ...scenes, counts: { ...counts, renamed: 2, small: 0, volatile: 0 } })
+    ).toBe(', scenes-changed=1, scenes-renamed=2');
+    expect(
+      sceneSuffix({ ...scenes, counts: { ...counts, renamed: 0, small: 3, volatile: 0 } })
+    ).toBe(', scenes-changed=1, scenes-small=3');
+    expect(
+      sceneSuffix({ ...scenes, counts: { ...counts, renamed: 2, small: 3, volatile: 0 } })
+    ).toBe(', scenes-changed=1, scenes-renamed=2, scenes-small=3');
   });
 });

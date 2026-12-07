@@ -7,8 +7,10 @@
  * wait for its workers stands in the line for each instead. It is brought to the
  * checkout's tree, and a gate that judges one commit checks the checkout
  * right before that preparation and the workspace after it. A spare whose
- * build is behind the tree is built first when a UI build catches up, and
- * left out when it would take a full build or its volume is short of space.
+ * build is behind the tree gets the build that catches up when that build
+ * compiles nothing (a UI build, with the build backend regenerated first
+ * when a moz.build lists other test manifests or script modules), and is
+ * left out when it would compile sources or its volume is short of space.
  * The workspace the gate holds is the reference: a spare is ready only when
  * its engine, once prepared and built, is the same tree as the gate's own
  * after its build, so an upstream file edited by hand or output written for
@@ -72,7 +74,9 @@ async function unready(
     if (!(await options.hasRoom(workspace))) return 'its volume has too little free space';
     const staleness = await buildStaleness(workspace);
     if (staleness.state !== 'fresh') {
-      if (staleness.needs === 'full') return `it would take a full build first (${staleness.why})`;
+      if (staleness.needs === 'full') {
+        return `its build would compile sources first (${staleness.why})`;
+      }
       try {
         info(`Gate: workspace "${workspace.name}" gets a UI build before it runs ${what}.`);
         await ensureBuilt(workspace, { build: true, waitMs: options.waitMs });
@@ -124,9 +128,9 @@ export function withSpares<T>(
       options.project,
       {
         command: 'gate',
+        // Said in the line too, so a workspace left out goes to whoever asks next while the gate waits for another.
         except,
-        // A workspace that was left out is free: a gate waiting behind it would keep it from whoever asks next.
-        waitMs: left.length > 0 ? 0 : Math.max(0, until - Date.now()),
+        waitMs: Math.max(0, until - Date.now()),
         ...(options.guard === undefined
           ? {}
           : { before: options.guard.before, prepared: options.guard.after }),

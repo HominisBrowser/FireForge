@@ -21,6 +21,7 @@ import {
   buildGtestVariant,
   type BuildKind,
   ensureBuilt,
+  holdBrowserSlot,
   runMach,
   type Workspace,
 } from '../engine/index.js';
@@ -37,7 +38,8 @@ import {
   parseGtestOutput,
 } from './gtestLog.js';
 import { ENGINE_MARKER, reapLeftovers, RUN_MARKER, sweepRun } from './host.js';
-import { type FailureReason, logSink, openRunDirectory, type RunOptions } from './run.js';
+import { type FailureReason, type RunOptions } from './run.js';
+import { logSink, openRunDirectory } from './runDirectory.js';
 import type { TestReport, VerdictFields } from './verdict.js';
 
 /** How long one gtest process may run before it is ended, unless the caller says otherwise. */
@@ -175,7 +177,8 @@ const REASON_ORDER = ['crash', 'no-tests', 'test-failures'] as const;
  * @returns The result; a red run is a result, not an exception
  * @throws `invalid-argument` from {@link planGtest}, `build-stale` when the
  *   build does not match and `build` is off, `build-failed` when the build or
- *   the gtest variant does not build, `lock-timeout` from the build slot
+ *   the gtest variant does not build, `lock-timeout` from the build slot or
+ *   a browser slot of the host
  */
 export async function runGtest(
   workspace: Workspace,
@@ -186,7 +189,15 @@ export async function runGtest(
   const built = (await ensureBuilt(workspace, options))?.kind;
   info('Building the gtest variant of the engine library (make decides what is out of date).');
   await buildGtestVariant(workspace, { waitMs: options.waitMs });
-  const { dir, id } = await openRunDirectory(workspace);
+  // The gtest process is a browser at work to the host, as a harness's is.
+  const slot = await holdBrowserSlot(workspace.project.host, {
+    waitMs: options.waitMs,
+    info: { command: 'test', checkout: workspace.project.root, workspace: workspace.name },
+  });
+  const { dir, id } = await openRunDirectory(workspace).catch(async (error: unknown) => {
+    await slot.release();
+    throw error;
+  });
   const log = join(dir, 'output.log');
   const sink = logSink(log);
   const host = { engineDir: workspace.engineDir, objDir: workspace.objDir };
@@ -252,6 +263,7 @@ export async function runGtest(
       ...(engineMoved === undefined ? {} : { engineMoved }),
     };
   } finally {
+    await slot.release();
     await sink.close();
     if (options.keepLog !== undefined) {
       await copyFile(log, options.keepLog).catch((error: unknown) => {

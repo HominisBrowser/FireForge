@@ -14,6 +14,7 @@
 import { basename, join } from 'node:path';
 
 import { cliVersion } from '../cli/version.js';
+import { readHostConfig } from '../engine/index.js';
 import { readBlobs, resolveRevision, updateRef, writeBlobs } from '../git/index.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, remove } from '../kernel/fs.js';
@@ -28,6 +29,7 @@ import {
 } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import { isProcessAlive } from '../kernel/process/index.js';
+import { HOUR_MS, removable } from '../kernel/retention.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { Project } from '../project/index.js';
 import { sceneCounts } from '../scenes/index.js';
@@ -40,8 +42,6 @@ export const DEEP_REF = 'refs/fireforge/deep';
 
 const ACCEPTED_REF_PREFIX = 'refs/fireforge/accepted/';
 
-/** Gate runs whose artifacts a checkout keeps. */
-const KEPT_RUNS = 5;
 /** A run's directory is named after its commit. */
 const COMMIT_NAME = /^[0-9a-f]{40,64}$/;
 
@@ -57,7 +57,7 @@ const BLOCKED = ['lock-timeout', 'inconclusive', 'host', 'disk'] as const;
 export type Blocked = (typeof BLOCKED)[number];
 
 const disturbanceSchema = s.object({
-  kind: s.enum(['suspended', 'network-lost', 'display-asleep']),
+  kind: s.enum(['suspended', 'network-lost', 'display-asleep', 'input']),
   /** Seconds into the run when it began. */
   after: s.int({ min: 0 }),
   /** How long it lasted, in seconds; absent for a network or display still away when the run ended. */
@@ -93,6 +93,8 @@ const loadSchema = s.object({
       })
     )
     .optional(),
+  /** For an entry with a window: the least time in seconds since the host's last input at any reading while it ran. */
+  idle: s.number({ min: 0 }).optional(),
   /** Milliseconds one `git status` took in an empty repository when the entry ended; absent when no reading was taken. */
   callMs: s.number({ min: 0 }).optional(),
   /** The limit (`slowCallMs` of `host.json`) the reading is held against. */
@@ -131,6 +133,12 @@ const entrySchema = s.object({
    * the same gate passed them on the same engine), or `recorded`.
    */
   baseline: s.string().optional(),
+  /**
+   * For a control of a gate that lays controls over clones
+   * (`gate.controlOverlay`), how the mutation of its judged run reached the
+   * browser: `overlay` (over a clone of the built application) or `engine`.
+   */
+  via: s.enum(['overlay', 'engine']).optional(),
   /** When the entry ended (ISO). On a reused entry, when it ended in the run it was taken from. */
   ranAt: s.string().optional(),
   /** Set on an entry taken from an earlier run of the same commit instead of run. */
@@ -898,18 +906,19 @@ export async function prepareGateDir(
   options: { keep?: boolean } = {}
 ): Promise<string> {
   const root = gateRoot(project);
-  const dated: { name: string; mtimeMs: number }[] = [];
+  const { keepGateRuns, keepRunsHours } = await readHostConfig(project.host);
+  const dated: { name: string; mtimeMs: number | undefined }[] = [];
   for (const entry of await listDir(root)) {
     if (entry.kind !== 'directory' || entry.name === commit || !COMMIT_NAME.test(entry.name)) {
       continue;
     }
     dated.push({
       name: entry.name,
-      mtimeMs: (await pathInfo(join(root, entry.name)))?.mtimeMs ?? 0,
+      mtimeMs: (await pathInfo(join(root, entry.name)))?.mtimeMs,
     });
   }
-  dated.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  for (const stale of dated.slice(KEPT_RUNS - 1)) {
+  // The run about to start counts as one of the kept.
+  for (const stale of removable(dated, keepGateRuns - 1, keepRunsHours * HOUR_MS, Date.now())) {
     const slot = commitLock(project, stale.name);
     // The slot this run holds covers every commit sharing it; another is free only when it can be taken.
     const lock = slot === commitLock(project, commit) ? undefined : await tryAcquireLock(slot);

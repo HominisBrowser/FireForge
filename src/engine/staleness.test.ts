@@ -163,6 +163,52 @@ describe('buildStaleness', () => {
     expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
   });
 
+  it('needs a UI build that regenerates the backend for a moz.build that lists only other script modules or test manifests', async () => {
+    const workspace = await built();
+    const listed = 'DIRS += ["newtab"]\n\nEXTRA_JS_MODULES += ["Thing.sys.mjs"]\n';
+    await edit(workspace, { [PATHS.mozbuild]: listed });
+    expect(await buildStaleness(workspace)).toMatchObject({
+      state: 'stale',
+      needs: 'ui',
+      backend: true,
+      paths: [PATHS.mozbuild],
+    });
+    const { recordBuild, snapshotEngine } = await import('./staleness.js');
+    await recordBuild(workspace, 'ui', await snapshotEngine(workspace));
+    // The UI build installed it: nothing is owed until the moz.build changes again.
+    expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    await edit(workspace, {
+      [PATHS.mozbuild]: `${listed}XPCSHELL_TESTS_MANIFESTS += ["test/xpcshell.toml"]\n`,
+    });
+    expect(await buildStaleness(workspace)).toMatchObject({ needs: 'ui', backend: true });
+    // A compiled source listed beside them is a change the last full build has not seen.
+    await edit(workspace, { [PATHS.mozbuild]: `${listed}SOURCES += ["Thing.cpp"]\n` });
+    expect(await buildStaleness(workspace)).toMatchObject({
+      needs: 'full',
+      paths: [PATHS.mozbuild],
+    });
+    expect(await buildStaleness(workspace)).not.toHaveProperty('backend');
+  });
+
+  it('needs a full build for a moz.build it cannot tell apart, or one the last full build did not have', async () => {
+    const workspace = await built();
+    await edit(workspace, {
+      [PATHS.mozbuild]: 'DIRS += ["newtab"]\nEXTRA_JS_MODULES += [CONFIG["X"]]\n',
+    });
+    expect(await buildStaleness(workspace)).toMatchObject({
+      needs: 'full',
+      paths: [PATHS.mozbuild],
+    });
+    await edit(workspace, {
+      [PATHS.mozbuild]: 'DIRS += ["newtab"]\n',
+      'browser/extra/moz.build': 'EXTRA_JS_MODULES += ["Extra.sys.mjs"]\n',
+    });
+    expect(await buildStaleness(workspace)).toMatchObject({
+      needs: 'full',
+      paths: ['browser/extra/moz.build'],
+    });
+  });
+
   it('ignores tests, documentation and compiled test sources', async () => {
     const workspace = await built();
     await edit(workspace, {

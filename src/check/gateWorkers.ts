@@ -29,10 +29,20 @@
  * through the display lock, as for controls run in turn. While more than one
  * worker runs, the output of each control is held back and printed whole
  * when the control ends.
+ *
+ * With `gate.controlOverlay` on, a control whose mutation travels over a
+ * clone of the built application changes nothing in its workspace, so a
+ * worker has up to `gate.browsers` of its controls at work at once
+ * (`runBeside`). What changes the engine or the build (a control that takes
+ * the engine, and the second run of one a clone did not read as caught)
+ * waits until the worker has nothing else at work and nothing left to start,
+ * and then runs in turn as above: a clone links into the engine source, so
+ * no clone may be at work while the engine holds a mutation.
  */
 import type { Workspace } from '../engine/index.js';
 import { toError } from '../kernel/errors.js';
 import { info, logWhole, verbose } from '../kernel/log.js';
+import type { InTurn } from '../kernel/turns.js';
 import {
   adoptBaselines,
   type ControlSession,
@@ -250,6 +260,109 @@ async function settle(worker: Worker, options: ControlRun): Promise<void> {
   worker.last.detail = `${worker.last.detail}; the build of the restored engine failed, so ${where} needs "fireforge build"`;
 }
 
+/** The next control of a worker: of its group, of its next group, or of a group taken from another worker. */
+function nextControl(worker: Worker, workers: readonly Worker[]): Declared | undefined {
+  for (;;) {
+    const entry = worker.current.shift();
+    if (entry !== undefined) return entry;
+    const group = worker.groups.shift() ?? steal(workers);
+    if (group === undefined) return undefined;
+    worker.current = group;
+  }
+}
+
+/** What the workers of one run share while their controls run. */
+interface Shared {
+  workers: readonly Worker[];
+  options: ControlRun;
+  done: Map<string, GateEntry>;
+  /** Holds the output of a body back and prints it whole when the body ends. */
+  whole: InTurn;
+  /** The most controls a worker has at work at once. */
+  browsers: number;
+  /** Set once an interrupt ended a control: nothing is started after it. */
+  halt: { stopped: boolean; error?: unknown };
+}
+
+/** Engine work a control of a worker waits with: run when its turn comes, or given up on an interrupt. */
+interface Parked {
+  run: () => Promise<void>;
+  cancel: (error: unknown) => void;
+}
+
+/**
+ * Runs a worker's controls with several at work at once. Each control gets
+ * the session's turn for what changes the engine: asking for it parks the
+ * control and frees its place for the next. Once no control is left to
+ * start, here or in a group another worker has not started, and none is at
+ * work, the parked ones run in turn to their end.
+ *
+ * @throws The interrupt that ended a control
+ */
+async function runBeside(worker: Worker, shared: Shared): Promise<void> {
+  const { workers, options, done, whole, browsers, halt } = shared;
+  const parked: Parked[] = [];
+  let atWork = 0;
+  let notify: () => void = () => undefined;
+  const changed = (): void => {
+    notify();
+  };
+  const change = (): Promise<void> =>
+    new Promise((resolve) => {
+      notify = resolve;
+    });
+  worker.session.engineTurn = <T>(body: () => Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      parked.push({ run: () => body().then(resolve, reject), cancel: reject });
+      atWork -= 1;
+      changed();
+    });
+  const start = (entry: Declared): void => {
+    atWork += 1;
+    void whole(() => options.run(entry, worker.workspace, worker.session))
+      .then(
+        (result) => {
+          done.set(entry.id, result);
+          worker.last = result;
+        },
+        (error: unknown) => {
+          halt.stopped = true;
+          halt.error ??= error;
+        }
+      )
+      .finally(() => {
+        atWork -= 1;
+        changed();
+      });
+  };
+  for (;;) {
+    while (!halt.stopped && atWork < browsers) {
+      const entry = nextControl(worker, workers);
+      if (entry === undefined) break;
+      start(entry);
+    }
+    // With none at work, the loop above found no control left to start.
+    if (atWork === 0) break;
+    await change();
+  }
+  while (!halt.stopped) {
+    const turn = parked.shift();
+    if (turn === undefined) break;
+    // The control goes on from here: it counts as at work again until it ends, and the next waits for that.
+    atWork += 1;
+    await turn.run();
+    while (atWork > 0) await change();
+  }
+  // An interrupted gate changes no engine: the controls still parked end with it.
+  for (const turn of parked.splice(0)) {
+    atWork += 1;
+    turn.cancel(halt.error);
+  }
+  while (atWork > 0) await change();
+  if (halt.stopped) throw toError(halt.error);
+  await whole(() => settle(worker, options));
+}
+
 /**
  * Runs the controls of a gate, each to its own entry, in as many workspaces
  * as `gate.controlWorkers` allows and are free. A red control does not stop
@@ -271,38 +384,42 @@ export async function runControls(
   await withSpares(options, wanted - 1, 'controls', async (spares) => {
     const workers = [own, ...spares.map((spare) => newWorker(spare, controlSession()))];
     await deal(controls, workers, options);
-    const together = workers.length > 1;
-    if (together) {
+    const gate = options.project.config.gate;
+    const overlay = gate?.controlOverlay === 'on';
+    const browsers = gate?.controlOverlay === 'on' ? gate.browsers : 1;
+    // A control laid over a clone may wait for its turn at the engine while others run: its output is kept whole too.
+    const together = workers.length > 1 || overlay;
+    if (workers.length > 1) {
       info(
         `Gate: ${controls.length} controls run in ${workers.length} workspaces at once ` +
           `(${workers.map((worker) => `"${worker.workspace.name}"`).join(', ')}); the output of each is printed whole when it ends.`
       );
     }
     const whole = <T>(body: () => Promise<T>): Promise<T> => (together ? logWhole(body) : body());
-    let stopped = false;
+    const halt: Shared['halt'] = { stopped: false };
+    const shared: Shared = { workers, options, done, whole, browsers, halt };
     const work = async (worker: Worker): Promise<void> => {
       try {
         // The first group is the worker's own from here on: the unmutated tests below are run for it.
         worker.current = worker.groups.shift() ?? [];
         await whole(() => prove(worker, options));
-        while (!stopped) {
-          const entry = worker.current.shift();
-          if (entry === undefined) {
-            const next = worker.groups.shift() ?? steal(workers);
-            if (next === undefined) break;
-            worker.current = next;
-            continue;
-          }
+        if (overlay) {
+          await runBeside(worker, shared);
+          return;
+        }
+        while (!halt.stopped) {
+          const entry = nextControl(worker, workers);
+          if (entry === undefined) break;
           const result = await whole(() => options.run(entry, worker.workspace, worker.session));
           done.set(entry.id, result);
           worker.last = result;
         }
       } catch (error: unknown) {
-        stopped = true;
+        halt.stopped = true;
         throw error;
       }
       // An interrupted gate builds nothing more: the next build of the workspace catches up.
-      if (!stopped) await whole(() => settle(worker, options));
+      if (!halt.stopped) await whole(() => settle(worker, options));
     };
     const ended = await Promise.allSettled(workers.map(work));
     const failed = ended.find((result) => result.status === 'rejected');

@@ -4,11 +4,14 @@
  * step selection, project steps and their environment, and the one
  * workspace a source-mode check takes only when a step needs it.
  */
+import { writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { runProgram } from '../cli/program.js';
+import { program } from '../commands/index.js';
 import { DEFAULT_LICENSE } from '../config/index.js';
 import { speedReader } from '../git/index.js';
 import { ExitCode } from '../kernel/errors.js';
@@ -77,7 +80,7 @@ describe('fireforge check in patch mode', () => {
     expect(human.exitCode).toBe(ExitCode.SUCCESS);
     expect(human.stdout).toMatch(/^status +pass/m);
     expect(human.stdout).toMatch(/^typecheck +skipped +no "typecheck" block in fireforge\.json$/m);
-    expect(verdict(human)).toBe('FIREFORGE-VERDICT: PASS steps=7 passed=3 skipped=4');
+    expect(verdict(human)).toBe('FIREFORGE-VERDICT: PASS steps=8 passed=3 skipped=5');
 
     const document = await cli(project, 'check', '--json');
     expect(JSON.parse(document.stdout)).toMatchObject({ schemaVersion: 1, pass: true, failed: [] });
@@ -101,7 +104,7 @@ describe('fireforge check in patch mode', () => {
     expect(red.stdout).toMatch(/^status +fail .*1 unmanaged$/m);
     expect(red.stdout).toContain(`    unmanaged  ${PANEL}: changed, and no patch holds it`);
     expect(verdict(red)).toBe(
-      'FIREFORGE-VERDICT: FAIL reason=check-failed failed=status steps=7 passed=2 skipped=4'
+      'FIREFORGE-VERDICT: FAIL reason=check-failed failed=status steps=8 passed=2 skipped=5'
     );
 
     const status = await cli(project, 'check', '--only', 'status', '--json');
@@ -131,7 +134,7 @@ describe('fireforge check in patch mode', () => {
     });
     // A step the project left out is a decision; one with nothing to run is a gap.
     expect(JSON.parse(result.stdout)).toMatchObject({
-      failed: ['typecheck', 'furnace-validate', 'token-coverage', 'token-lint'],
+      failed: ['typecheck', 'furnace-validate', 'token-coverage', 'token-lint', 'controls'],
     });
   }, 60_000);
 
@@ -141,6 +144,41 @@ describe('fireforge check in patch mode', () => {
     const result = await cli(project, 'check', '--only', 'verify', '--json');
     expect(result.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(steps(result)['verify']).toMatchObject({ status: 'fail' });
+  }, 60_000);
+
+  it("writes a step's row to stdout when the step ends, not when the check does", async () => {
+    const seen = join(dir(), 'first-row-seen');
+    // The second step ends only once the first one's row has reached stdout: a check that
+    // wrote its rows at the end would leave it waiting until it gives up.
+    const waitForRow = `const fs = require("fs"); const end = Date.now() + 15000;
+      const poll = () => fs.existsSync(${JSON.stringify(seen)}) ? process.exit(0)
+        : Date.now() > end ? (console.log("the first row never reached stdout"), process.exit(7)) : setTimeout(poll, 20);
+      poll()`;
+    const project = await patchProject({
+      check: {
+        extraSteps: [
+          { name: 'first', command: [NODE, '-e', '0'] },
+          { name: 'second', command: [NODE, '-e', waitForRow] },
+        ],
+      },
+    });
+    let stdout = '';
+    const exitCode = await runProgram(program, {
+      argv: ['check', '--only', 'first', '--only', 'second'],
+      cwd: project.root,
+      env: { ...process.env, FIREFORGE_HOME: host().root },
+      stdout: (text) => {
+        stdout += text;
+        if (/^first +pass/m.test(stdout)) writeFileSync(seen, '');
+      },
+      stderr: () => undefined,
+      interactive: false,
+    });
+    expect(stdout).toMatch(/^second +pass/m);
+    expect(exitCode).toBe(ExitCode.SUCCESS);
+    expect(stdout.indexOf('first')).toBeLessThan(stdout.indexOf('second'));
+    expect(stdout).toMatch(/^Check passed: 2 passed/m);
+    expect(stdout.trimEnd().split('\n').at(-1)).toMatch(/^FIREFORGE-VERDICT: PASS/);
   }, 60_000);
 
   it('runs project steps after the steps they name, with the documented environment', async () => {
@@ -257,7 +295,7 @@ describe('fireforge check in source mode', () => {
     const reads = await cli(project, 'check', '--skip', 'engine-reader');
     expect(reads.stderr).toBe('');
     expect(reads.exitCode).toBe(ExitCode.SUCCESS);
-    expect(verdict(reads)).toBe('FIREFORGE-VERDICT: PASS steps=8 passed=3 skipped=5');
+    expect(verdict(reads)).toBe('FIREFORGE-VERDICT: PASS steps=9 passed=3 skipped=6');
     expect(await exists(host().workspaces)).toBe(false);
 
     const all = await cli(project, 'check', '--json');
@@ -319,6 +357,114 @@ describe('fireforge check in source mode', () => {
     expect(green.exitCode).toBe(ExitCode.SUCCESS);
     expect(steps(green)['typecheck']).toMatchObject({ detail: '0 errors, 0 warnings' });
   }, 120_000);
+
+  it('judges the declared controls without a workspace, and names each that cannot run', async () => {
+    const test = 'browser/base/content/test/browser_panel.js';
+    const control = (id: string, assertions: string[], extra: object = {}): object => ({
+      id,
+      diff: `controls/${id}.diff`,
+      test,
+      assertions,
+      ...extra,
+    });
+    const diffOf = (path: string, from: string, to: string): string =>
+      [`--- a/${path}`, `+++ b/${path}`, '@@ -1 +1 @@', `-${from}`, `+${to}`, ''].join('\n');
+    const project = await makeSourceProject(dir(), {
+      files: {
+        [`src/${PANEL}`]: 'export const panel = 1;\n',
+        [`src/${test}`]: [
+          'add_task(async function panelOpens() {',
+          '  ok(true, "the panel opens");',
+          '  for (const name of ["a"]) is(1, 1, `${name} counts once`);',
+          '  ok(true, "tile " + 3 + " moves");',
+          '});',
+          '',
+        ].join('\n'),
+        'src/browser/base/content/test/head.js': 'ok(true, "the head is ready");\n',
+        'controls/fits.diff': diffOf(
+          `src/${PANEL}`,
+          'export const panel = 1;',
+          'export const panel = 2;'
+        ),
+        'controls/stale.diff': diffOf(
+          `src/${PANEL}`,
+          'export const panel = 9;',
+          'export const panel = 2;'
+        ),
+        'controls/elsewhere.diff': diffOf('browser/base/content/gone.mjs', 'a', 'b'),
+        'controls/labels.diff': diffOf(
+          `src/${PANEL}`,
+          'export const panel = 1;',
+          'export const panel = 3;'
+        ),
+      },
+      config: {
+        gate: {
+          controls: [
+            control('fits', ['the panel opens']),
+            control('stale', ['the panel opens']),
+            control('elsewhere', ['the panel opens']),
+            control('unread', ['the panel opens'], { diff: 'controls/missing.diff' }),
+            // A function, a message of the head, a template and a chain: each names something; a misspelt one does not.
+            control('labels', [
+              'panelOpens',
+              'the head is ready',
+              'b counts once',
+              'tile 4 moves',
+              'the panel open',
+            ]),
+          ],
+        },
+      },
+    });
+    const red = await cli(project, 'check', '--only', 'controls', '--json');
+    expect(red.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    const step = steps(red)['controls'];
+    expect(step).toMatchObject({ status: 'fail', detail: '5 controls, 4 findings' });
+    const output = step?.output ?? [];
+    expect(output.map((line) => line.slice(0, line.indexOf(':')))).toEqual([
+      'stale',
+      'elsewhere',
+      'unread',
+      'labels',
+    ]);
+    expect(output[0]).toMatch(/does not apply/);
+    expect(output[1]).toMatch(/does not hold/);
+    expect(output[2]).toMatch(/Cannot read the control diff/);
+    expect(output[3]).toBe(
+      `labels: The label "the panel open" is neither a function ${test} declares nor a message it or a script it loads writes, so no red can match it.`
+    );
+    // No workspace was leased for it.
+    expect(await exists(host().workspaces)).toBe(false);
+
+    // Fixed, the step passes; a project without controls skips it.
+    await writeTree(project.root, {
+      'controls/stale.diff': diffOf(
+        `src/${PANEL}`,
+        'export const panel = 1;',
+        'export const panel = 4;'
+      ),
+      'controls/elsewhere.diff': diffOf(
+        `src/${PANEL}`,
+        'export const panel = 1;',
+        'export const panel = 5;'
+      ),
+      'controls/missing.diff': diffOf(
+        `src/${PANEL}`,
+        'export const panel = 1;',
+        'export const panel = 6;'
+      ),
+    });
+    const config = JSON.parse(await readFile(join(project.root, 'fireforge.json'), 'utf8')) as {
+      gate: { controls: { id: string; assertions: string[] }[] };
+    };
+    const labels = config.gate.controls.find((entry) => entry.id === 'labels');
+    if (labels !== undefined) labels.assertions = labels.assertions.slice(0, 4);
+    await writeTree(project.root, { 'fireforge.json': JSON.stringify(config) });
+    const green = await cli(project, 'check', '--only', 'controls');
+    expect(green.exitCode).toBe(ExitCode.SUCCESS);
+    expect(green.stdout).toMatch(/^controls +pass .*5 controls, 0 findings$/m);
+  }, 60_000);
 
   it('judges the design tokens once the project has a token file', async () => {
     const themes = 'browser/themes/shared';

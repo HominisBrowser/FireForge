@@ -28,7 +28,7 @@ import { hash } from '../kernel/hash.js';
 import { writeJson } from '../kernel/json.js';
 import { info, step, warn } from '../kernel/log.js';
 import { escapeRegExp } from '../kernel/text.js';
-import { readHostConfig, withBuildSlot, withQuiet } from './hostLocks.js';
+import { readHostConfig, withCompileLocks } from './hostLocks.js';
 import { machFailure, runMach } from './mach.js';
 import { renderMozconfig } from './mozconfig.js';
 import { requireBuilt } from './objdir.js';
@@ -379,23 +379,17 @@ async function packageRelease(
   const env = { MOZCONFIG: mozconfig, MOZ_BUILD_DATE: buildDate, ...secrets };
   const jobs = options.jobs ?? project.config.build?.jobs;
 
-  // A compile holds the quiet lock shared, inside its slot, as every build does.
-  await withBuildSlot(project.host, options.waitMs, () =>
-    withQuiet(
-      project.host,
-      {
-        mode: 'shared',
-        waitMs: options.waitMs,
-        info: { command: 'package', checkout: project.root },
-      },
-      async () => {
-        for (const args of [['build', ...(jobs === undefined ? [] : [`-j${jobs}`])], ['package']]) {
-          step(`Release: mach ${args.join(' ')}`);
-          const result = await runMach(workspace, args, { env });
-          if (result.exitCode !== 0) throw machFailure(`mach ${args.join(' ')}`, result);
-        }
+  // A compile holds the quiet lock shared and a slot, as every build does.
+  await withCompileLocks(
+    project.host,
+    { waitMs: options.waitMs, info: { command: 'package', checkout: project.root } },
+    async () => {
+      for (const args of [['build', ...(jobs === undefined ? [] : [`-j${jobs}`])], ['package']]) {
+        step(`Release: mach ${args.join(' ')}`);
+        const result = await runMach(workspace, args, { env });
+        if (result.exitCode !== 0) throw machFailure(`mach ${args.join(' ')}`, result);
       }
-    )
+    }
   );
 
   // Resolved and staged first: the output directory is not touched until every output is ready.

@@ -75,6 +75,35 @@ describe('build', () => {
     expect(await machCalls(workspace)).toEqual(['build', 'build']);
   });
 
+  it('regenerates the build backend before a UI build when a moz.build lists other script modules', async () => {
+    const workspace = await workspaceWith();
+    await build(workspace);
+    await writeTree(workspace.engineDir, {
+      [PATHS.mozbuild]: 'DIRS += ["newtab"]\n\nEXTRA_JS_MODULES += ["Thing.sys.mjs"]\n',
+    });
+    expect((await build(workspace, { ui: true })).kind).toBe('ui');
+    expect(await machCalls(workspace)).toEqual(['build', 'build-backend', 'build faster']);
+    // Installed now: the next UI build has no backend to regenerate.
+    await writeTree(workspace.engineDir, { [PATHS.browserScript]: '// edited\n' });
+    await build(workspace, { ui: true });
+    expect((await machCalls(workspace)).slice(3)).toEqual(['build faster']);
+  });
+
+  it('fails and stays stale when the backend cannot be regenerated', async () => {
+    const workspace = await workspaceWith();
+    await build(workspace);
+    await writeTree(workspace.engineDir, {
+      [PATHS.mozbuild]: 'DIRS += ["newtab"]\nEXTRA_JS_MODULES += ["Thing.sys.mjs"]\n',
+    });
+    await scriptMach(workspace.engineDir, 'build-backend', { exit: 1 });
+    await expect(build(workspace, { ui: true })).rejects.toMatchObject({
+      code: 'build-failed',
+      message: expect.stringMatching(/^mach build-backend exited 1/) as string,
+    });
+    expect(await machCalls(workspace)).toEqual(['build', 'build-backend']);
+    expect(await buildStaleness(workspace)).toMatchObject({ state: 'stale', needs: 'ui' });
+  });
+
   it('fails with the build exit code and records nothing when mach fails', async () => {
     const workspace = await workspaceWith();
     await scriptMach(workspace.engineDir, 'build', { stderr: ['error: no'], exit: 2 });

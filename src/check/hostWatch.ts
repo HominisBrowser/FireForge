@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Watches the host while a gate entry runs for the three things that make a
- * red say nothing about the commit: the process did not run for a while (the
- * host slept, or the process was stopped), the host lost its network, and no
- * display was awake.
+ * Watches the host while a gate entry runs for the things that make a red say
+ * nothing about the commit: the process did not run for a while (the host
+ * slept, or the process was stopped), the host lost its network, no display
+ * was awake, and, for an entry with a window, input reached the host (a key
+ * press or the pointer: a person at the machine).
  *
  * A suspension is read from the watch's own timer: a tick that comes much
  * later than it was due means nothing ran in between. The network is read
@@ -12,6 +13,8 @@
  * operating system where it says ({@link readDisplayAwake}). A loss of the
  * network or the display counts only once a sample saw it there, so a run
  * that started offline or with a sleeping display is not excused by it.
+ * Input is read from the time since the host last had any ({@link readInputIdle}):
+ * it fell inside the run when that last input came after the watch began.
  */
 import { networkInterfaces } from 'node:os';
 
@@ -21,14 +24,15 @@ import { wakeDisplay } from '../kernel/process/index.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import { readDisplayAwake } from './hostDisplay.js';
+import { readInputIdle } from './hostInput.js';
 import type { GateEntry } from './record.js';
 
 /** Something the host did during a run. */
 export interface Disturbance {
-  kind: 'suspended' | 'network-lost' | 'display-asleep';
+  kind: 'suspended' | 'network-lost' | 'display-asleep' | 'input';
   /** Seconds into the run when it began. */
   after: number;
-  /** How long it lasted, in seconds; absent for a network or display still away when the run ended. */
+  /** How long it lasted, in seconds (for input, until the last one seen); absent for a network or display still away when the run ended. */
   seconds?: number;
 }
 
@@ -40,6 +44,12 @@ export interface HostWatch {
    * @param thorough - Read the display once more first, for a run whose result the host could explain
    */
   stop(thorough?: boolean): Promise<Disturbance[]>;
+  /**
+   * The least time, in seconds, between a reading and the host's last input
+   * while the watch ran, when input was watched and the host says; stops
+   * changing once the watch is stopped.
+   */
+  leastIdle?(): number | undefined;
 }
 
 /** Where the watch reads the host. */
@@ -49,17 +59,23 @@ export interface WatchSources {
   online: () => boolean;
   /** Whether a display is awake; undefined when the host does not say. */
   display: () => Promise<boolean | undefined>;
+  /** Seconds since the host last had input; undefined when the host does not say. Absent when input is not read. */
+  idle?: () => Promise<number | undefined>;
   /** Wakes the display, for a run that follows one the display slept through. */
   wake: () => void;
   /** How often the clock and the network are sampled, in milliseconds. */
   tickMs: number;
   /** How often the display is read, in milliseconds. */
   displayMs: number;
+  /** How often the input is read, in milliseconds. */
+  inputMs?: number;
 }
 
 const TICK_MS = 2_000;
 /** A display reading starts two programs, so it is taken less often than a tick. */
 const DISPLAY_MS = 10_000;
+/** Input is a single process's reading, and a key press is short: it is read twice as often as the display. */
+const INPUT_MS = 5_000;
 /** A tick this much later than due means the process did not run in between. */
 const SUSPENDED_MS = 30_000;
 /** Disturbances kept per run; a host that flaps says the same with fewer. */
@@ -109,11 +125,13 @@ const HOST: WatchSources = {
   now: Date.now,
   online: () => hasNetwork(networkInterfaces()),
   display: sharedReading(() => readDisplayAwake()),
+  idle: sharedReading(() => readInputIdle()),
   wake: () => {
     wakeDisplay();
   },
   tickMs: TICK_MS,
   displayMs: DISPLAY_MS,
+  inputMs: INPUT_MS,
 };
 
 const seconds = (ms: number): number => Math.max(0, Math.round(ms / 1000));
@@ -143,8 +161,12 @@ function tracked(
  * Starts watching the host. The timer never keeps the process alive.
  *
  * @param sources - Where the host is read (default the host)
+ * @param options - `input` also watches for input, for an entry with a window
  */
-export function watchHost(sources: WatchSources = HOST): HostWatch {
+export function watchHost(
+  sources: WatchSources = HOST,
+  options: { input?: boolean } = {}
+): HostWatch {
   const started = sources.now();
   const seen: Disturbance[] = [];
   const network = tracked('network-lost', started, seen);
@@ -153,6 +175,44 @@ export function watchHost(sources: WatchSources = HOST): HostWatch {
   let displayRead = Number.NEGATIVE_INFINITY;
   let reading: Promise<void> = Promise.resolve();
   let busy = false;
+  const idleOf = options.input === true ? sources.idle : undefined;
+  let inputRead = Number.NEGATIVE_INFINITY;
+  let inputReading: Promise<void> = Promise.resolve();
+  let inputBusy = false;
+  let leastIdle: number | undefined;
+  let input: { entry: Disturbance; firstAt: number; lastAt: number } | undefined;
+
+  const readInput = (): void => {
+    if (idleOf === undefined) return;
+    const at = sources.now();
+    inputRead = at;
+    inputBusy = true;
+    inputReading = idleOf()
+      .then(
+        (idle) => {
+          if (idle === undefined) return;
+          leastIdle = leastIdle === undefined ? idle : Math.min(leastIdle, idle);
+          const inputAt = at - idle * 1000;
+          // The last input came after the watch began: it fell inside the run.
+          if (inputAt <= started) return;
+          if (input === undefined) {
+            input = {
+              entry: { kind: 'input', after: seconds(inputAt - started), seconds: 0 },
+              firstAt: inputAt,
+              lastAt: inputAt,
+            };
+            if (seen.length < KEPT) seen.push(input.entry);
+          } else if (inputAt > input.lastAt) {
+            input.lastAt = inputAt;
+            input.entry.seconds = seconds(inputAt - input.firstAt);
+          }
+        },
+        () => undefined
+      )
+      .finally(() => {
+        inputBusy = false;
+      });
+  };
 
   const readDisplay = (): void => {
     const at = sources.now();
@@ -187,6 +247,7 @@ export function watchHost(sources: WatchSources = HOST): HostWatch {
       // A host whose interfaces cannot be read says nothing about its network.
     }
     if (!busy && now - displayRead >= sources.displayMs) readDisplay();
+    if (!inputBusy && now - inputRead >= (sources.inputMs ?? INPUT_MS)) readInput();
   };
 
   sample();
@@ -201,8 +262,14 @@ export function watchHost(sources: WatchSources = HOST): HostWatch {
         readDisplay();
         await reading;
       }
+      await inputReading;
+      if (idleOf !== undefined && sources.now() > inputRead) {
+        readInput();
+        await inputReading;
+      }
       return [...seen].sort((a, b) => a.after - b.after);
     },
+    leastIdle: () => (leastIdle === undefined ? undefined : Math.round(leastIdle * 10) / 10),
   };
 }
 
@@ -253,6 +320,11 @@ export function renderDisturbed(seen: readonly Disturbance[]): string {
       if (entry.kind === 'suspended') {
         return `the host did not run for ${formatDuration((entry.seconds ?? 0) * 1000)}, ${at}`;
       }
+      if (entry.kind === 'input') {
+        return (entry.seconds ?? 0) === 0
+          ? `input reached the host ${at}`
+          : `input reached the host ${at} and went on for ${formatDuration((entry.seconds ?? 0) * 1000)}`;
+      }
       if (entry.kind === 'display-asleep') {
         return entry.seconds === undefined
           ? `no display was awake ${at} and none woke`
@@ -280,16 +352,44 @@ export interface Decided<T> {
   disturbed?: Disturbance[];
   /** Set when `result` is a red that was not run again though the host was disturbed: why. */
   notExcused?: string;
+  /** The least time in seconds since the host's last input at any reading during the runs; set only for an entry whose input was watched and read. */
+  idle?: number;
+}
+
+/** What one run of an entry gave under the watch. */
+interface Watched<T> {
+  result: T;
+  seen: Disturbance[];
+  began: number;
+  idle: number | undefined;
+}
+
+/** The least idle time of the runs that read one, as the part of a decision that says it. */
+function idleOf(...runs: readonly { idle: number | undefined }[]): { idle?: number } {
+  const read = runs.flatMap((run) => (run.idle === undefined ? [] : [run.idle]));
+  return read.length === 0 ? {} : { idle: Math.min(...read) };
 }
 
 /** How {@link decide} reads the host. */
 export interface HostReaders {
-  watch: () => HostWatch;
+  /** Starts a watch; `input` also watches for input, which only an entry with a window has reason to. */
+  watch: (options?: { input?: boolean }) => HostWatch;
+  /** Whether the entry has a window, so that input is watched and counts. */
+  input?: boolean;
   /** Waits for the network and the display, `limitMs` at most (default ten minutes); whether they are there. */
   back: (limitMs?: number) => Promise<boolean>;
 }
 
-const READERS: HostReaders = { watch: () => watchHost(), back: (limitMs) => hostBack(limitMs) };
+const READERS: HostReaders = {
+  watch: (options) => watchHost(HOST, options),
+  back: (limitMs) => hostBack(limitMs),
+};
+
+/**
+ * The readers for an entry that runs with a window: the host's, with input
+ * watched as well.
+ */
+export const HEADED_READERS: HostReaders = { ...READERS, input: true };
 
 /** The error of an entry whose work a signal ended: an interrupt, not a result. */
 export const interrupted = (): FireForgeError =>
@@ -337,9 +437,9 @@ export async function decide<T>(
   between?: (first: T) => Promise<void>,
   host: HostReaders = READERS
 ): Promise<Decided<T>> {
-  const watched = async (): Promise<{ result: T; seen: Disturbance[]; began: number }> => {
+  const watched = async (): Promise<Watched<T>> => {
     const began = Date.now();
-    const watch = host.watch();
+    const watch = host.watch({ input: host.input === true });
     let result: T;
     try {
       result = await work();
@@ -352,11 +452,12 @@ export async function decide<T>(
       await watch.stop();
       throw interrupted();
     }
-    return { result, seen: await watch.stop(red(result) !== false), began };
+    const seen = await watch.stop(red(result) !== false);
+    return { result, seen, began, idle: watch.leastIdle?.() };
   };
   const first = await watched();
   const was = red(first.result);
-  if (was === false || first.seen.length === 0) return { result: first.result };
+  if (was === false || first.seen.length === 0) return { result: first.result, ...idleOf(first) };
   const what = renderDisturbed(first.seen);
   const ended =
     was === true ? undefined : `${was.what} ended ${formatDuration(was.endedAt - first.began)} in`;
@@ -365,6 +466,7 @@ export async function decide<T>(
     return {
       result: first.result,
       notExcused: `the host was disturbed only after the failing tests had ended: ${ended}, and ${what}`,
+      ...idleOf(first),
     };
   }
   if (!(await host.back(0))) {
@@ -375,7 +477,7 @@ export async function decide<T>(
     if (isShuttingDown()) throw interrupted();
     if (!back) {
       info(`Gate: the host did not come back, so ${id} is not run again.`);
-      return { result: first.result, disturbed: first.seen };
+      return { result: first.result, disturbed: first.seen, ...idleOf(first) };
     }
   }
   info(
@@ -387,6 +489,7 @@ export async function decide<T>(
   return {
     result: second.result,
     first: { result: first.result, disturbed: first.seen, ended },
+    ...idleOf(first, second),
     ...(again !== false && explains(again, second) ? { disturbed: second.seen } : {}),
   };
 }

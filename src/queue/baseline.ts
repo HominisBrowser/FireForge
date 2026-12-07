@@ -31,7 +31,7 @@ import {
   status,
 } from '../git/index.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { listDir, resolveContained, writeLink } from '../kernel/fs.js';
+import { listDir, resolveContained, TEMP_PATH_PATTERN, writeLink } from '../kernel/fs.js';
 import { recoverJournal, type Transaction } from '../kernel/journal.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { verbose } from '../kernel/log.js';
@@ -391,7 +391,9 @@ export async function classifyEngine(
     await status(engine, scope === undefined ? {} : { paths: scope.map((root) => root || '.') })
   )
     .map((entry) => entry.path)
-    .filter((path) => !ownedSet.has(path));
+    // A build or another command may be replacing a file of the engine at this
+    // moment: the staging file of that write is no change of anyone's.
+    .filter((path) => !ownedSet.has(path) && !TEMP_PATH_PATTERN.test(path));
   const current = await engineStates(engine, projection.start, [
     ...owned,
     ...changed.filter((path) => applied.has(path)),

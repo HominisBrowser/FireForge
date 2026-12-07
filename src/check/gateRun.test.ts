@@ -11,8 +11,9 @@ import { configureLog, type LogConfig, passthrough } from '../kernel/log.js';
 import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import type { Project } from '../project/index.js';
 import { useTempDir } from '../testing/temp.js';
+import type { CheckReport } from './check.js';
 import type { Declared, Judged, RunContext } from './gateEntries.js';
-import { buildAndRun, decidedCheck } from './gateRun.js';
+import { buildAndRun, checkAndRun, decidedCheck } from './gateRun.js';
 import type { GateEntry, RunRecorder } from './record.js';
 
 const state = vi.hoisted(() => ({
@@ -28,6 +29,13 @@ const state = vi.hoisted(() => ({
   busy: undefined as string | undefined,
   /** How long each lease of a spare was asked to wait, in milliseconds. */
   spareWaits: [] as (number | undefined)[],
+  /** What the check of a gate does. */
+  check: undefined as (() => Promise<unknown>) | undefined,
+}));
+
+vi.mock('./check.js', async (original) => ({
+  ...(await original<typeof import('./check.js')>()),
+  runCheck: () => state.check?.() ?? Promise.reject(new Error('no check was expected')),
 }));
 
 vi.mock('../engine/index.js', async (original) => ({
@@ -63,7 +71,7 @@ vi.mock('../kernel/fs.js', async (original) => {
   return {
     ...actual,
     remove: (path: string) =>
-      state.removeFails !== undefined && path.includes(state.removeFails)
+      state.removeFails !== undefined && path.replaceAll('\\', '/').includes(state.removeFails)
         ? Promise.reject(new Error(`cannot remove ${path}`))
         : actual.remove(path),
   };
@@ -169,6 +177,7 @@ beforeEach(() => {
   state.retry = false;
   state.busy = undefined;
   state.spareWaits = [];
+  state.check = undefined;
   previous = configureLog({ write: () => undefined });
 });
 afterEach(() => {
@@ -398,5 +407,187 @@ describe('the entry of the check', () => {
     const red = decidedCheck(report(['lint'], ['tooling']), 0);
     expect(red).toMatchObject({ status: 'fail', detail: 'failed: lint' });
     expect(red.blocked).toBeUndefined();
+  });
+});
+
+describe('checkAndRun: the check beside the build and the entries', () => {
+  const green: CheckReport = { pass: true, failed: [], inconclusive: [], steps: [], durationMs: 1 };
+  const red: CheckReport = { ...green, pass: false, failed: ['lint'] };
+
+  /** The entries a run began and ended, in order. */
+  function recording(): { recorder: RunRecorder; seen: string[] } {
+    const seen: string[] = [];
+    const recorder: RunRecorder = {
+      begin: (id) => {
+        seen.push(`begin ${id}`);
+        return Promise.resolve();
+      },
+      complete: (entry) => {
+        seen.push(`end ${entry.id}`);
+        return Promise.resolve();
+      },
+      interrupted: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    };
+    return { recorder, seen };
+  }
+
+  /** Runs `entries` with the gate's check, in `w1` alone. */
+  const run = (
+    entries: readonly Declared[],
+    recorder: RunRecorder
+  ): ReturnType<typeof checkAndRun> => {
+    const where = {
+      ...project,
+      config: { gate: { laneWorkers: 1, controlWorkers: 1 } },
+    } as Project;
+    return checkAndRun(
+      where,
+      entries,
+      {
+        workspace: { ...workspaceOf('w1'), project: where },
+        waitMs: undefined,
+        source: 'feedback',
+        recorder,
+      },
+      dir()
+    );
+  };
+
+  const entry = (id: string, started: string[], more: Partial<Declared> = {}): Declared => ({
+    id,
+    deep: false,
+    run: () => {
+      started.push(id);
+      return Promise.resolve(judged('tree'));
+    },
+    ...more,
+  });
+
+  it('has the build and a lane at work while the check is, and reports the check first', async () => {
+    const check = held();
+    state.check = async () => {
+      await check.until;
+      return green;
+    };
+    const { recorder, seen } = recording();
+    const started: string[] = [];
+    const running = run([entry('lane:a', started)], recorder);
+    // The build and the lane ran to their end while the check had not: it ends only when the test lets it.
+    await vi.waitFor(() => {
+      expect(seen).toEqual([
+        'begin check',
+        'begin build',
+        'end build',
+        'begin lane:a',
+        'end lane:a',
+      ]);
+    });
+    check.end();
+    const ran = await running;
+    expect(ran.checked).toMatchObject({ id: 'check', status: 'pass' });
+    expect(ran.entries.map((ended) => [ended.id, ended.status])).toEqual([
+      ['build', 'pass'],
+      ['lane:a', 'pass'],
+    ]);
+    expect(seen.at(-1)).toBe('end check');
+  });
+
+  it('holds a control and a quiet entry until the check has ended, and no other entry', async () => {
+    const check = held();
+    state.check = async () => {
+      await check.until;
+      return green;
+    };
+    const lines: string[] = [];
+    configureLog({ write: (text) => lines.push(text) });
+    const { recorder, seen } = recording();
+    const started: string[] = [];
+    const running = run(
+      [
+        entry('lane:a', started),
+        entry('lane:calm', started, { quiet: true }),
+        entry('control:c', started),
+      ],
+      recorder
+    );
+    await vi.waitFor(() => {
+      expect(lines.join('')).toContain('Gate: lane:calm held until the check has ended.');
+    });
+    expect(started).toEqual(['lane:a']);
+    expect(seen).not.toContain('begin lane:calm');
+    check.end();
+    await running;
+    expect(started).toEqual(['lane:a', 'lane:calm', 'control:c']);
+    // The check had ended before the quiet entry and the control began.
+    expect(seen.indexOf('end check')).toBeLessThan(seen.indexOf('begin lane:calm'));
+    expect(seen.indexOf('end check')).toBeLessThan(seen.indexOf('begin control:c'));
+    expect(lines.join('')).not.toContain('the controls held until');
+  });
+
+  it('holds the controls until the check has ended when the lanes end first', async () => {
+    const check = held();
+    state.check = async () => {
+      await check.until;
+      return green;
+    };
+    const lines: string[] = [];
+    configureLog({ write: (text) => lines.push(text) });
+    const { recorder, seen } = recording();
+    const started: string[] = [];
+    const running = run([entry('lane:a', started), entry('control:c', started)], recorder);
+    await vi.waitFor(() => {
+      expect(lines.join('')).toContain('Gate: the controls held until the check has ended.');
+    });
+    expect(started).toEqual(['lane:a']);
+    expect(seen).toContain('end lane:a');
+    check.end();
+    await running;
+    expect(started).toEqual(['lane:a', 'control:c']);
+    expect(seen.indexOf('end check')).toBeLessThan(seen.indexOf('begin control:c'));
+  });
+
+  it('runs every entry under a red check, which is the check`s red alone', async () => {
+    state.check = () => Promise.resolve(red);
+    const started: string[] = [];
+    const ran = await run(
+      [entry('lane:a', started), entry('control:c', started)],
+      recording().recorder
+    );
+    expect(ran.checked).toMatchObject({ id: 'check', status: 'fail', detail: 'failed: lint' });
+    expect(ran.check).toMatchObject({ pass: false });
+    expect(ran.entries.map((ended) => ended.status)).toEqual(['pass', 'pass', 'pass']);
+    expect(started).toEqual(['lane:a', 'control:c']);
+  });
+
+  it('throws what the check threw only once the entries at work have ended', async () => {
+    const lane = held();
+    state.check = () => Promise.reject(new Error('the check could not run'));
+    const { recorder, seen } = recording();
+    const started: string[] = [];
+    const running = run(
+      [
+        entry('lane:a', started, {
+          run: async () => {
+            started.push('lane:a');
+            await lane.until;
+            return judged('tree');
+          },
+        }),
+      ],
+      recorder
+    );
+    let thrown: unknown;
+    void running.catch((error: unknown) => {
+      thrown = error;
+    });
+    await vi.waitFor(() => {
+      expect(started).toEqual(['lane:a']);
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(thrown).toBeUndefined();
+    lane.end();
+    await expect(running).rejects.toThrow('the check could not run');
+    expect(seen).toContain('end lane:a');
   });
 });

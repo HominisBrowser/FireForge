@@ -17,6 +17,7 @@ import { describe, expect, it } from 'vitest';
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
 import { diskReader } from './disk.js';
 import {
+  appendFileFromStream,
   appendText,
   cloneTree,
   copyFile,
@@ -39,7 +40,6 @@ import {
   walkFiles,
   writeAll,
   writeFile,
-  writeFileFromStream,
   writeFileIfChanged,
   writeLink,
 } from './fs.js';
@@ -116,24 +116,27 @@ describe('writeFile', () => {
     expect(await readText(target)).toBe('two');
   });
 
-  it('publishes a stream only once it ended, and nothing when it failed', async () => {
-    const target = join(dir(), 'archive.bin');
-    async function* good(): AsyncGenerator<Uint8Array> {
-      yield Buffer.from('ab');
-      await Promise.resolve();
-      yield Buffer.from('cd');
+  it('keeps what a stream wrote before it failed, and continues it on the next call', async () => {
+    const target = join(dir(), 'part.bin');
+    async function* chunks(...parts: string[]): AsyncGenerator<Uint8Array> {
+      for (const part of parts) {
+        await Promise.resolve();
+        yield Buffer.from(part);
+      }
     }
-    expect(await writeFileFromStream(target, good())).toBe(4);
-    expect(await readText(target)).toBe('abcd');
-    async function* bad(): AsyncGenerator<Uint8Array> {
+    async function* failing(): AsyncGenerator<Uint8Array> {
       yield Buffer.from('partial');
       await Promise.resolve();
       throw new Error('connection reset');
     }
-    await expect(writeFileFromStream(join(dir(), 'broken.bin'), bad())).rejects.toThrow(
+    await expect(appendFileFromStream(target, failing(), { restart: true })).rejects.toThrow(
       'connection reset'
     );
-    expect(await readdir(dir())).toEqual(['archive.bin']);
+    expect(await readText(target)).toBe('partial');
+    expect(await appendFileFromStream(target, chunks('-ab', 'cd'), { restart: false })).toBe(5);
+    expect(await readText(target)).toBe('partial-abcd');
+    expect(await appendFileFromStream(target, chunks('new'), { restart: true })).toBe(3);
+    expect(await readText(target)).toBe('new');
   });
 
   it('writes every byte of a chunk the file system takes in pieces', async () => {

@@ -11,6 +11,7 @@ import { bootstrap } from './bootstrap.js';
 import { build } from './build.js';
 import { check } from './check.js';
 import { config } from './config.js';
+import { control } from './control.js';
 import { discard } from './discard.js';
 import { doctor } from './doctor.js';
 import { download } from './download.js';
@@ -66,6 +67,7 @@ export const commands: readonly Command[] = [
   build,
   run,
   test,
+  control,
   gate,
   scenes,
   watch,

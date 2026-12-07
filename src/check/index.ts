@@ -5,7 +5,8 @@
  * own steps, as one result. `gate` is `check` plus a build and the declared
  * tests on a clean committed tree; a pass moves `refs/fireforge/verified`.
  */
-export { checkJson, renderCheck, runCheck } from './check.js';
+export { type Affected, affectedJson, affectedTests, renderAffected } from './affected.js';
+export { checkJson, renderCheck, renderCheckSummary, runCheck } from './check.js';
 export { runGate } from './gate.js';
 export { acceptGate } from './gateAccept.js';
 export {

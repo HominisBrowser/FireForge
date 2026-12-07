@@ -151,6 +151,49 @@ describe('a pool workspace', () => {
     ).toBe('none');
   });
 
+  it('lets two deployments of one process into one workspace follow each other, neither waiting for a lock', async () => {
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': JSON.stringify({
+          version: 1,
+          componentPrefix: 'moz-',
+          custom: {
+            'moz-test-chip': {
+              description: 'A chip',
+              targetPath: 'toolkit/content/widgets/moz-test-chip',
+              register: true,
+              localized: false,
+            },
+          },
+        }),
+        'components/custom/moz-test-chip/moz-test-chip.mjs':
+          'export default class MozTestChip extends HTMLElement {}\n' +
+          'customElements.define("moz-test-chip", MozTestChip);\n',
+      },
+    });
+    // A gate's check and its build each begin with a deployment, at the same
+    // moment and with no time to wait for the other's lock.
+    const [first, second] = await withWorkspace(
+      project,
+      { command: 'build' },
+      async (workspace) => {
+        // The lease deployed the component; a new version is owed again.
+        await writeTree(project.root, {
+          'components/custom/moz-test-chip/moz-test-chip.mjs':
+            'export default class MozTestChip extends HTMLElement {}\n' +
+            'customElements.define("moz-test-chip", MozTestChip);\n// second version\n',
+        });
+        return Promise.all([
+          deployComponents(workspace, { waitMs: 0 }),
+          deployComponents(workspace, { waitMs: 0 }),
+        ]);
+      }
+    );
+    expect(first.changed).toBe(true);
+    expect(second.changed).toBe(false);
+    expect(second.components.map((component) => component.status)).toEqual(['current']);
+  });
+
   it('takes away what an earlier checkout deployed when the next has no furnace.json', async () => {
     const withComponent = await makeSourceProject(
       dir(),
@@ -341,6 +384,41 @@ describe('the check a command makes right before its workspace is prepared', () 
       (workspace) => Promise.resolve(workspace.name)
     );
     expect(await later).toBe('unbuilt');
+    leave();
+    await holder;
+    expect(await spare).toEqual({ taken: true, result: 'w1' });
+  });
+});
+
+describe('a spare that rules workspaces out', () => {
+  it('says so in the line, so a later command takes a free one of them while the spare waits', async () => {
+    const project = await makeSourceProject(dir(), { files: { 'src/browser/new.js': 'A\n' } });
+    await writeTree(await lease(project, undefined), { 'obj-fireforge/config.status': '' });
+    await addWorkspace(project.host, 'w2', { pin: project.config.firefox });
+    await writeTree(await lease(project, 'w2'), { 'obj-fireforge/config.status': '' });
+    let entered = (): void => undefined;
+    let leave = (): void => undefined;
+    const inside = new Promise<void>((resolve) => (entered = resolve));
+    const holder = withWorkspace(project, { command: 'build', workspace: 'w1' }, () => {
+      entered();
+      return new Promise<void>((resolve) => (leave = resolve));
+    });
+    await inside;
+    const spare = withSpareWorkspace(
+      project,
+      { command: 'gate', except: ['w2'], waitMs: 60_000 },
+      (workspace) => Promise.resolve(workspace.name)
+    );
+    await waitUntil(
+      async () => (await readPoolWaiters(project.host)).length === 1,
+      'the spare to stand in the line'
+    );
+    // The spare ahead of it would not take w2, so the later command does not wait behind it.
+    expect(
+      await withWorkspace(project, { command: 'test', waitMs: 0 }, (workspace) =>
+        Promise.resolve(workspace.name)
+      )
+    ).toBe('w2');
     leave();
     await holder;
     expect(await spare).toEqual({ taken: true, result: 'w1' });

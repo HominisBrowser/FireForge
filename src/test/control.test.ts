@@ -290,6 +290,20 @@ describe('what a mutated run holds beyond its failing assertions', () => {
     expect(unaccounted(['x'], mutatedRun([], 'crash'))).toContain('a ended as crash');
   });
 
+  it('names the file whose browser stopped answering, not only that the dispatch crashed', () => {
+    const hung = {
+      test: 'a/browser_hang.js',
+      started: true,
+      finished: false,
+      status: 'TIMEOUT',
+      timedOut: true,
+      failures: [],
+    };
+    expect(unaccounted(['x'], mutatedRun([hung], 'crash'))).toBe(
+      'expected "x" and nothing else; besides its failing assertions the run had a/browser_hang.js timed out'
+    );
+  });
+
   it('takes an allowed label that is what the harness said of a file that timed out, and no such label for a crash', () => {
     const ended = (status: string, message: string): Record<string, unknown>[] => [
       {
@@ -453,5 +467,33 @@ describe('greenFor', () => {
     expect(take(green(), plan({ dispatches: [dispatch(A), dispatch(B)] }))).toBeUndefined();
     expect(take(green(), plan({ repeat: 2 }))).toBeUndefined();
     expect(take(green(), plan({ env: { SUITE_SETTING: 'on' } }))).toBeUndefined();
+  });
+
+  it('takes an invocation that ran the files of the plan among others only under the file rule', () => {
+    const both = green({ dispatches: [{ suite: 'mochitest', paths: [B, A], restart: false }] });
+    expect(take(both)).toBeUndefined();
+    expect(greenFor(plan(), [both], 'tree-1', 'built-1', 'file')?.from).toBe('lane:a');
+    // Still the same suite, the same restart mode, every file of the plan, and the same tree and build.
+    const other: GreenRun['dispatches'][number] = {
+      suite: 'xpcshell',
+      paths: [A, B],
+      restart: false,
+    };
+    expect(
+      greenFor(plan(), [green({ dispatches: [other] })], 'tree-1', 'built-1', 'file')
+    ).toBeUndefined();
+    const restarting = green({
+      dispatches: [{ suite: 'mochitest', paths: [A, B], restart: true }],
+    });
+    expect(greenFor(plan(), [restarting], 'tree-1', 'built-1', 'file')).toBeUndefined();
+    const two = plan({
+      dispatches: [{ suite: 'mochitest', paths: [A, 'browser/test/browser_c.js'], restart: false }],
+    });
+    expect(greenFor(two, [both], 'tree-1', 'built-1', 'file')).toBeUndefined();
+    expect(greenFor(plan(), [both], 'tree-1', 'built-2', 'file')).toBeUndefined();
+  });
+
+  it('takes nothing under the run rule', () => {
+    expect(greenFor(plan(), [green()], 'tree-1', 'built-1', 'run')).toBeUndefined();
   });
 });

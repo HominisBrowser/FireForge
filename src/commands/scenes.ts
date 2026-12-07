@@ -10,7 +10,8 @@ const diff = defineCommand({
     'Compares every PNG file directly in <after> with the file of the same name in <before>, ' +
     'as the gate compares the scenes of a lane with those of the verified commit: a scene is ' +
     'the same, changed (with the share of its pixels that differ and the rectangle holding ' +
-    'them), resized, added or removed, or renamed when a removed and an added file hold the ' +
+    'them; also when they are dense in one region), small (some pixels differ, too few or too scattered ' +
+    'to count), resized, added or removed, or renamed when a removed and an added file hold the ' +
     'same bytes. Inside a project, the tolerance, the masks and the ' +
     'volatile scenes of the first gate lane that declares scenes apply; elsewhere the default ' +
     'tolerance does. It exits 0 whether or not scenes differ. --out writes the page with the ' +

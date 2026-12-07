@@ -16,12 +16,14 @@ const dir = useTempDir();
 const logged = useMachSandbox();
 
 const PANEL = 'browser/base/content/panel.mjs';
+/** The stand-in watch stays up until this file appears in the engine, so no test races its end. */
+const DONE = '.mach-state/watch-done';
+const endWatch = (engineDir: string): Promise<void> => writeFile(join(engineDir, DONE), '');
 
 describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
   it('brings owned files edited during the watch into the leased engine', async () => {
-    // The stand-in watch stays up long enough for two edits to be followed.
     await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
-      '.mach-state/script-watch.json': JSON.stringify({ stdout: ['watching'], sleep: 2 }),
+      '.mach-state/script-watch.json': JSON.stringify({ stdout: ['watching'], waitFor: DONE }),
     });
     const project = await makeSourceProject(dir(), {
       files: { [`src/${PANEL}`]: 'export const panel = "first";\n' },
@@ -41,19 +43,30 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
         [`src/${PANEL}`]: 'export const panel = "second, edited";\n',
         'src/browser/base/content/added.mjs': 'export {};\n',
       });
-      await sleep(500);
-      expect(await engineFile(PANEL)).toContain('"second, edited"');
-      expect(await engineFile('browser/base/content/added.mjs')).toBe('export {};\n');
+      // A busy host follows an edit late: the wait is on the engine files, not on a time.
+      await waitUntil(
+        async () =>
+          (await engineFile(PANEL)).includes('"second, edited"') &&
+          (await engineFile('browser/base/content/added.mjs').catch(() => '')) === 'export {};\n',
+        'both edits to reach the engine',
+        8_000
+      );
       await rm(join(project.root, 'src/browser/base/content/added.mjs'));
+      await waitUntil(
+        async () =>
+          (await engineFile('browser/base/content/added.mjs').catch(() => undefined)) === undefined,
+        'the removal to reach the engine',
+        8_000
+      );
+      await endWatch(workspace.engineDir);
       await watching;
-      await expect(engineFile('browser/base/content/added.mjs')).rejects.toThrow();
       expect(logged()).toContain('Brought 2 changed file(s) into workspace "w1".');
     });
   }, 60_000);
 
   it('brings in an edit made after the workspace was leased and before the watch began', async () => {
     await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
-      '.mach-state/script-watch.json': JSON.stringify({ stdout: ['watching'], sleep: 2 }),
+      '.mach-state/script-watch.json': JSON.stringify({ stdout: ['watching'], waitFor: DONE }),
     });
     const project = await makeSourceProject(dir(), {
       files: { [`src/${PANEL}`]: 'export const panel = "first";\n' },
@@ -73,13 +86,14 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
         'the early edit to reach the engine',
         8_000
       );
+      await endWatch(workspace.engineDir);
       await watching;
     });
   }, 60_000);
 
   it('tries a refresh that failed again without another edit, and follows a mode change', async () => {
     await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
-      '.mach-state/script-watch.json': JSON.stringify({ stdout: ['watching'], sleep: 12 }),
+      '.mach-state/script-watch.json': JSON.stringify({ stdout: ['watching'], waitFor: DONE }),
     });
     const project = await makeSourceProject(dir(), {
       files: { [`src/${PANEL}`]: 'export const panel = "first";\n' },
@@ -124,6 +138,7 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
           8_000
         );
       }
+      await endWatch(workspace.engineDir);
       await watching;
     });
   }, 60_000);

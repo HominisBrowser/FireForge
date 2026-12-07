@@ -10,7 +10,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
@@ -313,10 +313,12 @@ describe('links among release outputs', () => {
       copy,
       root,
       {
-        stagedAt: (target) =>
-          target === root || target.startsWith(`${root}/`)
-            ? join(copy, relative(root, target))
-            : undefined,
+        stagedAt: (target) => {
+          const inside = relative(root, target);
+          return inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)
+            ? undefined
+            : join(copy, inside);
+        },
         path: 'dist',
       },
       materialized
@@ -341,7 +343,8 @@ describe('links among release outputs', () => {
     ]);
     const library = await lstat(join(copy, 'bin/libonnx.dylib'));
     expect(library.isFile()).toBe(true);
-    expect(library.mode & 0o777).toBe(0o755);
+    // Windows keeps no permission bits.
+    if (process.platform !== 'win32') expect(library.mode & 0o777).toBe(0o755);
     expect(await readFile(join(copy, 'bin/libonnx.dylib'), 'utf8')).toBe('library bytes\n');
     expect(await readFile(join(copy, 'bin/leaving'), 'utf8')).toBe('built outside dist\n');
     // A relative link to something exported with it stays a link.

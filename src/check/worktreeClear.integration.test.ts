@@ -16,6 +16,7 @@ import { leaseWorkspace, workspaceLockPath } from '../engine/index.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
+import { escapeRegExp } from '../kernel/text.js';
 import { hostPaths, loadProject } from '../project/index.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import {
@@ -192,7 +193,7 @@ describe('fireforge worktree clear', () => {
     expect(dry.exitCode).toBe(ExitCode.SUCCESS);
     expect(dry.stdout.trimEnd().split('\n')).toEqual([
       expect.stringMatching(
-        new RegExp(`^Would remove worktree ${done} \\(done, [0-9a-f]{12}\\)\\.$`)
+        new RegExp(`^Would remove worktree ${escapeRegExp(done)} \\(done, [0-9a-f]{12}\\)\\.$`)
       ) as string,
       expect.stringMatching(/^Would delete branch done \([0-9a-f]{12}\)\.$/) as string,
       expect.stringMatching(/^Would delete branch merged-loose \([0-9a-f]{12}\)\.$/) as string,
@@ -265,43 +266,51 @@ describe('fireforge worktree clear', () => {
     expect(await exists(done)).toBe(true);
   }, 120_000);
 
-  it('leaves a worktree a process runs from, and one that holds an engine git does not see', async () => {
-    const repo = await repository();
-    const { main } = repo;
-    const used = await repo.add('used');
-    const engine = await repo.add('with-engine');
-    await appendFile(join(main, '.git', 'info', 'exclude'), 'engine/\n');
-    await mkdir(join(engine, 'engine', '.git'), { recursive: true });
-    // The process names the worktree itself, as a watcher given its directory does.
-    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', used]);
-    try {
-      await once(child, 'spawn');
-      const cleared = json(await repo.cli(main, 'worktree', 'clear', '--idle-for', '0s', '--json'));
-      expect(cleared).toMatchObject({
-        worktrees: {
-          removed: [],
-          left: [
-            { path: main },
-            {
-              path: used,
-              reasons: ['running'],
-              detail: `a process runs from it: PID ${child.pid ?? 0}`,
-            },
-            {
-              path: engine,
-              reasons: ['engine'],
-              detail: 'holds an engine/ checkout, whose edits git does not see here',
-            },
-          ],
-        },
-      });
-    } finally {
-      child.kill('SIGKILL');
-      await once(child, 'exit');
-    }
-    expect(await exists(used)).toBe(true);
-    expect(await exists(engine)).toBe(true);
-  }, 120_000);
+  // The processes that run from a worktree are read from the process table, which FireForge
+  // lists with `ps` on macOS and Linux and cannot list on Windows.
+  it.skipIf(process.platform === 'win32')(
+    'leaves a worktree a process runs from, and one that holds an engine git does not see',
+    async () => {
+      const repo = await repository();
+      const { main } = repo;
+      const used = await repo.add('used');
+      const engine = await repo.add('with-engine');
+      await appendFile(join(main, '.git', 'info', 'exclude'), 'engine/\n');
+      await mkdir(join(engine, 'engine', '.git'), { recursive: true });
+      // The process names the worktree itself, as a watcher given its directory does.
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', used]);
+      try {
+        await once(child, 'spawn');
+        const cleared = json(
+          await repo.cli(main, 'worktree', 'clear', '--idle-for', '0s', '--json')
+        );
+        expect(cleared).toMatchObject({
+          worktrees: {
+            removed: [],
+            left: [
+              { path: main },
+              {
+                path: used,
+                reasons: ['running'],
+                detail: `a process runs from it: PID ${child.pid ?? 0}`,
+              },
+              {
+                path: engine,
+                reasons: ['engine'],
+                detail: 'holds an engine/ checkout, whose edits git does not see here',
+              },
+            ],
+          },
+        });
+      } finally {
+        child.kill('SIGKILL');
+        await once(child, 'exit');
+      }
+      expect(await exists(used)).toBe(true);
+      expect(await exists(engine)).toBe(true);
+    },
+    120_000
+  );
 
   it('never removes the checkout it runs in or the one holding the default branch', async () => {
     const repo = await repository();
@@ -605,7 +614,9 @@ describe('fireforge gate with worktree.clear set to after-gate', () => {
     const lines = passed.stdout.trimEnd().split('\n');
     expect(lines.at(-1)).toMatch(/^FIREFORGE-VERDICT: PASS result=verified /);
     expect(lines.slice(-3, -1)).toEqual([
-      expect.stringMatching(new RegExp(`^Removed worktree ${repo.done} \\(done, `)) as string,
+      expect.stringMatching(
+        new RegExp(`^Removed worktree ${escapeRegExp(repo.done)} \\(done, `)
+      ) as string,
       expect.stringMatching(/^Deleted branch done \(/) as string,
     ]);
     expect(await exists(repo.done)).toBe(false);

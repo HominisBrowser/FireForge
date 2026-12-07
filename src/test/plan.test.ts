@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import {
   checkMachArgument,
+  cutChunks,
   globBase,
   isGlob,
   normalizeRequest,
@@ -14,6 +15,7 @@ import {
   planTests,
   resolveTests,
   shuffled,
+  type Suite,
 } from './plan.js';
 
 const dir = useTempDir();
@@ -258,6 +260,51 @@ describe('planDispatches', () => {
   });
 });
 
+describe('cutChunks', () => {
+  const browser = (path: string): { path: string; suite: Suite } => ({ path, suite: 'mochitest' });
+  const unit = (path: string): { path: string; suite: Suite } => ({ path, suite: 'xpcshell' });
+  const files = (directory: string, count: number): { path: string; suite: Suite }[] =>
+    Array.from({ length: count }, (_, index) => browser(`${directory}/browser_${index}.js`));
+  const sizes = (chunks: readonly unknown[][]): number[] => chunks.map((chunk) => chunk.length);
+
+  it('cuts between files where each has a browser of its own, in plan order and evenly', () => {
+    const tests = files('a', 7);
+    const chunks = cutChunks(tests, 'shards', 3);
+    expect(sizes(chunks)).toEqual([2, 2, 3]);
+    expect(chunks.flat()).toEqual(tests);
+    expect(sizes(cutChunks(tests, 'standalone', 2))).toEqual([3, 4]);
+    // More browsers than files: a file each.
+    expect(sizes(cutChunks(files('a', 2), 'shards', 6))).toEqual([1, 1]);
+  });
+
+  it('keeps the files of a directory in one browser where one browser runs a directory', () => {
+    const tests = [...files('a', 5), ...files('b', 2), ...files('c', 2), ...files('d', 1)];
+    const chunks = cutChunks(tests, 'one-browser', 3);
+    expect(sizes(chunks)).toEqual([5, 2, 3]);
+    for (const chunk of chunks) {
+      for (const other of chunks) {
+        if (chunk === other) continue;
+        const directories = new Set(chunk.map((test) => test.path.split('/')[0]));
+        expect(other.some((test) => directories.has(test.path.split('/')[0]))).toBe(false);
+      }
+    }
+    // One directory is one browser, however many are allowed.
+    expect(sizes(cutChunks(files('a', 9), 'one-browser', 4))).toEqual([9]);
+  });
+
+  it('keeps the xpcshell files together, and cuts nothing for one browser or beside a reftest list', () => {
+    const tests = [...files('a', 2), unit('u/test_x.js'), unit('u/test_y.js'), unit('u/test_z.js')];
+    expect(cutChunks(tests, 'shards', 4).map((chunk) => chunk.map((test) => test.suite))).toEqual([
+      ['mochitest'],
+      ['mochitest'],
+      ['xpcshell', 'xpcshell', 'xpcshell'],
+    ]);
+    expect(sizes(cutChunks(tests, 'shards', 1))).toEqual([5]);
+    const withList = [...tests, { path: 'layout/reftest.list', suite: 'generic' as const }];
+    expect(sizes(cutChunks(withList, 'shards', 4))).toEqual([6]);
+  });
+});
+
 describe('shuffled', () => {
   it('permutes deterministically by seed without changing its input', () => {
     const items = Array.from({ length: 12 }, (_, index) => index);
@@ -309,6 +356,26 @@ describe('planTests', () => {
     ]);
   });
 
+  it('plans one browser unless more are asked for, and then a chunk per browser with its own invocations', async () => {
+    const root = await engine();
+    const request = { paths: [FORK, 'browser/modules/test/unit'] };
+    expect((await planTests(root, request)).chunks).toBeUndefined();
+    expect((await planTests(root, { ...request, browsers: 1 })).chunks).toBeUndefined();
+    const plan = await planTests(root, { ...request, browsers: 3 });
+    expect(plan.chunks?.map((chunk) => [chunk.index, chunk.tests.length])).toEqual([
+      [1, 1],
+      [2, 1],
+      [3, 2],
+    ]);
+    expect(plan.chunks?.map((chunk) => chunk.dispatches.map((entry) => entry.suite))).toEqual([
+      ['mochitest'],
+      ['mochitest'],
+      ['xpcshell'],
+    ]);
+    expect(plan.dispatches).toEqual(plan.chunks?.flatMap((chunk) => chunk.dispatches));
+    expect(plan.tests).toEqual(plan.chunks?.flatMap((chunk) => chunk.tests));
+  });
+
   it.each([
     [{ paths: [] }, 'at least one test path'],
     [{ paths: [FORK], env: { FIREFORGE_TEST_RUN: 'x' } }, 'cannot set FIREFORGE_TEST_RUN'],
@@ -319,6 +386,9 @@ describe('planTests', () => {
       'reftest manifests have no coverage',
     ],
     [{ paths: [FORK], machArgs: ['--headless'] }, 'is not accepted'],
+    [{ paths: [FORK], browsers: 0 }, '--browsers must be at least 1'],
+    [{ paths: [FORK], browsers: 2, headed: true }, 'needs headless runs'],
+    [{ paths: [FORK], browsers: 2, coverageDir: '/tmp/cov' }, 'one browser at a time'],
   ])('refuses %j', async (request, message) => {
     const root = await engine();
     await expect(planTests(root, request)).rejects.toMatchObject({

@@ -11,21 +11,25 @@ import { join, posix } from 'node:path';
 import { resolveRevision } from '../git/index.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, readBytes } from '../kernel/fs.js';
+import type { Transaction } from '../kernel/journal.js';
 import { isRecord, type JsonObject } from '../kernel/json.js';
 import type { TrackedFiles } from '../project/index.js';
 import {
   componentDir,
   type ComponentKind,
+  CUSTOM_ELEMENTS_JS,
   editFurnaceConfig,
   findComponent,
   ftlDir,
   ftlResourceDir,
   type FurnaceConfig,
   type FurnaceProject,
+  jarSourceDir,
   loadFurnaceConfig,
   section,
   tagProblem,
   WIDGETS_DIR,
+  WIDGETS_JAR,
 } from './config.js';
 import {
   type FurnaceWorkspace,
@@ -34,6 +38,7 @@ import {
   upstreamFiles,
 } from './deploy.js';
 import { type EditOptions, editProject, type EditResult } from './edit.js';
+import { planJar, unregisterElement } from './registration.js';
 import {
   componentSources,
   removeTestScaffold,
@@ -342,9 +347,36 @@ export async function renameComponent(
 }
 
 /**
+ * Takes a custom component's registrations out of the tracked copies of the
+ * two files it registers in: its tag's entries in `customElements.js` and the
+ * `jar.mn` lines whose source lies in its directory. A copy that holds none,
+ * or that the project does not track (in source mode, an upstream file
+ * without an owned copy reads as upstream's), is left as it is.
+ */
+async function unregisterTracked(
+  tracked: TrackedFiles,
+  tx: Transaction,
+  name: string,
+  targetPath: string
+): Promise<void> {
+  const edits: [string, (text: string) => string][] = [
+    [CUSTOM_ELEMENTS_JS, (text) => unregisterElement(text, name)],
+    [WIDGETS_JAR, (text) => planJar(text, [], [jarSourceDir(targetPath)])],
+  ];
+  for (const [path, edit] of edits) {
+    const text = await tracked.read(path);
+    if (text === undefined) continue;
+    const next = edit(text);
+    if (next !== text) await tracked.write(tx, path, next, { expected: text });
+  }
+}
+
+/**
  * Removes a component: its directory, its `furnace.json` entry and the
- * validation exceptions recorded for it, its tests, and its typing entries.
- * The next deployment takes it out of the engine.
+ * validation exceptions recorded for it, its tests, its typing entries, and,
+ * for a custom component, the entries it has in the tracked copies of
+ * `customElements.js` and `jar.mn`, which would otherwise name files that are
+ * gone. The next deployment takes it out of the engine.
  *
  * @param project - The project
  * @param tracked - The project's tracked engine files
@@ -361,6 +393,7 @@ export async function removeComponent(
   return editProject(project, `removing component ${name}`, options, async (tx, view) => {
     const config = await loadFurnaceConfig(project);
     const { kind } = findComponent(config, name);
+    const custom = config.custom[name];
     const users = Object.entries(config.custom)
       .filter(([, entry]) => entry.composes?.includes(name) === true)
       .map(([user]) => user);
@@ -387,6 +420,7 @@ export async function removeComponent(
         testScaffold(name, project.config.binaryName, style, project.config.license)
       );
     }
+    if (custom !== undefined) await unregisterTracked(tracked, tx, name, custom.targetPath);
     await writeTypingFiles(project, next, tracked, tx, view);
     return [];
   });

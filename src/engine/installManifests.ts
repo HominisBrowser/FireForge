@@ -38,10 +38,13 @@ export type Delivery =
   /** No install manifest names it. */
   | 'unlisted';
 
-interface Install {
+/** One place the build installs a source file at. */
+export interface Install {
+  /** Whether the build installs a symlink to the source, and not a copy or a preprocessed file. */
   symlink: boolean;
   /** Absolute installed path, or undefined when the manifest's install base is unknown. */
   destination: string | undefined;
+  /** Whether `mach test` installs it when a run starts: a file of the tests, not of the browser. */
   atTest: boolean;
 }
 
@@ -160,17 +163,13 @@ async function linksTo(destination: string | undefined, source: string): Promise
 }
 
 /**
- * How one engine file reaches the built browser.
+ * Every place the build installs one engine file at, by a manifest entry of
+ * its own or through a pattern.
  *
  * @param index - From {@link readInstallIndex}
- * @param engineDir - The engine
  * @param path - Engine-relative path
  */
-export async function deliveryOf(
-  index: InstallIndex,
-  engineDir: string,
-  path: string
-): Promise<Delivery> {
+export function installsOf(index: InstallIndex, path: string): Install[] {
   const installs = [...(index.files.get(path) ?? [])];
   for (const pattern of index.patterns) {
     if (!path.startsWith(`${pattern.base}/`)) continue;
@@ -182,6 +181,22 @@ export async function deliveryOf(
       atTest: pattern.atTest,
     });
   }
+  return installs;
+}
+
+/**
+ * How one engine file reaches the built browser.
+ *
+ * @param index - From {@link readInstallIndex}
+ * @param engineDir - The engine
+ * @param path - Engine-relative path
+ */
+export async function deliveryOf(
+  index: InstallIndex,
+  engineDir: string,
+  path: string
+): Promise<Delivery> {
+  const installs = installsOf(index, path);
   if (installs.length === 0) return 'unlisted';
   if (installs.every((install) => install.atTest)) return 'at-test';
   const source = join(engineDir, path);

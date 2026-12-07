@@ -24,7 +24,7 @@ export const build = defineCommand({
     const waitMs = lockWaitMs(opts.waitLock);
     const { workspace, result } = await withWorkspace(
       project,
-      { command: 'build', workspace: opts.workspace, waitMs },
+      { command: 'build', workspace: opts.workspace, waitMs, giveBack: true },
       async (leased) => {
         await deployComponents(leased, { waitMs });
         const built = await buildWorkspace(leased, { ui: opts.ui, jobs: opts.jobs, waitMs });

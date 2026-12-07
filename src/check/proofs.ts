@@ -6,21 +6,27 @@
  * its mutation is applied. That stays true while the control's own inputs
  * are what they were: its diff, its declaration, the files the diff patches,
  * what its `test` selects and what that can reach, the FireForge build and
- * the pinned Firefox. What a test can reach is, in the directory it lives in,
- * every file but the other tests (a test that names one counts, and so does
- * a test a manifest mentions), a test manifest above the directory and the
- * `moz.build` files that register it, and the files a manifest of the
- * directory installs from outside it. A `test` that is a glob, a directory
- * or a manifest has everything below its directory as inputs.
- * So a proof made on one tree stands for another when none of those differs
- * between the two, and the gate runs only the controls without one.
+ * the pinned Firefox. A regular test file reaches the part of its
+ * directory's manifests that applies to it, what that part installs, the
+ * scripts it loads (`head.js` of the directory, its `head` entries and what
+ * each loads with `loadSubScript`, followed statically) and the files they
+ * name; a test manifest above the directory and the `moz.build` files that
+ * register it count too. What cannot be read that way (a name computed at
+ * run time, a manifest that does not read, a test that is no text) keeps
+ * the wider reach: every file of the directory but the other tests it does
+ * not name, and what every manifest of it installs from outside it. A `test`
+ * that is a glob, a directory or a manifest has everything below its
+ * directory as inputs. So a proof made on one tree stands for another when
+ * none of those differs between the two, and the gate runs only the controls
+ * without one.
  *
  * A file a component deployment writes into the engine has no one file in
  * the checkout behind it: which component file lands where is decided by
  * `furnace.json` and by what the components hold. A control whose diff
- * patches such a file (under a component's engine directory, under the
- * Fluent directory, or a registration file the deployment edits) therefore
- * has `furnace.json` and every component directory as inputs, under the
+ * patches one component has `furnace.json` and what that component reaches
+ * as inputs: its directory, the fragments it includes and the components it
+ * names. One whose diff patches a shared fragment, a Fluent file or a
+ * registration file the deployment edits has every component directory, under the
  * mapping of the tree it was caught on as well as under the gated tree's.
  *
  * A proof is taken only from where it can have been made: for the gated
@@ -37,16 +43,14 @@
  * newer run in this checkout that was not caught, of the control as
  * declared, outweighs every older proof.
  */
-import { isUtf8 } from 'node:buffer';
-import { basename, join, posix as posixPath, relative } from 'node:path';
+import { join, posix as posixPath, relative } from 'node:path';
 
 import { cliVersion } from '../cli/version.js';
 import type { GateConfig, GateLane } from '../config/index.js';
 import { ftlDir, loadFurnaceConfig } from '../furnace/index.js';
-import { changedPaths, isAncestor, listTree, readBlobs, resolveRevision } from '../git/index.js';
-import { exists, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
+import { changedPaths, isAncestor, readBlobs, resolveRevision } from '../git/index.js';
+import { exists, readBytesIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import { isRecord, parseJson } from '../kernel/json.js';
 import { mutationRoots } from '../mode/index.js';
 import type { Project } from '../project/index.js';
 import {
@@ -58,14 +62,29 @@ import {
   readControlRuns,
 } from '../test/index.js';
 import {
-  installedBy,
-  isManifestName,
-  isTestFile,
-  namesFile,
-  type Selection,
-  selectionOf,
-  withoutHeaders,
-} from './testDirectory.js';
+  add,
+  type CausedChange,
+  type Context,
+  type InputChange,
+  type Inputs,
+  inRepository,
+  type ReachRule,
+  type StandingHead,
+  type TestPlace,
+} from './proofContext.js';
+import {
+  componentsDir,
+  deploymentWrites,
+  furnaceFile,
+  landing,
+  type Mapping,
+  mappingOf,
+  posix,
+  type Root,
+} from './proofMapping.js';
+import { countedInputs } from './proofReach.js';
+import { type Selection, selectionOf } from './testDirectory.js';
+export type { CausedChange, InputChange, StandingHead } from './proofContext.js';
 
 type Control = NonNullable<GateConfig['controls']>[number];
 
@@ -83,12 +102,6 @@ export interface OwedControl {
   inputs?: InputChange[];
   /** How many inputs changed in all. */
   inputCount?: number;
-}
-
-/** An input of a control that changed. */
-export interface InputChange {
-  /** The repository path. */
-  path: string;
 }
 
 /** A proof that stands for the tree it was asked about. */
@@ -113,8 +126,6 @@ export interface ControlStanding {
 const NAMED_PATHS = 3;
 /** Changed inputs an owed control lists. */
 const LISTED_INPUTS = 50;
-
-const posix = (path: string): string => toPosixPath(path).replace(/^\.\//, '');
 
 const sameSet = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && [...a].sort().every((value, index) => value === [...b].sort()[index]);
@@ -169,64 +180,6 @@ const runsOf = (runs: readonly ControlRun[], control: Control): ControlRun[] =>
 const quoted = (labels: readonly string[]): string =>
   labels.map((label) => JSON.stringify(label)).join(', ');
 
-/** A directory of the checkout that stands for an engine directory, and where it lands. */
-interface Root {
-  /** The repository path of the directory. */
-  directory: string;
-  /** The engine directory its files land in; empty for the source root. */
-  engine: string;
-}
-
-/**
- * A directory a control's tests are in, as the repository holds it. Its
- * manifests are read, to see what they install from outside it and, for a
- * test that runs alone, which other tests they mention.
- */
-interface TestPlace {
-  /** The repository path of the directory. */
-  directory: string;
-  /** Its engine path; empty at the engine's top. */
-  engine: string;
-  /** The root it lies in: where it counts whole when it cannot be read. */
-  root: string;
-  /** The repository path of the one test the control runs there; undefined when it runs every test beneath the directory. */
-  test: string | undefined;
-}
-
-/**
- * The repository paths a control's proof depends on: single files, whole
- * directories, the test manifests of directories, and the directories its
- * test lives in, where the content decides what else counts.
- */
-interface Inputs {
-  files: Set<string>;
-  directories: string[];
-  /** Directories whose test manifests count whole: those above a test's directory. */
-  manifestDirectories: string[];
-  places: TestPlace[];
-  /** Where the checkout's files land in the engine. */
-  roots: Root[];
-}
-
-const under = (directories: readonly string[], path: string): boolean =>
-  directories.some((directory) => path === directory || path.startsWith(`${directory}/`));
-
-/** Whether a test lies in a directory that holds the one test a control runs alone. */
-const alone = (place: TestPlace, path: string): boolean =>
-  place.test !== undefined && path.startsWith(`${place.directory}/`);
-
-/** Whether a changed path counts whatever it holds. */
-function whole(inputs: Inputs, path: string): boolean {
-  if (inputs.files.has(path) || under(inputs.directories, path)) return true;
-  if (isManifestName(path) && inputs.manifestDirectories.includes(posixPath.dirname(path))) {
-    return true;
-  }
-  // Beside a test that runs alone, every file counts but another test.
-  return inputs.places.some(
-    (place) => alone(place, path) && !isTestFile(path.slice(path.lastIndexOf('/') + 1))
-  );
-}
-
 const sameRoot = (a: Root, b: Root): boolean =>
   a.directory === b.directory && a.engine === b.engine;
 
@@ -234,92 +187,16 @@ const samePlace = (a: TestPlace, b: TestPlace): boolean =>
   a.directory === b.directory && a.engine === b.engine && a.root === b.root && a.test === b.test;
 
 const union = (a: Inputs, b: Inputs): Inputs => ({
-  files: new Set([...a.files, ...b.files]),
-  directories: [...new Set([...a.directories, ...b.directories])],
+  files: new Map([...b.files, ...a.files]),
+  directories: new Map([...b.directories, ...a.directories]),
   manifestDirectories: [...new Set([...a.manifestDirectories, ...b.manifestDirectories])],
   places: [
     ...a.places,
     ...b.places.filter((place) => !a.places.some((one) => samePlace(one, place))),
   ],
   roots: [...a.roots, ...b.roots.filter((root) => !a.roots.some((one) => sameRoot(one, root)))],
+  components: new Set([...a.components, ...b.components]),
 });
-
-/** Registration files a component deployment edits in the engine, by file name. */
-const DEPLOYMENT_EDITED = new Set(['jar.mn', 'customElements.js']);
-
-/** Where a tree's checkout files land in the engine. */
-interface Mapping {
-  /** The source root and each component directory, with the engine directory its files are found in. */
-  roots: readonly { directory: string; engine: string }[];
-  /** The engine directory the components' Fluent files deploy into; undefined without components. */
-  fluent: string | undefined;
-}
-
-/** The head a proof is weighed against. */
-export interface StandingHead {
-  tree: string;
-  /** The checked-out commit; without it only a proof made on this very tree stands. */
-  commit?: string | undefined;
-}
-
-/** What the judgement of every control of a project shares. */
-interface Context {
-  project: Project;
-  /** The repository's top directory; undefined outside a repository. */
-  repository: string | undefined;
-  /** The project directory inside the repository; empty when it is the top. */
-  prefix: string;
-  mapping: Mapping;
-  tool: string;
-  pin: string;
-  head: StandingHead | undefined;
-  /** Paths that differ between a proof's tree and the head's, by proof tree; undefined when git could not say. */
-  changed: Map<string, Promise<string[] | undefined>>;
-  /** Whether a commit can have made a proof for the head, by `commit:tree`. */
-  provenance: Map<string, Promise<boolean>>;
-  /** The mapping a tree's `furnace.json` gives, by tree; undefined when it cannot be read. */
-  mappings: Map<string, Promise<Mapping | undefined>>;
-  /** A place on a proof's tree and on the head's, by proof tree, directory and test; undefined when git could not read it. */
-  places: Map<string, Promise<[Side, Side] | undefined>>;
-}
-
-const inRepository = (context: Pick<Context, 'prefix'>, path: string): string =>
-  context.prefix === '' ? posix(path) : `${context.prefix}/${posix(path)}`;
-
-const componentsDir = (project: Project): string =>
-  posix(relative(project.root, project.paths.components));
-
-const furnaceFile = (project: Project): string =>
-  posix(relative(project.root, project.paths.furnace));
-
-/** Whether a component deployment writes or edits an engine path under a mapping. */
-function deploymentWrites(mapping: Mapping, path: string): boolean {
-  const under = (directory: string | undefined): boolean =>
-    directory !== undefined && directory !== '' && path.startsWith(`${directory}/`);
-  return (
-    DEPLOYMENT_EDITED.has(basename(path)) ||
-    under(mapping.fluent) ||
-    mapping.roots.some((root) => under(root.engine))
-  );
-}
-
-/**
- * Where an engine directory lands in a root's directory of the checkout.
- * Above the root's own engine directory it is the whole root that stands
- * for it, and `engine` then names the root's.
- */
-function landing(root: Root, engine: string): { directory: string; engine: string } | undefined {
-  if (root.engine === '') {
-    return { directory: engine === '.' ? root.directory : `${root.directory}/${engine}`, engine };
-  }
-  if (engine === root.engine || engine.startsWith(`${root.engine}/`)) {
-    return { directory: `${root.directory}${engine.slice(root.engine.length)}`, engine };
-  }
-  if (engine === '.' || root.engine.startsWith(`${engine}/`)) {
-    return { directory: root.directory, engine: root.engine };
-  }
-  return undefined;
-}
 
 /**
  * The inputs of a control as repository paths under one mapping, or
@@ -346,27 +223,62 @@ function inputsOf(
     roots: mapping.roots,
   });
   if (engine === undefined) return undefined;
-  const inputs: Inputs = {
-    files: new Set([at(control.diff)]),
-    directories: [],
+  const inputs = emptyInputs(context, mapping);
+  add(inputs.files, at(control.diff), 'diff');
+  const sourceRoots = mapping.roots.filter((root) => root.engine === '');
+  // A patch-mode project holds its components' changes in the queue, where no file is one component's.
+  let every = sourceRoots.length === 0;
+  let deployed = every;
+  for (const path of engine) {
+    for (const root of sourceRoots) add(inputs.files, at(`${root.directory}/${path}`), 'patched');
+    // The shared fragments are a root of their own, but serve whichever stylesheet includes them.
+    const own = mapping.roots.filter(
+      (root) =>
+        root.engine !== '' &&
+        root.directory !== `${componentsDir(project)}/shared` &&
+        (path.startsWith(`${root.directory}/`) || path.startsWith(`${root.engine}/`))
+    );
+    for (const root of own) inputs.components.add(at(root.directory));
+    deployed ||= own.length > 0;
+    // A registration file, a Fluent file, or a path under the components directory that is no one
+    // component's (a shared fragment): which components it serves is not one directory.
+    if (
+      own.length === 0 &&
+      (deploymentWrites(mapping, path) || path.startsWith(`${componentsDir(project)}/`))
+    ) {
+      deployed = every = true;
+    }
+  }
+  if (context.rule === 'directory') every ||= deployed;
+  if (deployed) add(inputs.files, at(furnaceFile(project)), 'furnace.json');
+  if (every) add(inputs.directories, at(componentsDir(project)), 'components-all');
+  if (sourceRoots.length === 0) {
+    add(inputs.directories, at(relative(project.root, project.paths.patches)), 'patch-queue');
+  }
+  addPlaces(inputs, selection);
+  return inputs;
+}
+
+/** Inputs that name no file yet: the roots of a mapping, as repository paths. */
+function emptyInputs(context: Context, mapping: Mapping): Inputs {
+  return {
+    files: new Map(),
+    directories: new Map(),
     manifestDirectories: [],
     places: [],
-    roots: mapping.roots.map((root) => ({ directory: at(root.directory), engine: root.engine })),
+    roots: mapping.roots.map((root) => ({
+      directory: inRepository(context, root.directory),
+      engine: root.engine,
+    })),
+    components: new Set(),
   };
-  const sourceRoots = mapping.roots.filter((root) => root.engine === '');
-  let deployed = sourceRoots.length === 0;
-  for (const path of engine) {
-    for (const root of sourceRoots) inputs.files.add(at(`${root.directory}/${path}`));
-    // A path under the components directory is a source deployment rewrites, or a fragment it inlines.
-    deployed ||= deploymentWrites(mapping, path) || path.startsWith(`${componentsDir(project)}/`);
-  }
-  if (deployed) {
-    inputs.files.add(at(furnaceFile(project)));
-    inputs.directories.push(at(componentsDir(project)));
-  }
-  if (sourceRoots.length === 0) {
-    inputs.directories.push(at(relative(project.root, project.paths.patches)));
-  }
+}
+
+/**
+ * Adds the directory a selection lies in to the inputs: where each root of
+ * the checkout holds it, and the manifests and `moz.build` files above it.
+ */
+function addPlaces(inputs: Inputs, selection: Selection): void {
   const directory =
     selection.kind === 'file' ? posixPath.dirname(selection.file) : selection.directory;
   for (const root of inputs.roots) {
@@ -382,52 +294,19 @@ function inputsOf(
       root: root.directory,
       test,
     });
-    if (test === undefined) inputs.directories.push(found.directory);
-    else inputs.files.add(test);
+    if (test === undefined) add(inputs.directories, found.directory, 'test-directory');
+    else {
+      add(inputs.files, test, 'test');
+      add(inputs.files, `${found.directory}/moz.build`, 'moz.build');
+    }
     // A manifest above the directory can list the test or include its manifest, and moz.build files register
     // manifests; those of the directory itself count with its other files.
     for (let above = found.directory; above !== root.directory && above.includes('/');) {
       above = posixPath.dirname(above);
       inputs.manifestDirectories.push(above);
-      inputs.files.add(`${above}/moz.build`);
+      add(inputs.files, `${above}/moz.build`, 'moz.build-above');
     }
   }
-  return inputs;
-}
-
-/** The mapping a `furnace.json` text gives, read loosely: what it names is all that is asked of it. */
-function mappingOf(project: Project, text: string | undefined): Mapping | undefined {
-  const source =
-    project.mode === 'source' ? [{ directory: project.config.source.root, engine: '' }] : [];
-  if (text === undefined) return { roots: source, fluent: undefined };
-  let document: unknown;
-  try {
-    document = parseJson(text, { source: 'furnace.json' });
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(document)) return undefined;
-  const components = componentsDir(project);
-  const roots = [...source];
-  for (const [kind, key] of [
-    ['custom', 'targetPath'],
-    ['overrides', 'basePath'],
-  ] as const) {
-    const entries = document[kind];
-    if (entries === undefined) continue;
-    if (!isRecord(entries)) return undefined;
-    for (const [name, entry] of Object.entries(entries)) {
-      const engine = isRecord(entry) ? entry[key] : undefined;
-      // An entry that does not say where it deploys could deploy anywhere.
-      if (typeof engine !== 'string') return undefined;
-      roots.push({ directory: `${components}/${kind}/${name}`, engine: posix(engine) });
-    }
-  }
-  const fluent = document['ftlBasePath'];
-  return {
-    roots,
-    fluent: posix(ftlDir(typeof fluent === 'string' ? { ftlBasePath: fluent } : {})),
-  };
 }
 
 /** The mapping the `furnace.json` of a tree gives; undefined when it cannot be read. */
@@ -541,173 +420,33 @@ function selected(test: string): Selection | undefined {
   }
 }
 
-/** The inputs a proof made on `tree` has: under the gated tree's mapping, and under that tree's when it differs. */
+/**
+ * The inputs a proof made on `trees.proof` has: as `build` gives them under the
+ * gated tree's mapping, and under that tree's when `furnace.json` differs.
+ */
 async function inputsBetween(
   context: Context,
-  control: Control,
-  selection: Selection,
-  diff: Uint8Array,
+  build: (mapping: Mapping) => Inputs | undefined,
   trees: { proof: string; changed: readonly string[] }
 ): Promise<Inputs | undefined> {
-  const gated = inputsOf(context, control, selection, diff, context.mapping);
+  const gated = build(context.mapping);
   if (gated === undefined) return undefined;
   const furnace = inRepository(context, furnaceFile(context.project));
   if (!trees.changed.includes(furnace)) return gated;
   const then = await mappingAt(context, trees.proof);
-  const before = then === undefined ? undefined : inputsOf(context, control, selection, diff, then);
+  const before = then === undefined ? undefined : build(then);
   if (before !== undefined) return union(gated, before);
   // What deployed where on that tree is unknown, so the mapping itself and every component count.
   return union(gated, {
-    files: new Set([furnace]),
-    directories: [inRepository(context, componentsDir(context.project))],
+    files: new Map([[furnace, 'furnace.json']]),
+    directories: new Map([
+      [inRepository(context, componentsDir(context.project)), 'components-all'],
+    ]),
     manifestDirectories: [],
     places: [],
     roots: [],
+    components: new Set(),
   });
-}
-
-/** A blob as text; null for one that is not. */
-const asText = (bytes: Buffer): string | null =>
-  bytes.includes(0) || !isUtf8(bytes) ? null : bytes.toString('utf8');
-
-/** What one tree holds of a place that is read: the text of its manifests, and of its test. */
-interface Side {
-  /** Each test manifest below the directory, by repository path; null for one that is not text. */
-  manifests: Map<string, string | null>;
-  /** The text of the one test; null when it is not text, undefined when the tree does not hold it or the place has none. */
-  test: string | null | undefined;
-}
-
-async function sideAt(context: Context, tree: string, place: TestPlace): Promise<Side> {
-  const repository = context.repository ?? context.project.root;
-  const entries = await listTree(repository, tree, { paths: [place.directory] });
-  const manifests = entries
-    .filter(
-      (entry) =>
-        entry.type === 'blob' &&
-        entry.path.startsWith(`${place.directory}/`) &&
-        isManifestName(entry.path)
-    )
-    .map((entry) => entry.path);
-  const blobs = await readBlobs(
-    repository,
-    [...manifests, ...(place.test === undefined ? [] : [place.test])].map(
-      (path) => `${tree}:${path}`
-    )
-  );
-  const text = (path: string): string | null | undefined => {
-    const blob = blobs.get(`${tree}:${path}`);
-    return blob === undefined ? undefined : asText(blob);
-  };
-  return {
-    manifests: new Map(manifests.map((path) => [path, text(path) ?? null])),
-    test: place.test === undefined ? undefined : text(place.test),
-  };
-}
-
-/** A place on a proof's tree and on the gated one; undefined when git could not read it. */
-function sidesOf(
-  context: Context,
-  trees: { proof: string; head: string },
-  place: TestPlace
-): Promise<[Side, Side] | undefined> {
-  const key = `${trees.proof}\0${place.directory}\0${place.test ?? ''}`;
-  const known = context.places.get(key);
-  if (known !== undefined) return known;
-  const reading = Promise.all([
-    sideAt(context, trees.proof, place),
-    sideAt(context, trees.head, place),
-  ]).then(
-    ([before, after]): [Side, Side] => [before, after],
-    () => undefined
-  );
-  context.places.set(key, reading);
-  return reading;
-}
-
-/** What a place's files and manifests reach beyond what counts whole there. */
-interface Reach {
-  /** Whether a test beside the control's own counts: the test or a manifest names it, or it cannot be told. */
-  names: (path: string) => boolean;
-  /** Repository paths that count with everything beneath them. */
-  prefixes: string[];
-}
-
-/** What a place reaches, judged on both trees; undefined when git could not read it. */
-async function reachOf(
-  context: Context,
-  inputs: Inputs,
-  trees: { proof: string; head: string },
-  place: TestPlace
-): Promise<Reach | undefined> {
-  const sides = await sidesOf(context, trees, place);
-  if (sides === undefined) return undefined;
-  const manifests = sides.flatMap((side) => [...side.manifests]);
-  // A test that cannot be read as text, or is on neither tree, or a manifest that is not text: nothing says what it names.
-  const unreadable =
-    manifests.some(([, text]) => text === null) ||
-    (place.test !== undefined &&
-      (sides.some((side) => side.test === null) || sides.every((side) => side.test === undefined)));
-  const texts = [
-    ...sides.flatMap((side) => (typeof side.test === 'string' ? [side.test] : [])),
-    ...manifests.flatMap(([, text]) => (text === null ? [] : [withoutHeaders(text)])),
-  ];
-  const prefixes = new Set<string>();
-  let everything = false;
-  for (const [path, text] of manifests) {
-    if (text === null) {
-      everything = true;
-      continue;
-    }
-    const manifest =
-      place.engine === ''
-        ? path.slice(place.directory.length + 1)
-        : `${place.engine}${path.slice(place.directory.length)}`;
-    const installed = installedBy(manifest, text);
-    everything ||= installed.everything;
-    for (const prefix of installed.prefixes) {
-      const within =
-        place.engine === '' || prefix === place.engine || prefix.startsWith(`${place.engine}/`);
-      if (within) continue;
-      for (const root of inputs.roots) {
-        const found = landing(root, prefix === '' ? '.' : prefix);
-        if (found !== undefined) prefixes.add(found.directory);
-      }
-    }
-  }
-  if (everything) for (const root of inputs.roots) prefixes.add(root.directory);
-  return {
-    names: (path) => unreadable || texts.some((text) => namesFile(text, basename(path))),
-    prefixes: [...prefixes],
-  };
-}
-
-/** The changed paths that count for a control, in the order of `changed`. */
-async function countedInputs(
-  context: Context,
-  inputs: Inputs,
-  trees: { proof: string; head: string },
-  changed: readonly string[]
-): Promise<InputChange[]> {
-  const open = changed.filter((path) => !whole(inputs, path));
-  const reached = new Set<string>();
-  // What is read of a place is read only when something that could be one of its inputs changed.
-  if (open.length > 0) {
-    for (const place of inputs.places) {
-      const reach = await reachOf(context, inputs, trees, place);
-      for (const path of open) {
-        if (reach === undefined) {
-          // The place cannot be read: whatever lies in its root could be an input.
-          if (under([place.root], path)) reached.add(path);
-        } else if ((alone(place, path) && reach.names(path)) || under(reach.prefixes, path)) {
-          reached.add(path);
-        }
-      }
-    }
-  }
-  return changed
-    .filter((path) => whole(inputs, path) || reached.has(path))
-    .map((path) => ({ path }));
 }
 
 /** Why a candidate does not stand for the head, or undefined when it does. */
@@ -762,7 +501,11 @@ async function refusal(
   const inputs =
     diff === undefined
       ? undefined
-      : await inputsBetween(context, control, selection, diff, { proof: candidate.tree, changed });
+      : await inputsBetween(
+          context,
+          (mapping) => inputsOf(context, control, selection, diff, mapping),
+          { proof: candidate.tree, changed }
+        );
   if (inputs === undefined) {
     return { reason: 'tree-changed', detail: 'its diff cannot be read, so its inputs are unknown' };
   }
@@ -781,7 +524,7 @@ async function refusal(
         .slice(0, NAMED_PATHS)
         .map((change) => change.path)
         .join(', ')}` + (rest > 0 ? ` and ${rest} more` : ''),
-    inputs: counted.slice(0, LISTED_INPUTS),
+    inputs: counted.slice(0, LISTED_INPUTS).map(({ path }) => ({ path })),
     inputCount: counted.length,
   };
 }
@@ -863,6 +606,131 @@ async function standingOf(
   return owed({ reason: 'changed', detail: `${what} changed since it last ran` });
 }
 
+/** What the judgement of a project's controls shares, under a rule. */
+async function contextOf(
+  project: Project,
+  head: StandingHead | undefined,
+  rule: ReachRule
+): Promise<Context> {
+  const repository = project.checkout.worktree;
+  const fluent = (await exists(project.paths.furnace))
+    ? ftlDir(await loadFurnaceConfig(project))
+    : undefined;
+  return {
+    project,
+    repository,
+    prefix: repository === undefined ? '' : posix(relative(repository, project.root)),
+    mapping: { roots: await mutationRoots(project), fluent },
+    tool: await cliVersion().catch(() => 'unknown'),
+    pin: controlPin(project),
+    head,
+    changed: new Map(),
+    provenance: new Map(),
+    mappings: new Map(),
+    places: new Map(),
+    reaches: new Map(),
+    blobs: new Map(),
+    listings: new Map(),
+    scripts: new Map(),
+    componentReaches: new Map(),
+    changes: new Map(),
+    rule,
+  };
+}
+
+/** A control as a replay reads it from a commit, with its diff's bytes there. */
+export interface ReplayedControl {
+  control: Control;
+  diff: Uint8Array;
+}
+
+/**
+ * The inputs that changed between two trees for each control, under one
+ * rule: what a proof caught on `trees.proof` would find changed when weighed
+ * for `trees.head`, with the mapping of the head's `furnace.json`. Only the
+ * inputs are judged, not records, FireForge or the pin. Undefined for a
+ * control whose inputs are unknown (a test outside the engine, a diff that
+ * does not read). Read-only: it reads git objects and nothing else.
+ *
+ * @param project - The project whose repository holds both trees
+ * @param rule - See {@link ReachRule}
+ * @param trees - The tree a proof was caught on and the tree it is weighed for
+ * @param controls - The controls as the head's tree declares them
+ */
+export async function replayInputs(
+  project: Project,
+  rule: ReachRule,
+  trees: { proof: string; head: string },
+  controls: readonly ReplayedControl[]
+): Promise<Map<string, CausedChange[] | undefined>> {
+  const context = await contextOf(project, { tree: trees.head }, rule);
+  context.mapping = (await mappingAt(context, trees.head)) ?? context.mapping;
+  const changed = await changedSince(context, trees.proof, trees.head);
+  const judged = new Map<string, CausedChange[] | undefined>();
+  for (const { control, diff } of controls) {
+    const selection = selected(control.test);
+    const inputs =
+      changed === undefined || selection === undefined
+        ? undefined
+        : await inputsBetween(
+            context,
+            (mapping) => inputsOf(context, control, selection, diff, mapping),
+            { proof: trees.proof, changed }
+          );
+    judged.set(
+      control.id,
+      inputs === undefined || changed === undefined
+        ? undefined
+        : await countedInputs(context, inputs, trees, changed)
+    );
+  }
+  return judged;
+}
+
+/**
+ * The changed paths each of several regular test files takes, by the rule a
+ * control's proof reads (`loads`): the test itself, the `moz.build` of its
+ * directory and the manifests above it, the part of the directory's
+ * manifests that applies to it, what that installs, the scripts it loads
+ * and the files they name; what cannot be read that way counts the whole
+ * directory. Read-only: it reads git objects and nothing else.
+ *
+ * @param project - The project whose repository holds both trees
+ * @param trees - The tree the change starts from and the tree it ends in
+ * @param changed - The repository paths that differ between them
+ * @param tests - Engine paths of the test files, which the end tree holds
+ * @returns Per test the changed paths it takes, as repository paths, in the order of `changed`
+ */
+export async function testsReached(
+  project: Project,
+  trees: { base: string; head: string },
+  changed: readonly string[],
+  tests: readonly string[]
+): Promise<Map<string, InputChange[]>> {
+  const context = await contextOf(project, { tree: trees.head }, 'loads');
+  context.mapping = (await mappingAt(context, trees.head)) ?? context.mapping;
+  const pair = { proof: trees.base, head: trees.head };
+  const reached = new Map<string, InputChange[]>();
+  for (const file of tests) {
+    const inputs = await inputsBetween(
+      context,
+      (mapping) => {
+        const own = emptyInputs(context, mapping);
+        addPlaces(own, { kind: 'file', file });
+        return own;
+      },
+      { proof: trees.base, changed }
+    );
+    reached.set(
+      file,
+      inputs === undefined
+        ? []
+        : (await countedInputs(context, inputs, pair, changed)).map(({ path }) => ({ path }))
+    );
+  }
+  return reached;
+}
+
 /**
  * How every declared control stands: with the proof that holds for the tree,
  * or with why it is owed a run. The order is the declaration's.
@@ -876,24 +744,9 @@ export async function controlStandings(
 ): Promise<ControlStanding[]> {
   const declared = project.config.gate?.controls ?? [];
   if (declared.length === 0) return [];
-  const repository = project.checkout.worktree;
-  const fluent = (await exists(project.paths.furnace))
-    ? ftlDir(await loadFurnaceConfig(project))
-    : undefined;
-  const context: Context = {
-    project,
-    repository,
-    prefix: repository === undefined ? '' : posix(relative(repository, project.root)),
-    mapping: { roots: await mutationRoots(project), fluent },
-    tool: await cliVersion().catch(() => 'unknown'),
-    pin: controlPin(project),
-    head,
-    changed: new Map(),
-    provenance: new Map(),
-    mappings: new Map(),
-    places: new Map(),
-  };
+  const context = await contextOf(project, head, 'loads');
   const runs = await readControlRuns(project);
+  const { repository } = context;
   const proofs = repository === undefined ? {} : await readControlProofs(repository);
   const standings: ControlStanding[] = [];
   for (const control of declared) {

@@ -414,6 +414,31 @@ describe('fireforge gate in patch mode', () => {
     expect(wrong.stdout + wrong.stderr).not.toContain('inconclusive');
   }, 120_000);
 
+  it('names a lane --setpref that a manifest pins to another value, on stderr and on the lane line', async () => {
+    const pref = 'media.cubeb.force_mock_context';
+    const project = await patchProject({
+      lanes: [
+        { ...LANE_A, machArgs: [`--setpref=${pref}=false`] },
+        // A pin of the value the lane gives loses nothing.
+        { ...LANE_B, machArgs: [`--setpref=${pref}=true`] },
+      ],
+    });
+    await writeTree(project.engine, {
+      [`${TEST_PATHS.browserDir}/browser.toml`]: `[DEFAULT]\nsupport-files = ["head.js"]\nprefs = ["${pref}=true"]\n\n["browser_a.js"]\n\n["browser_b.js"]\n`,
+    });
+    const run = await cli(project, 'gate', '--lane', 'a', '--lane', 'b', '--json');
+    expect(run.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(run)).toMatchObject({
+      entries: [
+        { id: 'build' },
+        { id: 'lane:a', status: 'pass', detail: `1 test file(s), pref-pinned=${pref}` },
+        { id: 'lane:b', status: 'pass', detail: '1 test file(s)' },
+      ],
+    });
+    expect(run.stderr).toContain(`lane:a: --setpref=${pref}=false has no effect`);
+    expect(run.stderr).not.toContain('lane:b: --setpref');
+  }, 120_000);
+
   it('runs a named subset on the working tree for feedback and records nothing', async () => {
     const project = await patchProject({ lanes: [LANE_A, LANE_B] }, {}, harness({ [B]: 'boom' }));
     await writeTree(project.root, { 'notes.txt': 'uncommitted\n' });
@@ -1207,7 +1232,21 @@ describe('fireforge gate that outlives its caller', () => {
       expect(json(await cli(project, 'gate', 'status', '--json'))['running']).toMatchObject([
         { pid, kind: 'full', commit, onHead: true },
       ]);
-      await waitUntil(() => exists(join(lane, 'ready')), 'the lane to write its ready file');
+      // A gate that never reaches the lane says why in its log, which the failure then carries.
+      const reached = await waitUntil(
+        async () => (await exists(join(lane, 'ready'))) || !isProcessAlive(pid),
+        'the lane to write its ready file'
+      ).then(
+        () => exists(join(lane, 'ready')),
+        () => false
+      );
+      if (!reached) {
+        const printed = await readFile(output, 'utf8').catch(() => '(no log)');
+        throw new Error(
+          `the lane did not write its ready file; the detached gate (PID ${pid}, ` +
+            `${isProcessAlive(pid) ? 'running' : 'ended'}) printed:\n${printed}`
+        );
+      }
       expect(isProcessAlive(pid)).toBe(true);
 
       const waiting = cli(project, 'gate', 'status', '--wait', '--json');

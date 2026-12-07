@@ -38,6 +38,7 @@ import { exists, listDir } from '../kernel/fs.js';
 import { recoverJournal } from '../kernel/journal.js';
 import { type LockStatus, readLockStatus } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
+import { type InTurn, inTurns } from '../kernel/turns.js';
 import type { HostPaths, Project } from '../project/index.js';
 import { materialize, recordDeployment } from '../source/index.js';
 import { pinnedPristine } from './pristine.js';
@@ -75,6 +76,14 @@ export interface WorkspaceOptions {
    * preparation reads it is caught from both sides.
    */
   before?: (() => Promise<void>) | undefined;
+  /**
+   * Source mode: lets a compile the command starts give the workspace back
+   * while it waits for the host's compile locks, and take it again, brought
+   * to the checkout anew (`Workspace.lease`). For a command whose work in the
+   * workspace before its build is what the lease's preparation makes; off by
+   * default.
+   */
+  giveBack?: boolean | undefined;
 }
 
 /**
@@ -122,6 +131,7 @@ export async function withWorkspace<T>(
       ...wait,
       name: options.workspace,
       needs: options.needs,
+      giveBack: options.giveBack,
       prepare: async (workspace) => {
         await options.before?.();
         await (options.deploy === false ? materializeAndSetUp : bringToCheckout)(workspace);
@@ -175,6 +185,7 @@ export async function withSpareWorkspace<T>(
         command: options.command,
         waitMs: options.waitMs ?? 0,
         built: true,
+        except: options.except,
         accept: (workspace) => workspace.built && !options.except.includes(workspace.name),
         prepare: async (workspace) => {
           lease.name = workspace.name;
@@ -421,17 +432,34 @@ export function withOwnedRead<T>(
 }
 
 /**
+ * The deployments this process makes into one engine, one at a time: a gate
+ * runs its check beside its build, and both begin with one.
+ */
+const deploying = new Map<string, InTurn>();
+
+/**
  * Brings the components deployed in a workspace's engine in line with the
  * project's: what every build, run and test of the workspace starts with.
- * A source-mode workspace's ledger records what the deployment wrote.
+ * A source-mode workspace's ledger records what the deployment wrote. Two
+ * calls of one process for one workspace follow each other, so the second
+ * finds what the first wrote instead of waiting for its lock.
  *
  * @param workspace - The workspace
  * @param options - `dryRun` plans without writing; `waitMs` is for another deployment into the workspace
  * @returns What was deployed or removed; nothing for a project without components and a workspace that holds none
  */
-export async function deployComponents(
+export function deployComponents(
   workspace: Workspace,
   options: ApplyOptions = {}
+): Promise<DeploymentResult> {
+  const turn = deploying.get(workspace.engineDir) ?? inTurns();
+  deploying.set(workspace.engineDir, turn);
+  return turn(() => deployInTurn(workspace, options));
+}
+
+async function deployInTurn(
+  workspace: Workspace,
+  options: ApplyOptions
 ): Promise<DeploymentResult> {
   const { project } = workspace;
   // Without furnace.json the desired set is empty; what an earlier lessee

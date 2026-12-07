@@ -20,7 +20,7 @@ import { join } from 'node:path';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, readTextIfExists, realPath } from '../kernel/fs.js';
 import { passthrough, warn } from '../kernel/log.js';
-import { backgroundCommand, run } from '../kernel/process/index.js';
+import { backgroundCommand, type ProcessOwnership, run } from '../kernel/process/index.js';
 import { disablesBootstrap, machErrorHints } from './machHints.js';
 import { machPython } from './python.js';
 import { installResourceGuard } from './resourceGuard.js';
@@ -45,10 +45,24 @@ export interface MachOptions {
   timeoutMs?: number;
   /** Teardown the caller owns, awaited after the tree's and before `runMach` settles. */
   afterExit?: () => Promise<void>;
+  /**
+   * Judges each raw output line; the first one it accepts ends the whole
+   * process tree at once (SIGKILL, through the ownership token, so only
+   * processes this run owns), and the result says `stopped`. For a caller that
+   * knows from the output that the program has given up and will only spend
+   * time failing to end its children. No effect where there is no process
+   * group (Windows).
+   */
+  stopWhen?: (line: string) => boolean;
   /** Print the known remedy for a recognised failure (default true). */
   hints?: boolean;
   /** Run mach, and everything it starts, at background priority. */
   background?: boolean;
+  /**
+   * Put before every line the operator sees, for a command that runs beside
+   * others of the same caller. `onLine` still receives the raw line.
+   */
+  tag?: string;
 }
 
 async function realPathIfExists(path: string): Promise<string> {
@@ -65,6 +79,8 @@ export interface MachResult {
   timedOut: boolean;
   /** How many processes mach left running that were terminated after it. */
   outlived: number;
+  /** `stopWhen` accepted a line and the tree was ended for it. */
+  stopped: boolean;
 }
 
 /**
@@ -107,6 +123,7 @@ export async function runMach(
       { exitCode: ExitCode.INVALID_ARGUMENT, hint: 'It is available on macOS and Linux.' }
     );
   }
+  const group: { tree?: ProcessOwnership; stopped: boolean } = { stopped: false };
   const result = await run(launch.command, launch.args, {
     cwd: engineDir,
     env: { ...guard, ...options.env },
@@ -115,9 +132,14 @@ export async function runMach(
     timeoutIsResult: true,
     onLine: (line, stream) => {
       options.onLine?.(line, stream);
-      passthrough(line);
+      passthrough(options.tag === undefined ? line : `${options.tag}${line}`);
+      if (!group.stopped && group.tree !== undefined && options.stopWhen?.(line) === true) {
+        group.stopped = true;
+        group.tree.signal('SIGKILL');
+      }
     },
     onProcessGroup: (owner) => {
+      group.tree = owner;
       owner.anchorTo(anchors);
     },
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
@@ -137,6 +159,7 @@ export async function runMach(
     stderr: result.stderr,
     timedOut: result.timedOut,
     outlived: result.outlived,
+    stopped: group.stopped,
   };
 }
 

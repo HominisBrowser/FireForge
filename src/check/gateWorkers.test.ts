@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Workspace } from '../engine/index.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { Project } from '../project/index.js';
-import type { GreenRun, TestPlan } from '../test/index.js';
+import type { ControlSession, GreenRun, TestPlan } from '../test/index.js';
 import type { Declared } from './gateEntries.js';
 import { runControls } from './gateWorkers.js';
 import type { GateEntry } from './record.js';
@@ -20,6 +20,8 @@ const state = vi.hoisted(() => ({
   /** Each time a workspace was asked to take lane results: its name and the test files asked about. */
   asked: [] as { workspace: string; files: string[] }[],
   spare: true,
+  /** The workspaces whose restored engine was built, in order. */
+  settled: [] as string[],
 }));
 
 vi.mock('../test/index.js', async (original) => ({
@@ -48,7 +50,12 @@ vi.mock('../test/index.js', async (original) => ({
       })
     );
   },
-  settleControls: () => Promise.resolve(undefined),
+  settleControls: (workspace: { name: string }, session: { restoreOwed?: boolean }) => {
+    if (session.restoreOwed !== true) return Promise.resolve(undefined);
+    session.restoreOwed = false;
+    state.settled.push(workspace.name);
+    return Promise.resolve('done');
+  },
 }));
 
 vi.mock('../engine/index.js', () => ({
@@ -107,6 +114,7 @@ beforeEach(() => {
   state.adoptedIn = new Map();
   state.asked = [];
   state.spare = true;
+  state.settled = [];
 });
 
 const interrupt = (): FireForgeError =>
@@ -422,5 +430,160 @@ describe('runControls', () => {
       greens: [green('w1')],
     });
     expect([...where.keys()].sort()).toEqual(['control:c1', 'control:c2']);
+  });
+});
+
+describe('runControls with controls laid over clones of the application', () => {
+  const overlaid = (browsers: number): Project =>
+    ({
+      config: { gate: { controlWorkers: 1, controlOverlay: 'on', browsers } },
+    }) as unknown as Project;
+
+  /** A promise and the calls that settle it. */
+  function held(): { done: Promise<void>; pass: () => void; fail: (error: Error) => void } {
+    let pass: () => void = () => undefined;
+    let fail: (error: Error) => void = () => undefined;
+    const done = new Promise<void>((resolve, reject) => {
+      pass = resolve;
+      fail = reject;
+    });
+    return { done, pass, fail };
+  }
+
+  /** Runs the controls in the gate's own workspace; `body` is what running one does. */
+  function start(
+    controls: Declared[],
+    browsers: number,
+    body: (id: string, session: ControlSession) => Promise<void>
+  ): Promise<Map<string, GateEntry>> {
+    state.spare = false;
+    return runControls(controls, {
+      project: overlaid(browsers),
+      workspace: workspace('w1'),
+      waitMs: undefined,
+      greens: [],
+      run: async (entry, _ws, session) => {
+        await body(entry.id, session);
+        return passed(entry.id);
+      },
+      hasRoom: () => Promise.resolve(true),
+      reference: 'tree',
+      engineTree: () => Promise.resolve('tree'),
+    });
+  }
+
+  it('has as many controls of one workspace at work as the gate has browsers, and no more', async () => {
+    const started: string[] = [];
+    const holds = new Map(['control:c1', 'control:c2', 'control:c3'].map((id) => [id, held()]));
+    const run = start([control('c1', 'X'), control('c2', 'X'), control('c3', 'Y')], 2, (id) => {
+      started.push(id);
+      return holds.get(id)?.done ?? Promise.resolve();
+    });
+    await vi.waitFor(() => {
+      expect(started).toEqual(['control:c1', 'control:c2']);
+    });
+    // The third waits for one of the two browsers: nothing but the end of a control starts it.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(started).toEqual(['control:c1', 'control:c2']);
+    holds.get('control:c1')?.pass();
+    await vi.waitFor(() => {
+      expect(started).toEqual(['control:c1', 'control:c2', 'control:c3']);
+    });
+    holds.get('control:c2')?.pass();
+    holds.get('control:c3')?.pass();
+    expect([...(await run).keys()].sort()).toEqual(['control:c1', 'control:c2', 'control:c3']);
+  });
+
+  it('gives a control the engine only once no other control of the workspace is at work, one at a time, and builds the restored engine after them', async () => {
+    const events: string[] = [];
+    const clone = held();
+    let atWork = 0;
+    let inEngine = 0;
+    const engine = (id: string, session: ControlSession): Promise<void> => {
+      atWork -= 1;
+      const turn = session.engineTurn;
+      if (turn === undefined) throw new Error('the worker gave the session no turn at the engine');
+      return turn(async () => {
+        atWork += 1;
+        inEngine += 1;
+        events.push(
+          `${id} takes the engine beside ${atWork - 1} at work, ${inEngine - 1} in the engine`
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        session.restoreOwed = true;
+        inEngine -= 1;
+        events.push(`${id} leaves the engine`);
+      });
+    };
+    const run = start(
+      [control('c1', 'X'), control('c2', 'X'), control('c3', 'Y')],
+      2,
+      async (id, session) => {
+        atWork += 1;
+        events.push(`${id} starts`);
+        // The first stays over its clone; the others ask for the engine.
+        await (id === 'control:c1' ? clone.done : engine(id, session));
+        atWork -= 1;
+      }
+    );
+    // Both that ask for the engine have asked, the second in the browser the first gave back.
+    await vi.waitFor(() => {
+      expect(events).toEqual(['control:c1 starts', 'control:c2 starts', 'control:c3 starts']);
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(events).toHaveLength(3);
+    expect(state.settled).toEqual([]);
+    clone.pass();
+    await run;
+    expect(events.slice(3)).toEqual([
+      'control:c2 takes the engine beside 0 at work, 0 in the engine',
+      'control:c2 leaves the engine',
+      'control:c3 takes the engine beside 0 at work, 0 in the engine',
+      'control:c3 leaves the engine',
+    ]);
+    expect(state.settled).toEqual(['w1']);
+  });
+
+  it('applies no mutation to the engine after an interrupt: the controls that wait for the engine end with it', async () => {
+    const clone = held();
+    const engine = vi.fn(() => Promise.resolve());
+    const waiting = held();
+    const run = start([control('c1', 'X'), control('c2', 'X')], 2, async (id, session) => {
+      if (id === 'control:c1') return clone.done;
+      waiting.pass();
+      await session.engineTurn?.(engine);
+    });
+    await waiting.done;
+    clone.fail(interrupt());
+    await expect(run).rejects.toMatchObject({ exitCode: ExitCode.USER_CANCELLED });
+    expect(engine).not.toHaveBeenCalled();
+    expect(state.settled).toEqual([]);
+  });
+
+  it('gives the engine to no further control once one was interrupted in it', async () => {
+    const engine = vi.fn(() => Promise.resolve());
+    const run = start([control('c1', 'X'), control('c2', 'X')], 2, async (id, session) => {
+      await session.engineTurn?.(id === 'control:c1' ? () => Promise.reject(interrupt()) : engine);
+    });
+    await expect(run).rejects.toMatchObject({ exitCode: ExitCode.USER_CANCELLED });
+    expect(engine).not.toHaveBeenCalled();
+  });
+
+  it('gives no turn at the engine where controls are not laid over clones: each changes it when it gets there', async () => {
+    const turns: unknown[] = [];
+    await runControls([control('c1', 'X'), control('c2', 'X')], {
+      project: project(1),
+      workspace: workspace('w1'),
+      waitMs: undefined,
+      greens: [],
+      run: (entry, _ws, session) => {
+        turns.push(session.engineTurn);
+        return Promise.resolve(passed(entry.id));
+      },
+      hasRoom: () => Promise.resolve(true),
+      reference: 'tree',
+      engineTree: () => Promise.resolve('tree'),
+    });
+    expect(turns).toEqual([undefined, undefined]);
   });
 });

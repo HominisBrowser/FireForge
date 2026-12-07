@@ -19,6 +19,7 @@ import {
   ARTIFACTS_PLACEHOLDER,
   DEFAULT_SCENE_TOLERANCE,
   type GateScenes,
+  leadingPlaceholder,
 } from '../config/index.js';
 import { countAhead, isAncestor, resolveRevision } from '../git/index.js';
 import { toError } from '../kernel/errors.js';
@@ -63,7 +64,10 @@ export function scenesLanes(project: Project): ScenesLane[] {
 
 /** Where a lane wrote its scenes, given its output directory. */
 const scenesDir = (lane: ScenesLane, artifacts: string): string =>
-  join(artifacts, lane.scenes.dir.slice(ARTIFACTS_PLACEHOLDER.length));
+  join(
+    artifacts,
+    lane.scenes.dir.slice((leadingPlaceholder(lane.scenes.dir) ?? ARTIFACTS_PLACEHOLDER).length)
+  );
 
 /** The stored set a lane's scenes are compared with, or undefined when the store holds none that fits. */
 async function findBaseline(project: Project, lane: string): Promise<StoredSet | undefined> {
@@ -91,6 +95,7 @@ const NO_COUNTS = {
   added: 0,
   removed: 0,
   renamed: 0,
+  small: 0,
   volatile: 0,
 };
 
@@ -111,6 +116,8 @@ const uncompared = (
   added: [],
   removed: [],
   renamed: [],
+  small: [],
+  findings: [],
   volatile: [],
   page: null,
 });
@@ -166,6 +173,7 @@ async function compareInto(
       info(
         `scenes: ${comparison.counts.after} compared with ${baseline.commit.slice(0, 12)}: ${describeCounts(comparison.counts)}; page ${page}`
       );
+      for (const finding of comparison.findings) warn(`scenes: lane:${lane.id}: ${finding}`);
     }
   } catch (error: unknown) {
     const why = toError(error).message.split('\n')[0] ?? '';
@@ -210,6 +218,32 @@ export async function compareLaneScenes(
     return undefined;
   }
   return summaryOf(document, artifacts);
+}
+
+/**
+ * Compares the scenes a lane wrote although the lane is red, for a person
+ * who reads them to judge the red. The comparison carries no commit and no
+ * tree, as a feedback run's does, so nothing that judges a commit reads it,
+ * and the lane's entry says nothing about it. A lane that wrote no scene
+ * leaves the output directory as it is. It never throws.
+ *
+ * @param project - The project
+ * @param lane - The lane and its `scenes` declaration
+ * @param artifacts - The lane's output directory
+ */
+export async function compareRedLaneScenes(
+  project: Project,
+  lane: ScenesLane,
+  artifacts: string
+): Promise<void> {
+  try {
+    if ((await sceneNames(scenesDir(lane, artifacts))).length === 0) return;
+  } catch {
+    return;
+  }
+  const { unsaved } = await compareInto(project, lane, artifacts, undefined);
+  if (unsaved !== undefined)
+    info(`scenes: the scenes of lane:${lane.id} were not kept: ${unsaved}`);
 }
 
 /** The comparison a full gate of a commit wrote for one lane in this checkout. */
@@ -263,12 +297,13 @@ export function sceneSuffix(scenes: GateEntry['scenes']): string {
     : scenes.baseline === undefined
       ? ', no scene baseline'
       : `, scenes-changed=${scenes.differing}` +
-        (scenes.counts.renamed === 0 ? '' : `, scenes-renamed=${scenes.counts.renamed}`);
+        (scenes.counts.renamed === 0 ? '' : `, scenes-renamed=${scenes.counts.renamed}`) +
+        (scenes.counts.small === 0 ? '' : `, scenes-small=${scenes.counts.small}`);
 }
 
 /** The ending of a lane's detail that its scenes decide. */
 const SCENE_SUFFIX =
-  /, (?:scenes not compared|no scene baseline|scenes-changed=\d+(?:, scenes-renamed=\d+)?)$/;
+  /, (?:scenes not compared|no scene baseline|scenes-changed=\d+(?:, scenes-renamed=\d+)?(?:, scenes-small=\d+)?)$/;
 
 /** What {@link refreshScenes} made of the comparisons. */
 export interface RefreshedScenes {
@@ -564,21 +599,28 @@ export async function diffScenes(
  */
 export function renderScenes(document: ScenesDocument): string[] {
   const share = (ratio: number): string => `${(ratio * 100).toFixed(3)}%`;
+  const named = (scene: { name: string; from?: string | undefined }): string =>
+    scene.from === undefined ? scene.name : `${scene.name} (renamed from ${scene.from})`;
   return [
     `${document.counts.after} scene(s) compared with ${document.counts.before} before: ${describeCounts(document.counts)}.`,
     ...document.changed.map((scene) =>
       scene.ratio === null
-        ? `changed   ${scene.name}  ${scene.note ?? ''}`.trimEnd()
-        : `changed   ${scene.name}  ${share(scene.ratio)} of the pixels` +
+        ? `changed   ${named(scene)}  ${scene.note ?? ''}`.trimEnd()
+        : `changed   ${named(scene)}  ${share(scene.ratio)} of the pixels` +
           (scene.box === null ? '' : `, within [${scene.box.join(', ')}]`)
     ),
     ...document.resized.map(
-      (scene) => `resized   ${scene.name}  ${scene.before.join('x')} to ${scene.after.join('x')}`
+      (scene) => `resized   ${named(scene)}  ${scene.before.join('x')} to ${scene.after.join('x')}`
     ),
     ...document.added.map((name) => `added     ${name}`),
     ...document.removed.map((name) => `removed   ${name}`),
     ...document.renamed.map((pair) => `renamed   ${pair.from} to ${pair.to}`),
+    ...document.small.map(
+      (scene) =>
+        `small     ${named(scene)}  ${share(scene.ratio)} of the pixels, within [${scene.box.join(', ')}]`
+    ),
     ...document.volatile.map((scene) => `volatile  ${scene.name}  ${scene.kind}`),
+    ...document.findings.map((finding) => `finding   ${finding}`),
     ...(document.page === null ? [] : [`Page: ${document.page}`]),
   ];
 }

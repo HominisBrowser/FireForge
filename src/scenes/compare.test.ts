@@ -148,7 +148,7 @@ describe('compareScenes', () => {
       volatile: [],
     });
     expect(describeCounts(result.counts)).toBe(
-      '1 changed, 1 resized, 1 added, 1 removed, 0 renamed, 0 volatile'
+      '1 changed, 1 resized, 1 added, 1 removed, 0 renamed, 0 small, 0 volatile'
     );
     expect(await sceneNames(join(dir(), 'before'))).toEqual([
       'changed',
@@ -165,7 +165,7 @@ describe('compareScenes', () => {
     const one = { 'a.png': shot({ '1,1': red }) };
     expect(
       (await compare({ 'a.png': shot() }, one, { tolerance: { channel: 24, ratio: 0.005 } })).counts
-    ).toMatchObject({ same: 1, changed: 0 });
+    ).toMatchObject({ same: 0, changed: 0, small: 1 });
     expect(
       (await compare({ 'a.png': shot() }, one, { tolerance: { channel: 24, ratio: 0.0049 } }))
         .changed
@@ -173,6 +173,70 @@ describe('compareScenes', () => {
     // A difference every channel tolerates is none, however many pixels have it.
     const tinted = paintPng(20, 10, () => [110, 100, 90, 255]);
     expect((await compare({ 'a.png': shot() }, { 'a.png': tinted })).counts.same).toBe(1);
+  });
+
+  describe('differences below the tolerated share', () => {
+    // 1000 x 1000 pixels: one pixel is a share of 0.000001, far below the tolerated 0.0005.
+    const wide = (spot: (x: number, y: number) => boolean): Buffer =>
+      paintPng(1000, 1000, (x, y) => (spot(x, y) ? red : GREY));
+    const plain = wide(() => false);
+
+    it('counts a scene changed when its differing pixels fill one region, whatever their share of the picture', async () => {
+      // A 10 x 10 block is a share of 0.0001 of the picture and fills all of its rectangle.
+      const block = wide((x, y) => x >= 100 && x < 110 && y >= 200 && y < 210);
+      const result = await compare({ 'label.png': plain }, { 'label.png': block });
+      expect(result.changed).toMatchObject([
+        { name: 'label', pixels: 100, box: [100, 200, 10, 10], size: [1000, 1000] },
+      ]);
+      expect(result.small).toEqual([]);
+      expect(result.differing).toBe(1);
+    });
+
+    it('lists a scene with too few differing pixels, or too scattered ones, as small and counts it as none that differs', async () => {
+      // 49 pixels fill their rectangle but are fewer than a block of 8 x 8.
+      const few = wide((x, y) => x >= 5 && x < 12 && y >= 5 && y < 12);
+      // 100 pixels on a diagonal fill 0.01 of the rectangle that holds them.
+      const spread = wide((x, y) => x === y && x % 10 === 0);
+      const result = await compare(
+        { 'few.png': plain, 'spread.png': plain, 'same.png': plain },
+        { 'few.png': few, 'spread.png': spread, 'same.png': plain }
+      );
+      expect(result.changed).toEqual([]);
+      expect(result.small).toMatchObject([
+        { name: 'spread', pixels: 100, box: [0, 0, 991, 991] },
+        { name: 'few', pixels: 49, box: [5, 5, 7, 7] },
+      ]);
+      expect(result.counts).toMatchObject({ same: 1, changed: 0, small: 2 });
+      expect(result.differing).toBe(0);
+      expect(describeCounts(result.counts)).toBe(
+        '0 changed, 0 resized, 0 added, 0 removed, 0 renamed, 2 small, 0 volatile'
+      );
+    });
+
+    it('leaves a volatile scene that differs by a small amount among the scenes that are the same', async () => {
+      const few = wide((x, y) => x < 3 && y < 3);
+      const result = await compare(
+        { 'about-1.png': plain },
+        { 'about-1.png': few },
+        {
+          volatile: ['about-*'],
+        }
+      );
+      expect(result.counts).toMatchObject({ same: 1, small: 0, volatile: 0 });
+      expect(result.volatile).toEqual([]);
+    });
+
+    it('never counts a pixel inside a mask toward a small difference', async () => {
+      const few = wide((x, y) => x < 3 && y < 3);
+      const result = await compare(
+        { 'a.png': plain },
+        { 'a.png': few },
+        {
+          masks: [{ scene: 'a', rect: [0, 0, 3, 3] }],
+        }
+      );
+      expect(result.counts).toMatchObject({ same: 1, small: 0 });
+    });
   });
 
   it('sees through a different encoding of the same pixels', async () => {
@@ -253,6 +317,98 @@ describe('compareScenes', () => {
     expect(result.added).toEqual(['fresh', 'tile-2']);
     expect(result.counts).toMatchObject({ added: 2, removed: 1, renamed: 4, volatile: 2 });
     expect(result.differing).toBe(3);
+  });
+
+  describe('declared renames', () => {
+    const renames = { 'menu-old': 'menu' };
+
+    it('shows a scene that was renamed and changed as one changed row with the name before', async () => {
+      const result = await compare(
+        { 'menu-old.png': shot(), 'home.png': shot() },
+        { 'menu.png': shot({ '1,1': red }), 'home.png': shot() },
+        { renames }
+      );
+      expect(result.changed).toMatchObject([{ name: 'menu', from: 'menu-old', pixels: 1 }]);
+      expect(result.added).toEqual([]);
+      expect(result.removed).toEqual([]);
+      expect(result.counts).toMatchObject({
+        changed: 1,
+        added: 0,
+        removed: 0,
+        renamed: 0,
+        same: 1,
+      });
+      expect(result.differing).toBe(1);
+      expect(result.findings).toEqual([]);
+    });
+
+    it('counts a renamed scene whose picture did not change as renamed, whatever its bytes', async () => {
+      const result = await compare(
+        { 'menu-old.png': shot() },
+        { 'menu.png': shot({}, 'another encoding of the same picture') },
+        { renames }
+      );
+      expect(result.renamed).toEqual([{ from: 'menu-old', to: 'menu' }]);
+      expect(result.differing).toBe(0);
+      expect(result.counts).toMatchObject({ renamed: 1, same: 0, added: 0, removed: 0 });
+    });
+
+    it('keeps the name before on a renamed scene that was resized or differs only a little', async () => {
+      const wide = paintPng(40, 10, () => GREY);
+      const result = await compare(
+        { 'menu-old.png': shot(), 'tab-old.png': shot() },
+        { 'menu.png': wide, 'tab.png': shot({ '1,1': red }) },
+        { renames: { ...renames, 'tab-old': 'tab' }, tolerance: { channel: 24, ratio: 0.5 } }
+      );
+      expect(result.resized).toMatchObject([{ name: 'menu', from: 'menu-old' }]);
+      expect(result.small).toMatchObject([{ name: 'tab', from: 'tab-old' }]);
+    });
+
+    it('makes a finding of a rename that does not apply, and leaves the scenes to the ordinary rules', async () => {
+      const result = await compare(
+        {
+          'still-old.png': shot(),
+          'no-new-old.png': shot({ '2,2': red }),
+          'taken-old.png': shot({ '3,3': red }),
+          'taken.png': shot(),
+        },
+        {
+          'still-old.png': shot(),
+          'still.png': shot({ '1,1': red }),
+          'done.png': shot({ '4,4': red }),
+          'taken.png': shot(),
+        },
+        {
+          renames: {
+            'still-old': 'still',
+            'no-new-old': 'no-new',
+            'done-old': 'done',
+            'taken-old': 'taken',
+          },
+        }
+      );
+      expect(result.findings).toEqual([
+        'The rename of done-old to done does not apply: the baseline has no scene named done-old, so the entry has done its work.',
+        'The rename of no-new-old to no-new does not apply: no scene named no-new was written.',
+        'The rename of still-old to still does not apply: still-old still exists under its old name.',
+        'The rename of taken-old to taken does not apply: the baseline already has a scene named taken.',
+      ]);
+      expect(result.added).toEqual(['done', 'still']);
+      expect(result.removed).toEqual(['no-new-old', 'taken-old']);
+      expect(result.changed).toEqual([]);
+    });
+
+    it('lists a renamed volatile scene under its new name with the picture before', async () => {
+      const result = await compare(
+        { 'about-old.png': shot() },
+        { 'about-1.png': shot({ '1,1': red }) },
+        { renames: { 'about-old': 'about-1' }, volatile: ['about-*'] }
+      );
+      expect(result.volatile).toMatchObject([
+        { name: 'about-1', kind: 'changed', from: 'about-old' },
+      ]);
+      expect(result.differing).toBe(0);
+    });
   });
 
   it('compares a file it cannot decode byte for byte, and says so', async () => {

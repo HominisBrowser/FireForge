@@ -267,6 +267,59 @@ describe('removeComponent', () => {
   });
 });
 
+describe('removeComponent registrations', () => {
+  const ELEMENTS = 'toolkit/content/customElements.js';
+  const JAR = 'toolkit/content/jar.mn';
+
+  it('takes the entries of the component out of the tracked copies of customElements.js and jar.mn, as a dry run lists them', async () => {
+    const f = await fixture();
+    await createComponent(f.project, f.tracked, 'moz-acme-chip');
+    await createComponent(f.project, f.tracked, 'moz-acme-bar');
+    await applyComponents(f.project, f.workspace);
+    const registered = {
+      elements: await readFile(join(f.engineDir, ELEMENTS), 'utf8'),
+      jar: await readFile(join(f.engineDir, JAR), 'utf8'),
+    };
+    expect(registered.elements).toContain('"moz-acme-chip"');
+    expect(registered.jar).toContain('(widgets/moz-acme-chip/moz-acme-chip.mjs)');
+
+    const dry = await removeComponent(f.project, f.tracked, 'moz-acme-chip', { dryRun: true });
+    expect(dry.paths).toEqual(expect.arrayContaining([`engine/${ELEMENTS}`, `engine/${JAR}`]));
+    expect(await readFile(join(f.engineDir, ELEMENTS), 'utf8')).toBe(registered.elements);
+    expect(await readFile(join(f.engineDir, JAR), 'utf8')).toBe(registered.jar);
+
+    const removed = await removeComponent(f.project, f.tracked, 'moz-acme-chip');
+    expect(removed.paths).toEqual(dry.paths);
+    const elements = await readFile(join(f.engineDir, ELEMENTS), 'utf8');
+    const jar = await readFile(join(f.engineDir, JAR), 'utf8');
+    expect(elements).not.toContain('moz-acme-chip');
+    expect(jar).not.toContain('moz-acme-chip');
+    // Nothing of another component or of upstream goes with it.
+    expect(elements).toContain('"moz-acme-bar"');
+    expect(jar).toContain('(widgets/moz-acme-bar/moz-acme-bar.mjs)');
+    expect(jar).toContain('moz-card.mjs');
+  });
+
+  it('changes neither file for an override, or for a component that was never registered', async () => {
+    const f = await fixture({ ...FURNACE, stock: ['moz-card'] });
+    await createComponent(f.project, f.tracked, 'moz-acme-chip', { register: false });
+    await overrideComponent(f.project, f.tracked, f.workspace, 'moz-card');
+    const before = [
+      await readFile(join(f.engineDir, ELEMENTS), 'utf8'),
+      await readFile(join(f.engineDir, JAR), 'utf8'),
+    ];
+    for (const name of ['moz-acme-chip', 'moz-card']) {
+      const result = await removeComponent(f.project, f.tracked, name);
+      expect(result.paths).not.toContain(`engine/${ELEMENTS}`);
+      expect(result.paths).not.toContain(`engine/${JAR}`);
+    }
+    expect([
+      await readFile(join(f.engineDir, ELEMENTS), 'utf8'),
+      await readFile(join(f.engineDir, JAR), 'utf8'),
+    ]).toEqual(before);
+  });
+});
+
 describe('overrideComponent', () => {
   it('copies the stock files from upstream and records where they came from', async () => {
     const f = await fixture({ ...FURNACE, stock: ['moz-card'] });

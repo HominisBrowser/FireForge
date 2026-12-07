@@ -350,7 +350,7 @@ describe('what a gate left out', () => {
     });
   });
 
-  it('counts the scenes that only took another name apart from the ones that differ', () => {
+  it('counts the scenes that only took another name, and the small differences, apart from the ones that differ', () => {
     const counts = {
       before: 3,
       after: 3,
@@ -360,12 +360,13 @@ describe('what a gate left out', () => {
       added: 0,
       removed: 0,
       renamed: 2,
+      small: 0,
       volatile: 0,
     };
-    const compared = (renamed: number): ReturnType<typeof report> =>
+    const compared = (renamed: number, small = 0): ReturnType<typeof report> =>
       report(
         entry('lane:b', {
-          scenes: { baseline: commit, differing: 1, counts: { ...counts, renamed } },
+          scenes: { baseline: commit, differing: 1, counts: { ...counts, renamed, small } },
         })
       );
     expect(gateVerdict(compared(2), undefined)).toMatchObject({
@@ -373,6 +374,11 @@ describe('what a gate left out', () => {
       'scenes-renamed': 2,
     });
     expect(gateVerdict(compared(0), undefined)).not.toHaveProperty('scenes-renamed');
+    expect(gateVerdict(compared(0), undefined)).not.toHaveProperty('scenes-small');
+    expect(gateVerdict(compared(0, 3), undefined)).toMatchObject({
+      'scenes-changed': 1,
+      'scenes-small': 3,
+    });
   });
 
   it('names the first three IDs of a list that grows with the declaration, then counts the rest', () => {
@@ -476,6 +482,19 @@ describe('what a gate left out', () => {
     expect(renderGate(failed).join('\n')).toMatch(
       /^control:x +fail +\S+ +ok \[baseline=lane:b\]$/m
     );
+  });
+
+  it('says on a control`s line how its mutation reached the browser, when the gate lays controls over clones', () => {
+    const ran = report(
+      entry('check'),
+      entry('control:x', { control: 'caught', baseline: 'lane:b', via: 'overlay' }),
+      entry('control:y', { control: 'caught', via: 'engine' }),
+      entry('control:z', { control: 'caught' })
+    );
+    const lines = renderGate(ran).join('\n');
+    expect(lines).toMatch(/^control:x +pass +\S+ +ok \[baseline=lane:b; via=overlay\]$/m);
+    expect(lines).toMatch(/^control:y +pass +\S+ +ok \[via=engine\]$/m);
+    expect(lines).toMatch(/^control:z +pass +\S+ +ok$/m);
   });
 });
 

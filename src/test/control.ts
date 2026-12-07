@@ -16,10 +16,16 @@
  * restored engine is built again so the workspace does not keep a mutated
  * binary; if that build fails, the build's staleness still refuses any test
  * of it.
+ *
+ * A control that asks for it first tries its mutation over a clone of the
+ * built application (`overlay.ts`), which touches neither the engine nor the
+ * build. Only `caught` is taken from a clone: any other outcome there, and a
+ * mutation that cannot travel that way, runs in the engine as described
+ * above, and that run is the one reported.
  */
 import { join } from 'node:path';
 
-import { ensureBuilt, readHostConfig, type Workspace } from '../engine/index.js';
+import { buildStaleness, ensureBuilt, readHostConfig, type Workspace } from '../engine/index.js';
 import { captureWorktree } from '../git/index.js';
 import { diskReader, GIB, gib } from '../kernel/disk.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
@@ -27,12 +33,14 @@ import { exists, readBytesIfExists, resolveInside } from '../kernel/fs.js';
 import { temporaryTransaction } from '../kernel/journal.js';
 import { info, warn } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
+import type { InTurn } from '../kernel/turns.js';
 import {
   labelOverlap,
   mutated as mutatedBytes,
   type MutationRoot,
   readTargets,
 } from './controlDiff.js';
+import { type Cloner, type OverlayRefusal, planOverlay, withOverlay } from './overlay.js';
 import { type PlannedDispatch, refusal, type TestPlan } from './plan.js';
 import type { AssertionFailure } from './rawLog.js';
 import {
@@ -81,7 +89,19 @@ export interface ControlRequest {
    * taken from the checkout (`git diff`) names engine files.
    */
   roots?: readonly MutationRoot[];
+  /**
+   * `on` first lays the mutation over a copy-on-write clone of the built
+   * application, where what the build installed allows it, and takes
+   * `caught` from that run; everything else runs in the engine. `off`, the
+   * default, always mutates the engine.
+   */
+  overlay?: 'off' | 'on';
+  /** Makes the clone of the application; the file system's own by default. */
+  clone?: Cloner;
 }
+
+/** How a control's mutation reached the browser: over a clone of the application, or in the engine. */
+export type ControlVia = 'overlay' | 'engine';
 
 /** A red a mutated run produced, as a person would name it. */
 export interface SeenRed {
@@ -127,6 +147,17 @@ export interface ControlResult {
   unexpected?: string[];
   /** Every red of the mutated run, by file, test function and message. */
   seen?: SeenRed[];
+  /**
+   * How the mutation of the run that was judged reached the browser, for a
+   * control that asked for a clone; one that did not always mutates the
+   * engine and says nothing.
+   */
+  via?: ControlVia;
+  /**
+   * For a control that asked for a clone and was judged in the engine: why
+   * the mutation was not laid over a clone, or what the clone's run read.
+   */
+  overlay?: string;
 }
 
 /** Where a plan's tests are green: the engine tree, the origin as {@link ControlResult.baselineFrom} names it, and the run when one stands. */
@@ -148,6 +179,13 @@ export interface ControlSession {
   restoreOwed: boolean;
   /** Plan fingerprint to where its tests are green. */
   green: Map<string, Green>;
+  /**
+   * Set by a caller that runs controls of this workspace beside each other:
+   * runs what changes the engine or its build, one such body at a time and
+   * only while no other control of the workspace has a clone or its tests at
+   * work. Without it a control changes the engine when it gets there.
+   */
+  engineTurn?: InTurn;
 }
 
 /** An empty {@link ControlSession}. */
@@ -351,7 +389,10 @@ export function unaccounted(
   const found: string[] = [];
   for (const dispatch of run.dispatches) {
     if (dispatch.verdict.kind !== 'pass' && dispatch.verdict.kind !== 'test-failures') {
-      found.push(`${dispatch.paths.join(', ')} ended as ${dispatch.verdict.kind}`);
+      // A browser the harness gave up on was ended at once: name the file that hung.
+      const hung = dispatch.files.filter((file) => file.timedOut === true);
+      if (hung.length > 0) found.push(...hung.map((file) => `${file.test} timed out`));
+      else found.push(`${dispatch.paths.join(', ')} ended as ${dispatch.verdict.kind}`);
       continue;
     }
     for (const file of dispatch.files) {
@@ -474,32 +515,91 @@ export async function runControl(
   if (full !== undefined) return { outcome: 'inconclusive', why: full, targets: paths, diff };
   const engine = await captureWorktree(workspace.engineDir);
   const key = planKey(plan);
-  const unmutated = await unmutatedRun(workspace, plan, { engine, session, options });
+  // Controls at work beside each other share the workspace as the chunks of a split run do.
+  const beside = session?.engineTurn === undefined ? options : { ...options, beside: true };
+  const unmutated = await unmutatedRun(workspace, plan, { engine, session, options: beside });
   const baseline = unmutated.result;
   const refused = baseline === undefined ? undefined : baselineRefusal(baseline, paths, engine);
   if (refused !== undefined) return { ...refused, diff, baselineFrom: unmutated.from };
   if (session !== undefined && session.green.get(key)?.engine !== engine) {
     session.green.set(key, { engine, from: unmutated.from });
   }
-  const { mutated, restoreBuild } = await runMutated(workspace, plan, targets, options, session);
-  const failures = assertionFailures(mutated);
-  const base = {
-    ...(baseline === undefined ? {} : { baseline }),
-    baselineFrom: unmutated.from,
-    mutated,
-    targets: paths,
-    engine,
-    diff,
-    red: [...new Set(failures.map((entry) => entry.assertion))],
-    seen: seenReds(failures),
-    unexpected: [
-      ...new Set(
-        judgeLabels(request.expect, failures, allow).unrelated.map((entry) => entry.assertion)
-      ),
-    ],
-    ...(restoreBuild === undefined ? {} : { restoreBuild }),
+  const judge = (run: MutatedRun, via: ControlVia): ControlResult => {
+    const failures = assertionFailures(run.mutated);
+    const base = {
+      ...(baseline === undefined ? {} : { baseline }),
+      baselineFrom: unmutated.from,
+      mutated: run.mutated,
+      targets: paths,
+      engine,
+      diff,
+      red: [...new Set(failures.map((entry) => entry.assertion))],
+      seen: seenReds(failures),
+      unexpected: [
+        ...new Set(
+          judgeLabels(request.expect, failures, allow).unrelated.map((entry) => entry.assertion)
+        ),
+      ],
+      ...(request.overlay === 'on' ? { via } : {}),
+      ...(run.restoreBuild === undefined ? {} : { restoreBuild: run.restoreBuild }),
+    };
+    return judgeMutated({ expect: request.expect, allow }, run.mutated, base);
   };
-  return judgeMutated({ expect: request.expect, allow }, mutated, base);
+  let overlay: string | undefined;
+  if (request.overlay === 'on') {
+    const overlaid = await runOverlaid(workspace, plan, targets, { options, session, request });
+    if ('refused' in overlaid) {
+      overlay = `not laid over a clone of the application: ${overlaid.refused}`;
+      info(`The control runs in the engine: it is ${overlay}.`);
+    } else {
+      const result = judge(overlaid, 'overlay');
+      if (result.outcome === 'caught') return result;
+      overlay = `over a clone of the application it read ${result.outcome}${result.why === undefined ? '' : ` (${result.why})`}`;
+      info(
+        `Over a clone of the application the control read ${result.outcome}: only "caught" is taken from a clone, so it runs once more in the engine.`
+      );
+    }
+  }
+  const turn: InTurn = session?.engineTurn ?? ((body) => body());
+  const mutated = await turn(() => runMutated(workspace, plan, targets, options, session));
+  return { ...judge(mutated, 'engine'), ...(overlay === undefined ? {} : { overlay }) };
+}
+
+/**
+ * Runs the tests against a clone of the built application that holds the
+ * mutation, when the mutation can travel that way now: the build matches the
+ * engine and holds no earlier control's mutation, and everything the build
+ * installs of the mutated files is a link inside the application. The engine
+ * and the build are not touched.
+ */
+async function runOverlaid(
+  workspace: Workspace,
+  plan: TestPlan,
+  targets: readonly Target[],
+  context: { options: RunOptions; session: ControlSession | undefined; request: ControlRequest }
+): Promise<MutatedRun | OverlayRefusal> {
+  const { options, session, request } = context;
+  if (session?.restoreOwed === true) {
+    return { refused: "the workspace's build still holds the mutation of an earlier control" };
+  }
+  if ((await buildStaleness(workspace)).state !== 'fresh') {
+    return { refused: 'the build does not match the engine' };
+  }
+  const overlay = await planOverlay(workspace, plan, targets, await buildIdentity(workspace));
+  if ('refused' in overlay) return overlay;
+  const ran = await withOverlay(
+    workspace,
+    overlay,
+    targets,
+    (app) => {
+      info(
+        `Laid the control over a clone of the application (${targets.map((target) => target.path).join(', ')}); the engine is not touched.`
+      );
+      return runTests(workspace, plan, { ...options, build: false, beside: true, app });
+    },
+    request.clone
+  );
+  return 'refused' in ran ? ran : { mutated: ran };
 }
 
 /** A run of tests under a mutation, and the build of the restored engine when the mutation needed one. */
@@ -767,32 +867,53 @@ export function greenDispatches(result: TestRunResult): PlannedDispatch[] {
 }
 
 /**
+ * Which passes of a gate's entries stand as the unmutated run of a control
+ * (`gate.controlBaseline`): `invocation`, an invocation of exactly the
+ * control's test files; `file`, also an invocation that ran them among
+ * others, in lane order; `run`, none.
+ */
+export type BaselineRule = 'invocation' | 'file' | 'run';
+
+/** Whether a clean invocation of an entry ran what one invocation of a control runs, as the rule allows. */
+const coveredBy = (
+  green: PlannedDispatch,
+  dispatch: PlannedDispatch,
+  rule: BaselineRule
+): boolean =>
+  green.restart === dispatch.restart &&
+  (sameDispatch(green, dispatch) ||
+    (rule === 'file' &&
+      green.suite === dispatch.suite &&
+      dispatch.paths.every((path) => green.paths.includes(path))));
+
+/**
  * The passed run that stands as the unmutated run of a control, if one does:
  * it ran on this engine tree and this build, with the window the control's
  * plan has, and every invocation the plan makes passed in it the way the
- * plan runs it.
+ * plan runs it, or under the `file` rule among other files of one
+ * invocation.
  *
  * @param plan - The control's plan
  * @param runs - The passed runs of the same engine directory
  * @param engine - The engine tree the workspace holds now
  * @param build - The build identity the workspace holds now
+ * @param rule - See {@link BaselineRule} (default `invocation`)
  */
 export function greenFor(
   plan: TestPlan,
   runs: readonly GreenRun[],
   engine: string,
-  build: string
+  build: string,
+  rule: BaselineRule = 'invocation'
 ): GreenRun | undefined {
-  if (plan.repeat !== 1 || !runsPlain(plan)) return undefined;
+  if (rule === 'run' || plan.repeat !== 1 || !runsPlain(plan)) return undefined;
   return runs.find(
     (candidate) =>
       candidate.tree === engine &&
       candidate.build === build &&
       candidate.headed === plan.headed &&
       plan.dispatches.every((dispatch) =>
-        candidate.dispatches.some(
-          (green) => green.restart === dispatch.restart && sameDispatch(green, dispatch)
-        )
+        candidate.dispatches.some((green) => coveredBy(green, dispatch, rule))
       )
   );
 }
@@ -821,7 +942,8 @@ export async function adoptBaselines(
   runs: readonly GreenRun[]
 ): Promise<TestPlan[]> {
   const here = runs.filter((run) => run.engineDir === workspace.engineDir);
-  if (here.length === 0 || plans.length === 0) return [];
+  const rule = workspace.project.config.gate?.controlBaseline ?? 'invocation';
+  if (here.length === 0 || plans.length === 0 || rule === 'run') return [];
   await ensureBuilt(workspace);
   const engine = await captureWorktree(workspace.engineDir);
   const build = await buildIdentity(workspace);
@@ -829,7 +951,7 @@ export async function adoptBaselines(
   for (const plan of plans) {
     const key = planKey(plan);
     if (session.green.get(key)?.engine === engine) continue;
-    const run = greenFor(plan, here, engine, build);
+    const run = greenFor(plan, here, engine, build, rule);
     if (run === undefined) continue;
     session.green.set(key, { engine, from: run.from });
     adopted.push(plan);

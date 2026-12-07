@@ -28,6 +28,8 @@ const state = vi.hoisted(() => {
     free: ['w2'],
     /** How many times a spare was asked for. */
     asked: 0,
+    /** How long each ask for a spare would wait in the line, in milliseconds. */
+    waits: [] as number[],
     staleness,
     built: [] as string[],
     /** What reading the build of a spare throws, when set. */
@@ -51,12 +53,14 @@ vi.mock('../mode/index.js', () => ({
     _project: unknown,
     options: {
       except: string[];
+      waitMs?: number;
       before?: () => Promise<void>;
       prepared?: (workspace: unknown) => Promise<void>;
     },
     body: (workspace: unknown) => Promise<unknown>
   ) => {
     state.asked += 1;
+    state.waits.push(options.waitMs ?? 0);
     const name = state.free.find((candidate) => !options.except.includes(candidate));
     if (name === undefined) return { taken: false };
     const workspace = { name };
@@ -74,6 +78,12 @@ const workspace = (name: string): Workspace => ({ name }) as unknown as Workspac
 const project = (gate: Record<string, unknown>, mode = 'source'): Project =>
   ({ mode, config: { gate } }) as unknown as Project;
 const lane = (id: string): Declared => ({ id: `lane:${id}` }) as unknown as Declared;
+/** An entry that takes that many browsers of its workspace, or runs alone in it. */
+const packed = (id: string, browsers: number | undefined): Declared =>
+  ({
+    id,
+    ...(browsers === undefined ? {} : { browsers: () => Promise.resolve(browsers) }),
+  }) as unknown as Declared;
 const entry = (id: string, status: GateEntry['status'] = 'pass'): GateEntry => ({
   id,
   status,
@@ -99,6 +109,7 @@ let previous: LogConfig = {};
 beforeEach(() => {
   state.free = ['w2'];
   state.asked = 0;
+  state.waits = [];
   state.staleness = { state: 'fresh' };
   state.built = [];
   state.probeError = undefined;
@@ -152,6 +163,98 @@ describe('runQueue', () => {
     expect(logged).toContain(
       'Gate: 4 entries run in 2 workspaces at once ("w1", "w2"), each taking the next when it is free; the output of each is printed whole when it ends.'
     );
+  });
+
+  it('fills the browsers of a workspace with the entries that fit, and empties it for one that runs alone', async () => {
+    // What each entry may have at work: "q" runs alone, as a headed or quiet lane does.
+    const browsers: Record<string, number | undefined> = { a: 2, b: 2, c: 1, q: undefined, d: 1 };
+    const entries = Object.entries(browsers).map(([id, most]) => packed(`lane:${id}`, most));
+    const gates = Object.fromEntries(entries.map((queued) => [queued.id, held()]));
+    const running = new Set<string>();
+    const started: string[][] = [];
+    let most = 0;
+    const queue = runQueue(
+      entries,
+      options({ browsers: 4 }, async (queued, where) => {
+        expect(where.name).toBe('w1');
+        running.add(queued.id);
+        started.push([...running].sort());
+        const taken = [...running]
+          .map((id) => browsers[id.slice('lane:'.length)] ?? 4)
+          .reduce((sum, count) => sum + count, 0);
+        most = Math.max(most, taken);
+        await gates[queued.id]?.until;
+        running.delete(queued.id);
+        return entry(queued.id);
+      })
+    );
+    const until = (count: number): Promise<void> =>
+      vi.waitFor(() => {
+        expect(started).toHaveLength(count);
+      });
+    // Two lanes of two browsers fill the four; the one-browser lane behind them does not fit.
+    await until(2);
+    gates['lane:a']?.end();
+    // Two browsers are free, and "c" would fit: the workspace is emptying for "q", which stands before it.
+    await Promise.resolve();
+    expect(started).toHaveLength(2);
+    gates['lane:b']?.end();
+    await until(3);
+    gates['lane:q']?.end();
+    await until(5);
+    gates['lane:c']?.end();
+    gates['lane:d']?.end();
+    const done = await queue;
+    expect(started).toEqual([
+      ['lane:a'],
+      ['lane:a', 'lane:b'],
+      ['lane:q'],
+      ['lane:c'],
+      ['lane:c', 'lane:d'],
+    ]);
+    expect(most).toBe(4);
+    expect([...done.keys()].sort()).toEqual(entries.map((queued) => queued.id).sort());
+    expect(logged).toContain(
+      'Gate: 5 entries run in workspace "w1", up to 4 browsers at work in each, each taking the next when it is free; the output of each is printed whole when it ends.'
+    );
+  });
+
+  it('lets an idle workspace take the entry another one is emptying for, and ends every entry at work before it throws', async () => {
+    const entries = [
+      packed('lane:a', 1),
+      packed('lane:b', 1),
+      packed('lane:q', undefined),
+      packed('lane:c', 1),
+    ];
+    const gates = Object.fromEntries(entries.map((queued) => [queued.id, held()]));
+    const started: string[] = [];
+    const ended: string[] = [];
+    const queue = runQueue(
+      entries,
+      options({ laneWorkers: 2, browsers: 2 }, async (queued, where) => {
+        started.push(`${queued.id} in ${where.name}`);
+        await gates[queued.id]?.until;
+        ended.push(queued.id);
+        if (queued.id === 'lane:q') throw interrupt();
+        return entry(queued.id);
+      })
+    );
+    const until = (count: number): Promise<void> =>
+      vi.waitFor(() => {
+        expect(started).toHaveLength(count);
+      });
+    // "a" and "b" fill the first workspace, which then empties for "q"; the second is idle and takes it.
+    await until(3);
+    expect(started).toEqual(['lane:a in w1', 'lane:b in w1', 'lane:q in w2']);
+    gates['lane:a']?.end();
+    // The first workspace no longer waits for "q": the next entry that fits starts beside "b".
+    await until(4);
+    expect(started[3]).toBe('lane:c in w1');
+    gates['lane:q']?.end();
+    gates['lane:b']?.end();
+    gates['lane:c']?.end();
+    await expect(queue).rejects.toMatchObject({ code: 'interrupted' });
+    expect(ended.sort()).toEqual(['lane:a', 'lane:b', 'lane:c', 'lane:q']);
   });
 
   it('hands the entries to several workspaces longest first by their last recorded time, and to one in the order declared', async () => {
@@ -258,6 +361,32 @@ describe('runQueue', () => {
     expect([...where].sort()).toEqual(['w1', 'w2']);
   });
 
+  it('waits in the line for a further spare after one was left out, when it waits for its workers', async () => {
+    state.free = ['w2', 'w3'];
+    const where = new Set<string>();
+    await runQueue(
+      ['a', 'b', 'c'].map(lane),
+      options(
+        { laneWorkers: 3 },
+        (queued, ws) => {
+          where.add(ws.name);
+          return Promise.resolve(entry(queued.id));
+        },
+        {
+          spareWaitMs: 60_000,
+          engineTree: (ws: Workspace) => Promise.resolve(ws.name === 'w2' ? 'edited' : 'tree'),
+        }
+      )
+    );
+    expect(logged).toContain(
+      'Gate: workspace "w2" runs no lanes of this gate: its engine holds files that are not the gate\'s own.'
+    );
+    // Asked for w2, which was left out, then for w3 and once more: each ask may wait in the line.
+    expect(state.waits).toHaveLength(3);
+    for (const wait of state.waits) expect(wait).toBeGreaterThan(0);
+    expect(where.has('w3')).toBe(true);
+  });
+
   it.each([
     [
       'would take a full build',
@@ -265,7 +394,7 @@ describe('runQueue', () => {
         state.staleness = { state: 'stale', needs: 'full', why: 'a compiled source changed' };
       },
       {},
-      'Gate: workspace "w2" runs no lanes of this gate: it would take a full build first (a compiled source changed).',
+      'Gate: workspace "w2" runs no lanes of this gate: its build would compile sources first (a compiled source changed).',
     ],
     [
       'has a volume short of space',

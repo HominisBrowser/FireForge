@@ -142,7 +142,8 @@ describe('the ignore file a person keeps for every repository', () => {
     const named = join(dir(), 'named-ignore');
     await writeTree(dir(), { 'named-ignore': '*.mine\n' });
     await writeTree(home, {
-      gitconfig: `[core]\n\texcludesFile = ${named}\n`,
+      // Git reads a backslash in a configuration value as an escape, so the path is written with slashes.
+      gitconfig: `[core]\n\texcludesFile = ${named.replaceAll('\\', '/')}\n`,
       'xdg/git/ignore': '*.default\n',
     });
 

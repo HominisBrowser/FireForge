@@ -93,7 +93,7 @@ describe('fireforge gate and what a control stands on in the directory of its te
         'tools/one.diff': await controlDiff(A, 'one holds'),
         'tools/two.diff': await controlDiff(B, 'two holds'),
         [`src/${DIR}/browser.toml`]: TOML,
-        [`src/${A}`]: `${JS}add_task(async function a() {});\n`,
+        [`src/${A}`]: `${JS}add_task(async function a() { ok(true, "one holds"); });\n`,
         [`src/${B}`]:
           `${JS}Services.scriptloader.loadSubScript(dir + "head_b.js", this);\n` +
           'Services.scriptloader.loadSubScript(dir + "browser_c.js", this);\n',
@@ -156,7 +156,8 @@ describe('fireforge gate and what a control stands on in the directory of its te
     expect((await tests(project.engine)).slice(ranBefore)).not.toContain(A);
     expect((await tests(project.engine)).slice(ranBefore)).toContain(B);
 
-    // The manifest counts whole for every control of the directory, and so does every file that is no test.
+    // The head of the directory counts for every control of it; another test added to the manifest, and a head
+    // no test loads, count for none.
     const manifest = `src/${DIR}/browser.toml`;
     await writeTree(project.root, {
       [manifest]: `${TOML}\n["browser_d.js"]\nskip-if = ["debug"]\n`,
@@ -165,7 +166,7 @@ describe('fireforge gate and what a control stands on in the directory of its te
     });
     await commitAll(project.root, 'another test in the manifest and two helper scripts');
     const status = await cli(project, 'gate', 'status', '--json');
-    const inputs = [manifest, `src/${DIR}/head.js`, `src/${DIR}/head_lonely.js`];
+    const inputs = [`src/${DIR}/head.js`];
     const detail = `its inputs changed since it was last seen caught: ${inputs.join(', ')}`;
     expect(json(status)['controls']).toEqual(
       ['one', 'two'].map((id) => ({
@@ -173,7 +174,7 @@ describe('fireforge gate and what a control stands on in the directory of its te
         reason: 'tree-changed',
         detail,
         inputs: inputs.map((path) => ({ path })),
-        inputCount: 3,
+        inputCount: 1,
       }))
     );
     const third = await cli(project, 'gate');

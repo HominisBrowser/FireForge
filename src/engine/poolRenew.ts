@@ -42,6 +42,14 @@
  * what serves each checkout's pin, never by its name alone. The judgement
  * and the removal run under the pool lock that every workspace creation
  * holds while it reads the pristine repository.
+ *
+ * A pristine repository no workspace of the pool and no checkout's pin
+ * resolves to, whatever it once served (workspaces removed by hand, a pin
+ * never built on), is an orphan. A repository records no project, and the
+ * pool belongs to the host, so another project may have imported it for a
+ * build it has not made yet: a renewal names orphans and removes them only
+ * when asked to (`pruneOrphans`), unlike a workspace, whose record says which
+ * repository it served.
  */
 import { join, relative, sep } from 'node:path';
 
@@ -106,6 +114,8 @@ export interface Renewal {
   left: OldWorkspace[];
   /** The pristine repositories removed (or that would be), by directory name. */
   pristineRemoved: string[];
+  /** Orphan pristine repositories left in place because removal was not asked for, by directory name. */
+  pristineOrphans: string[];
 }
 
 /** The pool as one reading shows it. */
@@ -377,28 +387,39 @@ export async function oldWorkspaces(
   return old;
 }
 
+/** The pristine repositories nothing serves any more, by directory name. */
+interface UnusedPristine {
+  /** Those that served a removed workspace. */
+  served: string[];
+  /** Those that served no removed workspace either: orphans. */
+  orphans: string[];
+}
+
 /**
- * The pristine repositories that served the removed workspaces and serve
- * nothing that remains: no workspace left in the pool holds their commit or
- * is filed under their name, and no checkout's pin resolves to them. None is
- * named while a workspace's record or a checkout's pin cannot be read.
+ * The pristine repositories that serve nothing that remains: no workspace
+ * left in the pool holds their commit or is filed under their name, and no
+ * checkout's pin resolves to them. Those that served a removed workspace
+ * are `served`, the rest `orphans`. None is named while a workspace's record
+ * or a checkout's pin cannot be read, or for a repository whose own record
+ * does not read.
  */
 async function unusedPristine(
   project: Project,
   removed: readonly PoolWorkspace[],
   remaining: PoolReading,
   options: { reread: boolean }
-): Promise<string[]> {
-  if (removed.length === 0 || remaining.unreadable.length > 0) return [];
+): Promise<UnusedPristine> {
+  const none: UnusedPristine = { served: [], orphans: [] };
+  if (remaining.unreadable.length > 0) return none;
   const checkouts = await readCheckouts(project, options);
-  if (checkouts.unread.length > 0) return [];
+  if (checkouts.unread.length > 0) return none;
   const live = new Set<string>();
   for (const { pin } of checkouts.pins) {
     live.add(join(project.host.pristine, pinKey(pin)));
     const serving = await servingPristine(project.host, pin);
     if (serving !== undefined) live.add(serving);
   }
-  const unused: string[] = [];
+  const unused: UnusedPristine = { served: [], orphans: [] };
   for (const stored of await listPristine(project.host)) {
     if (stored.commit === undefined || live.has(stored.repo)) continue;
     const served = (workspace: PoolWorkspace): boolean =>
@@ -407,7 +428,9 @@ async function unusedPristine(
     const inUse = remaining.workspaces.some(
       (workspace) => workspace.commit === stored.commit || workspace.pin === stored.name
     );
-    if (removed.some(served) && !inUse) unused.push(stored.name);
+    if (inUse) continue;
+    if (removed.some(served)) unused.served.push(stored.name);
+    else unused.orphans.push(stored.name);
   }
   return unused;
 }
@@ -459,42 +482,52 @@ async function judgeUnderLease(
 
 /**
  * Judges the pristine repositories that served the removed workspaces and
- * remove those nothing uses, under the pool lock every workspace creation
- * holds while it reads a pristine repository: a creation under way is not in
- * the pool yet, so the references are read again under that lock.
+ * removes those nothing uses, and with `pruneOrphans` the orphans too, under
+ * the pool lock every workspace creation holds while it reads a pristine
+ * repository: a creation under way is not in the pool yet, so the references
+ * are read again under that lock. Without `pruneOrphans` the orphans are
+ * named and left.
  */
 async function removeUnusedPristine(
   project: Project,
   removed: readonly PoolWorkspace[],
-  options: { dryRun: boolean; poolHeld: boolean; waitMs: number }
-): Promise<string[]> {
+  options: { dryRun: boolean; poolHeld: boolean; waitMs: number; pruneOrphans: boolean }
+): Promise<{ removed: string[]; orphans: string[] }> {
   const { host } = project;
   // A pristine repository that cannot be judged stays: the workspaces are what takes the space.
-  const judge = (remaining: PoolReading, reread: boolean): Promise<string[]> =>
+  const judge = (remaining: PoolReading, reread: boolean): Promise<UnusedPristine> =>
     unusedPristine(project, removed, remaining, { reread }).catch((error: unknown) => {
       verbose(`No pristine repository was judged: ${toError(error).message}`);
-      return [];
+      return { served: [], orphans: [] };
     });
+  const split = (judged: UnusedPristine): { go: string[]; orphans: string[] } => ({
+    go: options.pruneOrphans ? [...judged.served, ...judged.orphans] : judged.served,
+    orphans: options.pruneOrphans ? [] : judged.orphans,
+  });
   if (options.dryRun) {
     const gone = new Set(removed.map((workspace) => workspace.name));
     const pool = await readPool(host);
-    return judge(
-      {
-        workspaces: pool.workspaces.filter((workspace) => !gone.has(workspace.name)),
-        unreadable: pool.unreadable,
-      },
-      false
+    const planned = split(
+      await judge(
+        {
+          workspaces: pool.workspaces.filter((workspace) => !gone.has(workspace.name)),
+          unreadable: pool.unreadable,
+        },
+        false
+      )
     );
+    return { removed: planned.go, orphans: planned.orphans };
   }
-  const candidates = await judge(await readPool(host), false);
-  if (candidates.length === 0) return [];
-  const take = async (): Promise<string[]> => {
-    const unused = new Set(await judge(await readPool(host), true));
+  const first = split(await judge(await readPool(host), false));
+  if (first.go.length === 0) return { removed: [], orphans: first.orphans };
+  const take = async (): Promise<{ removed: string[]; orphans: string[] }> => {
+    const again = split(await judge(await readPool(host), true));
+    const unused = new Set(again.go);
     const taken: string[] = [];
-    for (const name of candidates.filter((candidate) => unused.has(candidate))) {
+    for (const name of first.go.filter((candidate) => unused.has(candidate))) {
       if (await removePristine(host, name)) taken.push(name);
     }
-    return taken;
+    return { removed: taken, orphans: again.orphans };
   };
   if (options.poolHeld) return take();
   try {
@@ -502,12 +535,12 @@ async function removeUnusedPristine(
   } catch (error: unknown) {
     if (!(error instanceof FireForgeError) || error.code !== 'lock-timeout') throw error;
     // A later renewal removes no workspace, so it never names these again.
-    const directories = candidates.map((name) => join(host.pristine, name));
+    const directories = first.go.map((name) => join(host.pristine, name));
     warn(
-      `The pristine repositories ${candidates.join(', ')} stay: another command holds the workspace pool lock, since it is creating a workspace that may need them. ` +
+      `The pristine repositories ${first.go.join(', ')} stay: another command holds the workspace pool lock, since it is creating a workspace that may need them. ` +
         `A later "fireforge workspace renew" does not name them again; once nothing needs them, remove ${directories.length === 1 ? 'the directory' : 'the directories'} ${directories.join(', ')}.`
     );
-    return [];
+    return { removed: [], orphans: first.orphans };
   }
 }
 
@@ -533,6 +566,7 @@ export async function removeOldWorkspaces(
     poolHeld?: boolean | undefined;
     judged?: readonly OldWorkspace[] | undefined;
     waitMs?: number | undefined;
+    pruneOrphans?: boolean | undefined;
   } = {}
 ): Promise<Renewal> {
   const { host } = project;
@@ -578,12 +612,13 @@ export async function removeOldWorkspaces(
       }
     }
   }
-  const pristineRemoved = await removeUnusedPristine(project, removed, {
+  const pristine = await removeUnusedPristine(project, removed, {
     dryRun,
     poolHeld: options.poolHeld === true,
     waitMs: options.waitMs ?? 0,
+    pruneOrphans: options.pruneOrphans === true,
   });
-  return { removed, left, pristineRemoved };
+  return { removed, left, pristineRemoved: pristine.removed, pristineOrphans: pristine.orphans };
 }
 
 /** The names of workspaces with their Firefox, for a message: `"w1", "w2" (firefox-esr-140.9.0esr)`. */

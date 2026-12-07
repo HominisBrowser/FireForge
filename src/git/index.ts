@@ -40,6 +40,7 @@ export {
   isRepository,
   listWorktrees,
   matchConfig,
+  mergeBase,
   objectFormat,
   operationInProgress,
   removeConfigSection,

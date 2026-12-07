@@ -12,6 +12,7 @@ export const CHECK_STEPS = [
   'furnace-validate',
   'token-coverage',
   'token-lint',
+  'controls',
 ] as const;
 
 /** One built-in step. */

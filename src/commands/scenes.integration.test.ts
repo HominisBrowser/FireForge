@@ -57,6 +57,8 @@ const capture = (): string =>
     'for (const name of readdirSync("shots")) cpSync(join("shots", name), join(out, name));',
     `const tweak = ${JSON.stringify(join(dir(), 'tweak'))};`,
     'if (existsSync(tweak)) for (const name of readdirSync(tweak)) cpSync(join(tweak, name), join(out, name));',
+    // A validator that wrote its captures and then judged them red.
+    `if (existsSync(${JSON.stringify(join(dir(), 'red'))})) process.exit(1);`,
     '',
   ].join('\n');
 
@@ -204,7 +206,7 @@ describe('scenes in the gate', () => {
     const run = join(at.root, '.fireforge', 'gate', second);
     const page = join(run, 'lane-captures', 'scenes.html');
     expect(pending.stderr).toContain(
-      `scenes: 4 compared with ${first.slice(0, 12)}: 1 changed, 0 resized, 0 added, 0 removed, 0 renamed, 1 volatile; page ${page}`
+      `scenes: 4 compared with ${first.slice(0, 12)}: 1 changed, 0 resized, 0 added, 0 removed, 0 renamed, 0 small, 1 volatile; page ${page}`
     );
     expect(json(pending)).toMatchObject({
       outcome: 'pending',
@@ -723,6 +725,97 @@ describe('scenes in the gate', () => {
     });
   }, 120_000);
 
+  it('writes the comparison of a lane whose validator is red, in a feedback run and in a gate', async () => {
+    const at = await project(BASE);
+    await verify(at);
+    const first = await head(at);
+    const feedbackDir = join(at.root, '.fireforge', 'gate', 'feedback', 'lane-captures');
+
+    await writeTree(at.root, { 'shots/home.png': shot({ '1,1': RED }) });
+    expect((await cli(at, 'gate', '--lane', 'captures')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await exists(join(feedbackDir, 'scenes.html'))).toBe(true);
+
+    // The validator now writes the same captures and fails: the lane is red and the comparison is made.
+    await writeFile(join(dir(), 'red'), '');
+    const red = await cli(at, 'gate', '--lane', 'captures', '--json');
+    expect(red.exitCode).not.toBe(ExitCode.SUCCESS);
+    expect(red.stderr).toContain(`scenes: 4 compared with ${first.slice(0, 12)}: 1 changed`);
+    expect(JSON.parse(await readFile(join(feedbackDir, 'scenes.json'), 'utf8'))).toMatchObject({
+      commit: null,
+      baseline: first,
+      changed: [{ name: 'home' }],
+    });
+    expect(await readFile(join(feedbackDir, 'scenes.html'), 'utf8')).toContain('home');
+    // The red lane's entry says nothing of scenes.
+    expect(json(red)).toMatchObject({ entries: [{ id: 'build' }, { id: 'lane:captures' }] });
+    const entry = (json(red)['entries'] as Record<string, unknown>[])[1];
+    expect(entry).not.toHaveProperty('scenes');
+
+    // A full gate of a commit does the same, and the comparison is none that judges the commit.
+    const second = await commitAll(at.root, 'home');
+    const full = await cli(at, 'gate', '--json');
+    expect(full.exitCode).not.toBe(ExitCode.SUCCESS);
+    const document = join(at.root, '.fireforge', 'gate', second, 'lane-captures', 'scenes.json');
+    expect(JSON.parse(await readFile(document, 'utf8'))).toMatchObject({
+      commit: null,
+      baseline: first,
+      changed: [{ name: 'home' }],
+    });
+    expect(json(await cli(at, 'gate', 'status', '--json'))).toMatchObject({ scenes: [] });
+    expect(await refAt(at)).toBe(first);
+  }, 180_000);
+
+  it('shows a scene renamed and changed at once as one changed row, and says when a declared rename does not apply', async () => {
+    const renaming = (renames: Record<string, string>): Record<string, unknown> => ({
+      ...LANE,
+      scenes: { ...LANE.scenes, renames },
+    });
+    const at = await project(BASE, { lanes: [renaming({ menu: 'menu-new' })] });
+    await verify(at);
+    const first = await head(at);
+
+    await commit(at, { 'shots/menu-new.png': shot({ '3,3': RED, '4,3': RED }) }, [
+      'shots/menu.png',
+    ]);
+    const feedback = await cli(at, 'gate', '--lane', 'captures', '--json');
+    expect(feedback.stderr).toContain(
+      `scenes: 4 compared with ${first.slice(0, 12)}: 1 changed, 0 resized, 0 added, 0 removed`
+    );
+    expect(json(feedback)).toMatchObject({
+      entries: [
+        { id: 'build' },
+        { id: 'lane:captures', scenes: { baseline: first, differing: 1 } },
+      ],
+    });
+    const feedbackDir = join(at.root, '.fireforge', 'gate', 'feedback', 'lane-captures');
+    expect(JSON.parse(await readFile(join(feedbackDir, 'scenes.json'), 'utf8'))).toMatchObject({
+      changed: [{ name: 'menu-new', from: 'menu' }],
+      added: [],
+      removed: [],
+      findings: [],
+    });
+    expect(await readFile(join(feedbackDir, 'scenes.html'), 'utf8')).toContain(
+      'renamed from menu; '
+    );
+
+    // A rename that names a scene that still exists under its old name is a finding, and changes nothing.
+    await writeFile(
+      join(at.root, 'fireforge.json'),
+      JSON.stringify(
+        {
+          ...JSON.parse(await readFile(join(at.root, 'fireforge.json'), 'utf8')),
+          gate: { lanes: [renaming({ home: 'menu-new' })], acceptance: [VISUAL] },
+        },
+        null,
+        2
+      )
+    );
+    const stale = await cli(at, 'gate', '--lane', 'captures', '--json');
+    expect(stale.stderr).toContain(
+      'The rename of home to menu-new does not apply: home still exists under its old name.'
+    );
+  }, 180_000);
+
   it('lets a lane that writes no scene decide nothing', async () => {
     const at = await project({ 'notes.txt': 'no picture\n' });
     const early = await cli(at, 'gate');
@@ -810,7 +903,7 @@ describe('fireforge scenes diff', () => {
     });
     expect(result.exitCode).toBe(ExitCode.SUCCESS);
     expect(result.stdout.split('\n')).toEqual([
-      '6 scene(s) compared with 6 before: 3 changed, 1 resized, 1 added, 1 removed, 1 renamed, 0 volatile.',
+      '6 scene(s) compared with 6 before: 3 changed, 1 resized, 1 added, 1 removed, 1 renamed, 0 small, 0 volatile.',
       'changed   about-1  0.500% of the pixels, within [0, 0, 1, 1]',
       'changed   clock  0.500% of the pixels, within [18, 0, 1, 1]',
       'changed   home  0.500% of the pixels, within [2, 2, 1, 1]',
@@ -867,7 +960,7 @@ describe('fireforge scenes diff', () => {
     const result = await cli(at, 'scenes', 'diff', before, after);
     expect(result.exitCode).toBe(ExitCode.SUCCESS);
     expect(result.stdout.split('\n')).toEqual([
-      '6 scene(s) compared with 6 before: 1 changed, 1 resized, 1 added, 1 removed, 1 renamed, 1 volatile.',
+      '6 scene(s) compared with 6 before: 1 changed, 1 resized, 1 added, 1 removed, 1 renamed, 0 small, 1 volatile.',
       'changed   home  0.500% of the pixels, within [2, 2, 1, 1]',
       'resized   wide  20x10 to 24x10',
       'added     new',
@@ -883,7 +976,7 @@ describe('fireforge scenes diff', () => {
     expect(html).toContain('<article><h3>about</h3><div class="looks"><section><h4>about-1</h4>');
     const same = await cli(at, 'scenes', 'diff', before, before);
     expect(same.stdout).toBe(
-      '6 scene(s) compared with 6 before: 0 changed, 0 resized, 0 added, 0 removed, 0 renamed, 0 volatile.\n'
+      '6 scene(s) compared with 6 before: 0 changed, 0 resized, 0 added, 0 removed, 0 renamed, 0 small, 0 volatile.\n'
     );
   }, 120_000);
 

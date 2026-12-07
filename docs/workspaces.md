@@ -90,6 +90,7 @@ npx fireforge workspace renew
 - `--no-build` creates the replacements and leaves their builds to a later `fireforge build --workspace <name>`.
 - `--dry-run` says what would be removed, left and created, and changes nothing. It applies `maxWorkspaces` to the replacements; the free space is judged only by the real run, after the old workspaces are gone.
 - It also removes a pristine repository under `pristine/` that served a removed workspace and serves nothing that remains: no workspace left in the pool (of any project) holds its commit, and no worktree's pin resolves to it. A release's repository can serve a candidate pin of the same archive, so it is judged by the commit it holds and by what each worktree's pin resolves to, not by its name. None is removed while a workspace's record or a worktree's pin cannot be read. The references, the workspaces left in the pool and the pins of the checkouts (the one the command runs in read from its `fireforge.json` again), are read again under the pool lock that every workspace creation holds while it reads a pristine repository, so a creation under way keeps it. `workspace renew` waits for that lock as long as `--wait-lock` allows; when it is still held after that, the repository stays and the command names its directory, since a later renewal removes no workspace and does not name it again. A renewal that a build starts by itself holds the lock already. `fireforge download` imports a removed one again, from the cached archive when the host still has it.
+- A pristine repository that served no removed workspace either, and that no workspace of the pool and no worktree's pin uses (its workspaces were removed by hand, or no pin ever built on it), is an orphan. `workspace renew` and `--dry-run` name every orphan, and a renewal leaves it unless `--prune-pristine` is given, which removes it under the same judgement and the same pool lock. It is a flag because a repository records no project, unlike a workspace, whose record says which repository it served: another project of the host may have imported it for a build it has not made yet, and a command that does not know whose a thing is does not delete it. `fireforge download` imports a removed one again. The renewal a build starts by itself never removes an orphan.
 - Every old workspace that stays is named with what keeps it: a lease, a running process, the worktree that still builds on its Firefox, a worktree whose pin cannot be read, no record of whose it is, an unfinished change, or engine files FireForge did not write.
 - It refuses before removing anything when a replacement is due and the host never downloaded the project's Firefox (`pristine-missing`, exit 3): run `fireforge download` first. When a replacement's build fails, the workspace stays, unbuilt, and the failure names the commands that build it and that add the replacements still missing.
 - It exits 0 when nothing is old. It runs inside a source-mode project; a patch-mode project has no pool workspace to renew.
@@ -155,7 +156,7 @@ A command that works in a workspace (`bootstrap`, `build`, `run`, `test`, `typec
 
 1. It takes a free workspace on the project's pin, chosen by what the command needs (below).
 2. It materializes the checkout into it, and runs the [setup steps](#workspace-setup) the workspace still owes.
-3. It runs. `watch` holds its workspace until you stop it.
+3. It runs. `watch` holds its workspace until you stop it. A compile that `build`, `run` or `test` starts while the host's compile locks are taken gives the workspace back while it waits for them ([Host locks](#host-locks)).
 4. It releases the workspace. The lease is a lock under `~/.fireforge/locks/`, so a command that dies gives its workspace back by dying.
 
 Which workspace a command takes depends on whether it needs a build:
@@ -206,7 +207,7 @@ When no workspace the command can use is free, it waits, naming the holders and,
 Waiting for a free workspace ("w1" by PID 41822 (checkout=/Users/me/mybrowser-sidebar, command=build)), 2nd of 3 waiting: 5s of up to 2h 00m.
 ```
 
-The wait is first come, first served among the commands waiting for a workspace of the same pin. A command takes a workspace that came free only when no command that began waiting earlier could use that workspace. A command that named another workspace with `--workspace`, one that needs a build while the free workspace is static, or a gate waiting for a further built workspace (`gate --wait-workers`) while the free one is not built, does not hold up the commands behind it. A waiter that was killed leaves the line at once; one that is stopped is passed over after half a minute and keeps its place: from the moment it runs again it stands before everyone who began waiting after it. Reading the line and trying for a workspace are one turn that one command at a time takes, and a command that finds nothing lines up within that turn, so the order holds when several commands arrive in the same moment. What a command learned about a workspace before it held the lease (its Firefox, whether it is static) is checked again once it holds it.
+The wait is first come, first served among the commands waiting for a workspace of the same pin. A command takes a workspace that came free only when no command that began waiting earlier could use that workspace. A command that named another workspace with `--workspace`, one that needs a build while the free workspace is static, or a gate waiting for a further built workspace (`gate --wait-workers`) while the free one is not built or is one the gate left out, does not hold up the commands behind it. A waiter that was killed leaves the line at once; one that is stopped is passed over after half a minute and keeps its place: from the moment it runs again it stands before everyone who began waiting after it. Reading the line and trying for a workspace are one turn that one command at a time takes, and a command that finds nothing lines up within that turn, so the order holds when several commands arrive in the same moment. What a command learned about a workspace before it held the lease (its Firefox, whether it is static) is checked again once it holds it.
 
 The same applies to every other lock a command needs (the engine lock in patch mode, the display, a build slot, the one creation of a workspace at a time, and the lock `config set`, `override` and `restore` write under). The default wait is two hours, long enough for the build holding it to finish. Change it per command or per shell:
 
@@ -217,14 +218,14 @@ export FIREFORGE_WAIT_LOCK=0
 
 `--wait-lock 0` fails at once instead of waiting. A wait that expires exits 15 (`lock-timeout`) and the work never started. Ctrl+C stops a wait.
 
-A script that coordinates sessions reads the same state from `fireforge workspace list --json` ([machine-output.md](machine-output.md#workspace)) instead of the text: for each workspace whether it is leased and by which PID, checkout and command since when, which commands wait for a workspace and in what order, what each built workspace's last build was made from, and who holds the display and the build slots. Reading takes no lock and changes none. `workspace list` prints the waiters as `waiting <n>` rows after the workspaces.
+A script that coordinates sessions reads the same state from `fireforge workspace list --json` ([machine-output.md](machine-output.md#workspace)) instead of the text: for each workspace whether it is leased and by which PID, checkout and command since when, which commands wait for a workspace and in what order, what each built workspace's last build was made from, and who holds the display, the build slots, the quiet lock and the browser slots. Reading takes no lock and changes none. `workspace list` prints the waiters as `waiting <n>` rows after the workspaces.
 
 ## Host locks
 
-Three locks are shared by every project and checkout on the host, in both modes:
+Four locks are shared by every project and checkout on the host, in both modes:
 
 - **display**: one browser window at a time. `run` without `--headless`, `test --headed`, and headed gate lanes and smoke starts hold it, so two sessions do not fight over focus.
-- **build**: a counting lock on compiles. By default one `mach build` runs at a time on the host; raise it in `~/.fireforge/host.json`:
+- **build**: a counting lock on compiles. By default one compile runs at a time on the host; raise it in `~/.fireforge/host.json`:
 
 ```json
 { "buildSlots": 2 }
@@ -232,7 +233,17 @@ Three locks are shared by every project and checkout on the host, in both modes:
 
 - **quiet**: keeps compiles away from a test run that times itself. Every compile holds it while `mach build` runs, shared with other compiles; a gate lane declared `"quiet": true` holds it against every compile, so it waits for the compiles under way and a compile that starts meanwhile waits for it; the quiet lanes of one gate share that hold ([gate.md](gate.md#quiet-lanes)).
 
-`host.json` also takes `releaseSecrets`, an absolute directory holding the secret files a release build reads ([configuration.md](configuration.md#build)), `keepAwake`, which says whether `gate` and `test` hold the host awake while they work ([gate.md](gate.md#a-host-that-sleeps-or-loses-its-network)), and the pool's limits `staticWorkspaces`, `maxWorkspaces` and `minFreeGb` ([Limits](#limits)).
+- **browsers**: a counting lock on test browsers, taken only on a host that sets a budget:
+
+```json
+{ "browserSlots": 5 }
+```
+
+Without `browserSlots` nothing counts browsers and no command waits for another's. With it, every browser a test run has at work holds one slot: one for a `fireforge test`, a control or a gate lane that runs one harness at a time, one per chunk for a run spread over browsers ([testing.md](testing.md#several-browsers-at-once)), and one for the process of a native test run. An xpcshell invocation counts as one, though its harness runs several shells. A browser that finds no slot free waits for one, in line with the browsers of every other command, holding its workspace but neither the display nor a port; the wait is bounded by `--wait-lock` and ends in `lock-timeout` (exit 15). A gate lane declared `"quiet": true` takes every slot besides the quiet lock: it waits for the browsers at work, no browser of another command starts while it runs, and its own ask for none ([gate.md](gate.md#quiet-lanes)). `fireforge run`, a smoke start of the gate and `watch` take no slot.
+
+A compile is any build but a UI build (`mach build faster`, which `build --ui` and the build a `test` starts for front-end changes run): a UI build takes neither lock and runs at once, also beside a quiet lane. A compile takes the quiet lock first and a build slot second, so one that waits for a quiet lane holds no slot another compile could use meanwhile. When the two are not free at once, a compile that `build`, `run` or `test` starts gives its workspace back while it waits, so another command can lease the workspace meanwhile: once it holds both locks it takes the workspace again if it is free, brings it back to the checkout as a lease does, and decides the build anew; if another command holds the workspace then, it lets both locks go and waits for the workspace alone, then for the locks. A workspace that holds a change only the command can undo (a negative control's mutation) is kept, and the compile waits for the locks with it; so does a gate's build, a patch-mode engine and the compile of `package --release` or a gtest variant.
+
+`host.json` also takes `releaseSecrets`, an absolute directory holding the secret files a release build reads ([configuration.md](configuration.md#build)), `keepAwake`, which says whether `gate` and `test` hold the host awake while they work ([gate.md](gate.md#a-host-that-sleeps-or-loses-its-network)), the pool's limits `staticWorkspaces`, `maxWorkspaces` and `minFreeGb` ([Limits](#limits)), and how long test run logs and gate runs are kept (`keepRunsHours`, `keepTestRuns`, `keepGateRuns`; [configuration.md](configuration.md#host-configuration)). Every checkout on the host should use the same FireForge: a version that does not know `browserSlots` ignores it with a warning and takes no slot for its browsers.
 
 ## Host state
 
@@ -357,7 +368,7 @@ A worktree is removed only when all of this holds:
 - It has no rebase, bisect, merge, cherry-pick or revert under way, read from the state files in its own git directory (`rebase-merge/`, `rebase-apply/`, `BISECT_START`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`). A worktree in a rebase shows as detached in `git worktree list`; it stays whatever its HEAD is.
 - Its working tree is clean, judged as `worktree list` judges it: no modified, staged or untracked file. Files git ignores do not count, and go with the directory.
 - Its HEAD is the tip of the default branch or an ancestor of it. Otherwise the row says how many commits it is ahead.
-- It is idle: no FireForge command runs from it or leases a workspace for it (as `worktree list` shows), and no process names a path inside it on its command line.
+- It is idle: no FireForge command runs from it or leases a workspace for it (as `worktree list` shows), and no process names a path inside it on its command line. Windows has no process listing FireForge reads, so the last part is not judged there.
 - It holds no `engine/` checkout of a patch-mode project: git does not see edits inside an engine from the project's repository.
 - Nothing used it within `--idle-for` (default `24h`; a number with `s`, `m`, `h` or `d`, such as `30m` or `7d`).
 - It is not locked with `git worktree lock`, and its directory exists.

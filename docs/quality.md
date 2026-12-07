@@ -206,17 +206,20 @@ npx fireforge check --skip furnace-validate
 
 `check` runs the static checks as one judgement and ends with one verdict line ([machine-output.md](machine-output.md#check)):
 
-| Step               | Runs                                                                              | Skipped when                        |
-| ------------------ | --------------------------------------------------------------------------------- | ----------------------------------- |
-| `status`           | `fireforge status`                                                                |                                     |
-| `verify`           | `fireforge verify`                                                                |                                     |
-| `lint`             | `fireforge lint`; in patch mode `lint --per-patch`, with `check.maxWarnings.lint` |                                     |
-| `typecheck`        | `fireforge typecheck`, after `lint` (they share the owned pass's cache)           | `fireforge.json` has no `typecheck` |
-| `furnace-validate` | `fireforge furnace validate`                                                      | the project has no `furnace.json`   |
-| `token-coverage`   | `fireforge token coverage`                                                        | the project has no token file       |
-| `token-lint`       | `fireforge token lint`                                                            | the project has no token file       |
+| Step               | Runs                                                                              | Skipped when                            |
+| ------------------ | --------------------------------------------------------------------------------- | --------------------------------------- |
+| `status`           | `fireforge status`                                                                |                                         |
+| `verify`           | `fireforge verify`                                                                |                                         |
+| `lint`             | `fireforge lint`; in patch mode `lint --per-patch`, with `check.maxWarnings.lint` |                                         |
+| `typecheck`        | `fireforge typecheck`, after `lint` (they share the owned pass's cache)           | `fireforge.json` has no `typecheck`     |
+| `furnace-validate` | `fireforge furnace validate`                                                      | the project has no `furnace.json`       |
+| `token-coverage`   | `fireforge token coverage`                                                        | the project has no token file           |
+| `token-lint`       | `fireforge token lint`                                                            | the project has no token file           |
+| `controls`         | the preflight of every declared negative control, without a workspace (below)     | `fireforge.json` has no `gate.controls` |
 
-Steps run side by side unless one is ordered after another. The steps that need an engine (typecheck, component validation, extra steps declaring `engine`) share one workspace, leased when the first of them starts. A step with nothing to run is reported as skipped; `check.failOnSkipped` makes that a failure.
+The `controls` step judges each `gate.controls` entry as the gate and `fireforge test --control` judge it before they wait for a workspace, so a control that cannot run is found by the commit that breaks it, not by the next gate: the diff reads; each path it patches names an engine file of the project (a file the source root holds, or one the pinned Firefox holds); its hunks fit that file as the checkout builds it and leave a JavaScript file parseable; its test exists; no label lists several functions of the test. It also refuses an `assertions` label that names nothing the test can report: neither a function the test file declares nor a message the test, `head.js` of its directory or a script they load with `loadSubScript` by a name written out can write as a string, a template literal or a `+` chain (a computed part matches anything), whole or up to the ` - <details>` a harness adds. What it cannot judge: a file a component deployment writes into the engine (only a workspace holds it as deployed), a label of a test that is a glob, a directory or a manifest, a label of a test that declares no function or whose loads cannot all be read or placed, a message only a module the test imports or the harness itself writes (such a label is reported; declare it under `allowed` or name the test function instead), and whether the mutation is caught, which only a run shows. On a host that cannot read the engine the checkout builds (no pristine source), it judges the diff's reading and paths only and says so in its detail.
+
+A step's row (and, for a red one, its output) is written to stdout when the step ends, whether stdout is a terminal or a file, so the rows come in the order the steps finish and the closing summary line comes last; the `--json` document is written once, at the end. Steps run side by side unless one is ordered after another. The steps that need an engine (typecheck, component validation, extra steps declaring `engine`) share one workspace, leased when the first of them starts. A step with nothing to run is reported as skipped; `check.failOnSkipped` makes that a failure.
 
 `--only <step>` runs only the named steps and `--skip <step>` leaves steps out; both repeat. `check.skip` leaves built-in steps out for good.
 

@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest';
 import {
   addToMozBuildList,
   findMozBuildLists,
+  mozBuildChangesInstallsOnly,
+  mozBuildEntryChanges,
   mozBuildReferences,
   mozBuildSortViolations,
   mozBuildTestManifests,
@@ -508,5 +510,154 @@ describe('mozBuildSortViolations', () => {
         ']'
       )
     ).toEqual([{ variable: 'EXTRA_JS_MODULES', expected: 'Alpha', got: 'Zeta' }]);
+  });
+});
+
+describe('mozBuildChangesInstallsOnly', () => {
+  const BASE = lines(
+    '# Header comment',
+    'DIRS += ["newtab"]',
+    '',
+    'EXTRA_JS_MODULES += [',
+    '    "Thing.sys.mjs",',
+    ']',
+    '',
+    'BROWSER_CHROME_MANIFESTS += ["content/test/browser.toml"]',
+    '',
+    'if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":',
+    '    EXTRA_JS_MODULES.mac += ["Mac.sys.mjs"]',
+    '',
+    'SOURCES += ["Thing.cpp"]'
+  );
+  const swap = (from: string, to: string): string => BASE.replace(from, to);
+
+  it.each([
+    [
+      'an added script module',
+      swap('    "Thing.sys.mjs",', '    "Other.sys.mjs",\n    "Thing.sys.mjs",'),
+      true,
+    ],
+    ['a removed script module', swap('    "Thing.sys.mjs",\n', ''), true],
+    ['a script module in a block', swap('["Mac.sys.mjs"]', '["Mac.sys.mjs", "More.mjs"]'), true],
+    [
+      'an added test manifest',
+      swap(
+        '["content/test/browser.toml"]',
+        '["content/test/browser.toml", "content/test/other/browser.toml"]'
+      ),
+      true,
+    ],
+    [
+      'a whole statement added',
+      `${BASE}XPCSHELL_TESTS_MANIFESTS += ["test/xpcshell.toml"]\n`,
+      true,
+    ],
+    [
+      'a whole statement removed',
+      swap('BROWSER_CHROME_MANIFESTS += ["content/test/browser.toml"]\n', ''),
+      true,
+    ],
+    ['moz-src modules', `${BASE}MOZ_SRC_FILES += ["Src.sys.mjs"]\n`, true],
+    ['comments and blank lines', swap('# Header comment', '# Another comment\n\n'), true],
+    ['an added compiled source', swap('["Thing.cpp"]', '["Thing.cpp", "Other.cpp"]'), false],
+    ['another directory', swap('["newtab"]', '["newtab", "other"]'), false],
+    ['a changed condition', swap('"cocoa"', '"gtk"'), false],
+    [
+      'a module list that is not plain strings',
+      swap('    "Thing.sys.mjs",', '    "Thing.sys.mjs",\n    CONFIG["X"],'),
+      false,
+    ],
+    [
+      'a list entry that is no script or manifest',
+      swap('    "Thing.sys.mjs",', '    "Thing.sys.mjs",\n    "thing.so",'),
+      false,
+    ],
+    ['a list with code after it', swap('["Mac.sys.mjs"]', '["Mac.sys.mjs"] + OTHER'), false],
+    [
+      'a test manifest listed under an existing condition',
+      swap(
+        '["Mac.sys.mjs"]',
+        '["Mac.sys.mjs"]\n    XPCSHELL_TESTS_MANIFESTS += ["mac/xpcshell.toml"]'
+      ),
+      true,
+    ],
+  ])('%s', (_name, after, only) => {
+    expect(mozBuildChangesInstallsOnly(BASE, after)).toBe(only);
+  });
+
+  it('is true for the same text', () => {
+    expect(mozBuildChangesInstallsOnly(BASE, BASE)).toBe(true);
+  });
+});
+
+describe('mozBuildEntryChanges', () => {
+  const BASE = lines(
+    'DIRS += ["newtab"]',
+    'EXTRA_JS_MODULES.ns += [',
+    '    "Thing.sys.mjs",',
+    ']',
+    'BROWSER_CHROME_MANIFESTS += ["content/test/browser.toml"]',
+    'if CONFIG["OS"] == "mac":',
+    '    EXTRA_JS_MODULES += ["Mac.sys.mjs"]',
+    'if CONFIG["OS"] == "win":',
+    '    EXTRA_JS_MODULES += ["Win.sys.mjs"]'
+  );
+  const swap = (from: string, to: string): string => BASE.replace(from, to);
+
+  it('names each entry added or removed, and whether it is a test manifest', () => {
+    expect(
+      mozBuildEntryChanges(
+        BASE,
+        swap('    "Thing.sys.mjs",', '    "Other.sys.mjs",\n    "Thing.sys.mjs",').replace(
+          '["content/test/browser.toml"]',
+          '["other/browser.toml"]'
+        )
+      )
+    ).toEqual(
+      expect.arrayContaining([
+        { name: 'EXTRA_JS_MODULES', value: 'Other.sys.mjs', manifest: false },
+        { name: 'BROWSER_CHROME_MANIFESTS', value: 'content/test/browser.toml', manifest: true },
+        { name: 'BROWSER_CHROME_MANIFESTS', value: 'other/browser.toml', manifest: true },
+      ])
+    );
+    expect(
+      mozBuildEntryChanges(BASE, swap('["Mac.sys.mjs"]', '["Mac.sys.mjs", "M.sys.mjs"]'))
+    ).toEqual([{ name: 'EXTRA_JS_MODULES', value: 'M.sys.mjs', manifest: false }]);
+    expect(mozBuildEntryChanges(BASE, BASE)).toEqual([]);
+  });
+
+  it('names an entry moved into a block or between blocks', () => {
+    const moved = { name: 'EXTRA_JS_MODULES', value: 'Thing.sys.mjs', manifest: false };
+    expect(
+      mozBuildEntryChanges(
+        BASE,
+        swap('    "Thing.sys.mjs",\n', '').replace(
+          '"Win.sys.mjs"',
+          '"Win.sys.mjs", "Thing.sys.mjs"'
+        )
+      )
+    ).toEqual([moved, moved]);
+    const between = { name: 'EXTRA_JS_MODULES', value: 'Win.sys.mjs', manifest: false };
+    expect(
+      mozBuildEntryChanges(
+        BASE,
+        swap('["Mac.sys.mjs"]', '["Mac.sys.mjs", "Win.sys.mjs"]').replace(
+          '+= ["Win.sys.mjs"]',
+          '+= []'
+        )
+      )
+    ).toEqual([between, between]);
+  });
+
+  it.each([
+    ['another statement', swap('["newtab"]', '["newtab", "other"]')],
+    ['a changed condition', swap('"mac"', '"linux"')],
+    [
+      'a list added in a block',
+      swap('["Mac.sys.mjs"]', '["Mac.sys.mjs"]\n    XPCSHELL_TESTS_MANIFESTS += ["x.toml"]'),
+    ],
+    ['an entry that is no script or manifest', swap('"Mac.sys.mjs"', '"Mac.sys.mjs", "mac.so"')],
+  ])('says nothing for %s', (_name, after) => {
+    expect(mozBuildEntryChanges(BASE, after)).toBeUndefined();
   });
 });

@@ -9,8 +9,13 @@
  * every `resource:///modules/...` import fails. When the manifest has only
  * the Firefox key, FireForge passes `--app-path` itself.
  *
- * Profile: the harness defaults its profile to one fixed temporary path, so
- * two invocations on one host corrupt each other's. Each gets its own.
+ * Temporary directory: the harness gives a run of one file the profile
+ * `<temporary directory>/<appname>/xpcshellprofile`, removes it and makes it
+ * again, so two such runs on one host break each other's. It decides the
+ * path itself (`XPCSHELL_TEST_PROFILE_DIR` is a variable it sets for the
+ * tests, never one it reads), and its temporary directory is the one its
+ * Python reads from `TMPDIR`, `TEMP` or `TMP`. Each run gets a directory of
+ * its own for all three.
  *
  * Stale install symlink: an interrupted install can leave a symlink under
  * the object directory's `_tests` that makes the next install fail with
@@ -30,8 +35,8 @@ import { isRecord, parseJson } from '../kernel/json.js';
 import { info, warn } from '../kernel/log.js';
 import { defaultValue } from '../mozbuild/index.js';
 
-/** The environment variable the xpcshell harness reads its profile directory from. */
-export const PROFILE_ENV = 'XPCSHELL_TEST_PROFILE_DIR';
+/** The variables the harness's Python reads its temporary directory from. */
+export const TEMP_ENV = ['TMPDIR', 'TEMP', 'TMP'] as const;
 
 async function readAppname(objDir: string): Promise<string> {
   const text = await readTextIfExists(join(objDir, 'mozinfo.json'));
@@ -118,20 +123,22 @@ export async function appPathArguments(
 }
 
 /**
- * Runs `body` with a fresh xpcshell profile directory in its environment,
- * removed afterwards. A profile directory the caller set is used as is.
+ * Runs `body` with a temporary directory of its own in its environment,
+ * removed afterwards, so the profile the harness makes under it belongs to
+ * this run alone. A temporary directory the caller's environment names is
+ * used as is.
  *
  * @param env - The harness environment
  * @param body - The dispatch
  */
-export async function withProfileDir<T>(
+export async function withRunTempDir<T>(
   env: Readonly<Record<string, string>>,
   body: (env: Record<string, string>) => Promise<T>
 ): Promise<T> {
-  if ((env[PROFILE_ENV] ?? process.env[PROFILE_ENV] ?? '') !== '') return body({ ...env });
-  const dir = await makeTempDir('fireforge-xpcshell-profile-');
+  if (TEMP_ENV.some((name) => (env[name] ?? '') !== '')) return body({ ...env });
+  const dir = await makeTempDir('fireforge-xpcshell-');
   try {
-    return await body({ ...env, [PROFILE_ENV]: dir });
+    return await body({ ...env, ...Object.fromEntries(TEMP_ENV.map((name) => [name, dir])) });
   } finally {
     await remove(dir).catch(() => undefined);
   }

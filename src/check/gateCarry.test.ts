@@ -47,6 +47,43 @@ describe('preflightEntries', () => {
     );
   });
 
+  it('judges several controls at once and names the refused in the order declared', async () => {
+    // Each preflight ends only once the other has begun: one after another, neither ever would.
+    const signal = (): { reached: Promise<void>; reach: () => void } => {
+      let reach = (): void => undefined;
+      const reached = new Promise<void>((resolve) => {
+        reach = resolve;
+      });
+      return { reached, reach };
+    };
+    const one = signal();
+    const two = signal();
+    const refused = preflightEntries([
+      entry('control:one', async () => {
+        one.reach();
+        await two.reached;
+        // The first declared refuses last.
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+        throw new FireForgeError('negative-control', 'first reason');
+      }),
+      entry('control:two', async () => {
+        two.reach();
+        await one.reached;
+        throw new FireForgeError('negative-control', 'second reason');
+      }),
+    ]);
+    const timeout = new Promise<never>((_, reject) => {
+      setTimeout(() => {
+        reject(new Error('the second control never began beside the first'));
+      }, 2_000);
+    });
+    await expect(Promise.race([refused, timeout])).rejects.toThrow(
+      '2 declared controls cannot run:\n  control:one: first reason\n  control:two: second reason'
+    );
+  });
+
   it('lets anything that is not a refusal through as it is', async () => {
     const broken = new TypeError('a bug');
     await expect(preflightEntries([entry('control:x', () => Promise.reject(broken))])).rejects.toBe(

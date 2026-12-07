@@ -416,7 +416,8 @@ describe('fireforge gate and the files a person ignores everywhere', () => {
     const ignore = join(dir(), 'user-ignore');
     const config = join(dir(), 'user-gitconfig');
     await writeFile(ignore, 'scratch.local\n');
-    await writeFile(config, `[core]\n\texcludesFile = ${ignore}\n`);
+    // Git reads a backslash in a configuration value as an escape, so the path is written with slashes.
+    await writeFile(config, `[core]\n\texcludesFile = ${ignore.replaceAll('\\', '/')}\n`);
     await writeTree(project.root, { 'scratch.local': 'mine\n' });
 
     expect(json(await cli(project, 'gate', 'status', '--json'))).toMatchObject({ clean: false });

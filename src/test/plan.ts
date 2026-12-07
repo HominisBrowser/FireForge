@@ -83,16 +83,46 @@ export interface TestRequest {
   throttle?: boolean;
   /** Absolute files or directories copied into the test profile's root, each under its base name. */
   profileFiles?: readonly string[];
+  /**
+   * The most browsers the tests are spread over, each working through a chunk
+   * of them while the others work through theirs. Default 1: one harness at a
+   * time, in the order planned.
+   */
+  browsers?: number;
+}
+
+/**
+ * The tests one browser of a split run works through, and the invocations it
+ * makes for them one after another.
+ */
+export interface PlannedChunk {
+  /** Its place among the chunks, from 1. */
+  index: number;
+  /** The chunk's test files, sorted, with their suites. */
+  tests: { path: string; suite: Suite }[];
+  /** The invocations of one repetition, in order. */
+  dispatches: PlannedDispatch[];
+  /** The harness environment of this chunk, in place of the plan's, for a caller whose chunks write apart. */
+  env?: Readonly<Record<string, string>>;
+  /** The directory this chunk's harness writes its artifacts to, in place of the plan's. */
+  uploadDir?: string;
+  /** Run after the chunk's harness exited clean, to judge what that chunk produced. */
+  validate?: Validator;
 }
 
 /** A resolved, validated test run. */
 export interface TestPlan extends TestRequest {
   /** Every test file the run covers, sorted, with its suite. */
   tests: { path: string; suite: Suite }[];
-  /** The invocations of one repetition, in order. */
+  /**
+   * The invocations of one repetition, in order; for a split plan, those of
+   * its chunks, chunk after chunk.
+   */
   dispatches: PlannedDispatch[];
   repeat: number;
   headed: boolean;
+  /** The chunks of a plan split over browsers: two or more, or absent. */
+  chunks?: PlannedChunk[];
 }
 
 /** A refusal before anything ran: exit code 1, its code a stable class. */
@@ -438,6 +468,115 @@ export function planDispatches(
 }
 
 /**
+ * The groups of test files a split keeps in one browser, in plan order, so
+ * that cutting never changes which files share a browser where the harness
+ * gives each directory one: every mochitest file by itself where the mode
+ * gives each a browser of its own, the mochitest files of one directory
+ * together where one browser runs them all, and the xpcshell files as one
+ * group, since their harness runs them side by side itself.
+ */
+function chunkUnits(
+  tests: readonly { path: string; suite: Suite }[],
+  mode: DispatchMode
+): { path: string; suite: Suite }[][] {
+  const mochitest = tests.filter((test) => test.suite === 'mochitest');
+  const units: { path: string; suite: Suite }[][] = [];
+  if (mode === 'one-browser') {
+    const directories = new Map<string, { path: string; suite: Suite }[]>();
+    for (const test of mochitest) {
+      const directory = posix.dirname(test.path);
+      const files = directories.get(directory) ?? [];
+      files.push(test);
+      directories.set(directory, files);
+    }
+    units.push(...directories.values());
+  } else {
+    units.push(...mochitest.map((test) => [test]));
+  }
+  const xpcshell = tests.filter((test) => test.suite === 'xpcshell');
+  if (xpcshell.length > 0) units.push(xpcshell);
+  return units;
+}
+
+/**
+ * Cuts resolved tests into the chunks that many browsers work through side
+ * by side. The chunks follow each other in plan order and each is a run of
+ * whole units ({@link chunkUnits}). There are as many chunks as browsers,
+ * or as units when those are fewer; the largest holds as few files as any
+ * such cut allows, and among the cuts that reach that the chunks are the
+ * most even (the least sum of their squared sizes, the earliest cut first).
+ * Tests that hold a `mach test` manifest are never cut: that harness binds
+ * the ports it is given by default and runs beside no other.
+ *
+ * @param tests - Resolved tests, sorted
+ * @param mode - The dispatch mode
+ * @param browsers - The most chunks
+ * @returns The tests of each chunk; one chunk when nothing is cut
+ */
+export function cutChunks(
+  tests: readonly { path: string; suite: Suite }[],
+  mode: DispatchMode,
+  browsers: number
+): { path: string; suite: Suite }[][] {
+  const whole = [[...tests]];
+  if (browsers < 2 || tests.some((test) => test.suite === 'generic')) return whole;
+  const units = chunkUnits(tests, mode);
+  const count = Math.min(browsers, units.length);
+  if (count < 2) return whole;
+  /** How many files the units before each unit hold. */
+  const before = [0];
+  for (const unit of units) before.push((before.at(-1) ?? 0) + unit.length);
+  const held = (from: number, to: number): number => (before[to] ?? 0) - (before[from] ?? 0);
+  /** Whether a greedy cut with no chunk above `cap` files needs no more chunks than allowed. */
+  const fits = (cap: number): boolean => {
+    let chunks = 0;
+    let filled = Number.POSITIVE_INFINITY;
+    for (const unit of units) {
+      if (filled + unit.length > cap) {
+        chunks += 1;
+        filled = 0;
+      }
+      filled += unit.length;
+    }
+    return chunks <= count;
+  };
+  let cap = Math.max(...units.map((unit) => unit.length));
+  let high = tests.length;
+  while (cap < high) {
+    const middle = Math.floor((cap + high) / 2);
+    if (fits(middle)) high = middle;
+    else cap = middle + 1;
+  }
+  // least[c][i]: the least sum of squared sizes of the first i units in c chunks, none above the cap.
+  const least = Array.from({ length: count + 1 }, () =>
+    new Array<number>(units.length + 1).fill(Number.POSITIVE_INFINITY)
+  );
+  const cutAt = Array.from({ length: count + 1 }, () =>
+    new Array<number>(units.length + 1).fill(0)
+  );
+  (least[0] ?? [])[0] = 0;
+  for (let chunks = 1; chunks <= count; chunks += 1) {
+    for (let end = chunks; end <= units.length; end += 1) {
+      for (let start = chunks - 1; start < end; start += 1) {
+        const size = held(start, end);
+        const sum = (least[chunks - 1]?.[start] ?? Number.POSITIVE_INFINITY) + size * size;
+        if (size <= cap && sum < (least[chunks]?.[end] ?? 0)) {
+          (least[chunks] ?? [])[end] = sum;
+          (cutAt[chunks] ?? [])[end] = start;
+        }
+      }
+    }
+  }
+  const cut: { path: string; suite: Suite }[][] = [];
+  for (let chunks = count, end = units.length; chunks > 0; chunks -= 1) {
+    const start = cutAt[chunks]?.[end] ?? 0;
+    cut.unshift(units.slice(start, end).flat());
+    end = start;
+  }
+  return cut;
+}
+
+/**
  * Permutes a list deterministically by a seed, without changing it.
  *
  * @param items - What to permute
@@ -508,6 +647,27 @@ export function envAssignments(assignments: readonly string[]): Record<string, s
   return env;
 }
 
+/** How many browsers a request spreads its tests over, once it may. */
+function checkBrowsers(request: TestRequest): number {
+  const browsers = request.browsers ?? 1;
+  if (!Number.isSafeInteger(browsers) || browsers < 1) {
+    throw usageError('--browsers must be at least 1');
+  }
+  if (browsers > 1 && request.headed === true) {
+    throw usageError(
+      '--browsers above 1 needs headless runs',
+      'A window holds the display, which one browser has at a time.'
+    );
+  }
+  if (browsers > 1 && request.coverageDir !== undefined) {
+    throw usageError(
+      '--coverage needs one browser at a time',
+      'The harnesses of several browsers would write their coverage into one directory.'
+    );
+  }
+  return browsers;
+}
+
 /**
  * Resolves and validates a request into a plan.
  *
@@ -521,8 +681,19 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
   for (const name of Object.keys(request.env ?? {})) checkEnvName(name);
   const repeat = request.repeat ?? 1;
   if (!Number.isSafeInteger(repeat) || repeat < 1) throw usageError('--repeat must be at least 1');
+  const browsers = checkBrowsers(request);
   const tests = await resolveTests(engineDir, request.paths, request.exclude);
-  const dispatches = planDispatches(tests, request.dispatch ?? 'shards');
+  const mode = request.dispatch ?? 'shards';
+  const cut = cutChunks(tests, mode, browsers);
+  const chunks =
+    cut.length < 2
+      ? undefined
+      : cut.map((part, index) => ({
+          index: index + 1,
+          tests: part,
+          dispatches: planDispatches(part, mode),
+        }));
+  const dispatches = chunks?.flatMap((chunk) => chunk.dispatches) ?? planDispatches(tests, mode);
   if (request.shuffle !== undefined && !dispatches.some((entry) => entry.suite === 'mochitest')) {
     throw usageError('--shuffle permutes mochitest files; the request selects none');
   }
@@ -540,5 +711,12 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
       'The xpcshell and reftest harnesses take no file for their profile.'
     );
   }
-  return { ...request, tests, dispatches, repeat, headed: request.headed === true };
+  return {
+    ...request,
+    tests,
+    dispatches,
+    repeat,
+    headed: request.headed === true,
+    ...(chunks === undefined ? {} : { chunks }),
+  };
 }

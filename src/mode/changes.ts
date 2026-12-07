@@ -340,13 +340,18 @@ export async function checkoutEngine(project: Project): Promise<EngineReader | u
   }
 }
 
+/** The longest engine-relative path taken for a path: the strictest limit of the hosts (macOS `PATH_MAX`). */
+const ENGINE_PATH_LIMIT = 1024;
+
 /**
  * The engine paths the engine this checkout builds does not hold, as far as
  * that can be told without a workspace. A source-mode project's engine is
  * the pristine tree with the source root's files and the files its
  * components deploy over it; a path is held when it is one of those files
  * or a directory of one. A path too long for the file system names no file
- * in either mode: it is a list of paths the shell did not split.
+ * in either mode: it is a list of paths the shell did not split. What counts
+ * as too long does not depend on the host: a host whose limit is higher than
+ * {@link ENGINE_PATH_LIMIT} would otherwise accept the list.
  *
  * @param project - The project
  * @param paths - Engine-relative paths
@@ -357,6 +362,10 @@ export async function checkoutEngine(project: Project): Promise<EngineReader | u
 export async function checkoutLacks(project: Project, paths: readonly string[]): Promise<string[]> {
   const tooLong: string[] = [];
   for (const path of paths) {
+    if (path.length > ENGINE_PATH_LIMIT) {
+      tooLong.push(path);
+      continue;
+    }
     const failed = await exists(join(project.root, path)).then(() => undefined, errnoCode);
     if (failed === 'ENAMETOOLONG') tooLong.push(path);
   }

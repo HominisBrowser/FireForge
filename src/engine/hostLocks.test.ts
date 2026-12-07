@@ -12,6 +12,7 @@ import { hostPaths } from '../project/index.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 import {
+  holdBrowserSlot,
   readHostConfig,
   readHostLocks,
   withBuildSlot,
@@ -50,6 +51,9 @@ describe('the host configuration', () => {
       staticWorkspaces: 2,
       minFreeGb: 10,
       slowCallMs: 75,
+      keepRunsHours: 24,
+      keepTestRuns: 10,
+      keepGateRuns: 5,
     });
   });
 
@@ -62,6 +66,8 @@ describe('the host configuration', () => {
         maxWorkspaces: 4,
         minFreeGb: 2.5,
         slowCallMs: 120,
+        keepRunsHours: 0,
+        keepTestRuns: 4,
       }),
     });
     expect(await readHostConfig(host())).toEqual({
@@ -72,6 +78,9 @@ describe('the host configuration', () => {
       maxWorkspaces: 4,
       minFreeGb: 2.5,
       slowCallMs: 120,
+      keepRunsHours: 0,
+      keepTestRuns: 4,
+      keepGateRuns: 5,
     });
     await writeTree(join(dir(), 'home'), { 'host.json': JSON.stringify({ maxWorkspaces: 0 }) });
     await expect(readHostConfig(host())).rejects.toMatchObject({ code: 'host-config-invalid' });
@@ -79,11 +88,17 @@ describe('the host configuration', () => {
     await expect(readHostConfig(host())).rejects.toMatchObject({ code: 'host-config-invalid' });
     await writeTree(join(dir(), 'home'), { 'host.json': JSON.stringify({ slowCallMs: 0 }) });
     expect(await readHostConfig(host())).toMatchObject({ slowCallMs: 0 });
+    await writeTree(join(dir(), 'home'), { 'host.json': JSON.stringify({ keepTestRuns: 0 }) });
+    await expect(readHostConfig(host())).rejects.toMatchObject({ code: 'host-config-invalid' });
     await writeTree(join(dir(), 'home'), { 'host.json': JSON.stringify({ buildSlots: 0 }) });
     await expect(readHostConfig(host())).rejects.toMatchObject({
       code: 'host-config-invalid',
       exitCode: ExitCode.CONFIG_ERROR,
     });
+    await writeTree(join(dir(), 'home'), { 'host.json': JSON.stringify({ browserSlots: 4 }) });
+    expect(await readHostConfig(host())).toMatchObject({ browserSlots: 4 });
+    await writeTree(join(dir(), 'home'), { 'host.json': JSON.stringify({ browserSlots: 0 }) });
+    await expect(readHostConfig(host())).rejects.toMatchObject({ code: 'host-config-invalid' });
     await writeTree(join(dir(), 'home'), {
       'host.json': JSON.stringify({ releaseSecrets: 'relative/dir' }),
     });
@@ -112,6 +127,9 @@ describe('a host.json another FireForge version also reads', () => {
       staticWorkspaces: 2,
       minFreeGb: 10,
       slowCallMs: 75,
+      keepRunsHours: 24,
+      keepTestRuns: 10,
+      keepGateRuns: 5,
     });
     expect(await readHostConfig(host())).toMatchObject({ buildSlots: 2 });
     const warnings = logged.filter((line) => line.includes('does not know'));
@@ -162,6 +180,134 @@ describe('the build slots', () => {
       second
     );
     expect(third).toMatchObject({ code: 'lock-timeout' });
+  });
+});
+
+describe('the browser slots', () => {
+  const budget = (browserSlots: number): Promise<void> =>
+    writeTree(join(dir(), 'home'), { 'host.json': JSON.stringify({ browserSlots }) });
+  const slot = (): ReturnType<typeof holdBrowserSlot> =>
+    holdBrowserSlot(host(), { waitMs: 0, info: { command: 'test' } });
+  const refused = (): Promise<unknown> =>
+    slot().then(
+      (held) => held.release().then(() => 'ran'),
+      (error: unknown) => error
+    );
+  const quietRun = (body: () => Promise<unknown> = () => Promise.resolve()): Promise<unknown> =>
+    withQuiet(host(), { mode: 'exclusive', waitMs: 0, info: { command: 'gate' } }, body);
+
+  it('are no lock at all on a host that sets no budget', async () => {
+    const held = await Promise.all([slot(), slot(), slot()]);
+    expect(await readHostLocks(host())).toMatchObject({ browsers: { holders: [] } });
+    expect((await readHostLocks(host())).browsers.slots).toBeUndefined();
+    await quietRun(async () => {
+      expect((await readHostLocks(host())).browsers.holders).toEqual([]);
+      expect(await runOutside(refused)).toBe('ran');
+    });
+    for (const hold of held) await hold.release();
+  });
+
+  it('let as many browsers be at work as host.json allows, and name the lock to the one too many', async () => {
+    await budget(2);
+    const first = await slot();
+    const second = await slot();
+    expect(await readHostLocks(host())).toMatchObject({
+      browsers: {
+        slots: 2,
+        holders: [
+          { pid: process.pid, mode: 'shared', info: { command: 'test' } },
+          { pid: process.pid, mode: 'shared' },
+        ],
+      },
+    });
+    expect(await refused()).toMatchObject({
+      code: 'lock-timeout',
+      exitCode: ExitCode.LOCK_TIMEOUT,
+      message: expect.stringContaining('the browser slots lock') as string,
+    });
+    await first.release();
+    expect(await refused()).toBe('ran');
+    await second.release();
+    expect((await readHostLocks(host())).browsers.holders).toEqual([]);
+  });
+
+  it('are given to the browsers of one command that ask in the same instant without waiting', async () => {
+    await budget(3);
+    const held = await Promise.all([slot(), slot(), slot()]);
+    expect((await readHostLocks(host())).browsers.holders).toHaveLength(3);
+    for (const hold of held) await hold.release();
+  });
+
+  it('count the wait of a browser that stood behind another of its command, as the lock counts the wait of that one', async () => {
+    await budget(2);
+    const held = [await slot(), await slot()];
+    const inLine = (): Promise<{ waitedMs: number }> =>
+      tallyingWaits(async () => {
+        const got = await holdBrowserSlot(host(), { waitMs: 60_000 });
+        await got.release();
+      });
+    const both = Promise.all([inLine(), inLine()]);
+    await waitUntil(
+      async () => (await readHostLocks(host())).browsers.waiting > 0,
+      'a browser in line for a slot'
+    );
+    for (const hold of held) await hold.release();
+    const [first, second] = await both;
+    expect(first.waitedMs).toBeGreaterThan(0);
+    expect(second.waitedMs).toBeGreaterThan(0);
+    // A browser that asks when slots are free waited for nothing.
+    expect((await inLine()).waitedMs).toBe(0);
+  });
+
+  it('are all taken by a quiet run: it waits for the browsers at work, and no other browser starts beside it', async () => {
+    await budget(3);
+    const atWork = await slot();
+    // A browser is at work: the quiet run does not start, and leaves the quiet lock free again.
+    expect(await quietRun().catch((error: unknown) => error)).toMatchObject({
+      code: 'lock-timeout',
+      message: expect.stringContaining('the browser slots lock') as string,
+    });
+    expect((await readHostLocks(host())).quiet.holders).toEqual([]);
+    await atWork.release();
+    let seen: unknown;
+    let beside: unknown;
+    const outcome = await overlap(quietRun, async () => {
+      seen = (await readHostLocks(host())).browsers;
+      beside = await runOutside(refused);
+    });
+    expect(outcome).toBe('ran');
+    expect(seen).toMatchObject({
+      holders: [{ pid: process.pid, mode: 'exclusive', info: { command: 'gate' } }],
+    });
+    expect(beside).toMatchObject({ code: 'lock-timeout' });
+    expect((await readHostLocks(host())).browsers.holders).toEqual([]);
+    expect(await refused()).toBe('ran');
+  });
+
+  it('are passed by the browsers a quiet run starts itself, however many, and by those of the quiet runs beside it', async () => {
+    await budget(1);
+    const order: string[] = [];
+    const inside = async (name: string): Promise<void> => {
+      const held = await Promise.all([slot(), slot()]);
+      order.push(name);
+      for (const hold of held) await hold.release();
+    };
+    await Promise.all([quietRun(() => inside('one')), quietRun(() => inside('two'))]);
+    expect(order.sort()).toEqual(['one', 'two']);
+    expect((await readHostLocks(host())).browsers.holders).toEqual([]);
+  });
+
+  it('give a callback that outlives its quiet run no pass', async () => {
+    await budget(1);
+    let later: (() => Promise<unknown>) | undefined;
+    await quietRun(() => {
+      later = AsyncResource.bind(refused);
+      return Promise.resolve();
+    });
+    const outcome = await overlap(quietRun, async () => {
+      expect(await later?.()).toMatchObject({ code: 'lock-timeout' });
+    });
+    expect(outcome).toBe('ran');
   });
 });
 

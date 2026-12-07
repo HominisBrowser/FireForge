@@ -22,11 +22,11 @@ import {
   TEST_PATHS,
   writeScriptMutation,
 } from '../testing/harness.js';
-import { useTempDir } from '../testing/temp.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
 
 const dir = useTempDir();
 useMachSandbox();
-const { browserA: A, browserSupport: HEAD } = TEST_PATHS;
+const { browserDir: FORK, browserA: A, browserB: B, browserSupport: HEAD } = TEST_PATHS;
 
 /** Runs `fireforge` in the workspace's own project, whose engine/ is the workspace. */
 const inProject = (ws: Workspace, ...args: string[]): Promise<CliResult> =>
@@ -59,6 +59,31 @@ describe('fireforge test', () => {
       summary: { files: 1, passed: 1, failed: 0, unfinished: 0, neverStarted: 0 },
     });
     expect(await readFile(kept, 'utf8')).toContain(`TEST_START: ${A}`);
+  });
+
+  it('spreads the files over --browsers, or the project`s test.browsers, and names the red chunk on the verdict line', async () => {
+    const ws = await makeTestWorkspace(dir(), {
+      test: { mochitestPorts: 'auto', browsers: 2 },
+    });
+    await scriptMach(ws.engineDir, 'mochitest', {
+      harness: { together: 2, reds: { [B]: 'boom' } },
+    });
+    // The project's number splits the run: both harnesses are at work at once.
+    const red = await inProject(ws, 'test', FORK);
+    expect(red.exitCode).toBe(5);
+    expect(verdictLine(red.stdout)).toMatch(
+      /^FIREFORGE-VERDICT: FAIL reason=test-failures shards=1\/2 browsers=2 chunk=2 chunk-log=\S+chunk-2\.log log=\S+output\.log$/
+    );
+    expect(red.stdout).toContain(`chunk 2, ${B}`);
+    // One browser asked for on the command line overrules it, and so does a window.
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: { [A]: harnessScript([A]), [B]: harnessScript([B]) },
+    });
+    const one = await inProject(ws, 'test', FORK, '--browsers', '1');
+    expect(verdictLine(one.stdout)).toMatch(/^FIREFORGE-VERDICT: PASS shards=2\/2 log=/);
+    const refused = await inProject(ws, 'test', FORK, '--browsers', '2', '--headed');
+    expect(refused.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(refused.stderr).toContain('--browsers above 1 needs headless runs');
   });
 
   it('exits 5 on a red, and writes one JSON document under --json', async () => {
@@ -109,6 +134,41 @@ describe('fireforge test', () => {
       'FIREFORGE-VERDICT: FAIL reason=preflight note=invalid-argument'
     );
     expect(run.stdout).toContain('is not inside the project');
+  });
+
+  it('names a --setpref a manifest pins to another value on the verdict line, and still runs', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const manifest = TEST_PATHS.browserDir;
+    await writeTree(ws.engineDir, {
+      [`${manifest}/browser.toml`]:
+        '[DEFAULT]\nsupport-files = ["head.js"]\nprefs = ["media.cubeb.force_mock_context=true"]\n\n["browser_a.js"]\n\n["browser_b.js"]\nprefs = ["b.only=1"]\n',
+    });
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A, TEST_PATHS.browserB]));
+    const lost = await inProject(
+      ws,
+      'test',
+      A,
+      '--mach-arg',
+      '--setpref=media.cubeb.force_mock_context=false'
+    );
+    expect(lost.exitCode).toBe(0);
+    expect(verdictLine(lost.stdout)).toMatch(
+      /^FIREFORGE-VERDICT: PASS .* pref-pinned=media\.cubeb\.force_mock_context$/
+    );
+    // A pin of the value given, and a pin another test's section holds, lose nothing.
+    for (const given of ['media.cubeb.force_mock_context=true', 'b.only=2']) {
+      const kept = await inProject(ws, 'test', A, '--mach-arg', `--setpref=${given}`);
+      expect(kept.exitCode).toBe(0);
+      expect(verdictLine(kept.stdout)).not.toContain('pref-pinned');
+    }
+    const section = await inProject(
+      ws,
+      'test',
+      TEST_PATHS.browserB,
+      '--mach-arg',
+      '--setpref=b.only=2'
+    );
+    expect(verdictLine(section.stdout)).toMatch(/ pref-pinned=b\.only$/);
   });
 
   it('hands --env assignments to the harness', async () => {

@@ -35,7 +35,7 @@ export const run = defineCommand({
     const waitMs = lockWaitMs(opts.waitLock);
     const result = await withWorkspace(
       project,
-      { command: 'run', workspace: opts.workspace, waitMs },
+      { command: 'run', workspace: opts.workspace, waitMs, giveBack: true },
       async (workspace) => {
         await deployComponents(workspace, { waitMs });
         await ensureBuilt(workspace, { build: opts.build, waitMs });

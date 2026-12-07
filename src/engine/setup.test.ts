@@ -48,7 +48,7 @@ describe('workspace setup', () => {
     const [first] = (await readFile(join(workspace.project.root, 'setup.log'), 'utf8')).split('\n');
     const [name, cwd, engine] = (first ?? '').split(' ');
     expect(name).toBe('tools');
-    expect(cwd?.endsWith('/project/engine')).toBe(true);
+    expect(cwd?.endsWith(join('project', 'engine'))).toBe(true);
     expect(engine).toBe(workspace.engineDir);
     expect(logged()).toContain('running setup step "tools"');
     // A workspace that is set up is left alone.

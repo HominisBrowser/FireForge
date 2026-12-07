@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** The working tree: its status, which files git tracks or ignores, and putting paths back. */
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, normalize } from 'node:path';
 
 import { exists } from '../kernel/fs.js';
 import { chunkPaths, git, gitBytes, gitResult, listPaths, nulFields } from './run.js';
@@ -51,7 +51,8 @@ export function userExcludesFile(
       const named = configured.exitCode === 0 ? configured.stdout.toString('utf8').trim() : '';
       const base = selectors.XDG_CONFIG_HOME ?? join(selectors.HOME ?? homedir(), '.config');
       const file = named === '' ? join(base, 'git', 'ignore') : named;
-      return isAbsolute(file) && (await exists(file)) ? file : undefined;
+      // Git prints a configured path with slashes on every host; callers compare it with native paths.
+      return isAbsolute(file) && (await exists(file)) ? normalize(file) : undefined;
     } catch {
       return undefined;
     }

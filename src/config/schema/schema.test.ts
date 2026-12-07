@@ -40,7 +40,7 @@ describe('defaults', () => {
     const config = configSchema.parse(MINIMAL);
     expect(config.mode).toBe('patches');
     expect(config.firefox.allowUnverifiedDownload).toBe(false);
-    expect(config.test).toEqual({ mochitestPorts: 'auto' });
+    expect(config.test).toEqual({ mochitestPorts: 'auto', browsers: 1 });
     expect(config.patchLint.undefinedIdentifiers).toBe('warning');
     expect(config.check.failOnSkipped).toBe(false);
     expect(config.exportQueue.maxGroupBytes).toBe(1_048_576);
@@ -62,6 +62,7 @@ describe('defaults', () => {
     expect(config.gate?.build).toBe('ui');
     expect(config.gate?.controlWorkers).toBe(2);
     expect(config.gate?.laneWorkers).toBe(1);
+    expect(config.gate?.browsers).toBe(1);
     expect(config.gate?.deep).toBeUndefined();
     expect(config.gate?.lanes?.[0]).toEqual({
       id: 'a',
@@ -502,6 +503,25 @@ describe('gate', () => {
   const lane = { id: 'tiles', files: ['browser/tiles/test/browser_*.js'] };
   const gate = (fields: Doc): string[] => issuesWith({ gate: fields });
 
+  it('accepts a number of browsers for the gate and a lane, and the lane`s own directory in what its chunks share', () => {
+    expect(
+      gate({
+        browsers: 4,
+        lanes: [
+          {
+            ...lane,
+            browsers: 2,
+            env: { CAPTURE_DIR: '{lane}/captures', GUARD: '{artifacts}/guard.json' },
+            validate: { command: ['node', 'tools/validate.mjs', '{lane}/captures'] },
+            scenes: { dir: '{lane}/captures' },
+          },
+          // One browser may still be headed or quiet, and read its scenes from its only directory.
+          { ...lane, id: 'one', browsers: 1, quiet: true, scenes: { dir: '{artifacts}/captures' } },
+        ],
+      })
+    ).toEqual([]);
+  });
+
   it('accepts lanes, stress, controls, runs and acceptance that reference them', () => {
     expect(
       gate({
@@ -664,6 +684,27 @@ describe('gate', () => {
     [{ controlWorkers: 0 }, 'gate.controlWorkers: must be an integer of at least 1 (got 0)'],
     [{ controlWorkers: 1.5 }, 'gate.controlWorkers: must be an integer'],
     [{ laneWorkers: 0 }, 'gate.laneWorkers: must be an integer of at least 1 (got 0)'],
+    [{ browsers: 0 }, 'gate.browsers: must be an integer of at least 1 (got 0)'],
+    [
+      { lanes: [{ ...lane, browsers: 0 }] },
+      'gate.lanes[0].browsers: must be an integer of at least 1 (got 0)',
+    ],
+    [
+      { lanes: [{ ...lane, browsers: 2, quiet: true }] },
+      'gate.lanes[0]: sets browsers above 1 and is quiet: such a lane runs one browser at a time',
+    ],
+    [
+      { stress: [{ ...lane, repeat: 2, browsers: 2, headed: true }] },
+      'gate.stress[0]: sets browsers above 1 and is headed: such a lane runs one browser at a time',
+    ],
+    [
+      { lanes: [{ ...lane, browsers: 2, scenes: { dir: '{artifacts}/captures' } }] },
+      'gate.lanes[0]: sets browsers above 1 and reads its scenes from {artifacts}, the directory of one chunk: start scenes.dir with {lane}',
+    ],
+    [
+      { lanes: [{ ...lane, env: { OUT: '{lane}/../x' } }] },
+      'gate.lanes[0].env: sets OUT to a path outside the run',
+    ],
     [{ laneWorkers: 1.5 }, 'gate.laneWorkers: must be an integer'],
     [{ deep: true }, 'gate.deep: must be'],
     [{ deep: { paths: [] } }, 'gate.deep.paths: must have a length of at least 1 (got 0)'],
@@ -738,6 +779,7 @@ describe('gate.lanes[].scenes', () => {
           tolerance: { channel: 255, ratio: 0 },
           masks: [{ scene: 'about-*', rect: [0, 10, 300, 20] }],
           volatile: ['memory-*', 'clock'],
+          renames: { 'panel-light': 'panel', 'dark-menu': 'menu-dark' },
           acceptance: 'visual',
         })
       )
@@ -796,6 +838,20 @@ describe('gate.lanes[].scenes', () => {
       'gate: has lane "captures" naming acceptance "nobody" in scenes.acceptance, which gate.acceptance does not declare',
     ],
     [{ dir: '{artifacts}', baseline: 'main' }, `${scenes}.baseline: is not a known key.`],
+    [{ dir: '{artifacts}', renames: { a: 'a' } }, `${scenes}.renames: renames a to itself`],
+    [
+      { dir: '{artifacts}', renames: { a: 'c', b: 'c' } },
+      `${scenes}.renames: renames two scenes to c`,
+    ],
+    [
+      { dir: '{artifacts}', renames: { a: 'b', b: 'c' } },
+      `${scenes}.renames: renames a to b, which it renames again: name the final scene`,
+    ],
+    [{ dir: '{artifacts}', renames: { a: '' } }, `${scenes}.renames.a: must be a scene name`],
+    [
+      { dir: '{artifacts}', renames: { 'a/b': 'c' } },
+      `${scenes}.renames["a/b"]: must be a scene name`,
+    ],
   ])('refuses %j', (fields, expected) => {
     expect(issues(withScenes(fields))).toEqual([expect.stringContaining(expected) as string]);
   });

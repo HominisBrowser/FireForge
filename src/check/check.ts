@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * `check`: the composed static check. It runs the built-in steps (status,
- * verify, lint, typecheck, component validation, design tokens) and the
+ * verify, lint, typecheck, component validation, design tokens, the declared
+ * negative controls) and the
  * project's own `check.extraSteps` as one judgement, each step in this
  * process through the same feature function its own command calls.
  *
@@ -40,6 +41,7 @@ import {
 import type { Project } from '../project/index.js';
 import { lintTokens, measureCoverage, type TokenSettings, tokenSettings } from '../tokens/index.js';
 import { renderTypecheckReport, runTypecheck, typecheckVerdict } from '../typecheck/index.js';
+import { judgeControls } from './controls.js';
 import { sampleLoad } from './hostLoad.js';
 import { attributeLoad, hostLoad, renderLoad } from './load.js';
 
@@ -94,6 +96,12 @@ export interface CheckOptions {
   workspace?: string | undefined;
   /** The workspace the caller already holds; the check then takes none. */
   held?: Workspace;
+  /**
+   * Called with a step's rendered row and its output lines as the step ends,
+   * so a reader sees progress while the check runs; the steps left out are
+   * reported first. The report still holds every step.
+   */
+  onStep?: (lines: string[]) => void;
 }
 
 /** What a step's body reports; a thrown error is a failure with its message. */
@@ -268,6 +276,22 @@ function tokenLintStep(shared: Shared): Promise<Outcome> {
   });
 }
 
+/** Judges the declared negative controls without a workspace, so one that cannot run is found before a gate. */
+async function controlsStep({ project }: Shared): Promise<Outcome> {
+  if ((project.config.gate?.controls ?? []).length === 0) {
+    return { unavailable: 'fireforge.json declares no gate.controls' };
+  }
+  const { judged, findings, engine } = await judgeControls(project);
+  const unread = engine
+    ? ''
+    : '; hunks, tests and labels not judged: the engine this checkout builds cannot be read here';
+  return {
+    pass: findings.length === 0,
+    detail: `${plural(judged, 'control')}, ${plural(findings.length, 'finding')}${unread}`,
+    output: findings.map((finding) => `${finding.id}: ${finding.message}`),
+  };
+}
+
 const BUILTIN: Readonly<
   Record<CheckStep, { after?: readonly CheckStep[]; run: (shared: Shared) => Promise<Outcome> }>
 > = {
@@ -279,6 +303,7 @@ const BUILTIN: Readonly<
   'furnace-validate': { run: furnaceStep },
   'token-coverage': { run: tokenCoverageStep },
   'token-lint': { run: tokenLintStep },
+  controls: { run: controlsStep },
 };
 
 /**
@@ -435,7 +460,10 @@ async function runStep(step: Step): Promise<StepResult> {
 }
 
 /** Runs the steps in waves: each wave is every step whose `after` steps have finished. */
-async function runSteps(steps: readonly Step[]): Promise<StepResult[]> {
+async function runSteps(
+  steps: readonly Step[],
+  done: (result: StepResult) => void
+): Promise<StepResult[]> {
   const selected = new Set(steps.map((step) => step.name));
   const finished = new Map<string, StepResult>();
   let waiting = [...steps];
@@ -443,7 +471,11 @@ async function runSteps(steps: readonly Step[]): Promise<StepResult[]> {
     const ready = waiting.filter((step) =>
       step.after.every((name) => !selected.has(name) || finished.has(name))
     );
-    const results = await mapLimit(ready, CONCURRENCY, runStep);
+    const results = await mapLimit(ready, CONCURRENCY, async (step) => {
+      const result = await runStep(step);
+      done(result);
+      return result;
+    });
     for (const result of results) finished.set(result.name, result);
     waiting = waiting.filter((step) => !finished.has(step.name));
   }
@@ -494,7 +526,10 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
       ),
     };
     const { steps, excluded } = selectSteps(project, shared, options);
-    const results = [...(await runSteps(steps)), ...excluded];
+    const width = rowWidth([...steps, ...excluded]);
+    const report = (result: StepResult): void => options.onStep?.(renderStep(result, width));
+    for (const row of excluded) report(row);
+    const results = [...(await runSteps(steps, report)), ...excluded];
     const order = new Map(
       [...CHECK_STEPS, ...(project.config.check.extraSteps ?? []).map((step) => step.name)].map(
         (name, index) => [name, index]
@@ -532,22 +567,29 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
   );
 }
 
+/** The width of the name column: the longest step name, at least four. */
+function rowWidth(steps: readonly { name: string }[]): number {
+  return Math.max(...steps.map((step) => step.name.length), 4);
+}
+
 /**
- * The report for a person: one row per step, the output of each failed
- * step under its row, and a summary line.
+ * One step for a person: its row, then what a failed or inconclusive step
+ * reported.
+ */
+function renderStep(step: StepResult, width: number): string[] {
+  const time = step.status === 'skipped' ? '' : formatDuration(step.durationMs);
+  return [
+    `${step.name.padEnd(width)}  ${step.status.padEnd(7)}  ${time.padStart(6)}  ${step.detail}`.trimEnd(),
+    ...step.output.map((line) => `    ${line}`),
+  ];
+}
+
+/**
+ * The closing line of a report for a person.
  *
  * @param report - The report
  */
-export function renderCheck(report: CheckReport): string[] {
-  const width = Math.max(...report.steps.map((step) => step.name.length), 4);
-  const lines: string[] = [];
-  for (const step of report.steps) {
-    const time = step.status === 'skipped' ? '' : formatDuration(step.durationMs);
-    lines.push(
-      `${step.name.padEnd(width)}  ${step.status.padEnd(7)}  ${time.padStart(6)}  ${step.detail}`.trimEnd()
-    );
-    for (const line of step.output) lines.push(`    ${line}`);
-  }
+export function renderCheckSummary(report: CheckReport): string {
   const count = (state: StepResult['status']): number =>
     report.steps.filter((step) => step.status === state).length;
   const unjudged = report.inconclusive.length;
@@ -556,11 +598,21 @@ export function renderCheck(report: CheckReport): string[] {
     : report.failed.length === 0
       ? `inconclusive (${report.inconclusive.join(', ')})`
       : `failed (${report.failed.join(', ')})`;
-  lines.push(
+  return (
     `Check ${outcome}: ${count('pass')} passed, ${count('fail')} failed, ` +
-      `${unjudged === 0 ? '' : `${unjudged} inconclusive, `}${count('skipped')} skipped in ${formatDuration(report.durationMs)}.`
+    `${unjudged === 0 ? '' : `${unjudged} inconclusive, `}${count('skipped')} skipped in ${formatDuration(report.durationMs)}.`
   );
-  return lines;
+}
+
+/**
+ * The report for a person: one row per step, the output of each failed
+ * step under its row, and a summary line.
+ *
+ * @param report - The report
+ */
+export function renderCheck(report: CheckReport): string[] {
+  const width = rowWidth(report.steps);
+  return [...report.steps.flatMap((step) => renderStep(step, width)), renderCheckSummary(report)];
 }
 
 /**

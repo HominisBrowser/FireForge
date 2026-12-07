@@ -5,6 +5,8 @@ export type { MozBuildList } from './mozbuild.js';
 export {
   addToMozBuildList,
   findMozBuildLists,
+  mozBuildChangesInstallsOnly,
+  mozBuildEntryChanges,
   mozBuildSortViolations,
   mozBuildTestManifests,
   parseMozBuild,
@@ -18,13 +20,16 @@ export {
   testManifestFlavor,
 } from './paths.js';
 export { manifestReferences, manifestReferencesFile } from './references.js';
-export type { NewTest } from './testManifest.js';
+export type { NewTest, TestManifest } from './testManifest.js';
 export {
   addTest,
   defaultValue,
+  FILE_KEYS,
   installedPaths,
   listTests,
+  manifestPrefs,
   newTestManifest,
+  parseTestManifest,
   removeTest,
   supportUsers,
 } from './testManifest.js';

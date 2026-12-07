@@ -12,6 +12,23 @@ import { enginePath, positive, projectPath, text, uniqueBy } from './common.js';
 /** Stands for the step's private output directory in a declared value. */
 export const ARTIFACTS_PLACEHOLDER = '{artifacts}';
 
+/**
+ * Stands for a lane's output directory in a declared value, whichever of its
+ * browsers reads it. A lane split over browsers gives each chunk a directory
+ * of its own, which {@link ARTIFACTS_PLACEHOLDER} names; in any other entry
+ * the two name the same directory.
+ */
+export const LANE_PLACEHOLDER = '{lane}';
+
+const PLACEHOLDERS = [ARTIFACTS_PLACEHOLDER, LANE_PLACEHOLDER] as const;
+
+/** The placeholder a declared path starts with, when it starts with one: alone, or before a slash. */
+export const leadingPlaceholder = (value: string): string | undefined =>
+  PLACEHOLDERS.find((name) => value === name || value.startsWith(`${name}/`));
+
+const namesPlaceholder = (value: string): boolean =>
+  PLACEHOLDERS.some((name) => value.includes(name));
+
 const ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 
 /** Whether a value names a path outside the workspace: absolute, home-relative or climbing out. */
@@ -76,10 +93,9 @@ function environmentProblem(env: Record<string, string>): string | undefined {
     if (value.length > 4096 || /[\0\r\n]/.test(value)) {
       return `sets ${name} to more than one line of at most 4096 characters`;
     }
-    const inArtifacts =
-      value === ARTIFACTS_PLACEHOLDER || value.startsWith(`${ARTIFACTS_PLACEHOLDER}/`);
-    const path = inArtifacts ? value.slice(ARTIFACTS_PLACEHOLDER.length + 1) : value;
-    if (path.includes(ARTIFACTS_PLACEHOLDER) || escapesWorkspace(path)) {
+    const leading = leadingPlaceholder(value);
+    const path = leading === undefined ? value : value.slice(leading.length + 1);
+    if (namesPlaceholder(path) || escapesWorkspace(path)) {
       return `sets ${name} to a path outside the run: use a workspace-relative path or start it with ${ARTIFACTS_PLACEHOLDER}`;
     }
   }
@@ -90,7 +106,7 @@ const environment = s
   .record(s.string())
   .refine(environmentProblem)
   .describe(
-    `Environment of the harness; a value starting ${ARTIFACTS_PLACEHOLDER} names a path in the run's output directory`
+    `Environment of the harness; a value starting ${ARTIFACTS_PLACEHOLDER} names a path in the run's output directory, and one starting ${LANE_PLACEHOLDER} a path in the lane's, which the chunks of a split lane share`
   );
 
 const validator = s
@@ -98,12 +114,14 @@ const validator = s
     command: s
       .array(s.string({ pattern: /^[^\0]+$/, format: 'a non-empty argument' }), { min: 1 })
       .describe(
-        `Argument vector: node <script> or a committed script; ${ARTIFACTS_PLACEHOLDER} expands`
+        `Argument vector: node <script> or a committed script; ${ARTIFACTS_PLACEHOLDER} and ${LANE_PLACEHOLDER} expand`
       ),
   })
   .refine(({ command }) => {
     const [program = '', script] = command;
-    if (command.some((arg) => escapesWorkspace(arg.replaceAll(ARTIFACTS_PLACEHOLDER, 'out')))) {
+    const placed = (arg: string): string =>
+      arg.replaceAll(ARTIFACTS_PLACEHOLDER, 'out').replaceAll(LANE_PLACEHOLDER, 'out');
+    if (command.some((arg) => escapesWorkspace(placed(arg)))) {
       return `must name no path outside the workspace; use a relative path or ${ARTIFACTS_PLACEHOLDER}`;
     }
     if (program !== 'node' && !program.includes('/')) {
@@ -158,6 +176,11 @@ const laneKeys = {
     .default(false),
   machArgs: s.array(machArgument, { min: 1 }).describe('Mach --setpref arguments').optional(),
   validate: validator.optional(),
+  browsers: positive
+    .describe(
+      'The most browsers the lane spreads its files over at once, each with a chunk of them, up to gate.browsers; 1 keeps it in one. Default: gate.browsers, and 1 for a lane with a validator or scenes'
+    )
+    .optional(),
   paths: s
     .array(text, { min: 1 })
     .describe(
@@ -169,17 +192,37 @@ const laneKeys = {
 
 /** Stays under the entry's output directory: the placeholder alone, or a path below it that never climbs. */
 function inArtifacts(value: string): string | undefined {
-  const inside = value === ARTIFACTS_PLACEHOLDER || value.startsWith(`${ARTIFACTS_PLACEHOLDER}/`);
-  const path = value.slice(ARTIFACTS_PLACEHOLDER.length + 1);
-  return inside && !path.includes(ARTIFACTS_PLACEHOLDER) && !/(^|\/)\.\.(\/|$)/.test(path)
+  const leading = leadingPlaceholder(value);
+  const path = value.slice((leading ?? '').length + 1);
+  return leading !== undefined && !namesPlaceholder(path) && !/(^|\/)\.\.(\/|$)/.test(path)
     ? undefined
-    : `must be ${ARTIFACTS_PLACEHOLDER} or a path under it, such as ${ARTIFACTS_PLACEHOLDER}/captures`;
+    : `must be ${ARTIFACTS_PLACEHOLDER} or a path under it, such as ${ARTIFACTS_PLACEHOLDER}/captures (${LANE_PLACEHOLDER} in a lane spread over browsers)`;
 }
 
 /** When two pictures of a scene count as the same, where a declaration says nothing else. */
 export const DEFAULT_SCENE_TOLERANCE = { channel: 24, ratio: 0.0005 } as const;
 
 const sceneGlob = text.describe('Glob over scene names');
+
+const sceneName = s.string({
+  pattern: /^[^/\\]+$/,
+  format: 'a scene name (a PNG file name without ".png")',
+});
+
+/** What a `renames` map cannot say: a scene renamed to itself, two scenes to one name, or a chain. */
+function renamesProblem(renames: Readonly<Record<string, string>> | undefined): string | undefined {
+  const entries = Object.entries(renames ?? {});
+  const targets = new Set<string>();
+  for (const [from, to] of entries) {
+    if (from === to) return `renames ${from} to itself`;
+    if (targets.has(to)) return `renames two scenes to ${to}`;
+    targets.add(to);
+  }
+  const chained = entries.find(([, to]) => renames !== undefined && Object.hasOwn(renames, to));
+  return chained === undefined
+    ? undefined
+    : `renames ${chained[0]} to ${chained[1]}, which it renames again: name the final scene`;
+}
 
 const scenesSchema = s.object({
   dir: s
@@ -232,6 +275,13 @@ const scenesSchema = s.object({
       'Name suffixes of the looks of a scene: on the page, a scene named <scene>-<variant> shares the row of <scene>, in this order'
     )
     .optional(),
+  renames: s
+    .record(sceneName, { key: sceneName })
+    .refine(renamesProblem)
+    .describe(
+      'Scenes that took another name, old name to new: a renamed scene whose picture changed is one changed row, shown before and after'
+    )
+    .optional(),
   acceptance: id
     .describe(
       'The gate.acceptance entry this comparison decides: owed exactly when a scene changed, was added or was removed'
@@ -239,17 +289,37 @@ const scenesSchema = s.object({
     .optional(),
 });
 
-const laneSchema = s.object({
-  ...laneKeys,
-  scenes: scenesSchema
-    .describe('Compares the screenshots the lane writes with those of the verified commit')
-    .optional(),
-});
+/** What a lane that asks for several browsers must not also be or name. */
+function splitProblem(lane: {
+  browsers?: number | undefined;
+  headed: boolean;
+  quiet: boolean;
+  scenes?: { dir: string } | undefined;
+}): string | undefined {
+  if ((lane.browsers ?? 1) < 2) return undefined;
+  if (lane.headed || lane.quiet) {
+    return `sets browsers above 1 and is ${lane.headed ? 'headed' : 'quiet'}: such a lane runs one browser at a time`;
+  }
+  return lane.scenes?.dir.startsWith(ARTIFACTS_PLACEHOLDER) === true
+    ? `sets browsers above 1 and reads its scenes from ${ARTIFACTS_PLACEHOLDER}, the directory of one chunk: start scenes.dir with ${LANE_PLACEHOLDER}`
+    : undefined;
+}
 
-const stressSchema = s.object({
-  ...laneKeys,
-  repeat: positive.describe('How many times the lane runs; every repeat must pass'),
-});
+const laneSchema = s
+  .object({
+    ...laneKeys,
+    scenes: scenesSchema
+      .describe('Compares the screenshots the lane writes with those of the verified commit')
+      .optional(),
+  })
+  .refine(splitProblem);
+
+const stressSchema = s
+  .object({
+    ...laneKeys,
+    repeat: positive.describe('How many times the lane runs; every repeat must pass'),
+  })
+  .refine(splitProblem);
 
 const gtestSchema = s
   .object({
@@ -395,10 +465,28 @@ const gateObject = s.object({
       'The most workspaces the controls of one gate run in at once: its own, and built ones of the pool that are free'
     )
     .default(2),
+  controlBaseline: s
+    .enum(['invocation', 'file', 'run'])
+    .describe(
+      'Which pass of a lane of the same gate stands as the unmutated run of a control: "invocation" (an invocation of exactly its test files), "file" (its test files passed in a lane invocation, in lane order), "run" (none: the control runs its tests itself)'
+    )
+    .default('invocation'),
+  controlOverlay: s
+    .enum(['off', 'on'])
+    .describe(
+      'How the mutation of a control reaches the browser: "off" (applied to the engine, built and put back), "on" (laid over a copy-on-write clone of the built application where everything the build installs of the mutated files is a link inside it; only "caught" is taken from a clone, anything else runs in the engine)'
+    )
+    .default('off'),
   laneWorkers: s
     .int({ min: 1 })
     .describe(
       'The most workspaces the lanes, stress runs and native test entries of one gate run in at once: its own, and built ones of the pool that are free'
+    )
+    .default(1),
+  browsers: s
+    .int({ min: 1 })
+    .describe(
+      'The most browsers one workspace of a gate has at work at once: lanes and stress runs are spread over that many and run beside each other up to it; a headed or quiet entry and a native test entry run alone in their workspace'
     )
     .default(1),
   budgetMinutes: s

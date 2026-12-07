@@ -3,7 +3,8 @@
  * What every project and checkout on one host shares besides the workspace
  * pool: the host configuration file, and the locks that keep parallel
  * sessions from fighting over the screen and the CPU: the display, the build
- * slots, and the quiet lock a test run holds to keep compiles off the host.
+ * slots, the quiet lock a test run holds to keep compiles off the host, and
+ * the browser slots that bound how many test browsers are at work at once.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isAbsolute, join } from 'node:path';
@@ -17,11 +18,13 @@ import {
   type HeldLock,
   type LockStatus,
   readLockStatus,
+  tallyingWaits,
   withLock,
 } from '../kernel/lock.js';
 import { verbose, warn } from '../kernel/log.js';
 import { holdAwake } from '../kernel/process/index.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { type InTurn, inTurns } from '../kernel/turns.js';
 import type { HostPaths } from '../project/index.js';
 
 const HostConfigShape = {
@@ -29,6 +32,12 @@ const HostConfigShape = {
     .int({ min: 1 })
     .describe('How many compiles may run at once on this host')
     .default(1),
+  browserSlots: s
+    .int({ min: 1 })
+    .describe(
+      'How many test browsers may be at work at once on this host; without it nothing counts them'
+    )
+    .optional(),
   releaseSecrets: s
     .string({ min: 1 })
     .refine((path) => (isAbsolute(path) ? undefined : 'must be an absolute path'))
@@ -51,6 +60,20 @@ const HostConfigShape = {
     .int({ min: 0 })
     .describe('Milliseconds a git call may take before the host counts as slow; 0 turns it off')
     .default(75),
+  keepRunsHours: s
+    .int({ min: 0 })
+    .describe(
+      'Hours a test run log and a gate run are kept at least, beyond the counts below; 0 keeps by count alone'
+    )
+    .default(24),
+  keepTestRuns: s
+    .int({ min: 1 })
+    .describe('Test runs a workspace keeps whatever their age')
+    .default(10),
+  keepGateRuns: s
+    .int({ min: 1 })
+    .describe('Gate runs a checkout keeps whatever their age')
+    .default(5),
 };
 
 const HostConfigSchema = s.object(HostConfigShape);
@@ -81,7 +104,7 @@ export async function readHostConfig(host: Pick<HostPaths, 'root'>): Promise<Hos
   const file = await readJsonIfExists(path, HostConfigFile, {
     code: 'host-config-invalid',
     exitCode: ExitCode.CONFIG_ERROR,
-    hint: `Fix ${path}: it takes "buildSlots", "staticWorkspaces" and "maxWorkspaces" (counts), "minFreeGb" (a number), "slowCallMs" (milliseconds), "releaseSecrets" (a directory) and "keepAwake" (true or false).`,
+    hint: `Fix ${path}: it takes "buildSlots", "browserSlots", "staticWorkspaces" and "maxWorkspaces" (counts), "minFreeGb" (a number), "slowCallMs" (milliseconds), "keepRunsHours", "keepTestRuns" and "keepGateRuns" (counts), "releaseSecrets" (a directory) and "keepAwake" (true or false).`,
   });
   if (file === undefined) return HostConfigSchema.parse({});
   const unknown = Object.keys(file).filter((key) => !Object.hasOwn(HostConfigShape, key));
@@ -140,12 +163,38 @@ export function withDisplay<T>(
 }
 
 /**
+ * Takes one of the host's build slots, so no more compiles run at once than
+ * `host.json` allows.
+ *
+ * @param host - The host locations
+ * @param waitMs - How long to wait for a slot (default {@link COMMAND_WAIT_MS}); zero does not wait
+ * @param info - What the holder tells whoever waits on it
+ * @returns The held slot. The caller must release it
+ * @throws `lock-timeout` (exit code 15) naming the holders when the wait expires
+ */
+async function holdBuildSlot(
+  host: Pick<HostPaths, 'root' | 'locks'>,
+  waitMs: number | undefined,
+  info?: Readonly<Record<string, string>>
+): Promise<HeldLock> {
+  const { buildSlots } = await readHostConfig(host);
+  return acquireLock(join(host.locks, 'build'), {
+    mode: 'shared',
+    limit: buildSlots,
+    label: 'build',
+    waitMs: waitMs ?? COMMAND_WAIT_MS,
+    ...(info === undefined ? {} : { info }),
+  });
+}
+
+/**
  * Runs `body` holding one of the host's build slots, so no more compiles run
- * at once than `host.json` allows.
+ * at once than `host.json` allows. A compile takes {@link holdCompileLocks}
+ * instead, which also keeps it apart from a quiet run.
  *
  * @param host - The host locations
  * @param waitMs - How long to wait for a slot (default {@link COMMAND_WAIT_MS})
- * @param body - The compile
+ * @param body - The work
  * @throws `lock-timeout` (exit code 15) naming the holders when the wait expires
  */
 export async function withBuildSlot<T>(
@@ -153,17 +202,24 @@ export async function withBuildSlot<T>(
   waitMs: number | undefined,
   body: () => Promise<T>
 ): Promise<T> {
-  const { buildSlots } = await readHostConfig(host);
-  return withLock(
-    join(host.locks, 'build'),
-    {
-      mode: 'shared',
-      limit: buildSlots,
-      label: 'build',
-      waitMs: waitMs ?? COMMAND_WAIT_MS,
-    },
-    body
-  );
+  const slot = await holdBuildSlot(host, waitMs);
+  try {
+    return await body();
+  } finally {
+    await slot.release();
+  }
+}
+
+/** What a hold of a host lock gives back. */
+export interface HostHold {
+  /** Lets the hold go. Safe to call more than once. */
+  release(): Promise<void>;
+}
+
+/** What a quiet run holds: the quiet lock, and every browser slot of a host that counts them. */
+interface QuietHeld extends HostHold {
+  /** Whether the hold took the browser slots, so that the run's own browsers ask for none. */
+  browsers: boolean;
 }
 
 /**
@@ -173,7 +229,7 @@ export async function withBuildSlot<T>(
 interface QuietHold {
   /** The quiet runs that share the hold, those still waiting for the lock included. */
   runs: number;
-  lock: Promise<HeldLock>;
+  lock: Promise<QuietHeld>;
   /** The compiles that passed the lock inside the hold's only quiet run, while they run. */
   compiles: Set<Promise<unknown>>;
 }
@@ -188,11 +244,225 @@ const compilesEnd = async (hold: QuietHold): Promise<void> => {
   while (hold.compiles.size > 0) await Promise.allSettled([...hold.compiles]);
 };
 
+/** The options of a quiet hold, as for {@link withQuiet}. */
+interface QuietOptions {
+  waitMs?: number | undefined;
+  info?: Readonly<Record<string, string>>;
+}
+
+const quietOptions = (
+  hold: QuietOptions
+): { label: string; waitMs: number; info?: Readonly<Record<string, string>> } => ({
+  label: 'quiet host',
+  waitMs: hold.waitMs ?? COMMAND_WAIT_MS,
+  ...(hold.info === undefined ? {} : { info: hold.info }),
+});
+
+/**
+ * Takes the quiet lock shared, as a compile does; inside the only quiet run
+ * of this process sharing a hold, the compile passes that hold instead (see
+ * {@link withQuiet}).
+ */
+async function holdQuietShared(
+  host: Pick<HostPaths, 'locks'>,
+  hold: QuietOptions
+): Promise<HostHold> {
+  const path = join(host.locks, 'quiet');
+  const inside = insideQuiet.getStore();
+  const sharing = inside?.path === path ? inside.hold : undefined;
+  if (sharing === undefined || quietHolds.get(path) !== sharing || sharing.runs !== 1) {
+    return acquireLock(path, { ...quietOptions(hold), mode: 'shared' });
+  }
+  let ended = (): void => undefined;
+  const compile = new Promise<void>((resolve) => (ended = resolve));
+  sharing.compiles.add(compile);
+  return {
+    release() {
+      sharing.compiles.delete(compile);
+      ended();
+      return Promise.resolve();
+    },
+  };
+}
+
+/**
+ * Takes what a compile holds: the quiet lock shared, then a build slot. The
+ * order is the point: a compile that waits for a quiet run holds no slot, so
+ * a compile of another checkout that could run meanwhile is not kept from
+ * one.
+ *
+ * @param host - The host locations
+ * @param hold - How long to wait for each lock (default {@link COMMAND_WAIT_MS}; zero does not wait), and what the holder tells whoever waits on it
+ * @returns Both, held. The caller must release them
+ * @throws `lock-timeout` (exit code 15) naming the holders when a wait expires; nothing is held then
+ */
+export async function holdCompileLocks(
+  host: Pick<HostPaths, 'root' | 'locks'>,
+  hold: QuietOptions
+): Promise<HostHold> {
+  const quiet = await holdQuietShared(host, hold);
+  try {
+    const slot = await holdBuildSlot(host, hold.waitMs, hold.info);
+    return {
+      async release() {
+        await slot.release();
+        await quiet.release();
+      },
+    };
+  } catch (error: unknown) {
+    await quiet.release();
+    throw error;
+  }
+}
+
+/**
+ * Runs `body` as a compile: holding the quiet lock shared and a build slot,
+ * taken as {@link holdCompileLocks} takes them.
+ *
+ * @param host - The host locations
+ * @param hold - As for {@link holdCompileLocks}
+ * @param body - The compile
+ * @throws `lock-timeout` (exit code 15) naming the holders when a wait expires
+ */
+export async function withCompileLocks<T>(
+  host: Pick<HostPaths, 'root' | 'locks'>,
+  hold: QuietOptions,
+  body: () => Promise<T>
+): Promise<T> {
+  const held = await holdCompileLocks(host, hold);
+  try {
+    return await body();
+  } finally {
+    await held.release();
+  }
+}
+
+const NOTHING_HELD: HostHold = { release: () => Promise.resolve() };
+
+/**
+ * The browsers of this process ask for a slot one at a time: two that ask in
+ * the same instant meet in the lock's gate, and one that does not wait would
+ * be refused for the other though a slot is free. A quiet run's own browsers
+ * ask for none, so they never stand in this line.
+ */
+interface SlotLine {
+  turn: InTurn;
+  /** When the last browser that found no slot free got one, in milliseconds since the epoch. */
+  waitEnded: number;
+}
+
+const slotLines = new Map<string, SlotLine>();
+
+/**
+ * Takes a slot in this process's turn. The lock counts a wait only for the
+ * one that asked it; a browser that asked while the one before it stood in
+ * line stood in line as well, so its wait is counted from when it asked.
+ */
+async function takeSlotInTurn(
+  path: string,
+  options: Parameters<typeof acquireLock>[1]
+): Promise<HeldLock> {
+  const line = slotLines.get(path) ?? { turn: inTurns(), waitEnded: 0 };
+  slotLines.set(path, line);
+  const asked = Date.now();
+  return line.turn(async () => {
+    const behind = line.waitEnded > asked;
+    const { value, waitedMs } = await tallyingWaits(() => acquireLock(path, options));
+    if (waitedMs > 0) line.waitEnded = Date.now();
+    if (behind || waitedMs > 0) countWait(asked);
+    return value;
+  });
+}
+
+const browsersLock = (host: Pick<HostPaths, 'locks'>): string => join(host.locks, 'browsers');
+
+const browserOptions = (
+  hold: QuietOptions
+): { label: string; waitMs: number; info?: Readonly<Record<string, string>> } => ({
+  label: 'browser slots',
+  waitMs: hold.waitMs ?? COMMAND_WAIT_MS,
+  ...(hold.info === undefined ? {} : { info: hold.info }),
+});
+
+/**
+ * Takes one of the host's browser slots, for one test browser at work: a
+ * test run takes one per browser it has at work at once, before the display
+ * and the ports of that browser, and holds it until that browser's tests
+ * have ended. On a host whose `host.json` sets no `browserSlots` nothing
+ * counts browsers and nothing is taken.
+ *
+ * A browser that a quiet run of this process starts asks for none: the hold
+ * of that run took every slot (see {@link withQuiet}). A callback that
+ * outlives its quiet run has no such pass.
+ *
+ * @param host - The host locations
+ * @param hold - How long to wait for a slot (default {@link COMMAND_WAIT_MS}; zero does not wait), and what the holder tells whoever waits on it
+ * @returns The held slot. The caller must release it
+ * @throws `lock-timeout` (exit code 15) naming the holders when the wait expires,
+ *   `host-config-invalid` (exit code 2) when `host.json` does not match its schema
+ */
+export async function holdBrowserSlot(
+  host: Pick<HostPaths, 'root' | 'locks'>,
+  hold: QuietOptions
+): Promise<HostHold> {
+  const { browserSlots } = await readHostConfig(host);
+  if (browserSlots === undefined) return NOTHING_HELD;
+  const quiet = join(host.locks, 'quiet');
+  const inside = insideQuiet.getStore();
+  if (inside?.path === quiet && quietHolds.get(quiet) === inside.hold) {
+    if ((await inside.hold.lock).browsers) return NOTHING_HELD;
+  }
+  return takeSlotInTurn(browsersLock(host), {
+    ...browserOptions(hold),
+    mode: 'shared',
+    limit: browserSlots,
+  });
+}
+
+/**
+ * Takes what a quiet run holds: the quiet lock alone and then, on a host
+ * that counts browsers, every browser slot. The slots come second: no test
+ * browser waits for the quiet lock while it holds one, so the two never wait
+ * on each other.
+ *
+ * @throws `lock-timeout` (exit code 15) when a wait expires; nothing is held then
+ */
+async function holdHostQuiet(
+  host: Pick<HostPaths, 'root' | 'locks'>,
+  hold: QuietOptions
+): Promise<QuietHeld> {
+  const quiet = await acquireLock(join(host.locks, 'quiet'), {
+    ...quietOptions(hold),
+    mode: 'exclusive',
+  });
+  try {
+    const { browserSlots } = await readHostConfig(host);
+    if (browserSlots === undefined) return { release: () => quiet.release(), browsers: false };
+    const slots = await acquireLock(browsersLock(host), {
+      ...browserOptions(hold),
+      mode: 'exclusive',
+    });
+    return {
+      browsers: true,
+      async release() {
+        await slots.release();
+        await quiet.release();
+      },
+    };
+  } catch (error: unknown) {
+    await quiet.release();
+    throw error;
+  }
+}
+
 /**
  * Runs `body` holding the host's quiet lock. A compile holds it shared, so
  * compiles overlap each other as the build slots allow. A test run that must
  * not share the host with a compile holds it exclusively: it waits for the
- * compiles under way, and a compile that starts meanwhile waits for it.
+ * compiles under way, and a compile that starts meanwhile waits for it. On a
+ * host that counts browsers (`browserSlots`) such a run also takes every
+ * browser slot: it waits for the test browsers at work, none of another
+ * command starts while it runs, and its own ask for no slot.
  *
  * The quiet runs of one process share one exclusive hold, so a gate runs two
  * quiet entries at once, and a compile waits until the last of them has
@@ -210,7 +480,7 @@ const compilesEnd = async (hold: QuietHold): Promise<void> => {
  * @throws `lock-timeout` (exit code 15) naming the holders when the wait expires
  */
 export async function withQuiet<T>(
-  host: Pick<HostPaths, 'locks'>,
+  host: Pick<HostPaths, 'root' | 'locks'>,
   hold: {
     mode: 'exclusive' | 'shared';
     waitMs?: number | undefined;
@@ -219,23 +489,12 @@ export async function withQuiet<T>(
   body: () => Promise<T>
 ): Promise<T> {
   const path = join(host.locks, 'quiet');
-  const options = {
-    label: 'quiet host',
-    waitMs: hold.waitMs ?? COMMAND_WAIT_MS,
-    ...(hold.info === undefined ? {} : { info: hold.info }),
-  };
   if (hold.mode === 'shared') {
-    const inside = insideQuiet.getStore();
-    const sharing = inside?.path === path ? inside.hold : undefined;
-    if (sharing === undefined || quietHolds.get(path) !== sharing || sharing.runs !== 1) {
-      return withLock(path, { ...options, mode: 'shared' }, body);
-    }
-    const compile = body();
-    sharing.compiles.add(compile);
+    const held = await holdQuietShared(host, hold);
     try {
-      return await compile;
+      return await body();
     } finally {
-      sharing.compiles.delete(compile);
+      await held.release();
     }
   }
   let shared = quietHolds.get(path);
@@ -248,7 +507,7 @@ export async function withQuiet<T>(
   if (shared === undefined) {
     const taking: QuietHold = {
       runs: 0,
-      lock: acquireLock(path, { ...options, mode: 'exclusive' }),
+      lock: holdHostQuiet(host, hold),
       compiles: new Set(),
     };
     quietHolds.set(path, taking);
@@ -287,11 +546,17 @@ export interface HostLockState {
   build: LockStatus & { slots: number };
   /** The quiet lock: compiles hold it shared, the quiet entries of one gate exclusively. */
   quiet: LockStatus;
+  /**
+   * The browser slots: `slots` is the limit of `host.json`, absent on a host
+   * that counts no browsers; the holders are the test browsers at work, or
+   * the quiet entries of one gate holding every slot.
+   */
+  browsers: LockStatus & { slots: number | undefined };
 }
 
 /**
- * Reports who holds the display, the build slots and the quiet lock, without
- * taking or changing any of them.
+ * Reports who holds the display, the build slots, the quiet lock and the
+ * browser slots, without taking or changing any of them.
  *
  * @param host - The host locations
  * @throws `host-config-invalid` (exit code 2) when `host.json` does not match its schema
@@ -299,10 +564,11 @@ export interface HostLockState {
 export async function readHostLocks(
   host: Pick<HostPaths, 'root' | 'locks'>
 ): Promise<HostLockState> {
-  const { buildSlots } = await readHostConfig(host);
+  const { buildSlots, browserSlots } = await readHostConfig(host);
   return {
     display: await readLockStatus(join(host.locks, 'display')),
     build: { ...(await readLockStatus(join(host.locks, 'build'))), slots: buildSlots },
     quiet: await readLockStatus(join(host.locks, 'quiet')),
+    browsers: { ...(await readLockStatus(browsersLock(host))), slots: browserSlots },
   };
 }

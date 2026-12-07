@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { checkJson, renderCheck, runCheck } from '../check/index.js';
+import { checkJson, renderCheckSummary, runCheck } from '../check/index.js';
 import { defineCommand, lockWaitMs, opt } from '../cli/command.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { loadProject } from '../project/index.js';
@@ -9,7 +9,7 @@ export const check = defineCommand({
   name: 'check',
   summary: 'Run the static checks as one judgement',
   description:
-    'Runs status, verify, lint, typecheck, furnace-validate, token-coverage, token-lint and the ' +
+    'Runs status, verify, lint, typecheck, furnace-validate, token-coverage, token-lint, controls and the ' +
     "project's check.extraSteps, side by side where they do not depend on each other, and ends " +
     'with one verdict line. A step with nothing to run is skipped. The steps that work in an ' +
     'engine share one workspace.',
@@ -29,8 +29,12 @@ export const check = defineCommand({
       skip: opts.skip,
       workspace: opts.workspace,
       waitMs: lockWaitMs(opts.waitLock),
+      // Each row is written as its step ends: a log read while the check runs shows how far it is.
+      onStep: (lines) => {
+        for (const line of lines) ctx.out.line(line);
+      },
     });
-    for (const line of renderCheck(report)) ctx.out.line(line);
+    ctx.out.line(renderCheckSummary(report));
     ctx.out.json(checkJson(report));
     const count = (status: string): number =>
       report.steps.filter((step) => step.status === status).length;

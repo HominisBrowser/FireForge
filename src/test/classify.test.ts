@@ -19,6 +19,7 @@ import {
   hasCompletedGreenSummary,
   isSilentSegfault,
   judgeDispatch,
+  parseApplicationTimeout,
   type StartMarkers,
   stripNonSignalNoise,
   vetoIncompletePass,
@@ -170,6 +171,32 @@ describe('detectCrashSignature', () => {
     expect(
       detectCrashSignature(`${GREEN_RUN}\n${output}`, [/BrandBrowserUnavailableError/])
     ).toBeUndefined();
+  });
+});
+
+describe('parseApplicationTimeout', () => {
+  it.each([
+    [
+      ' 6:11.00 TEST-UNEXPECTED-TIMEOUT | browser/a/browser_x.js | application timed out after 370 seconds with no output',
+      { seconds: 370, test: 'browser/a/browser_x.js' },
+    ],
+    [
+      ' 6:14.77 ERROR timed out after 370 seconds with no output',
+      { seconds: 370, test: undefined },
+    ],
+    ['application timed out after 90.5 seconds with no output', { seconds: 90.5, test: undefined }],
+  ])('reads the harness giving up in %j', (line, expected) => {
+    expect(parseApplicationTimeout(line)).toEqual(expected);
+  });
+
+  it('reads no line a test or the output merely mentions', () => {
+    expect(
+      parseApplicationTimeout('GECKO(1234) | the request timed out after 5 seconds with no output')
+    ).toBeUndefined();
+    expect(
+      parseApplicationTimeout('console.log: application timed out after 370 seconds with no output')
+    ).toBeUndefined();
+    expect(parseApplicationTimeout('TEST-PASS | a | it timed out after nothing')).toBeUndefined();
   });
 });
 

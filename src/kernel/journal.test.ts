@@ -540,20 +540,24 @@ describe('recovery after a crash', () => {
     }
   });
 
-  it('recovers a journal whose writer pid now belongs to another process', async () => {
-    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
-      stdio: 'ignore',
-    });
-    try {
-      await crashedJournal((tx) => tx.write(work('a.txt'), 'a2'));
-      const [header = '', ...rest] = (await readFile(journal(), 'utf8')).split('\n');
-      const reused = { ...(JSON.parse(header) as object), pid: other.pid, start: 'the writer' };
-      await writeFile(journal(), [JSON.stringify(reused), ...rest].join('\n'));
-      expect((await inspectJournal(journal()))?.ownerAlive).toBe(false);
-      expect(await recoverJournal(journal())).toBe(true);
-      expect(await readFile(work('a.txt'), 'utf8')).toBe('a1');
-    } finally {
-      other.kill('SIGKILL');
+  // A reused pid is told apart by its recorded start, which Windows has no way to read.
+  it.skipIf(process.platform === 'win32')(
+    'recovers a journal whose writer pid now belongs to another process',
+    async () => {
+      const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+        stdio: 'ignore',
+      });
+      try {
+        await crashedJournal((tx) => tx.write(work('a.txt'), 'a2'));
+        const [header = '', ...rest] = (await readFile(journal(), 'utf8')).split('\n');
+        const reused = { ...(JSON.parse(header) as object), pid: other.pid, start: 'the writer' };
+        await writeFile(journal(), [JSON.stringify(reused), ...rest].join('\n'));
+        expect((await inspectJournal(journal()))?.ownerAlive).toBe(false);
+        expect(await recoverJournal(journal())).toBe(true);
+        expect(await readFile(work('a.txt'), 'utf8')).toBe('a1');
+      } finally {
+        other.kill('SIGKILL');
+      }
     }
-  });
+  );
 });

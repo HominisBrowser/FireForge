@@ -43,15 +43,27 @@ function fakeHost(online = true): {
   advance: (ms: number) => void;
   network: (up: boolean) => void;
   display: (awake: boolean | undefined) => void;
+  /** The host's last input came this many milliseconds ago, or never when undefined. */
+  inputAgo: (ms: number | undefined) => void;
+  /** Moves the clock and the last input with it, as a quiet host does. */
+  idleFor: (ms: number) => void;
+  inputReads: () => number;
   woken: () => number;
 } {
   let now = 1_000_000;
   let up = online;
   let awake: boolean | undefined = true;
   let woken = 0;
+  let lastInput: number | undefined;
+  let inputReads = 0;
   return {
     sources: {
       now: () => now,
+      idle: () => {
+        inputReads += 1;
+        return Promise.resolve(lastInput === undefined ? undefined : (now - lastInput) / 1000);
+      },
+      inputMs: 4_000,
       online: () => up,
       display: () => Promise.resolve(awake),
       wake: () => {
@@ -70,6 +82,13 @@ function fakeHost(online = true): {
     display: (next) => {
       awake = next;
     },
+    inputAgo: (ms) => {
+      lastInput = ms === undefined ? undefined : now - ms;
+    },
+    idleFor: (ms) => {
+      now += ms;
+    },
+    inputReads: () => inputReads,
     woken: () => woken,
   };
 }
@@ -93,6 +112,69 @@ describe('watchHost', () => {
     const watch = watchHost(host.sources);
     await tick(host, 30);
     expect(await watch.stop(true)).toEqual([]);
+  });
+
+  describe('input', () => {
+    it('reads no input unless the entry has a window', async () => {
+      vi.useFakeTimers();
+      const host = fakeHost();
+      host.inputAgo(1_000);
+      const watch = watchHost(host.sources);
+      await tick(host, 10);
+      expect(await watch.stop(true)).toEqual([]);
+      expect(host.inputReads()).toBe(0);
+      expect(watch.leastIdle?.()).toBeUndefined();
+    });
+
+    it('notes input that came after the watch began, and when the last one came', async () => {
+      vi.useFakeTimers();
+      const host = fakeHost();
+      // The last input was a minute before the run.
+      host.inputAgo(60_000);
+      const watch = watchHost(host.sources, { input: true });
+      await tick(host, 5);
+      // A key press 2 s before the next reading, 12 s in.
+      host.advance(2_000);
+      host.inputAgo(2_000);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await tick(host, 2);
+      const seen = await watch.stop();
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({ kind: 'input' });
+      expect(seen[0]?.after).toBeGreaterThanOrEqual(8);
+      expect(seen[0]?.after).toBeLessThanOrEqual(12);
+      expect(watch.leastIdle?.()).toBeLessThan(8);
+    });
+
+    it('notes the least idle time though the input was before the run, and no disturbance for it', async () => {
+      vi.useFakeTimers();
+      const host = fakeHost();
+      host.inputAgo(30_000);
+      const watch = watchHost(host.sources, { input: true });
+      await tick(host, 10);
+      expect(await watch.stop()).toEqual([]);
+      // The first reading, at the start: 30 s idle; later ones only more.
+      expect(watch.leastIdle?.()).toBe(30);
+    });
+
+    it('says nothing on a host that does not report input', async () => {
+      vi.useFakeTimers();
+      const host = fakeHost();
+      host.inputAgo(undefined);
+      const watch = watchHost(host.sources, { input: true });
+      await tick(host, 10);
+      expect(await watch.stop()).toEqual([]);
+      expect(watch.leastIdle?.()).toBeUndefined();
+    });
+
+    it('is rendered beside the other disturbances', () => {
+      expect(renderDisturbed([{ kind: 'input', after: 75, seconds: 0 }])).toBe(
+        'input reached the host 1m 15s in'
+      );
+      expect(renderDisturbed([{ kind: 'input', after: 75, seconds: 40 }])).toBe(
+        'input reached the host 1m 15s in and went on for 40s'
+      );
+    });
   });
 
   it('reads a tick that comes much too late as a suspension', async () => {
@@ -303,6 +385,41 @@ describe('decide', () => {
     };
   };
   const red = (pass: boolean): boolean => !pass;
+
+  it('runs a red once more when input fell inside an entry with a window, and keeps the least idle time', async () => {
+    const INPUT: Disturbance[] = [{ kind: 'input', after: 3, seconds: 0 }];
+    const watches = [INPUT, []];
+    const idles = [2.5, 40];
+    const headed: HostReaders = {
+      input: true,
+      watch: (options) => ({
+        stop: () => Promise.resolve(options?.input === true ? (watches.shift() ?? []) : []),
+        leastIdle: () => (options?.input === true ? idles.shift() : undefined),
+      }),
+      back: () => Promise.resolve(true),
+    };
+    const twice = work([false, true]);
+    expect(await decide('lane:a', twice.run, red, undefined, headed)).toEqual({
+      result: true,
+      first: { result: false, disturbed: INPUT },
+      idle: 2.5,
+    });
+    expect(twice.runs()).toBe(2);
+  });
+
+  it('keeps the least idle time of a red nobody disturbed, so the note can say no one was there', async () => {
+    const once = work([false]);
+    const quiet: HostReaders = {
+      input: true,
+      watch: () => ({ stop: () => Promise.resolve([]), leastIdle: () => 480 }),
+      back: () => Promise.resolve(true),
+    };
+    expect(await decide('lane:a', once.run, red, undefined, quiet)).toEqual({
+      result: false,
+      idle: 480,
+    });
+    expect(once.runs()).toBe(1);
+  });
 
   it('never runs a pass again, whatever the host did', async () => {
     const once = work([true]);

@@ -51,6 +51,7 @@ export {
 
 // Host configuration and locks
 export {
+  holdBrowserSlot,
   readHostConfig,
   readHostLocks,
   withDisplay,
@@ -64,7 +65,12 @@ export { withoutObjdir } from './mozconfig.js';
 
 // Builds and staleness
 export { bootstrap, build, buildGtestVariant, type BuildResult, ensureBuilt } from './build.js';
-export { testsUnknownToBuild } from './installManifests.js';
+export {
+  type InstallIndex,
+  installsOf,
+  readInstallIndex,
+  testsUnknownToBuild,
+} from './installManifests.js';
 export {
   type BuildKind,
   buildStaleness,

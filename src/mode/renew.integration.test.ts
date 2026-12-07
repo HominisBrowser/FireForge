@@ -151,6 +151,74 @@ describe('fireforge workspace list after the project moved to another Firefox', 
   }, 120_000);
 });
 
+describe('fireforge workspace renew and a pristine repository nothing uses', () => {
+  const ORPHAN = { version: '140.8.0esr', product: 'firefox-esr' } as const;
+  const ORPHAN_KEY = 'firefox-esr-140.8.0esr';
+  // A tree of its own: seeded in the same second as the test Firefox, the same tree would be the same commit, which the built workspace uses.
+  const ORPHAN_TREE = { 'ORPHAN.txt': 'a Firefox no workspace was made on\n' };
+  const pristine = (project: Project, name: string): string => join(project.host.pristine, name);
+
+  /** A project that builds on the test Firefox, with a repository of another one that no workspace was ever made on. */
+  async function withOrphan(): Promise<Project> {
+    const project = await makeSourceProject(dir());
+    expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
+    await seedPristine(project.host, ORPHAN_TREE, ORPHAN);
+    return project;
+  }
+
+  it('names it in a dry run and in a renewal, and removes it only under --prune-pristine', async () => {
+    const project = await withOrphan();
+    const dry = json(await cli(project, 'workspace', 'renew', '--dry-run', '--json'));
+    expect(dry).toMatchObject({ pristineRemoved: [], pristineOrphans: [ORPHAN_KEY] });
+    const text = await cli(project, 'workspace', 'renew', '--dry-run');
+    expect(text.stdout).toContain(`The pristine repository ${ORPHAN_KEY} serves no workspace`);
+    expect(text.stdout).toContain('--prune-pristine');
+
+    const plain = json(await cli(project, 'workspace', 'renew', '--json'));
+    expect(plain).toMatchObject({ pristineRemoved: [], pristineOrphans: [ORPHAN_KEY] });
+    expect(await exists(pristine(project, ORPHAN_KEY))).toBe(true);
+
+    const would = json(
+      await cli(project, 'workspace', 'renew', '--dry-run', '--prune-pristine', '--json')
+    );
+    expect(would).toMatchObject({ pristineRemoved: [ORPHAN_KEY], pristineOrphans: [] });
+    expect(await exists(pristine(project, ORPHAN_KEY))).toBe(true);
+
+    const pruned = await cli(project, 'workspace', 'renew', '--prune-pristine');
+    expect(pruned.stdout).toContain(`Removed the pristine repository ${ORPHAN_KEY}.`);
+    expect(await exists(pristine(project, ORPHAN_KEY))).toBe(false);
+    // The Firefox the project builds on, and the workspace on it, stay.
+    expect(await exists(pristine(project, TEST_PIN_KEY))).toBe(true);
+    expect(await names(project)).toEqual([`w1@${TEST_PIN_KEY}`]);
+  }, 120_000);
+
+  it('never takes a repository a checkout pins or a workspace still holds', async () => {
+    const project = await moved();
+    // w1 stays on the old Firefox because a command holds it, so its repository serves it.
+    const lease = await acquireLock(workspaceLockPath(project.host, 'w1'), {
+      info: { checkout: project.root, command: 'run' },
+    });
+    try {
+      const renewed = json(
+        await cli(project, 'workspace', 'renew', '--prune-pristine', '--no-build', '--json')
+      );
+      expect(renewed).toMatchObject({ pristineRemoved: [], pristineOrphans: [] });
+    } finally {
+      await lease.release();
+    }
+    expect(await exists(pristine(project, TEST_PIN_KEY))).toBe(true);
+    // The repository of the Firefox the project moved to is pinned by its checkout.
+    expect(await exists(pristine(project, NEXT_KEY))).toBe(true);
+  }, 120_000);
+
+  it('is left alone by the renewal a build runs by itself', async () => {
+    const project = await moved();
+    await seedPristine(project.host, ORPHAN_TREE, ORPHAN);
+    expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await exists(pristine(project, ORPHAN_KEY))).toBe(true);
+  }, 120_000);
+});
+
 describe('fireforge workspace renew', () => {
   it('says what it would do in a dry run and changes nothing', async () => {
     const project = await moved();
@@ -167,6 +235,7 @@ describe('fireforge workspace renew', () => {
       ],
       left: [],
       pristineRemoved: [TEST_PIN_KEY],
+      pristineOrphans: [],
       created: [
         { name: 'w1', path: join(project.host.workspaces, 'w1'), built: false, buildMs: null },
       ],

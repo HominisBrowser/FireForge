@@ -11,7 +11,9 @@
  */
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { info, verbose } from '../kernel/log.js';
+import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/index.js';
+import { CONTROLS_AT_ONCE } from './controls.js';
 import type { Declared } from './gateEntries.js';
 import { controlStandings } from './proofs.js';
 import type { GateEntry } from './record.js';
@@ -132,15 +134,17 @@ export function staleControls(
  * @throws One error naming every control that cannot run, each with what it reports
  */
 export async function preflightEntries(entries: readonly Declared[]): Promise<void> {
-  const refused: { id: string; error: FireForgeError }[] = [];
-  for (const entry of entries) {
+  // A preflight mostly waits for git to read a file, so several are at work at once; the refusals keep the entries' order.
+  const judged = await mapLimit(entries, CONTROLS_AT_ONCE, async (entry) => {
     try {
       await entry.preflight?.();
+      return undefined;
     } catch (error: unknown) {
       if (!(error instanceof FireForgeError)) throw error;
-      refused.push({ id: entry.id, error });
+      return { id: entry.id, error };
     }
-  }
+  });
+  const refused = judged.filter((refusal) => refusal !== undefined);
   const [first] = refused;
   if (first === undefined) return;
   // Every control that cannot run is named in one stop, so one fix round settles them all.

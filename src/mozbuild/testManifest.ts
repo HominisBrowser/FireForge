@@ -311,6 +311,46 @@ export function testManifestReferences(manifestPath: string, text: string): Mani
   return references;
 }
 
+/** One pref a manifest sets for its tests. */
+export interface ManifestPref {
+  name: string;
+  value: string;
+  /** The line of the item, counted from 1. */
+  line: number;
+  /** The test whose section sets it, engine-relative; undefined for `[DEFAULT]` and the preamble. */
+  test: string | undefined;
+}
+
+/**
+ * The prefs a manifest's `prefs` keys set, from `[DEFAULT]` and from each
+ * test's own section. An item that is not `name=value` is left out.
+ *
+ * @param manifestPath - Engine-relative path of the manifest
+ * @param text - Manifest text
+ */
+export function manifestPrefs(manifestPath: string, text: string): ManifestPref[] {
+  const dir = posix.dirname(manifestPath);
+  const prefs: ManifestPref[] = [];
+  for (const section of parseTestManifest(manifestPath, text).sections) {
+    if (section.kind === 'include') continue;
+    const test =
+      section.kind === 'test' ? posix.normalize(posix.join(dir, section.name ?? '')) : undefined;
+    for (const key of section.keys.filter((candidate) => candidate.name === 'prefs')) {
+      for (const item of key.items) {
+        const at = item.value.indexOf('=');
+        if (at <= 0) continue;
+        prefs.push({
+          name: item.value.slice(0, at).trim(),
+          value: item.value.slice(at + 1).trim(),
+          line: item.line + 1,
+          test,
+        });
+      }
+    }
+  }
+  return prefs;
+}
+
 /**
  * The value of a scalar key in `[DEFAULT]` (or before the first section,
  * which the harness reads as defaults).

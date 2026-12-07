@@ -127,6 +127,7 @@ Each of these has exactly one implementation, and new code uses it:
 | Spawning, process groups, process identity, listing         | `kernel/process/`                  |
 | Locks (exclusive, shared, queued, with crash recovery)      | `kernel/lock.ts`                   |
 | Multi-file changes that roll back on failure or signal      | `kernel/journal.ts`                |
+| Which kept records (run logs, gate runs) may be removed     | `kernel/retention.ts`              |
 | Validation of untrusted documents                           | `kernel/schema.ts`                 |
 | Globs                                                       | `kernel/glob.ts`                   |
 | Reading the pixels of a PNG, comparing two sets of them     | `scenes/`                          |
@@ -272,7 +273,26 @@ are dealt in `check/gateWorkers.ts`). Each is leased through the same lease, wit
 prepared the same way, so nothing below `mode` knows the difference. The units that then run side by
 side log through `logWhole`.
 
-Three host locks apply in both modes (`engine/hostLocks.ts`): `display`, `build` and `quiet`.
+A gate runs its check beside its build and its lanes, in the workspace it holds (`checkAndRun` in
+`check/gateRun.ts`). The check reads the engine source and writes none of it. What changes that
+source or measures a host at rest, the controls and the quiet entries, waits until the check has
+ended. The check and the build each begin with a component deployment, and the deployments one
+process makes into one engine follow each other (`mode.deployComponents`).
+
+A negative control changes the engine of its workspace, so controls run one at a time per workspace,
+with one exception: a control laid over a copy-on-write clone of the built application
+(`test/overlay.ts`, under `gate.controlOverlay`) writes only into its clone under the workspace's
+state directory. Such controls run beside each other in one workspace, and what changes the engine
+or the build waits for a turn in which no clone of that workspace is at work
+(`ControlSession.engineTurn`, given by `check/gateWorkers.ts`): a clone links into the engine source
+for every file its mutation does not name.
+
+Three host locks apply in both modes (`engine/hostLocks.ts`): `display`, `build` and `quiet`. A
+compile takes them through `holdCompileLocks`, quiet first. No command waits for them while it
+holds a lease it may give back: `engine/build.ts` (`compileLocks`) gives the lease back through
+`Workspace.lease`, which `leaseWorkspace` provides when the command asks for it
+(`WorkspaceOptions.giveBack`); taking it again runs the lease's preparation again, so the engine
+holds the checkout before the build is chosen anew.
 
 `engine/poolRenew.ts` judges which workspaces are old for a project and removes the renewable ones;
 `mode/renew.ts` builds their replacements. Which repository a workspace served is the `usedBy`

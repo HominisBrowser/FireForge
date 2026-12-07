@@ -20,6 +20,8 @@ export {
   type GateConfig,
   type GateLane,
   type GateScenes,
+  LANE_PLACEHOLDER,
+  leadingPlaceholder,
 } from './schema/gate.js';
 export { DEFAULT_LICENSE, markerComment, PROJECT_LICENSES } from './schema/identity.js';
 export { configSchema, type FireForgeConfig } from './schema/index.js';

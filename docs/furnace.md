@@ -37,7 +37,7 @@ components/
 
 `furnace override <name>` copies a stock component from the engine (`toolkit/content/widgets/<name>`, or `--from <dir>`) into `components/overrides/<name>/` and records the Firefox version it was taken from. `--css-only` copies and deploys only its stylesheets.
 
-`furnace rename <from> <to>` renames a component, its files, its tests and every reference to it. `furnace remove <name>` removes a component, its tests and its `furnace.json` entry. Each of these is one transaction over `components/`, `furnace.json`, the typing files and the component's tests. None of them touches a workspace; the next deployment adds and removes what changed.
+`furnace rename <from> <to>` renames a component, its files, its tests and every reference to it. `furnace remove <name>` removes a component, its tests and its `furnace.json` entry; for a custom component it also takes the component's tag out of the project's tracked copy of `toolkit/content/customElements.js` and its lines out of the tracked copy of `toolkit/content/jar.mn`, so neither names a file that is gone (an engine file the project does not track, such as an upstream `jar.mn` in source mode without an owned copy, is not touched: the deployment registered it in the workspace and the next one unregisters it there). `--dry-run` lists those files with the rest. Each of these is one transaction over `components/`, `furnace.json`, the typing files, the component's tests and, for a removal, the two registration files. None of them touches a workspace; the next deployment adds and removes what changed.
 
 In source mode the engine files a component brings along (its tests and their manifests) are written under `src/`, and a first edit of an upstream manifest declares its override as a registration.
 

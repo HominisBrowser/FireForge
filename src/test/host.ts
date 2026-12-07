@@ -148,14 +148,44 @@ async function selectProcesses(
 }
 
 /**
+ * The runs of this process whose harnesses may be alive, by run marker. The
+ * lease keeps every other FireForge process out of the engine, so these are
+ * all the live runs an engine can have.
+ */
+const liveRuns = new Set<string>();
+
+/**
+ * Marks a run as live from before its first harness starts until its last
+ * has ended, so that another run of this process in the same workspace does
+ * not take its processes for leftovers.
+ *
+ * @param runId - The run's marker value
+ * @returns Ends the mark
+ */
+export function markRunLive(runId: string): () => void {
+  liveRuns.add(runId);
+  return () => {
+    liveRuns.delete(runId);
+  };
+}
+
+/** Whether a run of this process with that marker is still at work. */
+export const isRunLive = (runId: string): boolean => liveRuns.has(runId);
+
+const ofLiveRun = (environment: string): boolean =>
+  [...liveRuns].some((runId) => carriesMarker(environment, RUN_MARKER, runId));
+
+/**
  * Whether a process is a leftover of an earlier run of this workspace: it
  * carries this engine's marker, or it is a harness process naming this
- * workspace whose parent has died.
+ * workspace whose parent has died. A process of a run this process still has
+ * at work is neither.
  */
 function isLeftover(
   entry: { parent: number; command: string; environment: string },
   workspace: HostWorkspace
 ): boolean {
+  if (ofLiveRun(entry.environment)) return false;
   if (carriesMarker(entry.environment, ENGINE_MARKER, workspace.engineDir)) return true;
   return (
     entry.parent === 1 &&

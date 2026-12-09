@@ -45,22 +45,19 @@
  */
 import { join, posix as posixPath, relative } from 'node:path';
 
-import { cliVersion } from '../cli/version.js';
-import type { GateConfig, GateLane } from '../config/index.js';
-import { ftlDir, loadFurnaceConfig } from '../furnace/index.js';
-import { changedPaths, isAncestor, readBlobs, resolveRevision } from '../git/index.js';
+import { PROOF_SEMANTICS_VERSION } from '../cli/version.js';
+import type { GateConfig, GateLane } from '../config/schema/gate.js';
+import { ftlDir, loadFurnaceConfig } from '../furnace/config.js';
+import { changedPaths } from '../git/diff.js';
+import { readBlobs } from '../git/objects.js';
+import { isAncestor, resolveRevision } from '../git/repo.js';
 import { exists, readBytesIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import { mutationRoots } from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import {
-  controlDiffPaths,
-  controlPin,
-  type ControlProof,
-  type ControlRun,
-  readControlProofs,
-  readControlRuns,
-} from '../test/index.js';
+import { mutationRoots } from '../mode/changes.js';
+import type { Project } from '../project/project.js';
+import { controlDiffPaths } from '../test/controlDiff.js';
+import { type ControlProof, readControlProofs } from '../test/controlProofs.js';
+import { controlPin, type ControlRun, readControlRuns } from '../test/controlRecord.js';
 import {
   add,
   type CausedChange,
@@ -621,7 +618,7 @@ async function contextOf(
     repository,
     prefix: repository === undefined ? '' : posix(relative(repository, project.root)),
     mapping: { roots: await mutationRoots(project), fluent },
-    tool: await cliVersion().catch(() => 'unknown'),
+    tool: PROOF_SEMANTICS_VERSION,
     pin: controlPin(project),
     head,
     changed: new Map(),

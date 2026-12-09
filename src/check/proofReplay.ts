@@ -21,10 +21,12 @@
  */
 import { isDeepStrictEqual } from 'node:util';
 
-import { git, readBlobs, resolveRevision } from '../git/index.js';
+import { readBlobs } from '../git/objects.js';
+import { resolveRevision } from '../git/repo.js';
+import { git } from '../git/run.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { isRecord, parseJson } from '../kernel/json.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { type CausedChange, type ReplayedControl, replayInputs } from './proofs.js';
 
 /** Why a control is owed before its inputs are weighed: a new or changed declaration, a changed diff, another pin. */

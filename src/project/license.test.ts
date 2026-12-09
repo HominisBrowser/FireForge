@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { PROJECT_LICENSES } from '../config/index.js';
+import { PROJECT_LICENSES } from '../config/schema/sections.js';
 import {
   hasLicenseHeader,
   hasUpstreamMplHeader,

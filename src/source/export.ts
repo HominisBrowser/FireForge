@@ -12,10 +12,10 @@
  * bytes, and an edit that leaves the groups as they are changes only that
  * file's patch and the manifest source.
  */
-import type { Pristine } from '../engine/index.js';
+import type { Pristine } from '../engine/pristine.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { hash } from '../kernel/hash.js';
-import type { SourceProject } from '../project/index.js';
+import type { SourceProject } from '../project/project.js';
 import { exportedPatchName, planGroups } from './groups.js';
 import { diffSections, writeDeltaTrees } from './objects.js';
 import { readSourceTree } from './tree.js';

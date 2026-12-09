@@ -8,8 +8,8 @@
 import { chmod, mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { type Pristine } from '../engine/index.js';
-import { hostPaths, loadProject, type SourceProject } from '../project/index.js';
+import type { Pristine } from '../engine/pristine.js';
+import { hostPaths, loadProject, type SourceProject } from '../project/project.js';
 import { MINIMAL_CONFIG } from './config.js';
 import { storePristine } from './engine.js';
 import { commitAll, git, initRepo } from './git.js';

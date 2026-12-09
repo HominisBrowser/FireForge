@@ -19,6 +19,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { isInside, listDir, readTextIfExists, toPosixPath } from '../kernel/fs.js';
 import { type Transaction, transaction } from '../kernel/journal.js';
 import { withLock } from '../kernel/lock.js';
+import { JOURNALS, LOCKS } from '../project/project.js';
 import type { FurnaceProject } from './config.js';
 
 /** How a project edit runs. */
@@ -150,8 +151,8 @@ export async function editProject(
     label: 'furnace edit',
     ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),
   };
-  const notes = await withLock(join(stateDir, 'furnace-edit.lock'), lock, () =>
-    transaction(join(stateDir, 'furnace-edit.journal'), label, (tx) =>
+  const notes = await withLock(join(stateDir, LOCKS.furnaceEdit), lock, () =>
+    transaction(join(stateDir, JOURNALS.furnaceEdit), label, (tx) =>
       body(recording(tx, paths), diskView)
     )
   );

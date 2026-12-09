@@ -2,13 +2,41 @@
 /** Where a test run keeps its output: its directory under the workspace state, and the log written there. */
 import { join } from 'node:path';
 
-import { readHostConfig, type Workspace } from '../engine/index.js';
+import { readHostConfig } from '../engine/hostLocks.js';
+import type { Workspace } from '../engine/workspace.js';
+import { captureWorktree } from '../git/capture.js';
+import { changedPaths } from '../git/diff.js';
 import { toError } from '../kernel/errors.js';
 import { appendText, ensureDir, listDir, pathInfo, remove, writeFile } from '../kernel/fs.js';
 import { randomId } from '../kernel/hash.js';
 import { warn } from '../kernel/log.js';
 import { HOUR_MS, removable } from '../kernel/retention.js';
-import { isRunLive } from './host.js';
+import { isRunLive, reapLeftovers } from './host.js';
+import { pruneOverlays } from './overlay.js';
+
+/** Reaps leftovers/overlays (unless skipped) and returns the clean starting engine tree hash. */
+export async function prepareHostAndTree(
+  workspace: Workspace,
+  options: { skipLeftovers?: boolean; knownEngineTree?: string }
+): Promise<{ reaped: number; tree: string }> {
+  let reaped = 0;
+  if (options.skipLeftovers !== true) {
+    reaped = await reapLeftovers({ engineDir: workspace.engineDir, objDir: workspace.objDir });
+    await pruneOverlays(workspace);
+  }
+  const tree = options.knownEngineTree ?? (await captureWorktree(workspace.engineDir));
+  return { reaped, tree };
+}
+
+/** Detects whether the engine tree moved during a test run. */
+export async function detectEngineMove(
+  workspace: Workspace,
+  tree: string,
+  options: { knownEngineTree?: string }
+): Promise<string[] | undefined> {
+  const after = options.knownEngineTree ?? (await captureWorktree(workspace.engineDir));
+  return after === tree ? undefined : changedPaths(workspace.engineDir, tree, after);
+}
 
 /** The run's directory under the workspace state, after pruning older runs. */
 export async function openRunDirectory(workspace: Workspace): Promise<{ dir: string; id: string }> {

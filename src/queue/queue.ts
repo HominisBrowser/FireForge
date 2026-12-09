@@ -11,21 +11,15 @@
  */
 import { basename, join } from 'node:path';
 
-import {
-  affectedPaths,
-  type FileDiff,
-  formatPatch,
-  parsePatch,
-  type Patch,
-} from '../diff/index.js';
+import { type FileDiff, parsePatch, type Patch } from '../diff/model.js';
+import { affectedPaths } from '../diff/query.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, readBytesIfExists, readTextIfExists, writeFile } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { recoverJournal, transaction } from '../kernel/journal.js';
 import { parseJson } from '../kernel/json.js';
-import { warn } from '../kernel/log.js';
 import { nearest } from '../kernel/text.js';
-import type { PatchProject } from '../project/index.js';
+import { JOURNALS, type PatchProject, type Project } from '../project/project.js';
 import {
   categoryOf,
   formatManifest,
@@ -38,7 +32,6 @@ import {
   type QueueSource,
   type RetiredSlot,
 } from './manifest.js';
-import { policyProblems } from './placement.js';
 
 /** One patch of a loaded queue. */
 export interface QueuePatch extends PatchEntry {
@@ -199,7 +192,7 @@ export function loadQueue(project: PatchProject): Promise<Queue> {
 }
 
 /** The manifest row of a loaded patch. */
-export function entryOf(patch: PatchEntry): PatchEntry {
+function entryOf(patch: PatchEntry): PatchEntry {
   return {
     order: patch.order,
     name: patch.name,
@@ -303,60 +296,8 @@ function manifestOf(draft: QueueDraft): Manifest {
   return manifest;
 }
 
-/**
- * The queue a draft describes, in memory: what {@link mutateQueue} would
- * write, for judging a change before it is made.
- *
- * @param dir - The queue directory the draft belongs to
- * @param draft - The draft
- * @throws `queue-invalid` (exit code 6) when the draft is inconsistent
- */
-export function queueOfDraft(dir: string, draft: QueueDraft): Queue {
-  const manifest = manifestOf(draft);
-  const bodies = bodiesByFilename(draft);
-  const patches = manifest.patches.map((entry, index) => {
-    const file = patchFilename(entry);
-    return toQueuePatch(entry, Buffer.from(bodies.get(file) ?? new Uint8Array()), {
-      dir,
-      file,
-      index,
-    });
-  });
-  return {
-    dir,
-    source: manifest.source,
-    patches,
-    retired: manifest.retired,
-    digest: digestOf(manifest, patches),
-  };
-}
-
 function bodiesByFilename(draft: QueueDraft): Map<string, Uint8Array> {
   return new Map(draft.patches.map((patch) => [patchFilename(patch), patch.body]));
-}
-
-/**
- * Refuses (or, under `mutationMode: "warn"`, reports) the ordering-policy
- * problems a change introduces. Problems the queue already had are left to
- * `verify`, so an old one does not block an unrelated change.
- */
-function enforcePolicy(project: PatchProject, queue: Queue, next: Manifest, label: string): void {
-  const policy = project.config.patchPolicy;
-  if (policy === undefined) return;
-  const known = new Set(policyProblems(policy, queue.patches, queue.retired));
-  const added = policyProblems(policy, next.patches, next.retired).filter(
-    (problem) => !known.has(problem)
-  );
-  if (added.length === 0) return;
-  if (policy.mutationMode === 'warn') {
-    for (const problem of added) warn(`patchPolicy: ${problem}`);
-    return;
-  }
-  throw queueError(
-    'queue-policy',
-    `${label} would break patchPolicy:\n${added.map((problem) => `  ${problem}`).join('\n')}`,
-    'Choose an order in the category range (--order, --before, --after), or change patchPolicy.'
-  );
 }
 
 /** Edits a draft; receives the stored queue the draft was made from. */
@@ -365,7 +306,6 @@ type DraftEdit<T> = (draft: QueueDraft, queue: Queue) => T | Promise<T>;
 /** Runs `edit` on a draft of the stored queue and validates the result. */
 async function prepareChange<T>(
   project: PatchProject,
-  label: string,
   edit: DraftEdit<T>
 ): Promise<{ queue: Queue; draft: QueueDraft; manifest: Manifest; result: T }> {
   const queue = await loadQueue(project);
@@ -376,25 +316,7 @@ async function prepareChange<T>(
   };
   const result = await edit(draft, queue);
   const manifest = manifestOf(draft);
-  enforcePolicy(project, queue, manifest, label);
   return { queue, draft, manifest, result };
-}
-
-/**
- * Runs a queue change exactly as {@link mutateQueue} would, validation
- * included, and returns the queue it would write instead of writing it.
- *
- * @param project - A patch-mode project
- * @param label - What is being done, for messages
- * @param edit - Edits the draft; its return value is passed through
- */
-export async function previewQueue<T>(
-  project: PatchProject,
-  label: string,
-  edit: DraftEdit<T>
-): Promise<{ result: T; queue: Queue }> {
-  const { queue, draft, result } = await prepareChange(project, label, edit);
-  return { result, queue: queueOfDraft(queue.dir, draft) };
 }
 
 /**
@@ -404,7 +326,18 @@ export async function previewQueue<T>(
  * @param project - A patch-mode project
  */
 export function queueJournal(project: PatchProject): string {
-  return join(project.paths.stateDir, 'queue.journal');
+  return join(project.paths.stateDir, JOURNALS.queue);
+}
+
+/** The project as a patch-mode project, for commands that apply a patch queue. */
+export function requirePatchMode(project: Project): PatchProject {
+  if (project.mode === 'patches') return project;
+  throw queueError(
+    'patch-mode-required',
+    'This command works on a patch-mode project only.',
+    'A source-mode project keeps its owned files under the source root; edit them there.',
+    ExitCode.INVALID_ARGUMENT
+  );
 }
 
 /**
@@ -429,7 +362,7 @@ export async function mutateQueue<T>(
 ): Promise<T> {
   const journal = queueJournal(project);
   await recoverJournal(journal);
-  const { queue, draft, manifest, result } = await prepareChange(project, label, edit);
+  const { queue, draft, manifest, result } = await prepareChange(project, edit);
   const bodies = bodiesByFilename(draft);
   const before = new Map(queue.patches.map((patch) => [patch.path, patch.body]));
   const manifestPath = join(queue.dir, MANIFEST_FILE);
@@ -492,25 +425,4 @@ export async function writeQueue(dir: string, plan: QueuePlan): Promise<Queue> {
  */
 export function sectionsFor(patch: QueuePatch, path: string): FileDiff[] {
   return patch.diff.files.filter((file) => file.path === path || file.oldPath === path);
-}
-
-/**
- * A patch cut down to the sections of some paths, or to the sections of
- * every other path (`keep: false`, which also keeps the preamble). The
- * sections' bytes are unchanged.
- *
- * @param patch - The patch
- * @param paths - Engine paths
- * @param keep - Keep the sections of `paths` (true) or drop them (false)
- */
-export function slicePatch(
-  patch: QueuePatch,
-  paths: ReadonlySet<string>,
-  keep: boolean
-): { filename: string; body: Buffer; diff: Patch } {
-  const files = patch.diff.files.filter(
-    (file) => (paths.has(file.path) || paths.has(file.oldPath)) === keep
-  );
-  const diff: Patch = { ...patch.diff, preamble: keep ? [] : patch.diff.preamble, files };
-  return { filename: patch.filename, body: formatPatch(diff), diff };
 }

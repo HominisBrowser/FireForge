@@ -25,8 +25,11 @@
  */
 import { join } from 'node:path';
 
-import { buildStaleness, ensureBuilt, readHostConfig, type Workspace } from '../engine/index.js';
-import { captureWorktree } from '../git/index.js';
+import { ensureBuilt } from '../engine/build.js';
+import { readHostConfig } from '../engine/hostLocks.js';
+import { buildStaleness } from '../engine/staleness.js';
+import type { Workspace } from '../engine/workspace.js';
+import { captureWorktree } from '../git/capture.js';
 import { diskReader, GIB, gib } from '../kernel/disk.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { exists, readBytesIfExists, resolveInside } from '../kernel/fs.js';
@@ -40,7 +43,14 @@ import {
   type MutationRoot,
   readTargets,
 } from './controlDiff.js';
-import { type Cloner, type OverlayRefusal, planOverlay, withOverlay } from './overlay.js';
+import {
+  type Cloner,
+  createOverlayPool,
+  type OverlayPool,
+  type OverlayRefusal,
+  planOverlay,
+  withOverlay,
+} from './overlay.js';
 import { type PlannedDispatch, refusal, type TestPlan } from './plan.js';
 import type { AssertionFailure } from './rawLog.js';
 import {
@@ -179,6 +189,12 @@ export interface ControlSession {
   restoreOwed: boolean;
   /** Plan fingerprint to where its tests are green. */
   green: Map<string, Green>;
+  /** Cached clean engine tree hash for this session, cleared before any engine mutation. */
+  engineTree?: string | undefined;
+  /** True once the build is known fresh on `engineTree`; cleared on any engine mutation. */
+  buildFresh?: boolean;
+  /** Reusable CoW application clone pool for overlay controls in this session. */
+  overlayPool?: OverlayPool | undefined;
   /**
    * Set by a caller that runs controls of this workspace beside each other:
    * runs what changes the engine or its build, one such body at a time and
@@ -189,8 +205,12 @@ export interface ControlSession {
 }
 
 /** An empty {@link ControlSession}. */
-export function controlSession(): ControlSession {
-  return { restoreOwed: false, green: new Map() };
+export function controlSession(workspace?: Workspace): ControlSession {
+  return {
+    restoreOwed: false,
+    green: new Map(),
+    ...(workspace === undefined ? {} : { overlayPool: createOverlayPool(workspace) }),
+  };
 }
 
 /** A red at an assertion that should have passed, as opposed to an unexpected pass. */
@@ -424,7 +444,7 @@ export function unaccounted(
 }
 
 /** One file the mutation changes: its bytes before and with the mutation (undefined: absent). */
-interface Target {
+export interface Target {
   path: string;
   absolute: string;
   original: Buffer | undefined;
@@ -435,7 +455,7 @@ interface Target {
  * The engine files a control changes, each read once and mutated in memory:
  * the sections of the diff for one file apply one after another.
  */
-async function mutationTargets(
+export async function mutationTargets(
   workspace: Workspace,
   diff: string,
   roots: readonly MutationRoot[]
@@ -464,7 +484,7 @@ async function mutationTargets(
  * putting the engine back writes to the workspace's volume, so a volume
  * below the host's floor gets no mutation.
  */
-async function lacksRoom(workspace: Workspace): Promise<string | undefined> {
+export async function lacksRoom(workspace: Workspace): Promise<string | undefined> {
   const { minFreeGb } = await readHostConfig(workspace.project.host);
   const free = await diskReader.free(workspace.engineDir).catch(() => undefined);
   if (free === undefined || free >= minFreeGb * GIB) return undefined;
@@ -513,7 +533,8 @@ export async function runControl(
   const paths = targets.map((target) => target.path);
   const full = await lacksRoom(workspace);
   if (full !== undefined) return { outcome: 'inconclusive', why: full, targets: paths, diff };
-  const engine = await captureWorktree(workspace.engineDir);
+  const engine = session?.engineTree ?? (await captureWorktree(workspace.engineDir));
+  if (session !== undefined) session.engineTree = engine;
   const key = planKey(plan);
   // Controls at work beside each other share the workspace as the chunks of a split run do.
   const beside = session?.engineTurn === undefined ? options : { ...options, beside: true };
@@ -547,7 +568,12 @@ export async function runControl(
   };
   let overlay: string | undefined;
   if (request.overlay === 'on') {
-    const overlaid = await runOverlaid(workspace, plan, targets, { options, session, request });
+    const overlaid = await runOverlaid(workspace, plan, targets, {
+      engine,
+      options,
+      session,
+      request,
+    });
     if ('refused' in overlaid) {
       overlay = `not laid over a clone of the application: ${overlaid.refused}`;
       info(`The control runs in the engine: it is ${overlay}.`);
@@ -576,14 +602,22 @@ async function runOverlaid(
   workspace: Workspace,
   plan: TestPlan,
   targets: readonly Target[],
-  context: { options: RunOptions; session: ControlSession | undefined; request: ControlRequest }
+  context: {
+    engine: string;
+    options: RunOptions;
+    session: ControlSession | undefined;
+    request: ControlRequest;
+  }
 ): Promise<MutatedRun | OverlayRefusal> {
-  const { options, session, request } = context;
+  const { engine, options, session, request } = context;
   if (session?.restoreOwed === true) {
     return { refused: "the workspace's build still holds the mutation of an earlier control" };
   }
-  if ((await buildStaleness(workspace)).state !== 'fresh') {
-    return { refused: 'the build does not match the engine' };
+  if (session?.buildFresh !== true) {
+    if ((await buildStaleness(workspace)).state !== 'fresh') {
+      return { refused: 'the build does not match the engine' };
+    }
+    if (session !== undefined) session.buildFresh = true;
   }
   const overlay = await planOverlay(workspace, plan, targets, await buildIdentity(workspace));
   if ('refused' in overlay) return overlay;
@@ -595,9 +629,15 @@ async function runOverlaid(
       info(
         `Laid the control over a clone of the application (${targets.map((target) => target.path).join(', ')}); the engine is not touched.`
       );
-      return runTests(workspace, plan, { ...options, build: false, beside: true, app });
+      return runTests(workspace, plan, {
+        ...options,
+        build: false,
+        beside: true,
+        app,
+        ...(session === undefined ? {} : { knownEngineTree: engine, skipLeftovers: true }),
+      });
     },
-    request.clone
+    { clone: request.clone, pool: session?.overlayPool }
   );
   return 'refused' in ran ? ran : { mutated: ran };
 }
@@ -624,7 +664,11 @@ async function runMutated(
   const journal = join(workspace.stateDir, 'journals', 'negative-control');
   // A build an earlier control left mutated stays owed until a build of the restored engine.
   const owed = session?.restoreOwed === true;
-  if (session !== undefined) session.restoreOwed = true;
+  if (session !== undefined) {
+    session.restoreOwed = true;
+    session.engineTree = undefined;
+    session.buildFresh = false;
+  }
   let mutated: TestRunResult | undefined;
   let restoreBuild: ControlResult['restoreBuild'];
   try {
@@ -972,7 +1016,9 @@ export async function adoptBaselines(
   const rule = workspace.project.config.gate?.controlBaseline ?? 'invocation';
   if (here.length === 0 || plans.length === 0 || rule === 'run') return [];
   await ensureBuilt(workspace);
-  const engine = await captureWorktree(workspace.engineDir);
+  const engine = session.engineTree ?? (await captureWorktree(workspace.engineDir));
+  session.engineTree = engine;
+  session.buildFresh = true;
   const build = await buildIdentity(workspace);
   const adopted: TestPlan[] = [];
   for (const plan of plans) {
@@ -1006,7 +1052,10 @@ export async function settleControls(
 }
 
 /** Builds whatever the restored engine needs; a failure is reported, not thrown. */
-async function rebuild(workspace: Workspace, options: RunOptions): Promise<'done' | 'failed'> {
+export async function rebuild(
+  workspace: Workspace,
+  options: RunOptions
+): Promise<'done' | 'failed'> {
   try {
     info('Building the restored engine, so the workspace keeps no mutated build.');
     await ensureBuilt(workspace, { build: true, waitMs: options.waitMs });

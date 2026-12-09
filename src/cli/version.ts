@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { invariant } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { readJsonIfExists } from '../kernel/json.js';
-import { run } from '../kernel/process/index.js';
+import { run } from '../kernel/process/spawn.js';
 import { s, type Schema } from '../kernel/schema.js';
 
 const PackageManifest = s.object(
@@ -127,6 +127,13 @@ async function buildIdentity(packagePath: string): Promise<BuildIdentity | undef
     ...(typeof info.dirtyHash === 'string' ? { dirtyHash: info.dirtyHash } : {}),
   };
 }
+
+/**
+ * Monotonic version of proof and standing-pass semantics. Bump only when test
+ * execution, verdict classification, or control-proof invalidation semantics
+ * change — not on routine FireForge patch/minor releases.
+ */
+export const PROOF_SEMANTICS_VERSION = '1';
 
 /** The string `fireforge --version` prints. Never throws: it degrades to the plain version. */
 export async function cliVersion(): Promise<string> {

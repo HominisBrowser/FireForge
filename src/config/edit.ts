@@ -28,7 +28,7 @@ import { describeKeys, type Schema, schemaAt, type SchemaIssue } from '../kernel
 import { nearest } from '../kernel/text.js';
 import { CONFIG_FILE, readConfigDocument } from './load.js';
 import { configSchema } from './schema/index.js';
-import { modeKey } from './schema/source.js';
+import { modeKey } from './schema/sections.js';
 
 /** A key's value in the file, beside what the schema says about it. */
 export interface ConfigValue {
@@ -223,8 +223,8 @@ function modeSwitch(target: JsonValue): FireForgeError {
       exitCode: ExitCode.INVALID_ARGUMENT,
       hint:
         target === 'source'
-          ? 'Run "fireforge migrate --to-source" to convert a patch-mode project to source mode.'
-          : 'Run "fireforge export" to write the patch queue, then edit fireforge.json by hand: set "mode" to "patches" and remove "source" (docs/source-workflow.md, "Coming from patch mode, going back").',
+          ? 'Create a source-mode project with "fireforge setup --mode source", or edit fireforge.json and add the "source" section by hand.'
+          : 'Run "fireforge export" to write the patch queue, then edit fireforge.json by hand: set "mode" to "patches" and remove "source" (docs/source-workflow.md).',
     }
   );
 }

@@ -10,7 +10,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { exists } from '../kernel/fs.js';
 import { transaction } from '../kernel/journal.js';
 import * as log from '../kernel/log.js';
@@ -21,7 +21,7 @@ import {
   useMachSandbox,
 } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { withWorkspace } from './index.js';
+import { withWorkspace } from './workspace.js';
 
 const dir = useTempDir();
 useMachSandbox();

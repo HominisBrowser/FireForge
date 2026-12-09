@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { readTextIfExists } from '../kernel/fs.js';
 import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
-import { type FirefoxConfig, firefoxSection } from './schema/firefox.js';
 import { configSchema, type FireForgeConfig } from './schema/index.js';
+import { type FirefoxConfig, firefoxSection } from './schema/sections.js';
 
 /** The configuration file's name at the project root. */
 export const CONFIG_FILE = 'fireforge.json';

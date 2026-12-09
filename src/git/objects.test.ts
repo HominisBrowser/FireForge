@@ -6,19 +6,17 @@ import { describe, expect, it } from 'vitest';
 
 import { git as testGit, gitBytes as testGitBytes, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { captureWorktree } from './capture.js';
 import {
-  captureWorktree,
   commitTree,
   emptyTree,
-  initRepository,
   listTree,
   readBlobs,
-  resolveRevision,
-  setConfig,
-  status,
   writeBlobs,
   writeTree as writeTreeObject,
-} from './index.js';
+} from './objects.js';
+import { initRepository, resolveRevision, setConfig } from './repo.js';
+import { status } from './status.js';
 
 const dir = useTempDir();
 const BINARY = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x00, 0xff]);

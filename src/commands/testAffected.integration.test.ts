@@ -8,14 +8,14 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { VERIFIED_REF } from '../check/index.js';
+import { VERIFIED_REF } from '../check/record.js';
 import { ExitCode } from '../kernel/errors.js';
-import { hostPaths, type SourceProject } from '../project/index.js';
+import { hostPaths, type SourceProject } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog } from '../testing/firefox.js';
 import { git } from '../testing/git.js';
-import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
+import { TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
 import { useTempDir } from '../testing/temp.js';
 
 const dir = useTempDir();
@@ -35,13 +35,7 @@ const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =
 async function project(): Promise<SourceProject> {
   await seedPristine(hostPaths({ FIREFORGE_HOME: home() }), {
     ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify({
-      byArg: {
-        [Z]: harnessScript([Z]),
-        [Y]: harnessScript([Y]),
-        [A]: harnessScript([A]),
-      },
-    }),
+    '.mach-state/script-mochitest.json': JSON.stringify({ harness: {} }),
   });
   const made = await makeSourceProject(dir(), {
     config: { test: { mochitestPorts: 'auto' } },

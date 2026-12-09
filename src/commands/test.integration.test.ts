@@ -4,9 +4,9 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { ExitCode } from '../kernel/errors.js';
-import { hostPaths } from '../project/index.js';
+import { hostPaths } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import {
   makeEngineProject,

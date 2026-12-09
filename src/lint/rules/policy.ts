@@ -15,10 +15,10 @@
  */
 import { join } from 'node:path';
 
-import type { PatchPolicyConfig } from '../../config/index.js';
+import type { PatchPolicyConfig } from '../../config/schema/sections.js';
 import { exists } from '../../kernel/fs.js';
 import { matchesAnyGlob } from '../../kernel/glob.js';
-import type { OwnedChange } from '../../project/index.js';
+import type { OwnedChange } from '../../project/changes.js';
 import type { Draft, Rule, RuleContext, Severity } from '../rule.js';
 
 type AllowEntry = Exclude<NonNullable<PatchPolicyConfig['upstreamAllowlist']>[number], string>;

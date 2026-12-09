@@ -19,7 +19,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli, startCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { commitAll, git } from '../testing/git.js';
@@ -31,8 +31,8 @@ import { waitUntil } from '../testing/wait.js';
 const beforeSwap = vi.hoisted(() => ({
   hook: undefined as ((repository: string) => Promise<void>) | undefined,
 }));
-vi.mock('../git/index.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../git/index.js')>();
+vi.mock('../git/refs.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../git/refs.js')>();
   return {
     ...actual,
     updateRef: async (...args: Parameters<typeof actual.updateRef>) => {

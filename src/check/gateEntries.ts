@@ -12,40 +12,34 @@ import {
   type GateConfig,
   type GateLane,
   LANE_PLACEHOLDER,
-} from '../config/index.js';
-import { runBrowser, withQuiet, type Workspace } from '../engine/index.js';
+} from '../config/schema/gate.js';
+import { withQuiet } from '../engine/hostLocks.js';
+import { runBrowser } from '../engine/run.js';
+import type { Workspace } from '../engine/workspace.js';
 import { copyFile, ensureDir } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
-import { run } from '../kernel/process/index.js';
+import { run } from '../kernel/process/spawn.js';
 import type { InTurn } from '../kernel/turns.js';
-import type { EngineReader } from '../lint/index.js';
-import { checkoutEngine, mutationRoots } from '../mode/index.js';
-import type { Project } from '../project/index.js';
+import type { EngineReader } from '../lint/rule.js';
+import { checkoutEngine, mutationRoots } from '../mode/changes.js';
+import type { Project } from '../project/project.js';
+import { type ControlSession, greenDispatches, runControl } from '../test/control.js';
+import { preflightControl } from '../test/controlDiff.js';
+import { type ControlRun, recordControlRun } from '../test/controlRecord.js';
+import { readTestDurations } from '../test/durations.js';
+import { gtestReport, runGtest } from '../test/gtest.js';
+import { planTests, type TestPlan, type TestRequest } from '../test/plan.js';
+import { describeLostPref, lostPrefs } from '../test/prefPins.js';
 import {
   buildIdentity,
-  controlReport,
-  type ControlRun,
-  type ControlSession,
   describeInconclusive,
-  describeLostPref,
-  greenDispatches,
-  gtestReport,
   holdsPortsExclusively,
   lastFailure,
-  lostPrefs,
-  planTests,
-  preflightControl,
-  recordControlRun,
-  runControl,
-  runGtest,
-  runReport,
   runTests,
-  type TestPlan,
-  type TestRequest,
   type TestRunResult,
   validatorEnvironment,
-  writeResults,
-} from '../test/index.js';
+} from '../test/run.js';
+import { controlReport, runReport, writeResults } from '../test/verdict.js';
 import { recordGreen } from './gateBaselines.js';
 import { compareLaneScenes, compareRedLaneScenes, sceneSuffix } from './gateScenes.js';
 import type { Failed } from './hostWatch.js';
@@ -201,17 +195,27 @@ export function laneBrowsers(gate: GateConfig | undefined, declared: GateLane): 
   return Math.min(declared.browsers ?? (judged ? 1 : most), most);
 }
 
-/** The tests of a lane cut over the browsers it may have, with nothing of how its harness is started. */
-const laneCut = (workspace: Workspace, declared: GateLane, browsers: number): Promise<TestPlan> =>
-  planTests(workspace.engineDir, {
+/** The tests of a lane cut over the browsers it may have, weighted by recorded file durations when available. */
+const laneCut = async (
+  workspace: Workspace,
+  declared: GateLane,
+  browsers: number
+): Promise<TestPlan> => {
+  const weights =
+    browsers >= 2
+      ? await readTestDurations(workspace.project.host, workspace.project.checkout.key)
+      : undefined;
+  return planTests(workspace.engineDir, {
     paths: declared.files,
     headed: declared.headed,
     browsers,
     dispatch: declared.dispatch,
+    ...(weights === undefined || weights.size === 0 ? {} : { weights }),
     ...(declared.machArgs === undefined ? {} : { machArgs: declared.machArgs }),
     ...(declared.exclude === undefined ? {} : { exclude: declared.exclude }),
     ...(declared.repeat === undefined ? {} : { repeat: declared.repeat }),
   });
+};
 
 /** The output directory of one chunk of a split lane. */
 const chunkDir = (artifacts: string, chunk: number): string => join(artifacts, `chunk-${chunk}`);
@@ -363,6 +367,43 @@ async function pinnedPrefs(
   return `, pref-pinned=${[...new Set(lost.map((pref) => pref.name))].join(',')}`;
 }
 
+/** Compares scene captures for a lane, with optional single re-capture on changed-only pixel diffs. */
+async function judgeLaneScenes(
+  project: Project,
+  id: string,
+  sceneLane: { id: string; scenes: NonNullable<GateLane['scenes']> },
+  context: {
+    passed: boolean;
+    artifacts: string;
+    head: { commit: string; tree: string } | undefined;
+    rerun: () => Promise<TestRunResult>;
+  }
+): Promise<GateEntry['scenes']> {
+  if (!context.passed) {
+    // A red lane still wrote its captures, and the comparison is what one reads to judge the red.
+    await compareRedLaneScenes(project, sceneLane, context.artifacts);
+    return undefined;
+  }
+  let scenes = await compareLaneScenes(project, sceneLane, context.artifacts, context.head);
+  if (
+    sceneLane.scenes.recheckChanged &&
+    scenes !== undefined &&
+    scenes.counts.changed > 0 &&
+    scenes.counts.resized === 0 &&
+    scenes.counts.added === 0 &&
+    scenes.counts.removed === 0
+  ) {
+    info(
+      `scenes: ${id} had ${scenes.counts.changed} changed scene(s) with recheckChanged enabled; re-running capture once to verify.`
+    );
+    const retry = await context.rerun();
+    if (retry.pass) {
+      scenes = await compareLaneScenes(project, sceneLane, context.artifacts, context.head);
+    }
+  }
+  return scenes;
+}
+
 function lane(project: Project, id: string, declared: GateLane): Declared['run'] {
   return async ({ workspace, waitMs, source, head, turns }, artifacts) => {
     const plan = await lanePlan(project, workspace, declared, artifacts);
@@ -389,10 +430,10 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
             () => runTests(workspace, plan, options)
           )
         : runTests(workspace, plan, options);
+    const runOne = async (): Promise<TestRunResult> =>
+      (await holdsPortsExclusively(workspace, plan)) ? turns.ports(test) : test();
     // Runs that need the ports as they are follow each other here, before a host lock is asked for them.
-    let result = (await holdsPortsExclusively(workspace, plan))
-      ? await turns.ports(test)
-      : await test();
+    let result = await runOne();
     // Tests that ran to their end and were red leave what the validator judges: both reds are found in one run.
     if (result.reason === 'test-failures') {
       const validateExit = await validateRed({ workspace, turns }, plan);
@@ -422,20 +463,20 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
         ? `inconclusive: ${describeInconclusive(result)}`
         : `reason=${result.reason ?? 'unknown'}${alsoJudged}`;
     // Only a full gate compares for its commit; a feedback run compares the working tree.
-    const sceneLane =
-      declared.scenes === undefined ? undefined : { id: declared.id, scenes: declared.scenes };
-    let scenes: GateEntry['scenes'];
-    if (sceneLane !== undefined && result.pass) {
-      scenes = await compareLaneScenes(
-        project,
-        sceneLane,
-        artifacts,
-        source === 'gate' ? head : undefined
-      );
-    } else if (sceneLane !== undefined) {
-      // A red lane still wrote its captures, and the comparison is what one reads to judge the red.
-      await compareRedLaneScenes(project, sceneLane, artifacts);
-    }
+    const scenes =
+      declared.scenes === undefined
+        ? undefined
+        : await judgeLaneScenes(
+            project,
+            id,
+            { id: declared.id, scenes: declared.scenes },
+            {
+              passed: result.pass,
+              artifacts,
+              head: source === 'gate' ? head : undefined,
+              rerun: runOne,
+            }
+          );
     const compared = declared.scenes === undefined ? '' : sceneSuffix(scenes);
     return {
       pass: result.pass,
@@ -588,6 +629,7 @@ export function declaredEntries(project: Project): Declared[] {
   const gate = project.config.gate;
   // Read once for all controls, and only when a control is judged.
   let engine: Promise<EngineReader | undefined> | undefined;
+  let roots: Promise<{ directory: string; engine: string }[]> | undefined;
   const lanes = (kind: string, entries: readonly GateLane[] = []): Declared[] =>
     entries.map((entry) => ({
       id: `${kind}:${entry.id}`,
@@ -620,12 +662,13 @@ export function declaredEntries(project: Project): Declared[] {
           : { plan: (workspace: Workspace) => controlPlan(workspace, way, entry, '') }),
         preflight: async () => {
           engine ??= checkoutEngine(project);
+          roots ??= mutationRoots(project);
           await preflightControl(project, {
             diff: entry.diff,
             expect: entry.assertions,
             allow: entry.allowed,
             tests: [entry.test],
-            roots: await mutationRoots(project),
+            roots: await roots,
             engine: await engine,
           });
         },

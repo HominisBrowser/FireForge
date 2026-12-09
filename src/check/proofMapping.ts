@@ -6,10 +6,10 @@
  */
 import { basename, relative } from 'node:path';
 
-import { ftlDir } from '../furnace/index.js';
+import { ftlDir } from '../furnace/config.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { isRecord, parseJson } from '../kernel/json.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 
 /** A path with forward slashes and no leading `./`. */
 export const posix = (path: string): string => toPosixPath(path).replace(/^\.\//, '');

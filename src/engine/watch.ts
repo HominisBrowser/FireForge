@@ -5,7 +5,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { info } from '../kernel/log.js';
-import { findExecutable, run } from '../kernel/process/index.js';
+import { findExecutable, run } from '../kernel/process/spawn.js';
 import { machFailure, runMach } from './mach.js';
 import { writeMozconfig } from './mozconfig.js';
 import { requireBuilt } from './objdir.js';

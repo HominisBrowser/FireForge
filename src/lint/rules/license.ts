@@ -12,7 +12,7 @@ import {
   type License,
   licenseHeader,
   mentionsLicense,
-} from '../../project/index.js';
+} from '../../project/license.js';
 import type { Draft, Rule } from '../rule.js';
 import { isJsFile } from '../rule.js';
 

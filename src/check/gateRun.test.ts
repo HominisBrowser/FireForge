@@ -4,12 +4,12 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { ExitCode } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
 import { configureLog, type LogConfig, passthrough } from '../kernel/log.js';
 import { resetShutdown, runShutdown } from '../kernel/signals.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { useTempDir } from '../testing/temp.js';
 import type { CheckReport } from './check.js';
 import type { Declared, Judged, RunContext } from './gateEntries.js';
@@ -38,21 +38,29 @@ vi.mock('./check.js', async (original) => ({
   runCheck: () => state.check?.() ?? Promise.reject(new Error('no check was expected')),
 }));
 
-vi.mock('../engine/index.js', async (original) => ({
-  ...(await original<typeof import('../engine/index.js')>()),
+vi.mock('../engine/build.js', async (original) => ({
+  ...(await original<typeof import('../engine/build.js')>()),
   build: () => Promise.resolve({ kind: 'full' }),
-  readHostConfig: () => Promise.resolve({ minFreeGb: 0 }),
-  buildStaleness: () => Promise.resolve({ state: 'fresh' }),
   ensureBuilt: () => Promise.resolve(undefined),
 }));
 
-vi.mock('../git/index.js', async (original) => ({
-  ...(await original<typeof import('../git/index.js')>()),
+vi.mock('../engine/hostLocks.js', async (original) => ({
+  ...(await original<typeof import('../engine/hostLocks.js')>()),
+  readHostConfig: () => Promise.resolve({ minFreeGb: 0 }),
+}));
+
+vi.mock('../engine/staleness.js', async (original) => ({
+  ...(await original<typeof import('../engine/staleness.js')>()),
+  buildStaleness: () => Promise.resolve({ state: 'fresh' }),
+}));
+
+vi.mock('../git/capture.js', async (original) => ({
+  ...(await original<typeof import('../git/capture.js')>()),
   captureWorktree: (engineDir: string) => Promise.resolve(state.trees.get(engineDir) ?? 'tree'),
 }));
 
-vi.mock('../mode/index.js', async (original) => ({
-  ...(await original<typeof import('../mode/index.js')>()),
+vi.mock('../mode/workspace.js', async (original) => ({
+  ...(await original<typeof import('../mode/workspace.js')>()),
   deployComponents: () => Promise.resolve(),
   withSpareWorkspace: async (
     _project: unknown,

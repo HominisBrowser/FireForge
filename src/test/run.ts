@@ -28,27 +28,26 @@
  */
 import { join, resolve } from 'node:path';
 
+import { ensureBuilt } from '../engine/build.js';
+import { holdBrowserSlot, withDisplay } from '../engine/hostLocks.js';
+import { testsUnknownToBuild } from '../engine/installManifests.js';
+import { runMach } from '../engine/mach.js';
 import {
   type BuildKind,
   buildStaleness,
-  ensureBuilt,
-  holdBrowserSlot,
   interruptedBuild,
   readBuildBaseline,
-  runMach,
-  testsUnknownToBuild,
-  withDisplay,
-  type Workspace,
-} from '../engine/index.js';
-import { captureWorktree, changedPaths } from '../git/index.js';
+} from '../engine/staleness.js';
+import type { Workspace } from '../engine/workspace.js';
+import { captureWorktree } from '../git/capture.js';
 import { toError } from '../kernel/errors.js';
 import { copyFile, ensureDir, makeTempDir, readTextIfExists, remove } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { info, warn } from '../kernel/log.js';
-import { run } from '../kernel/process/index.js';
+import { run } from '../kernel/process/spawn.js';
 import { s } from '../kernel/schema.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
-import { defineStateSection, readStateIfReadable, updateState } from '../project/index.js';
+import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
 import {
   createMarkerTracker,
   type HarnessVerdict,
@@ -58,17 +57,18 @@ import {
   type StartMarkers,
   testsStarted,
 } from './classify.js';
+import { type DirectLaunch, resolveDirectHarness } from './directHarness.js';
+import { saveDispatchDurations } from './durations.js';
 import {
   ENGINE_MARKER,
   harnessFallsBack,
   markRunLive,
   openRunPorts,
-  reapLeftovers,
   RUN_MARKER,
   type RunPorts,
   sweepRun,
 } from './host.js';
-import { appArguments, pruneOverlays, type RunApp } from './overlay.js';
+import { appArguments, type RunApp } from './overlay.js';
 import {
   type PlannedChunk,
   type PlannedDispatch,
@@ -79,7 +79,13 @@ import {
   type Validator,
 } from './plan.js';
 import { type AssertionFailure, type RawTestLog, readRawTestLog, type TaskTime } from './rawLog.js';
-import { type LogSink, logSink, openRunDirectory } from './runDirectory.js';
+import {
+  detectEngineMove,
+  type LogSink,
+  logSink,
+  openRunDirectory,
+  prepareHostAndTree,
+} from './runDirectory.js';
 import { type SideBySide, sideBySide, under } from './sideBySide.js';
 import { appPathArguments, repairStaleInstallLink, withRunTempDir } from './xpcshell.js';
 
@@ -232,6 +238,13 @@ export interface RunOptions {
    * green.
    */
   app?: RunApp;
+  /**
+   * Known clean engine tree hash for read-only overlay runs inside an active
+   * session: avoids redundant full-tree `captureWorktree` scans per control.
+   */
+  knownEngineTree?: string;
+  /** Skip pre-run leftover sweep and overlay pruning between pooled runs in an active session. */
+  skipLeftovers?: boolean;
 }
 
 /** The workspace's last green run: what it tested and how, on which engine tree and build. */
@@ -600,7 +613,7 @@ interface Attempt {
   timeout?: { seconds: number; test: string | undefined; line: string };
 }
 
-/** One attempt of one dispatch: mach run to the end, its helpers swept. */
+/** One attempt of one dispatch: direct Python runner when available (with mach fallback), else mach. */
 async function attemptDispatch(
   context: RunContext,
   dispatch: PlannedDispatch,
@@ -608,21 +621,33 @@ async function attemptDispatch(
 ): Promise<Attempt> {
   const { workspace, plan } = context;
   const args = await machArguments(context, dispatch, rawLog);
-  context.log(`$ mach ${args.join(' ')}`);
-  const execute = async (env: Record<string, string>): Promise<Attempt> => {
+  const direct = await resolveDirectHarness(workspace, plan, dispatch, {
+    rawLog,
+    app: context.app,
+    marionetteArgs: context.ports?.marionetteArgs() ?? [],
+    testListFile: context.temp === undefined ? undefined : testListName(context),
+  });
+  const invoke = async (
+    env: Record<string, string>,
+    launch: DirectLaunch | undefined
+  ): Promise<Attempt> => {
+    context.log(
+      launch === undefined
+        ? `$ mach ${args.join(' ')}`
+        : `$ ${launch.python} ${launch.args.join(' ')}`
+    );
     const output: string[] = [];
     const markers = createMarkerTracker();
     let timeout: Attempt['timeout'];
-    // A browser harness checks its ports and binds them a moment later: one start at a time.
     const started =
       dispatch.suite === 'xpcshell' ? undefined : await context.ports?.guardStart(dispatch.suite);
     try {
       const result = await runMach(workspace, args, {
         env,
+        ...(launch === undefined ? {} : { direct: launch }),
         hints: false,
         ...(context.tag === '' ? {} : { tag: context.tag }),
         ...(plan.throttle === true ? { background: true } : {}),
-        // A hung browser makes the harness spend 30 seconds on each process it cannot kill.
         stopWhen: (line) => {
           const reported = parseApplicationTimeout(line);
           if (reported === undefined || timeout !== undefined) return false;
@@ -649,11 +674,24 @@ async function attemptDispatch(
       };
     } finally {
       started?.();
-      // A harness that was killed leaves its list behind.
       if (context.temp !== undefined && dispatch.suite === 'mochitest') {
         await remove(testListPath(context)).catch(() => undefined);
       }
     }
+  };
+  const execute = async (env: Record<string, string>): Promise<Attempt> => {
+    const first = await invoke(env, direct);
+    if (
+      direct === undefined ||
+      first.exitCode === 0 ||
+      first.timeout !== undefined ||
+      first.markers.started.length > 0
+    ) {
+      return first;
+    }
+    info('Direct harness launch failed before tests started; falling back to mach.');
+    const fallback = await invoke(env, undefined);
+    return { ...fallback, launches: first.launches + fallback.launches };
   };
   const env = harnessEnvironment(context, dispatch);
   if (dispatch.suite !== 'xpcshell') return execute(env);
@@ -1222,21 +1260,13 @@ export async function runTests(
         (pattern) => new RegExp(pattern)
       ),
     };
-    const reaped = await reapLeftovers({
-      engineDir: workspace.engineDir,
-      objDir: workspace.objDir,
-    });
-    // Once no process of a killed run is left to read it, the clone that run made goes too.
-    await pruneOverlays(workspace);
-    const tree = await captureWorktree(workspace.engineDir);
+    const { reaped, tree } = await prepareHostAndTree(workspace, options);
     const outcomes = await runParts(shared, parts);
     ended();
     const dispatches = outcomes
       .flatMap((outcome) => outcome.dispatches)
       .sort((a, b) => a.run - b.run || a.index - b.index);
-    const after = await captureWorktree(workspace.engineDir);
-    const engineMoved =
-      after === tree ? undefined : await changedPaths(workspace.engineDir, tree, after);
+    const engineMoved = await detectEngineMove(workspace, tree, options);
     let reason = engineMoved === undefined ? runReason(dispatches) : 'inconclusive';
     const startup = outcomes
       .map((outcome) => harnessStartupOf(outcome.dispatches, outcome.marionette))
@@ -1249,6 +1279,11 @@ export async function runTests(
     if (validateExit !== undefined && validateExit !== 0) reason = 'validate';
     if (reason === undefined && options.app === undefined) {
       await recordGreen(workspace, plan, tree, dispatches);
+      await saveDispatchDurations(
+        workspace.project.host,
+        workspace.project.checkout.key,
+        dispatches
+      );
     }
     const marionette = outcomes
       .map((outcome) => outcome.marionette)

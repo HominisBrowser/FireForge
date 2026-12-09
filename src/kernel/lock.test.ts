@@ -24,7 +24,8 @@ import {
 } from './lock.js';
 import * as log from './log.js';
 import { processIdentity } from './process/identity.js';
-import { ownIdentity, run } from './process/index.js';
+import { ownIdentity } from './process/identity.js';
+import { run } from './process/spawn.js';
 import { resetShutdown, runShutdown } from './signals.js';
 import { sleep } from './time.js';
 

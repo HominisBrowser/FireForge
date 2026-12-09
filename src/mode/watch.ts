@@ -8,13 +8,14 @@
  */
 import { join } from 'node:path';
 
-import { watch as watchEngine, type Workspace } from '../engine/index.js';
+import { watch as watchEngine } from '../engine/watch.js';
+import type { Workspace } from '../engine/workspace.js';
 import { toError } from '../kernel/errors.js';
 import { pathInfo, walkFiles } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { sleep } from '../kernel/time.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { deployComponents, materializeIn } from './workspace.js';
 
 /** How a watch runs. */
@@ -59,11 +60,12 @@ function retryDelay(failures: number, pollMs: number): number {
   return Math.min(pollMs * 2 ** failures, Math.max(MAX_RETRY_MS, pollMs));
 }
 
-/** Brings the workspace's engine to the project's inputs as they are now. */
-async function refresh(workspace: Workspace): Promise<void> {
+/** Brings the workspace's engine to the project's inputs as they are now; returns whether anything changed. */
+async function refresh(workspace: Workspace): Promise<boolean> {
   const changed = await materializeIn(workspace);
   if (changed > 0) info(`Brought ${changed} changed file(s) into workspace "${workspace.name}".`);
-  await deployComponents(workspace);
+  const deployed = await deployComponents(workspace);
+  return changed > 0 || deployed.changed;
 }
 
 /**
@@ -100,8 +102,11 @@ export async function watch(workspace: Workspace, options: WatchOptions = {}): P
       }
       if (failed?.signature === now && Date.now() < failed.retryAt) continue;
       try {
-        await refresh(workspace);
-        applied = now;
+        const changed = await refresh(workspace);
+        // Only pin `applied` on a clean confirming no-op pass whose inputs did not move
+        // during refresh; otherwise re-verify on the next tick so an A -> B -> A race
+        // (e.g. a file created between signature() and refresh(), then deleted) is never missed.
+        applied = !changed && (await signature(project)) === now ? now : undefined;
         failed = undefined;
       } catch (error: unknown) {
         const message = toError(error).message;

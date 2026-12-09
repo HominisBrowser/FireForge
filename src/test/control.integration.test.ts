@@ -9,7 +9,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { diskReader } from '../kernel/disk.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { readMachLog, scriptMach } from '../testing/firefox.js';

@@ -12,8 +12,9 @@
 import { performance } from 'node:perf_hooks';
 
 import { affectedTests, describeReason } from '../src/check/affected.ts';
-import { git, resolveRevision } from '../src/git/index.ts';
-import { loadProject } from '../src/project/index.ts';
+import { resolveRevision } from '../src/git/repo.ts';
+import { git } from '../src/git/run.ts';
+import { loadProject } from '../src/project/project.ts';
 
 const [directory, range, ...rest] = process.argv.slice(2);
 if (directory === undefined || range === undefined) {

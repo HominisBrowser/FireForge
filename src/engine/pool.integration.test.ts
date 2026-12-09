@@ -9,10 +9,11 @@ import { ExitCode } from '../kernel/errors.js';
 import { supportsClone } from '../kernel/fs.js';
 import { transaction } from '../kernel/journal.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
-import { listProcesses } from '../kernel/process/index.js';
+import { listProcesses } from '../kernel/process/identity.js';
 import { s } from '../kernel/schema.js';
 import { sleep } from '../kernel/time.js';
-import { defineStateSection, type Project, readState, updateState } from '../project/index.js';
+import type { Project } from '../project/project.js';
+import { defineStateSection, readState, updateState } from '../project/state.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog, SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
@@ -34,8 +35,8 @@ import { leaseWorkspace } from './poolLease.js';
 import { joinPoolQueue, readPoolWaiters, withQueueTurn, type WorkspaceNeed } from './poolQueue.js';
 import { buildStaleness, readBuildBaseline } from './staleness.js';
 
-vi.mock('../kernel/process/index.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../kernel/process/index.js')>();
+vi.mock('../kernel/process/identity.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../kernel/process/identity.js')>();
   return { ...actual, listProcesses: vi.fn(actual.listProcesses) };
 });
 

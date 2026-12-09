@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { type Finding, type LintReport, runLint, type TokenPolicy } from '../lint/index.js';
-import type { ChangeGroup } from '../project/index.js';
+import type { LintReport } from '../lint/report.js';
+import type { Finding, TokenPolicy } from '../lint/rule.js';
+import { runLint } from '../lint/run.js';
+import type { ChangeGroup } from '../project/changes.js';
 import { engineFiles, textChangeSet, type TextStep } from './changes.js';
 import { testConfig } from './config.js';
 

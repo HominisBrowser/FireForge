@@ -7,7 +7,7 @@ import {
   netChange,
   type OwnedChange,
   textContent,
-} from './index.js';
+} from './changes.js';
 
 const bytes =
   (text: string): ContentReader =>

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { fragmentEnd, fragmentInclude } from '../syntax/index.js';
+import { fragmentEnd, fragmentInclude } from '../syntax/fragments.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import {
   controlDiffPaths,

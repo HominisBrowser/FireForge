@@ -20,7 +20,7 @@ import { join } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, makeTempDir, remove } from '../kernel/fs.js';
-import { runBytes } from '../kernel/process/index.js';
+import { runBytes } from '../kernel/process/spawn.js';
 import { tailLines } from '../kernel/text.js';
 import { GIT_NULL, isolatedGitEnvironment } from './env.js';
 

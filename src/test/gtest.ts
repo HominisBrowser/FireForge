@@ -17,19 +17,28 @@
 import { join } from 'node:path';
 
 import { usageError } from '../cli/command.js';
-import {
-  buildGtestVariant,
-  type BuildKind,
-  ensureBuilt,
-  holdBrowserSlot,
-  runMach,
-  type Workspace,
-} from '../engine/index.js';
-import { captureWorktree, changedPaths } from '../git/index.js';
+import { buildGtestVariant, ensureBuilt } from '../engine/build.js';
+import { holdBrowserSlot } from '../engine/hostLocks.js';
+import { runMach } from '../engine/mach.js';
+import type { BuildKind } from '../engine/staleness.js';
+import type { Workspace } from '../engine/workspace.js';
+import { captureWorktree } from '../git/capture.js';
+import { changedPaths } from '../git/diff.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { copyFile, readTextIfExists } from '../kernel/fs.js';
+import { temporaryTransaction } from '../kernel/journal.js';
 import type { JsonObject } from '../kernel/json.js';
 import { info, warn } from '../kernel/log.js';
+import { isShuttingDown } from '../kernel/signals.js';
+import {
+  type ControlOutcome,
+  describeLabels,
+  judgeLabels,
+  lacksRoom,
+  mutationTargets,
+  rebuild,
+} from './control.js';
+import { labelOverlap, type MutationRoot } from './controlDiff.js';
 import {
   fullerGtestLog,
   type GtestCase,
@@ -38,6 +47,8 @@ import {
   parseGtestOutput,
 } from './gtestLog.js';
 import { ENGINE_MARKER, reapLeftovers, RUN_MARKER, sweepRun } from './host.js';
+import { refusal } from './plan.js';
+import type { AssertionFailure } from './rawLog.js';
 import { type FailureReason, type RunOptions } from './run.js';
 import { logSink, openRunDirectory } from './runDirectory.js';
 import type { TestReport, VerdictFields } from './verdict.js';
@@ -441,6 +452,267 @@ export function gtestReport(result: GtestResult, extra: VerdictFields = {}): Tes
     lines,
     document: resultsDocument(result),
     pass: result.pass,
+    fields,
+    ...(failure === undefined ? {} : { failure }),
+  };
+}
+
+/** What a gtest negative control asks. */
+export interface GtestControlRequest {
+  /** Absolute path of the diff holding the mutation. */
+  diff: string;
+  /** Test names (`Suite.Test`) or failure messages the mutation must redden. */
+  expect: readonly string[];
+  /** Additional test names or failure messages the mutation may also redden. */
+  allow?: readonly string[];
+  /** Checkout directories mapped into the engine. */
+  roots?: readonly MutationRoot[];
+  /** When true, the gtest cases must stay green with the diff applied. */
+  expectGreen?: boolean;
+}
+
+/** How a gtest negative control ended. */
+export interface GtestControlResult {
+  outcome: ControlOutcome;
+  why?: string;
+  baseline?: GtestResult;
+  mutated?: GtestResult;
+  targets: string[];
+  restoreBuild?: 'done' | 'failed';
+  engine?: string;
+  diff?: string;
+  red?: string[];
+  unexpected?: string[];
+}
+
+/** Adapts failed gtest cases to assertion-failure entries so label matching matches mochitest/xpcshell controls. */
+function gtestAssertionFailures(result: GtestResult, repetition?: number): AssertionFailure[] {
+  const failures: AssertionFailure[] = [];
+  for (const run of result.runs) {
+    if (repetition !== undefined && run.run !== repetition) continue;
+    for (const entry of run.cases) {
+      if (!entry.unexpected) continue;
+      if (entry.failures.length === 0) {
+        failures.push({ assertion: entry.test, status: 'FAIL', expected: 'PASS' });
+      } else {
+        for (const failure of entry.failures) {
+          failures.push({
+            assertion: entry.test,
+            status: 'FAIL',
+            expected: 'PASS',
+            message: failure.message,
+          });
+        }
+      }
+    }
+  }
+  return failures;
+}
+
+/** Judges a mutated gtest run against expected and allowed labels. */
+function judgeGtestMutated(
+  control: GtestControlRequest,
+  mutated: GtestResult,
+  base: Omit<GtestControlResult, 'outcome' | 'why'>
+): GtestControlResult {
+  if (control.expectGreen === true) {
+    if (mutated.pass) return { ...base, outcome: 'caught' };
+    if (mutated.reason === 'inconclusive') {
+      return {
+        ...base,
+        outcome: 'inconclusive',
+        why: 'the engine changed while the mutated gtest ran',
+      };
+    }
+    return {
+      ...base,
+      outcome: 'wrong-red',
+      why: `expected the gtest cases to stay green with the diff applied (reason=${mutated.reason ?? 'unknown'})`,
+    };
+  }
+  if (mutated.pass) {
+    return { ...base, outcome: 'missed', why: 'the gtest cases stayed green with the mutation' };
+  }
+  if (mutated.reason === 'inconclusive') {
+    return {
+      ...base,
+      outcome: 'inconclusive',
+      why: 'the engine changed while the mutated gtest ran',
+    };
+  }
+  const wanted = control.expect.map((label) => JSON.stringify(label)).join(', ');
+  if (mutated.reason !== 'test-failures') {
+    return {
+      ...base,
+      outcome: 'wrong-red',
+      why: `expected ${wanted}; gtest failed with reason=${mutated.reason ?? 'unknown'} instead of failing cases`,
+    };
+  }
+  const allow = control.allow ?? [];
+  const all = gtestAssertionFailures(mutated);
+  const judged = judgeLabels(control.expect, all, allow);
+  if (!judged.matched) {
+    const also =
+      allow.length === 0
+        ? ''
+        : ` (allowed besides: ${allow.map((label) => JSON.stringify(label)).join(', ')})`;
+    return {
+      ...base,
+      outcome: 'wrong-red',
+      why: `expected ${wanted}${also}; gtest was red at ${describeLabels(all)}`,
+    };
+  }
+  for (let rep = 1; rep <= mutated.plan.repeat; rep += 1) {
+    const reds = gtestAssertionFailures(mutated, rep);
+    if (judgeLabels(control.expect, reds).missing.length > 0) {
+      return {
+        ...base,
+        outcome: 'wrong-red',
+        why: `expected ${wanted} in every repetition; repetition ${rep} was red at ${describeLabels(reds)}`,
+      };
+    }
+  }
+  return { ...base, outcome: 'caught' };
+}
+
+/**
+ * Runs a negative control against native googletest cases: verifies the baseline
+ * passes (unless `expectGreen`), applies the diff inside a journal transaction,
+ * rebuilds and runs `mach gtest`, restores the engine, and rebuilds the clean state.
+ */
+export async function runGtestControl(
+  workspace: Workspace,
+  request: GtestRequest,
+  control: GtestControlRequest,
+  options: RunOptions = {}
+): Promise<GtestControlResult> {
+  planGtest(request);
+  const allow = control.allow ?? [];
+  if (control.expectGreen !== true && control.expect.length === 0) {
+    throw refusal('negative-control', 'A control names at least one expected label.');
+  }
+  const both = labelOverlap(control.expect, allow);
+  if (both !== undefined) throw refusal('negative-control', both);
+  const { targets, hash: diff } = await mutationTargets(
+    workspace,
+    control.diff,
+    control.roots ?? []
+  );
+  const paths = targets.map((target) => target.path);
+  const full = await lacksRoom(workspace);
+  if (full !== undefined) return { outcome: 'inconclusive', why: full, targets: paths, diff };
+  let baseline: GtestResult | undefined;
+  let engine: string | undefined;
+  if (control.expectGreen !== true) {
+    info('Running gtest without the mutation first: a control needs it green.');
+    baseline = await runGtest(workspace, request, options);
+    engine = baseline.tree;
+    if (baseline.reason === 'inconclusive') {
+      return {
+        outcome: 'inconclusive',
+        why: 'the engine changed while the unmutated gtest ran',
+        baseline,
+        targets: paths,
+        engine,
+        diff,
+      };
+    }
+    if (!baseline.pass) {
+      return {
+        outcome: 'baseline-red',
+        why: `gtest is not green without the mutation (reason=${baseline.reason ?? 'unknown'})`,
+        baseline,
+        targets: paths,
+        engine,
+        diff,
+      };
+    }
+  } else {
+    engine = await captureWorktree(workspace.engineDir);
+  }
+  const journal = join(workspace.stateDir, 'journals', 'negative-control');
+  let mutated: GtestResult | undefined;
+  let restoreBuild: 'done' | 'failed' | undefined;
+  try {
+    mutated = await temporaryTransaction(journal, 'a gtest negative control', async (tx) => {
+      for (const target of targets) {
+        if (target.mutated === undefined) await tx.remove(target.absolute);
+        else await tx.write(target.absolute, target.mutated);
+      }
+      info(`Applied the gtest control to ${paths.join(', ')}.`);
+      return runGtest(workspace, request, { ...options, build: true });
+    });
+    info('Restored the engine.');
+  } finally {
+    if (!isShuttingDown()) restoreBuild = await rebuild(workspace, options);
+  }
+  const failures = gtestAssertionFailures(mutated);
+  const base: Omit<GtestControlResult, 'outcome' | 'why'> = {
+    ...(baseline === undefined ? {} : { baseline }),
+    mutated,
+    targets: paths,
+    engine,
+    diff,
+    red: [...new Set(failures.map((entry) => entry.assertion))],
+    unexpected: [
+      ...new Set(
+        judgeLabels(control.expect, failures, allow).unrelated.map((entry) => entry.assertion)
+      ),
+    ],
+    ...(restoreBuild === undefined ? {} : { restoreBuild }),
+  };
+  return judgeGtestMutated(control, mutated, base);
+}
+
+/** Formats a gtest negative control result into a CLI TestReport. */
+export function gtestControlReport(
+  result: GtestControlResult,
+  extra: VerdictFields = {}
+): TestReport {
+  const pass = result.outcome === 'caught';
+  const lines = [
+    `${pass ? 'PASS' : 'FAIL'} gtest control=${result.outcome} targets=${result.targets.join(',')}`,
+  ];
+  if (result.why !== undefined) lines.push(`  ${result.why}`);
+  if (result.restoreBuild === 'failed') {
+    lines.push('  Warning: rebuilding the restored engine failed.');
+  }
+  const document: JsonObject = {
+    verdict: pass ? 'pass' : 'fail',
+    pass,
+    control: result.outcome,
+    suite: 'gtest',
+    ...(result.why === undefined ? {} : { why: result.why }),
+    targets: result.targets,
+    ...(result.engine === undefined ? {} : { engine: result.engine }),
+    ...(result.diff === undefined ? {} : { diff: result.diff }),
+    ...(result.red === undefined ? {} : { red: result.red }),
+    ...(result.unexpected === undefined ? {} : { unexpected: result.unexpected }),
+    ...(result.restoreBuild === undefined ? {} : { restoreBuild: result.restoreBuild }),
+    ...(result.baseline === undefined ? {} : { baseline: resultsDocument(result.baseline) }),
+    ...(result.mutated === undefined ? {} : { mutated: resultsDocument(result.mutated) }),
+  };
+  const fields: VerdictFields = {
+    control: result.outcome,
+    targets: result.targets.length,
+    log: result.mutated?.log ?? result.baseline?.log,
+    ...extra,
+  };
+  const failure = pass
+    ? undefined
+    : result.outcome === 'inconclusive'
+      ? new FireForgeError('control-inconclusive', result.why ?? 'gtest control was inconclusive', {
+          exitCode: ExitCode.INCONCLUSIVE,
+        })
+      : new FireForgeError(
+          'negative-control',
+          `gtest control did not pass (${result.outcome})${result.why === undefined ? '' : `: ${result.why}`}`,
+          { exitCode: ExitCode.BUILD_ERROR }
+        );
+  return {
+    lines,
+    document,
+    pass,
     fields,
     ...(failure === undefined ? {} : { failure }),
   };

@@ -4,8 +4,9 @@ import { join } from 'node:path';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { resolveRevision, updateRef } from '../git/index.js';
-import type { Project } from '../project/index.js';
+import { updateRef } from '../git/refs.js';
+import { resolveRevision } from '../git/repo.js';
+import type { Project } from '../project/project.js';
 import { commitAll, git, gitBytes, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { deepStatus, recordDeepPass } from './gateDeep.js';
@@ -20,12 +21,19 @@ const hook = vi.hoisted(() => ({
 }));
 
 // A seam between a status's write of the blob and the transaction that points the ref at it.
-vi.mock('../git/index.js', async (original) => {
-  const real = await original<typeof import('../git/index.js')>();
+vi.mock('../git/objects.js', async (original) => {
+  const real = await original<typeof import('../git/objects.js')>();
   return {
     ...real,
     writeBlobs: (...args: Parameters<typeof real.writeBlobs>) =>
       hook.blobsFail ? Promise.reject(new Error('no space')) : real.writeBlobs(...args),
+  };
+});
+
+vi.mock('../git/refs.js', async (original) => {
+  const real = await original<typeof import('../git/refs.js')>();
+  return {
+    ...real,
     updateRefs: async (...args: Parameters<typeof real.updateRefs>) => {
       const run = hook.beforeTransaction;
       hook.beforeTransaction = undefined;

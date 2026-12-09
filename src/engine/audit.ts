@@ -8,10 +8,11 @@
  */
 import { join, posix } from 'node:path';
 
-import { changedPaths, resolveRevision } from '../git/index.js';
+import { changedPaths } from '../git/diff.js';
+import { resolveRevision } from '../git/repo.js';
 import { exists, readTextIfExists } from '../kernel/fs.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
-import { manifestReferencesFile } from '../mozbuild/index.js';
+import { manifestReferencesFile } from '../mozbuild/references.js';
 import { deliveryOf, readInstallIndex } from './installManifests.js';
 import { buildInputClass, isTestPath } from './staleness.js';
 import type { Workspace } from './workspace.js';

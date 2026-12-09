@@ -25,11 +25,11 @@ import {
 import { hashFile } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { verbose, warn } from '../kernel/log.js';
-import { findExecutable, run } from '../kernel/process/index.js';
+import { findExecutable, run } from '../kernel/process/spawn.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { tailLines } from '../kernel/text.js';
 import { sleep } from '../kernel/time.js';
-import type { HostPaths } from '../project/index.js';
+import type { HostPaths } from '../project/project.js';
 import type { FirefoxPin } from './pin.js';
 
 /** Where a pin's source archive is published and what it is called in the cache. */

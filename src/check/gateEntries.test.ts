@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { GateConfig, GateLane } from '../config/index.js';
-import type { Workspace } from '../engine/index.js';
+import type { GateConfig, GateLane } from '../config/schema/gate.js';
+import type { Workspace } from '../engine/workspace.js';
 import { inTurns } from '../kernel/turns.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { declaredEntries, laneBrowsers, type RunContext } from './gateEntries.js';
 
 const state = vi.hoisted(() => ({
@@ -20,16 +20,16 @@ const state = vi.hoisted(() => ({
   reason: undefined as string | undefined,
 }));
 
-vi.mock('../kernel/process/index.js', async (original) => ({
-  ...(await original<typeof import('../kernel/process/index.js')>()),
+vi.mock('../kernel/process/spawn.js', async (original) => ({
+  ...(await original<typeof import('../kernel/process/spawn.js')>()),
   run: (program: string, args: string[], options: { env: Record<string, string> }) => {
     state.events.push(`${program} ${args.join(' ')} OUT=${options.env['OUT'] ?? ''}`);
     return Promise.resolve({ exitCode: 3 });
   },
 }));
 
-vi.mock('../test/index.js', async (original) => ({
-  ...(await original<typeof import('../test/index.js')>()),
+vi.mock('../test/plan.js', async (original) => ({
+  ...(await original<typeof import('../test/plan.js')>()),
   planTests: (_engine: unknown, request: object) =>
     Promise.resolve({
       ...request,
@@ -38,6 +38,10 @@ vi.mock('../test/index.js', async (original) => ({
       repeat: 1,
       dispatches: [],
     }),
+}));
+
+vi.mock('../test/run.js', async (original) => ({
+  ...(await original<typeof import('../test/run.js')>()),
   buildIdentity: () => Promise.resolve('built'),
   holdsPortsExclusively: () => Promise.resolve(state.exclusive),
   runTests: (
@@ -54,20 +58,36 @@ vi.mock('../test/index.js', async (original) => ({
       dispatches: [],
     });
   },
+}));
+
+vi.mock('../test/gtest.js', async (original) => ({
+  ...(await original<typeof import('../test/gtest.js')>()),
   runGtest: (_workspace: unknown, options: { env?: Record<string, string> }) => {
     state.gtestEnv = options.env;
     return Promise.resolve({ pass: true, tree: 'engine-tree', runs: [] });
   },
+  gtestReport: () => ({ document: {} }),
+}));
+
+vi.mock('../test/control.js', async (original) => ({
+  ...(await original<typeof import('../test/control.js')>()),
   runControl: () => Promise.resolve({ outcome: 'caught', engine: 'engine-tree' }),
+  greenDispatches: () => [],
+}));
+
+vi.mock('../test/controlRecord.js', async (original) => ({
+  ...(await original<typeof import('../test/controlRecord.js')>()),
   recordControlRun: (_project: unknown, run: { id: string }) => {
     state.recorded.push(run.id);
     return Promise.resolve(undefined);
   },
+}));
+
+vi.mock('../test/verdict.js', async (original) => ({
+  ...(await original<typeof import('../test/verdict.js')>()),
   controlReport: () => ({ document: {} }),
-  gtestReport: () => ({ document: {} }),
   runReport: () => ({ document: {} }),
   writeResults: () => Promise.resolve(),
-  greenDispatches: () => [],
 }));
 
 const project = {

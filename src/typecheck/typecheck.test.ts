@@ -6,14 +6,14 @@ import { describe, expect, it } from 'vitest';
 import { engineFiles, textChangeSet, type TextStep } from '../testing/changes.js';
 import { testConfig } from '../testing/config.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { explainTypecheck } from './explain.js';
 import {
-  explainTypecheck,
   renderTypecheckReport,
   runTypecheck,
   type TypecheckReport,
   type TypecheckRequest,
   typecheckVerdict,
-} from './index.js';
+} from './typecheck.js';
 
 const dir = useTempDir();
 

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readTextIfExists } from '../kernel/fs.js';
 import { verbose } from '../kernel/log.js';
-import { findExecutable, run } from '../kernel/process/index.js';
+import { findExecutable, run } from '../kernel/process/spawn.js';
 
 /** A `major.minor` range, both ends included. */
 interface PythonRange {

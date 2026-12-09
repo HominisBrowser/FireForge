@@ -3,13 +3,13 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { workspaceLockPath } from '../engine/index.js';
+import { workspaceLockPath } from '../engine/pool.js';
 import { ExitCode } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
 import { runCli } from '../testing/cli.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir } from '../testing/temp.js';
-import { otherRuns, renderOther } from './hostOthers.js';
+import { otherRuns, renderOther } from './load.js';
 
 const dir = useTempDir();
 useMachSandbox();

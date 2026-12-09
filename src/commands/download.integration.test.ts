@@ -8,13 +8,13 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { sourceArchive } from '../engine/index.js';
+import { sourceArchive } from '../engine/archive.js';
 import { hashFile } from '../kernel/hash.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import { makeSyntheticFirefoxArchive } from '../testing/firefox.js';
 import { git } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { download } from './download.js';
+import { download } from './engine.js';
 
 const dir = useTempDir();
 const VERSION = '140.9.0esr';

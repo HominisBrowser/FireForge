@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { ownIdentity } from '../kernel/process/index.js';
+import { ownIdentity } from '../kernel/process/identity.js';
 import { useTempDir } from '../testing/temp.js';
 import { arrivedBefore, joinPoolQueue, readPoolQueue, readPoolWaiters } from './poolQueue.js';
 

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { pinKey } from '../engine/pin.js';
 import {
   type EngineInstall,
   ensurePristine,
   findPristine,
   installProjectEngine,
-  pinKey,
   type Pristine,
-} from '../engine/index.js';
-import { isRepository } from '../git/index.js';
+} from '../engine/pristine.js';
+import { isRepository } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import type { PatchProject, Project } from '../project/index.js';
+import type { PatchProject, Project } from '../project/project.js';
 
 /**
  * The pristine repository of the project's pin, from the host store. A

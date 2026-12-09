@@ -9,7 +9,7 @@
  */
 import { beforeEach } from 'vitest';
 
-import { speedReader } from '../git/index.js';
+import { speedReader } from '../git/speed.js';
 import { diskReader } from '../kernel/disk.js';
 
 const ROOMY = 1024 ** 4;

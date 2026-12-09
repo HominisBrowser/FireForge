@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { parseJson, stringifyJson } from '../kernel/json.js';
-import type { Project } from '../project/index.js';
-import type { ScenesDocument } from '../scenes/index.js';
+import type { Project } from '../project/project.js';
+import type { ScenesDocument } from '../scenes/compare.js';
 import { useTempDir } from '../testing/temp.js';
 import {
   refreshScenes,

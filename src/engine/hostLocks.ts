@@ -22,10 +22,10 @@ import {
   withLock,
 } from '../kernel/lock.js';
 import { verbose, warn } from '../kernel/log.js';
-import { holdAwake } from '../kernel/process/index.js';
+import { holdAwake } from '../kernel/process/awake.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
-import type { HostPaths } from '../project/index.js';
+import type { HostPaths } from '../project/project.js';
 
 const HostConfigShape = {
   buildSlots: s

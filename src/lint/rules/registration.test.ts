@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import type { ChangeGroup } from '../../project/index.js';
+import type { ChangeGroup } from '../../project/changes.js';
 import { lintSteps } from '../../testing/lint.js';
 
 describe('mozbuild-unsorted-list', () => {

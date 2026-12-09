@@ -20,8 +20,9 @@ import type * as estree from 'estree';
 import MagicString from 'magic-string';
 
 import type { FireForgeError } from '../kernel/errors.js';
-import { compareBytes, insertJarEntry, parseJar, updateJarEntries } from '../mozbuild/index.js';
-import type { JarFile } from '../register/index.js';
+import { insertJarEntry, parseJar, updateJarEntries } from '../mozbuild/jar.js';
+import { compareBytes } from '../mozbuild/text.js';
+import type { JarFile } from '../register/register.js';
 import {
   isStringLiteral,
   lineIndent,
@@ -29,7 +30,7 @@ import {
   parseJs,
   type Positioned,
   walkJs,
-} from '../syntax/index.js';
+} from '../syntax/js.js';
 import { CUSTOM_ELEMENTS_JS, ELEMENTS_URL, furnaceError } from './config.js';
 
 /** Element lines sort by the file's stem, so a component's files stay together. */

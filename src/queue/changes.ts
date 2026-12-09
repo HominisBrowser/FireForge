@@ -18,8 +18,9 @@
  *
  * Both share the queue's groups, so tier and waivers apply either way.
  */
-import { formatPatch } from '../diff/index.js';
-import { diffTrees, readBlobs, writeTree } from '../git/index.js';
+import { formatPatch } from '../diff/model.js';
+import { diffTrees } from '../git/diff.js';
+import { readBlobs, writeTree } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { JsonObject } from '../kernel/json.js';
 import {
@@ -28,9 +29,9 @@ import {
   createChangeSet,
   type FileMode,
   type OwnedChange,
-  type PatchProject,
   textContent,
-} from '../project/index.js';
+} from '../project/changes.js';
+import type { PatchProject } from '../project/project.js';
 import { statesIn, type TreeState } from './apply.js';
 import {
   classifyEngine,
@@ -182,7 +183,7 @@ function isBinarySection(patch: QueuePatch, path: string): boolean {
  * @param projection - The queue replayed onto the engine's HEAD
  * @throws `queue-does-not-apply` (exit code 6)
  */
-export function requireApplies(projection: Projection): void {
+function requireApplies(projection: Projection): void {
   const failure = projection.failure;
   if (failure === undefined) return;
   throw new FireForgeError(

@@ -14,33 +14,37 @@
 import { join } from 'node:path';
 
 import { usageError } from '../cli/command.js';
-import { CHECK_STEPS, type CheckExtraStep, type CheckStep } from '../config/index.js';
-import type { Workspace } from '../engine/index.js';
-import { loadFurnaceConfig, validateComponents, validationPasses } from '../furnace/index.js';
+import { CHECK_STEPS, type CheckExtraStep, type CheckStep } from '../config/schema/sections.js';
+import type { Workspace } from '../engine/workspace.js';
+import { loadFurnaceConfig } from '../furnace/config.js';
+import { validateComponents, validationPasses } from '../furnace/validate.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { ensureDir, exists, writeFile } from '../kernel/fs.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
-import { run } from '../kernel/process/index.js';
+import { run } from '../kernel/process/spawn.js';
 import { tailLines } from '../kernel/text.js';
 import { formatDuration, mapLimit } from '../kernel/time.js';
-import { lintReportJson, lintVerdict, renderLintReport, runLint } from '../lint/index.js';
+import { lintReportJson, lintVerdict, renderLintReport } from '../lint/report.js';
+import { runLint } from '../lint/run.js';
 import {
-  deployComponents,
   lintSubject,
   ownedChanges,
   type OwnedFiles,
   ownedFiles,
-  requireCurrentTyping,
-  status,
-  trackedFiles,
   typeCacheDir,
-  verify,
+} from '../mode/changes.js';
+import { status, verify } from '../mode/report.js';
+import { trackedFiles } from '../mode/tracked.js';
+import {
+  deployComponents,
+  requireCurrentTyping,
   withOwnedRead,
   withWorkspaceOnDemand,
-} from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import { lintTokens, measureCoverage, type TokenSettings, tokenSettings } from '../tokens/index.js';
-import { renderTypecheckReport, runTypecheck, typecheckVerdict } from '../typecheck/index.js';
+} from '../mode/workspace.js';
+import type { Project } from '../project/project.js';
+import { lintTokens, measureCoverage } from '../tokens/lint.js';
+import { type TokenSettings, tokenSettings } from '../tokens/model.js';
+import { renderTypecheckReport, runTypecheck, typecheckVerdict } from '../typecheck/typecheck.js';
 import { type CheckLogs, checkLogs } from './checkLogs.js';
 import { judgeControls } from './controls.js';
 import { sampleLoad } from './hostLoad.js';

@@ -8,7 +8,7 @@
 import { availableParallelism, loadavg } from 'node:os';
 import { basename } from 'node:path';
 
-import { listProcesses } from '../kernel/process/index.js';
+import { listProcesses } from '../kernel/process/identity.js';
 
 /** The one-minute load average and the CPU count it is read against. */
 export interface LoadSample {

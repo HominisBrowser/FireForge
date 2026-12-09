@@ -14,7 +14,7 @@ import { diskReader } from '../kernel/disk.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog } from '../testing/firefox.js';

@@ -24,9 +24,10 @@
  */
 import { join, relative, resolve } from 'node:path';
 
-import { cliVersion } from '../cli/version.js';
-import { pinKey } from '../engine/index.js';
-import { resolveRevision, status, userExcludesFile } from '../git/index.js';
+import { PROOF_SEMANTICS_VERSION } from '../cli/version.js';
+import { pinKey } from '../engine/pin.js';
+import { resolveRevision } from '../git/repo.js';
+import { status, userExcludesFile } from '../git/status.js';
 import { toError } from '../kernel/errors.js';
 import { isInside, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
@@ -34,7 +35,7 @@ import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
 import { warn } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import type { ControlResult } from './control.js';
 import { type ControlProof, shareControlProofs } from './controlProofs.js';
 import type { TestPlan } from './plan.js';
@@ -219,45 +220,75 @@ function provenControl(project: Project, run: ControlRun): string | undefined {
   )?.id;
 }
 
+function proofEntry(
+  project: Project,
+  run: ControlRun
+): { id: string; proof: ControlProof } | undefined {
+  const { tree, commit } = run.against;
+  const [test] = run.tests;
+  if (run.outcome !== 'caught' || tree === undefined) return undefined;
+  if (test === undefined || run.diff.hash === '' || run.tool === undefined) return undefined;
+  const id = provenControl(project, run);
+  if (id === undefined) return undefined;
+  return {
+    id,
+    proof: {
+      diff: run.diff.hash,
+      test,
+      assertions: run.expect,
+      ...((run.allow ?? []).length === 0 ? {} : { allowed: run.allow }),
+      headed: run.headed === true,
+      ...(run.lane === undefined ? {} : { lane: run.lane }),
+      tree,
+      ...(commit === undefined ? {} : { commit }),
+      tool: run.tool,
+      pin: run.pin ?? controlPin(project),
+      at: run.at,
+    },
+  };
+}
+
+/** Shares a batch of caught control runs in one ref update instead of one CAS write per control. */
+export async function shareControlRuns(
+  project: Project,
+  runs: readonly ControlRun[]
+): Promise<void> {
+  try {
+    const repository = project.checkout.worktree;
+    if (repository === undefined || runs.length === 0) return;
+    const grouped: Record<string, ControlProof[]> = {};
+    for (const run of runs) {
+      const built = proofEntry(project, run);
+      if (built === undefined) continue;
+      const list = grouped[built.id] ?? [];
+      list.push(built.proof);
+      grouped[built.id] = list;
+    }
+    const count = Object.keys(grouped).length;
+    if (count === 0) return;
+    if (!(await shareControlProofs(repository, grouped))) {
+      warn(`The proof(s) of ${count} control(s) were not shared with the other worktrees.`);
+    }
+  } catch (error: unknown) {
+    warn(`The proofs of controls were not shared: ${toError(error).message}`);
+  }
+}
+
 /**
  * Shares a caught run of a declared control on a committed tree as a proof.
  * Call it once nothing can still show that the checkout moved under the run.
  * Never throws: a proof that was not shared is a warning.
- *
- * @param project - The project
- * @param run - From {@link recordControlRun}
  */
-export async function shareControlRun(project: Project, run: ControlRun): Promise<void> {
+async function shareControlRun(project: Project, run: ControlRun): Promise<void> {
   try {
-    await shareProof(project, run);
+    const repository = project.checkout.worktree;
+    const built = repository === undefined ? undefined : proofEntry(project, run);
+    if (repository === undefined || built === undefined) return;
+    if (!(await shareControlProofs(repository, { [built.id]: [built.proof] }))) {
+      warn(`The proof of control ${built.id} was not shared with the other worktrees.`);
+    }
   } catch (error: unknown) {
     warn(`The proof of a control was not shared: ${toError(error).message}`);
-  }
-}
-
-async function shareProof(project: Project, run: ControlRun): Promise<void> {
-  const repository = project.checkout.worktree;
-  const { tree, commit } = run.against;
-  const [test] = run.tests;
-  if (run.outcome !== 'caught' || repository === undefined || tree === undefined) return;
-  if (test === undefined || run.diff.hash === '' || run.tool === undefined) return;
-  const id = provenControl(project, run);
-  if (id === undefined) return;
-  const proof: ControlProof = {
-    diff: run.diff.hash,
-    test,
-    assertions: run.expect,
-    ...((run.allow ?? []).length === 0 ? {} : { allowed: run.allow }),
-    headed: run.headed === true,
-    ...(run.lane === undefined ? {} : { lane: run.lane }),
-    tree,
-    ...(commit === undefined ? {} : { commit }),
-    tool: run.tool,
-    pin: run.pin ?? controlPin(project),
-    at: run.at,
-  };
-  if (!(await shareControlProofs(repository, { [id]: [proof] }))) {
-    warn(`The proof of control ${id} was not shared with the other worktrees.`);
   }
 }
 
@@ -343,7 +374,7 @@ export async function recordControlRun(
             plain: input.lane !== undefined || isPlainPlan(input.result.mutated.plan),
           }),
       ...(input.lane === undefined ? {} : { lane: input.lane }),
-      tool: await cliVersion().catch(() => 'unknown'),
+      tool: PROOF_SEMANTICS_VERSION,
       pin: controlPin(project),
     };
     const path = controlRecordPath(project);

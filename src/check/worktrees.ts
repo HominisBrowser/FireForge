@@ -10,18 +10,15 @@
  */
 import { join, relative } from 'node:path';
 
-import { engineLockPath, listWorkspaces, readHostLocks } from '../engine/index.js';
-import {
-  git,
-  isAncestor,
-  listWorktrees,
-  resolveRevision,
-  status,
-  userExcludesFile,
-} from '../git/index.js';
+import { readHostLocks } from '../engine/hostLocks.js';
+import { listWorkspaces } from '../engine/pool.js';
+import { engineLockPath } from '../engine/workspace.js';
+import { isAncestor, listWorktrees, resolveRevision } from '../git/repo.js';
+import { git } from '../git/run.js';
+import { status, userExcludesFile } from '../git/status.js';
 import { exists, isInside, realPath } from '../kernel/fs.js';
 import { type LockHolder, readLockStatus } from '../kernel/lock.js';
-import { loadProject, type Project } from '../project/index.js';
+import { loadProject, type Project } from '../project/project.js';
 import { readRunningGates, type RunningGate, VERIFIED_REF } from './record.js';
 
 /** A FireForge command running from a worktree. */

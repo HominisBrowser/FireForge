@@ -13,10 +13,10 @@
  * descriptor at-rules (`@font-face`, `@property`, `@page`, ...) are not
  * property declarations and are not judged.
  */
-import { matchesPropertyName, type PatchLintConfig } from '../../config/index.js';
+import { matchesPropertyName, type PatchLintConfig } from '../../config/schema/lint.js';
 import { matchesAnyGlob } from '../../kernel/glob.js';
 import { escapeRegExp } from '../../kernel/text.js';
-import { type CssBlock, foreignVariables, parseCss, rawColors } from '../../syntax/index.js';
+import { type CssBlock, foreignVariables, parseCss, rawColors } from '../../syntax/css.js';
 import type { OwnedFile } from '../input.js';
 import type { Draft, Rule, RuleContext } from '../rule.js';
 

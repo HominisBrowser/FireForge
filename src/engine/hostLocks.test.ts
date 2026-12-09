@@ -8,7 +8,7 @@ import { ExitCode } from '../kernel/errors.js';
 import { acquireLock, tallyingWaits } from '../kernel/lock.js';
 import { configureLog, type LogConfig } from '../kernel/log.js';
 import { sleep } from '../kernel/time.js';
-import { hostPaths } from '../project/index.js';
+import { hostPaths } from '../project/project.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 import {

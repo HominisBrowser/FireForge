@@ -6,10 +6,10 @@
  * while a workspace was prepared, the engine holds the other commit's owned
  * files and nothing in the checkout shows it afterwards.
  */
-import type { Pristine } from '../engine/index.js';
-import { listTree, readBlobs } from '../git/index.js';
+import type { Pristine } from '../engine/pristine.js';
+import { listTree, readBlobs } from '../git/objects.js';
 import { parseJson } from '../kernel/json.js';
-import type { SourceProject } from '../project/index.js';
+import type { SourceProject } from '../project/project.js';
 import { type MaterializeTarget, readMaterialized } from './materialize.js';
 import { compareText, overrideRecordSchema } from './records.js';
 import { filteredByAttributes, layoutOf, SOURCE_CONTROL_FILES } from './tree.js';

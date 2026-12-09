@@ -37,7 +37,7 @@
  * since the entry began, the build and the set-up of the test backend
  * included, which the harness log does not have.
  */
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { toError } from '../kernel/errors.js';
 import { info, logWhole } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
@@ -62,6 +62,8 @@ export interface QueueRun extends SpareRun {
   keptAt: (entry: Declared) => string;
   /** How long each entry took when it last ran, in milliseconds, by entry ID, where a result says. */
   durations?: ReadonlyMap<string, number> | undefined;
+  /** Called on a workspace once the lane queue is empty and no quiet lane is active, so it can start overlay controls immediately. */
+  onWorkerIdle?: ((workspace: Workspace) => Promise<void>) | undefined;
 }
 
 /** The entries with the longest recorded time first; one without a time keeps its declared place after them. */
@@ -150,6 +152,7 @@ export async function runQueue(
     /** Entries a workspace is emptying for; another workspace that is idle first still takes them. */
     const kept = new Set<Declared>();
     let stopped = false;
+    let activeQuiet = 0;
     const one = (entry: Declared, workspace: Workspace): Promise<GateEntry> => {
       if (!together) return options.run(entry, workspace);
       info(`Gate: ${entry.id} runs in workspace "${workspace.name}".`);
@@ -169,6 +172,7 @@ export async function runQueue(
       const start = (entry: Declared): void => {
         const takes = cost(entry);
         free -= takes;
+        if (entry.quiet === true) activeQuiet += 1;
         const running: Promise<void> = one(entry, workspace)
           .then(
             (result) => {
@@ -180,6 +184,7 @@ export async function runQueue(
             }
           )
           .finally(() => {
+            if (entry.quiet === true) activeQuiet -= 1;
             free += takes;
             atWork.delete(running);
           });
@@ -222,6 +227,9 @@ export async function runQueue(
       }
       await Promise.all(atWork);
       if (failure !== undefined) throw toError(failure);
+      if (!stopped && activeQuiet === 0 && options.onWorkerIdle !== undefined) {
+        await options.onWorkerIdle(workspace);
+      }
     };
     const ended = await Promise.allSettled(workspaces.map(work));
     const failed = ended.find((result) => result.status === 'rejected');

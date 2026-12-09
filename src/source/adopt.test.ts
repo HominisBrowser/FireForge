@@ -7,7 +7,9 @@ import { describe, expect, it } from 'vitest';
 import { commitAll, git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { adoptTrees, materialize, verifySource } from './index.js';
+import { adoptTrees } from './adopt.js';
+import { verifySource } from './changes.js';
+import { materialize } from './materialize.js';
 
 const dir = useTempDir();
 

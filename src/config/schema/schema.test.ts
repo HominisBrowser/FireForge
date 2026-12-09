@@ -4,9 +4,9 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { describeKeys } from '../../kernel/schema.js';
-import { DEFAULT_LICENSE } from './identity.js';
 import { configSchema } from './index.js';
 import { fileSizeBands, patchSizeBands } from './lint.js';
+import { DEFAULT_LICENSE } from './sections.js';
 
 const MINIMAL = {
   name: 'Mine',
@@ -40,7 +40,7 @@ describe('defaults', () => {
     const config = configSchema.parse(MINIMAL);
     expect(config.mode).toBe('patches');
     expect(config.firefox.allowUnverifiedDownload).toBe(false);
-    expect(config.test).toEqual({ mochitestPorts: 'auto', browsers: 1 });
+    expect(config.test).toEqual({ mochitestPorts: 'auto', browsers: 1, directHarness: 'auto' });
     expect(config.patchLint.undefinedIdentifiers).toBe('warning');
     expect(config.check.failOnSkipped).toBe(false);
     expect(config.exportQueue.maxGroupBytes).toBe(1_048_576);
@@ -780,10 +780,12 @@ describe('gate.lanes[].scenes', () => {
       configSchema.parse(withScenes(scenes)).gate?.lanes?.[0]?.scenes;
     expect(scenesOf({ dir: '{artifacts}/captures' })).toEqual({
       dir: '{artifacts}/captures',
+      recheckChanged: false,
       tolerance: { channel: 24, ratio: 0.0005 },
     });
     expect(scenesOf({ dir: '{artifacts}', tolerance: { channel: 0 } })).toEqual({
       dir: '{artifacts}',
+      recheckChanged: false,
       tolerance: { channel: 0, ratio: 0.0005 },
     });
     expect(scenesOf({ dir: '{artifacts}/a/b', tolerance: { ratio: 1 } })).toMatchObject({

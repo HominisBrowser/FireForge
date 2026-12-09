@@ -102,17 +102,46 @@ function parse(
   }
 }
 
+/** Cached install index per (engineDir, objDir), invalidated when any manifest's mtime or size changes. */
+const installIndexCache = new Map<string, { sig: string; index: InstallIndex | undefined }>();
+const testManifestCache = new Map<string, { sig: string; index: InstallIndex }>();
+
+async function directorySignature(
+  directory: string,
+  filter: (name: string) => boolean
+): Promise<string> {
+  const parts: string[] = [];
+  for (const entry of await listDir(directory)) {
+    if (entry.kind !== 'file' || !filter(entry.name)) continue;
+    const info = await pathInfo(join(directory, entry.name));
+    if (info !== undefined) parts.push(`${entry.name}:${info.mtimeMs}:${info.size}`);
+  }
+  return parts.join('|');
+}
+
 /**
- * Reads the install manifests of an object directory.
- *
- * @param engineDir - The engine the object directory was built from
- * @param objDir - The object directory
- * @returns Undefined when it has no manifests, so nothing can be told
+ * Reads the install manifests of an object directory, cached by manifest file
+ * mtime and size.
  */
 export async function readInstallIndex(
   engineDir: string,
   objDir: string
 ): Promise<InstallIndex | undefined> {
+  const isManifest = (name: string): boolean =>
+    !name.startsWith('.') && !name.endsWith('.track') && name !== 'Makefile';
+  const buildDir = join(objDir, '_build_manifests', 'install');
+  const fasterDir = join(objDir, 'faster');
+  const makefilePath = join(fasterDir, 'Makefile');
+  const [buildSig, fasterSig, makefileInfo] = await Promise.all([
+    directorySignature(buildDir, isManifest),
+    directorySignature(fasterDir, isManifest),
+    pathInfo(makefilePath),
+  ]);
+  const sig = `${buildSig}#${fasterSig}#${makefileInfo?.mtimeMs ?? ''}:${makefileInfo?.size ?? ''}`;
+  const key = `${engineDir}\0${objDir}`;
+  const cached = installIndexCache.get(key);
+  if (cached?.sig === sig) return cached.index;
+
   const roots = [...new Set([toPosixPath(engineDir), toPosixPath(await realPath(engineDir))])];
   const index: InstallIndex = { files: new Map(), patterns: [] };
   const readAll = async (
@@ -122,8 +151,7 @@ export async function readInstallIndex(
     let read = 0;
     for (const entry of await listDir(directory)) {
       const { name } = entry;
-      if (entry.kind !== 'file' || name.startsWith('.') || name.endsWith('.track')) continue;
-      if (name === 'Makefile') continue;
+      if (entry.kind !== 'file' || !isManifest(name)) continue;
       const base = baseOf(name);
       parse(index, await readText(join(directory, name)), roots, {
         base: base === undefined ? undefined : join(objDir, base),
@@ -133,7 +161,7 @@ export async function readInstallIndex(
     }
     return read;
   };
-  const build = await readAll(join(objDir, '_build_manifests', 'install'), (name) =>
+  const build = await readAll(buildDir, (name) =>
     name === TEST_MANIFEST || name === '_tests'
       ? '_tests'
       : name.startsWith('dist_')
@@ -141,15 +169,17 @@ export async function readInstallIndex(
         : undefined
   );
   // The faster backend names each manifest after its install base, which its Makefile lists.
-  const makefile = (await readTextIfExists(join(objDir, 'faster', 'Makefile'))) ?? '';
+  const makefile = (await readTextIfExists(makefilePath)) ?? '';
   const bases = new Map([['unified_install_dist_bin', 'dist/bin']]);
   for (const base of (/^INSTALL_MANIFESTS\s*=(.*)$/m.exec(makefile)?.[1] ?? '')
     .trim()
     .split(/\s+/)) {
     if (base !== '') bases.set(`install_${base.replaceAll('/', '_')}`, base);
   }
-  const faster = await readAll(join(objDir, 'faster'), (name) => bases.get(name));
-  return build + faster > 0 ? index : undefined;
+  const faster = await readAll(fasterDir, (name) => bases.get(name));
+  const result = build + faster > 0 ? index : undefined;
+  installIndexCache.set(key, { sig, index: result });
+  return result;
 }
 
 async function linksTo(destination: string | undefined, source: string): Promise<boolean> {
@@ -223,17 +253,27 @@ export async function testsUnknownToBuild(
   objDir: string,
   tests: readonly string[]
 ): Promise<string[]> {
-  const content = await readTextIfExists(
-    join(objDir, '_build_manifests', 'install', TEST_MANIFEST)
-  );
-  if (content === undefined || tests.length === 0) return [];
-  const roots = [...new Set([toPosixPath(engineDir), toPosixPath(await realPath(engineDir))])];
-  const index: InstallIndex = { files: new Map(), patterns: [] };
-  parse(index, content, roots, { base: join(objDir, '_tests'), atTest: true });
+  if (tests.length === 0) return [];
+  const manifestPath = join(objDir, '_build_manifests', 'install', TEST_MANIFEST);
+  const info = await pathInfo(manifestPath);
+  if (info === undefined) return [];
+  const sig = `${info.mtimeMs}:${info.size}`;
+  const key = `${engineDir}\0${objDir}`;
+  let index =
+    testManifestCache.get(key)?.sig === sig ? testManifestCache.get(key)?.index : undefined;
+  if (index === undefined) {
+    const content = await readTextIfExists(manifestPath);
+    if (content === undefined) return [];
+    const roots = [...new Set([toPosixPath(engineDir), toPosixPath(await realPath(engineDir))])];
+    index = { files: new Map(), patterns: [] };
+    parse(index, content, roots, { base: join(objDir, '_tests'), atTest: true });
+    testManifestCache.set(key, { sig, index });
+  }
+  const resolved = index;
   return tests.filter(
     (test) =>
-      !index.files.has(test) &&
-      !index.patterns.some(
+      !resolved.files.has(test) &&
+      !resolved.patterns.some(
         (entry) =>
           test.startsWith(`${entry.base}/`) && entry.pattern.test(test.slice(entry.base.length + 1))
       )

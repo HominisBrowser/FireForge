@@ -28,16 +28,16 @@
  * change since the verified commit owes, so it is held to what the tests
  * read as well.
  */
-import { posix as posixPath, relative } from 'node:path';
+import { basename, posix as posixPath, relative } from 'node:path';
 
-import { isAncestor } from '../git/index.js';
+import { isAncestor } from '../git/repo.js';
 import { toError } from '../kernel/errors.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
 import { verbose } from '../kernel/log.js';
-import { mutationRoots } from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import { normalizeRequest } from '../test/index.js';
+import { mutationRoots } from '../mode/changes.js';
+import type { Project } from '../project/project.js';
+import { normalizeRequest } from '../test/plan.js';
 import { type LightChange, lightChange } from './controls.js';
 import { acceptanceNeeds } from './gateAccept.js';
 import type { Declared } from './gateEntries.js';
@@ -45,6 +45,7 @@ import type { Head } from './gateHead.js';
 import { type RangeChange, rangeChange } from './gateRange.js';
 import { namedChange, namedFiles, testTakes } from './gateTakes.js';
 import type { NotRun } from './record.js';
+import { isTestFile } from './testDirectory.js';
 
 /** Whether a gate runs one declared entry, and why. */
 export interface EntryState {
@@ -164,6 +165,37 @@ type Judge = (
   base: { commit: string | undefined; proved: string; landing: string | undefined; takes: boolean }
 ) => Promise<EntryState>;
 
+/** Builds a predicate matching paths that are strictly test files belonging to sibling lanes. */
+function siblingTestOnly(
+  project: Project,
+  ownId: string,
+  ownDirs: readonly string[],
+  inEngine: readonly string[]
+): (repoPath: string) => boolean {
+  const allLanes = [
+    ...(project.config.gate?.lanes ?? []).map((lane) => ({
+      id: `lane:${lane.id}`,
+      dirs: lane.files.map(testDirectory),
+    })),
+    ...(project.config.gate?.stress ?? []).map((lane) => ({
+      id: `stress:${lane.id}`,
+      dirs: lane.files.map(testDirectory),
+    })),
+  ];
+  const siblingDirs = allLanes
+    .filter((other) => other.id !== ownId)
+    .flatMap((other) => other.dirs)
+    .filter((dir) => !ownDirs.some((ownDir) => ownDir === dir || dir.startsWith(ownDir)));
+  if (siblingDirs.length === 0) return () => false;
+  return (repoPath) => {
+    if (!isTestFile(basename(repoPath))) return false;
+    const enginePath = inEngine.find(
+      (candidate) => repoPath === candidate || repoPath.endsWith(`/${candidate}`)
+    );
+    return enginePath !== undefined && siblingDirs.some((dir) => enginePath.startsWith(dir));
+  };
+}
+
 /**
  * The rule that decides whether an entry with `paths` is owed since a base
  * commit, with what it reads kept between entries. `landing` is the commit
@@ -262,7 +294,10 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
         ? await takenBy(entry, { commit: base, proved }, change.paths)
         : undefined;
     if (taken !== undefined) return { id, state: 'owed', why: taken };
-    const match = change.paths.find((path) => matchesAnyGlob(path, paths, { basename: true }));
+    const isSiblingTest = siblingTestOnly(project, id, directories, inEngine);
+    const match = change.paths.find(
+      (path) => !isSiblingTest(path) && matchesAnyGlob(path, paths, { basename: true })
+    );
     return match === undefined
       ? {
           id,

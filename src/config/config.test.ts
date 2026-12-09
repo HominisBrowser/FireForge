@@ -7,7 +7,8 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
 import { useTempDir } from '../testing/temp.js';
-import { coerceConfigValue, getConfigValue, loadConfig, setConfigValue } from './index.js';
+import { coerceConfigValue, getConfigValue, setConfigValue } from './edit.js';
+import { loadConfig } from './load.js';
 
 const dir = useTempDir();
 
@@ -208,7 +209,7 @@ describe('setConfigValue', () => {
     expect(toSource.code).toBe('config-mode-switch');
     expect(toSource.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(toSource.message).toContain('"mode" cannot be set to "source" with "config set"');
-    expect(toSource.hint).toContain('fireforge migrate --to-source');
+    expect(toSource.hint).toContain('fireforge setup --mode source');
     expect(await read()).toBe(DOCUMENT);
     expect(await setConfigValue(root, 'mode', 'patches')).toMatchObject({ changed: true });
 

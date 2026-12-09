@@ -22,21 +22,19 @@
  */
 import { basename, dirname, join } from 'node:path';
 
-import {
-  captureWorktree,
-  diffTrees,
-  isRepository,
-  readBlobs,
-  resolveRevision,
-  status,
-} from '../git/index.js';
+import { captureWorktree } from '../git/capture.js';
+import { diffTrees } from '../git/diff.js';
+import { readBlobs } from '../git/objects.js';
+import { isRepository, resolveRevision } from '../git/repo.js';
+import { status } from '../git/status.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, resolveContained, TEMP_PATH_PATTERN, writeLink } from '../kernel/fs.js';
 import { recoverJournal, type Transaction } from '../kernel/journal.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { verbose } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
-import { defineStateSection, type PatchProject, readState, updateState } from '../project/index.js';
+import { JOURNALS, type PatchProject } from '../project/project.js';
+import { defineStateSection, readState, updateState } from '../project/state.js';
 import {
   covers,
   replay,
@@ -115,7 +113,7 @@ const APPLIED = defineStateSection('queueApplied', appliedSchema, 'fireforge res
  * @param project - A patch-mode project
  */
 export function engineJournal(project: PatchProject): string {
-  return join(project.paths.stateDir, 'engine.journal');
+  return join(project.paths.stateDir, JOURNALS.engine);
 }
 
 /**
@@ -172,26 +170,6 @@ export async function recordApplied(
       }
       return Object.keys(states).length === 0 ? undefined : { base: written.base, states };
     });
-  });
-}
-
-/**
- * Forgets paths from the applied record (every path, without `paths`): they
- * are no longer the queue's, and what they hold is the user's to keep or
- * export.
- *
- * @param project - A patch-mode project
- * @param paths - Engine paths; omitted, the whole record
- */
-export async function forgetApplied(
-  project: PatchProject,
-  paths?: readonly string[]
-): Promise<void> {
-  await updateState(project, APPLIED, (record) => {
-    if (record === undefined || paths === undefined) return undefined;
-    const states = { ...record.states };
-    for (const path of paths) Reflect.deleteProperty(states, path);
-    return Object.keys(states).length === 0 ? undefined : { base: record.base, states };
   });
 }
 
@@ -459,7 +437,7 @@ function writableMode(path: string, mode: string): number | 'symlink' {
  * @param engine - The engine checkout
  * @param path - Engine path
  */
-export async function locate(engine: string, path: string): Promise<string> {
+async function locate(engine: string, path: string): Promise<string> {
   const parent = dirname(path);
   return join(await resolveContained(engine, parent === '.' ? '' : parent), basename(path));
 }
@@ -472,11 +450,7 @@ export async function locate(engine: string, path: string): Promise<string> {
  * @param engine - The engine checkout
  * @param path - Engine path of what was removed
  */
-export async function pruneEmptyParents(
-  tx: Transaction,
-  engine: string,
-  path: string
-): Promise<void> {
+async function pruneEmptyParents(tx: Transaction, engine: string, path: string): Promise<void> {
   const segments = path.split('/').slice(0, -1);
   while (segments.length > 0) {
     const directory = join(engine, ...segments);

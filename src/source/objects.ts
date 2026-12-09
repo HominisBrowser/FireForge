@@ -9,17 +9,11 @@
  */
 import { join } from 'node:path';
 
-import { formatPatch, parsePatch } from '../diff/index.js';
-import type { Pristine } from '../engine/index.js';
-import {
-  diffTrees,
-  initRepository,
-  objectFormat,
-  readBlobs,
-  storeFiles,
-  writeBlobs,
-  writeTree,
-} from '../git/index.js';
+import { formatPatch, parsePatch } from '../diff/model.js';
+import type { Pristine } from '../engine/pristine.js';
+import { diffTrees } from '../git/diff.js';
+import { readBlobs, storeFiles, writeBlobs, writeTree } from '../git/objects.js';
+import { initRepository, objectFormat } from '../git/repo.js';
 import { defined, invariant } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';

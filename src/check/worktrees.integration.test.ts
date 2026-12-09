@@ -4,9 +4,9 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { addWorkspace, workspaceLockPath } from '../engine/index.js';
+import { addWorkspace, workspaceLockPath } from '../engine/pool.js';
 import { acquireLock } from '../kernel/lock.js';
-import { loadProject } from '../project/index.js';
+import { loadProject } from '../project/project.js';
 import { runCli } from '../testing/cli.js';
 import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
 import { commitAll, git } from '../testing/git.js';

@@ -28,12 +28,14 @@
  */
 import { basename, relative, resolve, sep } from 'node:path';
 
-import { applyFileDiff, type FileDiff, parseLoosePatch } from '../diff/index.js';
+import { applyFileDiff } from '../diff/apply.js';
+import { parseLoosePatch } from '../diff/loose.js';
+import type { FileDiff } from '../diff/model.js';
 import { toError } from '../kernel/errors.js';
 import { isInside, readBytes, toPosixPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import type { Project } from '../project/index.js';
-import { parseJs } from '../syntax/index.js';
+import type { Project } from '../project/project.js';
+import { parseJs } from '../syntax/js.js';
 import { refusal } from './plan.js';
 
 /** How a file of a directory of component sources reaches the engine. */

@@ -7,7 +7,8 @@ import { git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import { materializedFromCommit } from './consumed.js';
-import { materialize, override } from './index.js';
+import { override } from './edit.js';
+import { materialize } from './materialize.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';

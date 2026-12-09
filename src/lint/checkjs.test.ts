@@ -5,14 +5,15 @@ import { describe, expect, it } from 'vitest';
 
 import { listDir } from '../kernel/fs.js';
 import { configureLog } from '../kernel/log.js';
-import type { ChangeSet } from '../project/index.js';
+import type { ChangeSet } from '../project/changes.js';
 import type { TextStep } from '../testing/changes.js';
 import { engineFiles, textChangeSet } from '../testing/changes.js';
 import { testConfig } from '../testing/config.js';
 import { lintSteps } from '../testing/lint.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { moduleMatcher, pathsCandidates } from './checkjs.js';
-import { checkOwnedTypes, explainOwnedTypes, type Finding } from './index.js';
+import type { Finding } from './rule.js';
+import { checkOwnedTypes, explainOwnedTypes } from './run.js';
 
 const dir = useTempDir();
 

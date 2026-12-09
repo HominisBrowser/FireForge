@@ -10,7 +10,7 @@ import {
   type ChangeSet,
   createChangeSet,
   type OwnedChange,
-} from '../project/index.js';
+} from '../project/changes.js';
 
 /** One step: a create without `before`, a delete without `after`, else a modify. */
 export interface TextStep {

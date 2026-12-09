@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { addedLines, affectedPaths, hunkSides, parsePatch } from './index.js';
+import { parsePatch } from './model.js';
+import { addedLines, affectedPaths, hunkSides } from './query.js';
 
 const PATCH = parsePatch(
   [

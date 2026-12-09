@@ -14,8 +14,8 @@ import { posix } from 'node:path';
 import type * as estree from 'estree';
 
 import { escapeRegExp } from '../kernel/text.js';
-import { FILE_KEYS, parseTestManifest, type TestManifest } from '../mozbuild/index.js';
-import { isStringLiteral, parseEither, walkJs } from '../syntax/index.js';
+import { FILE_KEYS, parseTestManifest, type TestManifest } from '../mozbuild/testManifest.js';
+import { isStringLiteral, parseEither, walkJs } from '../syntax/js.js';
 
 /** What of one test manifest applies to one test. */
 export interface ManifestShare {

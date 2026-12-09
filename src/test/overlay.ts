@@ -29,12 +29,8 @@
  */
 import { basename, join, relative } from 'node:path';
 
-import {
-  type InstallIndex,
-  installsOf,
-  readInstallIndex,
-  type Workspace,
-} from '../engine/index.js';
+import { type InstallIndex, installsOf, readInstallIndex } from '../engine/installManifests.js';
+import type { Workspace } from '../engine/workspace.js';
 import { FireForgeError, invariant, toError } from '../kernel/errors.js';
 import {
   cloneTree,
@@ -44,11 +40,13 @@ import {
   listDir,
   makeTempDir,
   pathInfo,
+  readLink,
   realPath,
   remove,
   sameVolume,
   supportsClone,
   writeFile,
+  writeLink,
 } from '../kernel/fs.js';
 import { warn } from '../kernel/log.js';
 import type { Suite, TestPlan } from './plan.js';
@@ -292,27 +290,143 @@ const cloneBundle: Cloner = async (source, target) => {
   await cloneTree(source, target);
 };
 
+/** A persistent pool of copy-on-write application clones reused across controls of one workspace. */
+export interface OverlayPool {
+  /** Acquires a clean clone matching `built`, creating one lazily when none is idle. */
+  acquire(built: string, clone: Cloner): Promise<{ dir: string; appDir: string } | OverlayRefusal>;
+  /** Returns a clone to the pool after its mutated symlinks are restored, or discards it if broken. */
+  release(slot: { dir: string; appDir: string }, built: string, healthy: boolean): Promise<void>;
+  /** Removes every pooled clone on disk. */
+  close(): Promise<void>;
+}
+
+/** Creates a reusable copy-on-write overlay clone pool for one workspace. */
+export function createOverlayPool(workspace: Workspace): OverlayPool {
+  const idle = new Map<string, { dir: string; appDir: string }[]>();
+  const all = new Set<string>();
+  let checkedParent: { parent: string; built: string; ok: boolean; reason?: string } | undefined;
+
+  const removeSlot = async (dir: string): Promise<void> => {
+    live.delete(dir);
+    all.delete(dir);
+    await remove(dir).catch((error: unknown) => {
+      warn(`The clone of the application was not removed (${dir}): ${toError(error).message}`);
+    });
+  };
+
+  return {
+    async acquire(built, clone) {
+      const bucket = idle.get(built);
+      const reused = bucket?.pop();
+      if (reused !== undefined) return reused;
+      const parent = overlaysDir(workspace);
+      const none = 'the file system makes no copy-on-write clone of the application';
+      if (checkedParent?.parent !== parent || checkedParent.built !== built) {
+        await ensureDir(parent);
+        const ok = (await supportsClone(parent)) && (await sameVolume(parent, built));
+        checkedParent = ok
+          ? { parent, built, ok: true }
+          : { parent, built, ok: false, reason: `${none} at ${parent}` };
+      }
+      if (!checkedParent.ok) return { refused: checkedParent.reason ?? none };
+      const dir = await makeTempDir('app-', parent);
+      live.add(dir);
+      all.add(dir);
+      const appDir = join(dir, basename(built));
+      try {
+        await clone(built, appDir);
+      } catch (error: unknown) {
+        await removeSlot(dir);
+        if (!(error instanceof FireForgeError) || error.code !== 'clone-unsupported') throw error;
+        return { refused: `${none} (${error.message})` };
+      }
+      return { dir, appDir };
+    },
+    async release(slot, built, healthy) {
+      if (!healthy) {
+        await removeSlot(slot.dir);
+        return;
+      }
+      const bucket = idle.get(built) ?? [];
+      bucket.push(slot);
+      idle.set(built, bucket);
+    },
+    async close() {
+      idle.clear();
+      await Promise.all([...all].map((dir) => removeSlot(dir)));
+    },
+  };
+}
+
+/** Applies mutated copies into a clone directory and returns each replaced symlink's original target. */
+async function applyOverlayFiles(
+  workspace: Workspace,
+  appDir: string,
+  overlay: OverlayPlan,
+  files: readonly OverlayFile[]
+): Promise<{ target: string; link: string }[]> {
+  const originals: { target: string; link: string }[] = [];
+  for (const file of files) {
+    const { mutated } = file;
+    const places = overlay.places.get(file.path) ?? [];
+    invariant(mutated !== undefined && places.length > 0, () => `no place for ${file.path}`);
+    const mode = (await pathInfo(join(workspace.engineDir, file.path)))?.mode;
+    for (const place of places) {
+      const target = join(appDir, place);
+      const link = await readLink(target);
+      originals.push({ target, link });
+      // The write replaces the link itself and never follows it into the engine.
+      await writeFile(target, mutated, {
+        durable: false,
+        ...(mode === undefined ? {} : { mode }),
+      });
+      invariant(
+        (await pathInfo(target))?.kind === 'file',
+        () => `the clone still links ${place} to the engine`
+      );
+    }
+  }
+  return originals;
+}
+
 /**
  * Runs `body` with a clone of the built application that holds the mutated
- * files, and removes the clone however the body ends. The clone is only ever
- * a copy-on-write clone: where the file system makes none, nothing is
- * copied and the refusal says so.
- *
- * @param workspace - The workspace
- * @param overlay - From {@link planOverlay}
- * @param files - The mutated files
- * @param body - Runs against the clone
- * @param clone - Makes the clone; the file system's own by default
- * @returns What the body returned, or why no clone was made
+ * files. When `pool` is given, clones are reused across controls by restoring
+ * only the mutated symlinks between runs instead of cloning and deleting the
+ * whole bundle every time.
  */
 export async function withOverlay<T>(
   workspace: Workspace,
   overlay: OverlayPlan,
   files: readonly OverlayFile[],
   body: (app: RunApp) => Promise<T>,
-  clone: Cloner = cloneBundle
+  options: Cloner | { clone?: Cloner | undefined; pool?: OverlayPool | undefined } = cloneBundle
 ): Promise<T | OverlayRefusal> {
+  const clone = typeof options === 'function' ? options : (options.clone ?? cloneBundle);
+  const pool = typeof options === 'function' ? undefined : options.pool;
   const { built } = overlay.app;
+  if (pool !== undefined) {
+    const slot = await pool.acquire(built, clone);
+    if ('refused' in slot) return slot;
+    let originals: { target: string; link: string }[] = [];
+    let healthy = false;
+    try {
+      originals = await applyOverlayFiles(workspace, slot.appDir, overlay, files);
+      const result = await body({ ...overlay.app, dir: slot.appDir });
+      healthy = true;
+      return result;
+    } finally {
+      let restored = healthy;
+      for (const { target, link } of originals) {
+        try {
+          await writeLink(target, link);
+        } catch {
+          restored = false;
+        }
+      }
+      await pool.release(slot, built, restored);
+    }
+  }
   const parent = overlaysDir(workspace);
   await ensureDir(parent);
   const none = 'the file system makes no copy-on-write clone of the application';
@@ -330,24 +444,7 @@ export async function withOverlay<T>(
       if (!(error instanceof FireForgeError) || error.code !== 'clone-unsupported') throw error;
       return { refused: `${none} (${error.message})` };
     }
-    for (const file of files) {
-      const { mutated } = file;
-      const places = overlay.places.get(file.path) ?? [];
-      invariant(mutated !== undefined && places.length > 0, () => `no place for ${file.path}`);
-      const mode = (await pathInfo(join(workspace.engineDir, file.path)))?.mode;
-      for (const place of places) {
-        const target = join(app.dir, place);
-        // The write replaces the link itself and never follows it into the engine.
-        await writeFile(target, mutated, {
-          durable: false,
-          ...(mode === undefined ? {} : { mode }),
-        });
-        invariant(
-          (await pathInfo(target))?.kind === 'file',
-          () => `the clone still links ${place} to the engine`
-        );
-      }
-    }
+    await applyOverlayFiles(workspace, app.dir, overlay, files);
     return await body(app);
   } finally {
     live.delete(dir);

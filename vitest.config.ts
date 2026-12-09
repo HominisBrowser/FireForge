@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { coverageConfigDefaults, defineConfig } from 'vitest/config';
 
-// Process starts and file operations cost several times more on Windows: a
-// test that takes four seconds elsewhere takes fifteen there on a busy host.
-const TIMEOUT_MS = process.platform === 'win32' ? 120_000 : 30_000;
+const TIMEOUT_MS = 30_000;
 
 export default defineConfig({
   test: {

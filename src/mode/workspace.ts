@@ -6,41 +6,40 @@
  */
 import { join } from 'node:path';
 
+import { build, type BuildResult } from '../engine/build.js';
+import { type PoolWorkspace, readPool, type UnreadableWorkspace } from '../engine/pool.js';
+import { leaseWorkspace } from '../engine/poolLease.js';
+import { type QueuedWaiter, readPoolWaiters, type WorkspaceNeed } from '../engine/poolQueue.js';
+import { type OldWorkspace, oldWorkspaces } from '../engine/poolRenew.js';
+import { setUpWorkspace } from '../engine/setup.js';
 import {
-  build,
-  type BuildResult,
   engineLockPath,
-  leaseWorkspace,
-  type OldWorkspace,
-  oldWorkspaces,
-  type PoolWorkspace,
-  type QueuedWaiter,
-  readPool,
-  readPoolWaiters,
-  setUpWorkspace,
-  type UnreadableWorkspace,
   withEngineLock,
   withProjectWorkspace,
   type Workspace,
-  type WorkspaceNeed,
-} from '../engine/index.js';
+} from '../engine/workspace.js';
+import { loadFurnaceConfig } from '../furnace/config.js';
 import {
   applyComponents,
   type ApplyOptions,
   type DeploymentResult,
   hasDeployment,
-  loadFurnaceConfig,
-  typingDrift,
   undoInterruptedDeployment,
-} from '../furnace/index.js';
+} from '../furnace/deploy.js';
+import { typingDrift } from '../furnace/typing.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { exists, listDir } from '../kernel/fs.js';
 import { recoverJournal } from '../kernel/journal.js';
 import { type LockStatus, readLockStatus } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
-import type { HostPaths, Project } from '../project/index.js';
-import { materialize, recordDeployment } from '../source/index.js';
+import type { HostPaths, Project } from '../project/project.js';
+import {
+  materialize,
+  type PendingChange,
+  planMaterializeChanges,
+  recordDeployment,
+} from '../source/materialize.js';
 import { pinnedPristine } from './pristine.js';
 import { trackedFiles } from './tracked.js';
 
@@ -69,6 +68,12 @@ export interface WorkspaceOptions {
    * deployment and must find the workspace as it stands (default true).
    */
   deploy?: boolean | undefined;
+  /**
+   * Source mode: false leases the workspace without materializing owned files
+   * or deploying components, for overlay-build runs that lay front-end diffs
+   * onto a CoW application clone before falling back to materialization.
+   */
+  materialize?: boolean | undefined;
   /**
    * Runs right before the workspace is prepared from the checkout, once the
    * lease is held: a command that judges one commit checks here that the
@@ -134,6 +139,11 @@ export async function withWorkspace<T>(
       giveBack: options.giveBack,
       prepare: async (workspace) => {
         await options.before?.();
+        if (options.materialize === false) {
+          await undoInterrupted(workspace);
+          await setUpWorkspace(workspace);
+          return;
+        }
         await (options.deploy === false ? materializeAndSetUp : bringToCheckout)(workspace);
       },
     },
@@ -258,6 +268,30 @@ async function undoInterrupted(workspace: Workspace): Promise<void> {
 
 /** States of a leased engine that only putting it back to pristine resolves. */
 const NEEDS_REPAIR = new Set(['materialize-drift', 'journal-conflict', 'materialize-pin-mismatch']);
+
+/**
+ * Computes pending checkout-to-workspace engine differences without mutating
+ * the workspace, returning a refusal if the project is in patch mode, has
+ * pending Furnace component deployments, or cannot plan materialization cleanly.
+ */
+export async function pendingCheckoutOverlay(
+  workspace: Workspace
+): Promise<{ files: PendingChange[] } | { refused: string }> {
+  const { project } = workspace;
+  if (project.mode !== 'source') {
+    return { refused: 'overlay-build is only available in source mode' };
+  }
+  const components = await deployComponents(workspace, { dryRun: true });
+  if (components.changed) {
+    return { refused: 'Furnace component deployments have pending changes' };
+  }
+  try {
+    const files = await planMaterializeChanges(project, await pinnedPristine(project), workspace);
+    return { files };
+  } catch (error: unknown) {
+    return { refused: toError(error).message };
+  }
+}
 
 /**
  * Brings a source-mode project's pool workspace to the checkout's owned

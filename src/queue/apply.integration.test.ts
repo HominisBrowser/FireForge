@@ -4,11 +4,12 @@ import { basename, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { parsePatch } from '../diff/index.js';
+import { parsePatch } from '../diff/model.js';
 import { commitAll, git, gitBytes, initRepo } from '../testing/git.js';
 import { makeTempDir, removeTempDir, useTempDir, writeTree } from '../testing/temp.js';
 import { applyToTree, applyWithRejects, replay, sparseTree, statesIn } from './apply.js';
-import { replayQueue, writeQueue } from './index.js';
+import { replayQueue } from './apply.js';
+import { writeQueue } from './queue.js';
 
 const dir = useTempDir();
 const FILE = 'browser/base/content/browser.js';

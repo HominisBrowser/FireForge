@@ -19,13 +19,9 @@ import { errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, readTextIfExists, walkFiles } from '../kernel/fs.js';
 import { globToRegExp } from '../kernel/glob.js';
 import { escapeRegExp } from '../kernel/text.js';
-import {
-  listTests,
-  mozBuildTestManifests,
-  supportUsers,
-  type TestFlavor,
-  testManifestFlavor,
-} from '../mozbuild/index.js';
+import { mozBuildTestManifests } from '../mozbuild/mozbuild.js';
+import { type TestFlavor, testManifestFlavor } from '../mozbuild/paths.js';
+import { listTests, supportUsers } from '../mozbuild/testManifest.js';
 
 /** The harness family a test belongs to, and the mach command that runs it. */
 export type Suite = 'mochitest' | 'xpcshell' | 'generic';
@@ -89,6 +85,8 @@ export interface TestRequest {
    * time, in the order planned.
    */
   browsers?: number;
+  /** Optional per-test-file historical duration weights (ms) used to balance browser chunks by time. */
+  weights?: ReadonlyMap<string, number>;
 }
 
 /**
@@ -498,50 +496,59 @@ function chunkUnits(
   return units;
 }
 
+/** Resolves per-unit weights: historical durations in ms when available, else unit file count. */
+function unitWeights(
+  units: readonly { path: string; suite: Suite }[][],
+  weights: ReadonlyMap<string, number> | undefined
+): number[] {
+  if (weights === undefined || weights.size === 0) return units.map((unit) => unit.length);
+  const known = [...weights.values()].sort((a, b) => a - b);
+  const fallback = known[Math.floor(known.length / 2)] ?? 1_000;
+  return units.map((unit) =>
+    Math.max(
+      1,
+      Math.round(unit.reduce((sum, test) => sum + (weights.get(test.path) ?? fallback), 0))
+    )
+  );
+}
+
 /**
  * Cuts resolved tests into the chunks that many browsers work through side
  * by side. The chunks follow each other in plan order and each is a run of
- * whole units ({@link chunkUnits}). There are as many chunks as browsers,
- * or as units when those are fewer; the largest holds as few files as any
- * such cut allows, and among the cuts that reach that the chunks are the
- * most even (the least sum of their squared sizes, the earliest cut first).
- * Tests that hold a `mach test` manifest are never cut: that harness binds
- * the ports it is given by default and runs beside no other.
- *
- * @param tests - Resolved tests, sorted
- * @param mode - The dispatch mode
- * @param browsers - The most chunks
- * @returns The tests of each chunk; one chunk when nothing is cut
+ * whole units ({@link chunkUnits}). When `weights` is supplied, chunks are
+ * balanced by total expected duration rather than raw file count.
  */
 export function cutChunks(
   tests: readonly { path: string; suite: Suite }[],
   mode: DispatchMode,
-  browsers: number
+  browsers: number,
+  weights?: ReadonlyMap<string, number>
 ): { path: string; suite: Suite }[][] {
   const whole = [[...tests]];
   if (browsers < 2 || tests.some((test) => test.suite === 'generic')) return whole;
   const units = chunkUnits(tests, mode);
   const count = Math.min(browsers, units.length);
   if (count < 2) return whole;
-  /** How many files the units before each unit hold. */
+  const sizes = unitWeights(units, weights);
+  /** Total weight of the units before each unit. */
   const before = [0];
-  for (const unit of units) before.push((before.at(-1) ?? 0) + unit.length);
+  for (const size of sizes) before.push((before.at(-1) ?? 0) + size);
   const held = (from: number, to: number): number => (before[to] ?? 0) - (before[from] ?? 0);
-  /** Whether a greedy cut with no chunk above `cap` files needs no more chunks than allowed. */
+  /** Whether a greedy cut with no chunk above `cap` needs no more chunks than allowed. */
   const fits = (cap: number): boolean => {
     let chunks = 0;
     let filled = Number.POSITIVE_INFINITY;
-    for (const unit of units) {
-      if (filled + unit.length > cap) {
+    for (const size of sizes) {
+      if (filled + size > cap) {
         chunks += 1;
         filled = 0;
       }
-      filled += unit.length;
+      filled += size;
     }
     return chunks <= count;
   };
-  let cap = Math.max(...units.map((unit) => unit.length));
-  let high = tests.length;
+  let cap = Math.max(...sizes);
+  let high = before.at(-1) ?? tests.length;
   while (cap < high) {
     const middle = Math.floor((cap + high) / 2);
     if (fits(middle)) high = middle;
@@ -684,7 +691,7 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
   const browsers = checkBrowsers(request);
   const tests = await resolveTests(engineDir, request.paths, request.exclude);
   const mode = request.dispatch ?? 'shards';
-  const cut = cutChunks(tests, mode, browsers);
+  const cut = cutChunks(tests, mode, browsers, request.weights);
   const chunks =
     cut.length < 2
       ? undefined

@@ -23,8 +23,9 @@ import { isInside, toPosixPath } from '../kernel/fs.js';
 import type { Transaction } from '../kernel/journal.js';
 import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
 import { editJsonText } from '../kernel/json-edit.js';
-import { configuredPath, type TrackedFiles } from '../project/index.js';
-import { isStringLiteral, parseJs, walkJs } from '../syntax/index.js';
+import type { TrackedFiles } from '../project/project.js';
+import { configuredPath } from '../project/project.js';
+import { isStringLiteral, parseJs, walkJs } from '../syntax/js.js';
 import {
   componentDir,
   ELEMENTS_URL,

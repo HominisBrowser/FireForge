@@ -10,16 +10,16 @@ import { describe, expect, it } from 'vitest';
 
 import { type FurnaceFixture, makeFurnaceFixture } from '../testing/furnace.js';
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
+import { loadFurnaceConfig } from './config.js';
+import { applyComponents } from './deploy.js';
 import {
-  applyComponents,
   createComponent,
-  loadFurnaceConfig,
   overrideComponent,
   removeComponent,
   renameComponent,
-  typingDrift,
   updateTypingFiles,
-} from './index.js';
+} from './operations.js';
+import { typingDrift } from './typing.js';
 
 const dir = useTempDir();
 

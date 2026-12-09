@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { FireForgeError } from '../kernel/errors.js';
 import type { Transaction } from '../kernel/journal.js';
-import type { TrackedFiles } from '../project/index.js';
+import type { TrackedFiles } from '../project/project.js';
 
 /** Tracked files held in memory. */
 interface MemoryFiles extends TrackedFiles {

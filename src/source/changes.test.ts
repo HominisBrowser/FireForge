@@ -4,11 +4,13 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { type ChangeSet, loadProject, textContent } from '../project/index.js';
+import { type ChangeSet, textContent } from '../project/changes.js';
+import { loadProject } from '../project/project.js';
 import { git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import { override, requireSourceMode, sourceChanges, sourceStatus, verifySource } from './index.js';
+import { sourceChanges, sourceStatus, verifySource } from './changes.js';
+import { override, requireSourceMode } from './edit.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';

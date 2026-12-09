@@ -8,14 +8,8 @@ import { acquireLock } from '../kernel/lock.js';
 import { git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import {
-  override,
-  readSourceFile,
-  restore,
-  updateOverride,
-  verifySource,
-  writeSourceFile,
-} from './index.js';
+import { verifySource } from './changes.js';
+import { override, readSourceFile, restore, updateOverride, writeSourceFile } from './edit.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';

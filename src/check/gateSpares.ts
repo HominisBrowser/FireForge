@@ -18,11 +18,13 @@
  * the cause, runs nothing of the gate, which says so in one line and is never
  * a red.
  */
-import { buildStaleness, ensureBuilt, type Workspace } from '../engine/index.js';
+import { ensureBuilt } from '../engine/build.js';
+import { buildStaleness } from '../engine/staleness.js';
+import type { Workspace } from '../engine/workspace.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { info } from '../kernel/log.js';
-import { withSpareWorkspace } from '../mode/index.js';
-import type { Project } from '../project/index.js';
+import { withSpareWorkspace } from '../mode/workspace.js';
+import type { Project } from '../project/project.js';
 
 /**
  * Whether an error is an interrupt, which ends the gate instead of being an
@@ -37,6 +39,8 @@ export const isInterrupt = (error: unknown): boolean =>
 /** What a gate asks of the spare workspaces it works in. */
 export interface SpareRun {
   project: Project;
+  /** Name of the workspace the gate already holds, excluded from spare candidates so it never waits on itself. */
+  ownWorkspace?: string | undefined;
   /** How long a build waits for the host build slot, in milliseconds. */
   waitMs: number | undefined;
   /** How long the gate waits in the line for its spares together, in milliseconds; absent when it takes only what is free. */
@@ -156,5 +160,5 @@ export function withSpares<T>(
     // Left out only once its lease is released, so another command can take it.
     return 'why' in spare.result ? passed(name, spare.result.why) : spare.result.value;
   };
-  return take([], []);
+  return take([], options.ownWorkspace === undefined ? [] : [options.ownWorkspace]);
 }

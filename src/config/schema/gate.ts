@@ -7,7 +7,7 @@
  * validator are closed.
  */
 import { type Infer, s, type Schema } from '../../kernel/schema.js';
-import { enginePath, positive, projectPath, text, uniqueBy } from './common.js';
+import { enginePath, positive, projectPath, text, uniqueBy } from './sections.js';
 
 /** Stands for the step's private output directory in a declared value. */
 export const ARTIFACTS_PLACEHOLDER = '{artifacts}';
@@ -302,6 +302,12 @@ const scenesSchema = s.object({
       'The gate.acceptance entry this comparison decides: owed exactly when a scene changed, was added or was removed'
     )
     .optional(),
+  recheckChanged: s
+    .boolean()
+    .describe(
+      'When true and a passing lane has only changed scenes (no added, removed or resized), re-run the capture once to clear transient paint flakes'
+    )
+    .default(false),
 });
 
 /** What a lane declares neutral that it does not set: a name not in its env, or an upload directory it has none of. */
@@ -521,6 +527,12 @@ const gateObject = s.object({
       'The most browsers one workspace of a gate has at work at once: lanes and stress runs are spread over that many and run beside each other up to it; a headed or quiet entry and a native test entry run alone in their workspace'
     )
     .default(1),
+  controlBrowsers: s
+    .int({ min: 1 })
+    .describe(
+      'The most overlay negative controls one workspace of a gate runs side by side, independent of gate.browsers (defaults to gate.browsers)'
+    )
+    .optional(),
   budgetMinutes: s
     .number({ min: 0 })
     .refine((minutes) => (minutes > 0 ? undefined : 'must be above 0'))

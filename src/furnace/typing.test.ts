@@ -6,7 +6,9 @@ import { describe, expect, it } from 'vitest';
 
 import { makeFurnaceFixture } from '../testing/furnace.js';
 import { useTempDir } from '../testing/temp.js';
-import { loadFurnaceConfig, typingDrift, updateTypingFiles } from './index.js';
+import { loadFurnaceConfig } from './config.js';
+import { updateTypingFiles } from './operations.js';
+import { typingDrift } from './typing.js';
 
 const dir = useTempDir();
 

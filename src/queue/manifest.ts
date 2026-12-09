@@ -18,7 +18,7 @@
  * {@link parseManifest} and converted in memory; the next write of the queue
  * stores the current format.
  */
-import { FIREFOX_PRODUCTS, type FirefoxProduct } from '../config/index.js';
+import { FIREFOX_PRODUCTS, type FirefoxProduct } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { isRecord, stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
@@ -152,12 +152,7 @@ export function patchFilename(entry: { order: number; name: string }): string {
   return `${String(entry.order).padStart(3, '0')}-${entry.name}.patch`;
 }
 
-/**
- * Whether a string is a valid patch name.
- *
- * @param name - The candidate
- */
-export function isPatchName(name: string): boolean {
+function isPatchName(name: string): boolean {
   return NAME_PATTERN.test(name);
 }
 
@@ -168,13 +163,7 @@ function invalid(source: string, message: string): FireForgeError {
   });
 }
 
-/**
- * Whether two stamps name the same release (two absent stamps do).
- *
- * @param a - A stamp
- * @param b - Another stamp
- */
-export function sameStamp(a: FirefoxStamp | undefined, b: FirefoxStamp | undefined): boolean {
+function sameStamp(a: FirefoxStamp | undefined, b: FirefoxStamp | undefined): boolean {
   return a?.product === b?.product && a?.version === b?.version;
 }
 

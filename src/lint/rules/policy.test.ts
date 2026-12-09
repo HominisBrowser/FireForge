@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { lintSteps } from '../../testing/lint.js';
 import { writeTree } from '../../testing/temp.js';
 import { useTempDir } from '../../testing/temp.js';
-import type { Finding } from '../index.js';
+import type { Finding } from '../rule.js';
 
 const ranges = [{ from: 1, to: 899, category: 'ui' }];
 const rules = ['upstream-allowlist', 'add-only', 'scope', 'policy-document-missing'];

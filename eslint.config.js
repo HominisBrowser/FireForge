@@ -43,9 +43,7 @@ const sharedRules = {
 const testFiles = ['src/**/*.test.ts', 'src/testing/**/*.ts'];
 
 // The layering in contributing/architecture.md. Each module lists the modules
-// it may import; everything else under src/ is refused. A module other than
-// kernel, cli and testing is imported only through its index.ts.
-const OPEN_MODULES = ['kernel', 'cli', 'testing'];
+// it may import; everything else under src/ is refused.
 const BASE = ['kernel', 'cli'];
 const SHARED = [...BASE, 'config', 'git', 'diff', 'mozbuild', 'syntax'];
 const FEATURE = [...SHARED, 'project'];
@@ -90,15 +88,6 @@ function layeringFor(moduleName, production) {
     patterns.push({
       regex: `^(?:\\.\\./)+(?:${refused.join('|')})/`,
       message: `src/${moduleName} may import only: ${[...allowed].join(', ')} (contributing/architecture.md).`,
-    });
-  }
-  const viaIndex = [...allowed].filter(
-    (name) => name !== moduleName && !OPEN_MODULES.includes(name)
-  );
-  if (viaIndex.length > 0) {
-    patterns.push({
-      regex: `^(?:\\.\\./)+(?:${viaIndex.join('|')})/(?!index\\.js$)`,
-      message: 'Import another module through its index.js, not its internal files.',
     });
   }
   const paths =

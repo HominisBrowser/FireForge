@@ -6,16 +6,16 @@ import { describe, expect, it } from 'vitest';
 
 import { git as testGit, initRepo } from '../testing/git.js';
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
+import { resolveRevision } from './repo.js';
 import {
   checkAttributes,
   cleanPaths,
   listFiles,
   reset,
-  resolveRevision,
   restorePaths,
   status,
   userExcludesFile,
-} from './index.js';
+} from './status.js';
 
 const dir = useTempDir();
 

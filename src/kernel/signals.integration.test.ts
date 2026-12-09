@@ -12,7 +12,7 @@ import { sourceUrl, type StartedProcess, startScript } from '../testing/script.j
 import { useTempDir } from '../testing/temp.js';
 import { exists } from './fs.js';
 import { readLockStatus } from './lock.js';
-import { isProcessAlive } from './process/index.js';
+import { isProcessAlive } from './process/identity.js';
 import { sleep } from './time.js';
 
 const dir = useTempDir();
@@ -45,7 +45,7 @@ async function command(body: string): Promise<StartedProcess> {
     `import { writeFileSync } from 'node:fs';
      import { transaction } from ${kernel('journal.ts')};
      import { withLock } from ${kernel('lock.ts')};
-     import { run } from ${kernel('process/index.ts')};
+     import { run } from ${kernel('process/spawn.ts')};
      import { installSignalHandlers, onShutdown } from ${kernel('signals.ts')};
      const dir = ${JSON.stringify(dir())};
      const never = new Promise(() => {});

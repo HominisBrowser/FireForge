@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { execFile, execFileSync } from 'node:child_process';
+import { rmSync } from 'node:fs';
+import { appendFile, cp } from 'node:fs/promises';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 
-import { type FileTree, writeTree } from './temp.js';
+import { type FileTree, makeTempDir, writeTree } from './temp.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -95,6 +98,35 @@ export async function commitAll(
   return (await git(cwd, ['rev-parse', 'HEAD'])).trim();
 }
 
+const PINNED_GIT_CONFIG = [
+  '[user]',
+  '\temail = fireforge@example.test',
+  '\tname = FireForge Tests',
+  '[core]',
+  '\tautocrlf = false',
+  '\teol = lf',
+  '[commit]',
+  '\tgpgsign = false',
+  '',
+].join('\n');
+
+let emptyGitTemplate: Promise<string> | undefined;
+
+/** Returns a cached, pre-initialized `.git` directory template to avoid spawning `git init` + 5× `git config` per test repo. */
+function getEmptyGitTemplate(): Promise<string> {
+  if (emptyGitTemplate !== undefined) return emptyGitTemplate;
+  emptyGitTemplate = (async () => {
+    const dir = await makeTempDir('fireforge-git-tpl-');
+    process.once('exit', () => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+    await git(dir, ['init', '--initial-branch', 'main']);
+    await appendFile(join(dir, '.git', 'config'), PINNED_GIT_CONFIG);
+    return join(dir, '.git');
+  })();
+  return emptyGitTemplate;
+}
+
 /**
  * Turns a directory into a real git repository with one commit holding
  * `files`. Identity and line endings are pinned, so hashes and patch bytes
@@ -111,11 +143,7 @@ export async function initRepo(
   options: CommitOptions = {}
 ): Promise<string> {
   await writeTree(directory, files);
-  await git(directory, ['init', '--initial-branch', 'main']);
-  await git(directory, ['config', 'user.email', 'fireforge@example.test']);
-  await git(directory, ['config', 'user.name', 'FireForge Tests']);
-  await git(directory, ['config', 'core.autocrlf', 'false']);
-  await git(directory, ['config', 'core.eol', 'lf']);
-  await git(directory, ['config', 'commit.gpgsign', 'false']);
+  const template = await getEmptyGitTemplate();
+  await cp(template, join(directory, '.git'), { recursive: true });
   return commitAll(directory, 'initial', options);
 }

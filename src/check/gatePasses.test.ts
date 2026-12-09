@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { loadProject, type Project } from '../project/index.js';
+import { loadProject, type Project } from '../project/project.js';
 import { makeEngineProject } from '../testing/engine.js';
 import { git, initRepo } from '../testing/git.js';
 import { TEST_PATHS } from '../testing/harness.js';
@@ -21,8 +21,8 @@ const PASSES = 'refs/fireforge/passes';
 
 /** Runs once before the next move of the passes ref, as another gate writing in that moment would. */
 const beforeMove = vi.hoisted(() => ({ hook: undefined as (() => Promise<void>) | undefined }));
-vi.mock('../git/index.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../git/index.js')>();
+vi.mock('../git/refs.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../git/refs.js')>();
   return {
     ...actual,
     updateRef: async (...args: Parameters<typeof actual.updateRef>) => {

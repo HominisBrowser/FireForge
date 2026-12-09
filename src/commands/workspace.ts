@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { arg, defineCommand, lockOptions, lockWaitMs, opt } from '../cli/command.js';
+import { readHostLocks } from '../engine/hostLocks.js';
 import {
   addWorkspace,
-  type OldWorkspace,
   type PoolWorkspace,
-  readHostLocks,
   removeWorkspace,
   removeWorkspacesFor,
   repairWorkspace,
-} from '../engine/index.js';
+} from '../engine/pool.js';
+import type { OldWorkspace } from '../engine/poolRenew.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { JsonObject } from '../kernel/json.js';
 import type { LockHolder, LockStatus } from '../kernel/lock.js';
 import { formatDuration } from '../kernel/time.js';
-import { buildNewWorkspace, listAllWorkspaces, renewWorkspaces } from '../mode/index.js';
-import { hostPaths, loadProject, loadProjectIfAny } from '../project/index.js';
+import { renewWorkspaces } from '../mode/renew.js';
+import { buildNewWorkspace, listAllWorkspaces } from '../mode/workspace.js';
+import { hostPaths, loadProject, loadProjectIfAny } from '../project/project.js';
 
 /** The options of every command that works in a workspace. */
 export const workspaceOptions = {

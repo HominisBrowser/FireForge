@@ -7,7 +7,8 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { build, type Workspace } from '../engine/index.js';
+import { build } from '../engine/build.js';
+import type { Workspace } from '../engine/workspace.js';
 import { makeEngineProject, makeProjectEngine } from './engine.js';
 import type { MachScript } from './firefox.js';
 import { type FileTree, writeTree } from './temp.js';

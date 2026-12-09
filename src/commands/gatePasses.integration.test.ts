@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import {
   makeEngineProject,
@@ -179,9 +179,9 @@ describe('fireforge gate and the passes of a lane at an ancestor', () => {
     const first = { commit: await refAt(at, VERIFIED) };
 
     const red = await redOnA(at);
-    // What the red gate passed is kept for every worktree: lane b at the red commit, nothing of a or c.
+    // What the red gate passed is kept for every worktree (including lane:c for exact-tree carry).
     const kept = await readPasses(at);
-    expect(Object.keys(kept.passes)).toEqual(['lane:a', 'lane:b']);
+    expect(Object.keys(kept.passes)).toEqual(['lane:a', 'lane:b', 'lane:c']);
     expect(kept.passes['lane:a']?.map((pass) => pass['commit'])).toEqual([first.commit]);
     expect(kept.passes['lane:b']?.map((pass) => pass['commit'])).toEqual([red, first.commit]);
 

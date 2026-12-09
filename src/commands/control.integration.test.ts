@@ -9,7 +9,8 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { applyFileDiff, parseLoosePatch } from '../diff/index.js';
+import { applyFileDiff } from '../diff/apply.js';
+import { parseLoosePatch } from '../diff/loose.js';
 import { ExitCode } from '../kernel/errors.js';
 import { cliJson, runCli } from '../testing/cli.js';
 import { makeEngineProject, makeProjectEngine } from '../testing/engine.js';

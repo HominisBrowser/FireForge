@@ -15,7 +15,7 @@ import { transaction } from '../kernel/journal.js';
 import * as log from '../kernel/log.js';
 import { type FurnaceFixture, makeFurnaceFixture } from '../testing/furnace.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { applyComponents, deploymentStatus } from './index.js';
+import { applyComponents, deploymentStatus } from './deploy.js';
 
 const dir = useTempDir();
 

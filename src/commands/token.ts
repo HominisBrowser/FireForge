@@ -1,30 +1,23 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { arg, defineCommand, lockOptions, lockWaitMs, opt } from '../cli/command.js';
 import type { CommandContext } from '../cli/context.js';
-import { loadFurnaceConfig } from '../furnace/index.js';
+import { loadFurnaceConfig } from '../furnace/config.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
+import { type OwnedFiles, ownedFiles } from '../mode/changes.js';
+import { editTracked, trackedFiles } from '../mode/tracked.js';
+import { withOwnedRead } from '../mode/workspace.js';
+import type { TrackedFiles } from '../project/project.js';
+import { loadProject, type Project } from '../project/project.js';
+import { addToken, type AddTokenResult, TOKEN_MODES, tokenName } from '../tokens/add.js';
+import { lintTokens, measureCoverage } from '../tokens/lint.js';
 import {
-  editTracked,
-  type OwnedFiles,
-  ownedFiles,
-  trackedFiles,
-  withOwnedRead,
-} from '../mode/index.js';
-import { loadProject, type Project, type TrackedFiles } from '../project/index.js';
-import {
-  addToken,
-  type AddTokenResult,
-  lintTokens,
   listTokens,
-  measureCoverage,
   readTokenFile,
-  TOKEN_MODES,
-  tokenName,
   type TokenSettings,
   tokenSettings,
   tokenValues,
-} from '../tokens/index.js';
+} from '../tokens/model.js';
 
 /** The project's token file and conventions. */
 interface TokenTarget {

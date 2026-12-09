@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ensureDir } from '../kernel/fs.js';
-import type { GreenRun } from '../test/index.js';
+import type { GreenRun } from '../test/control.js';
 import { useTempDir } from '../testing/temp.js';
 import { readGreens, recordGreen } from './gateBaselines.js';
 import type { GateEntry } from './record.js';

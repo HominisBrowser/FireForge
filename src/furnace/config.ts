@@ -11,15 +11,15 @@
  */
 import { join, posix } from 'node:path';
 
-import type { FireForgeConfig } from '../config/index.js';
+import type { FireForgeConfig } from '../config/schema/index.js';
 import { type ErrorDetails, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readTextIfExists } from '../kernel/fs.js';
 import type { Transaction } from '../kernel/journal.js';
 import { isRecord, type JsonObject, parseJson, stringifyJson } from '../kernel/json.js';
 import { editJsonText } from '../kernel/json-edit.js';
 import { type Infer, s } from '../kernel/schema.js';
-import type { ProjectPaths } from '../project/index.js';
-import { tokenSettingsKeys } from '../tokens/index.js';
+import type { ProjectPaths } from '../project/project.js';
+import { tokenSettingsKeys } from '../tokens/model.js';
 
 /** What Furnace needs of a project: its locations and its configuration. */
 export interface FurnaceProject {

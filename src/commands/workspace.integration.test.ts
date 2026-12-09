@@ -5,10 +5,12 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { engineLockPath, holdBrowserSlot, workspaceLockPath } from '../engine/index.js';
+import { holdBrowserSlot } from '../engine/hostLocks.js';
+import { workspaceLockPath } from '../engine/pool.js';
+import { engineLockPath } from '../engine/workspace.js';
 import { ExitCode } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
-import { hostPaths, type Project } from '../project/index.js';
+import { hostPaths, type Project } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
 import {

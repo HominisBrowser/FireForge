@@ -8,19 +8,13 @@ import { dirname, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { cliVersion, packageVersion } from '../cli/version.js';
-import { writeBlobs } from '../git/index.js';
+import { packageVersion, PROOF_SEMANTICS_VERSION } from '../cli/version.js';
+import { writeBlobs } from '../git/objects.js';
 import { hash } from '../kernel/hash.js';
-import { loadProject, type Project } from '../project/index.js';
-import {
-  cleanCheckout,
-  type ControlOutcome,
-  controlPin,
-  type ControlResult,
-  CONTROLS_REF,
-  readControlProofs,
-  recordControlRun,
-} from '../test/index.js';
+import { loadProject, type Project } from '../project/project.js';
+import type { ControlOutcome, ControlResult } from '../test/control.js';
+import { CONTROLS_REF, readControlProofs } from '../test/controlProofs.js';
+import { cleanCheckout, controlPin, recordControlRun } from '../test/controlRecord.js';
 import { git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -1309,7 +1303,7 @@ describe('controlStandings and the directory of the test', () => {
     await made.write({ ...DIFFS, 'src/browser/manifest.txt': 'first\nsecond\n', ...FILES });
     await made.commit('two controls beside each other');
     const caughtOn = await head(made.root);
-    const tool = await cliVersion();
+    const tool = PROOF_SEMANTICS_VERSION;
     const pin = controlPin(await made.load());
     // The checkout's record and the shared ref, as text: one run that caught each control.
     const record = join(made.root, '.fireforge/gate/controls.json');

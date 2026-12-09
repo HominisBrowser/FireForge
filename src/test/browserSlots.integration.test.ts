@@ -10,7 +10,8 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { holdBrowserSlot, readHostLocks, withQuiet, type Workspace } from '../engine/index.js';
+import { holdBrowserSlot, readHostLocks, withQuiet } from '../engine/hostLocks.js';
+import type { Workspace } from '../engine/workspace.js';
 import { tallyingWaits } from '../kernel/lock.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { readMachLog, scriptMach } from '../testing/firefox.js';

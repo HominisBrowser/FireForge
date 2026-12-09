@@ -34,11 +34,12 @@
 import { userInfo } from 'node:os';
 
 import { usageError } from '../cli/command.js';
-import { changedPaths, isAncestor, resolveRevision, userName } from '../git/index.js';
+import { changedPaths } from '../git/diff.js';
+import { isAncestor, resolveRevision, userName } from '../git/repo.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
-import type { Project } from '../project/index.js';
-import type { ScenesDocument } from '../scenes/index.js';
+import type { Project } from '../project/project.js';
+import type { ScenesDocument } from '../scenes/compare.js';
 import { deepEntryIds } from './gateEntries.js';
 import { cleanHead, type Head } from './gateHead.js';
 import { inputsHash } from './gateInputs.js';

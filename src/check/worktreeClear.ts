@@ -46,7 +46,8 @@
  */
 import { join, relative } from 'node:path';
 
-import { listWorkspaces } from '../engine/index.js';
+import { listWorkspaces } from '../engine/pool.js';
+import { listRefs } from '../git/refs.js';
 import {
   branchesInOperation,
   countAhead,
@@ -54,18 +55,19 @@ import {
   deleteBranch,
   describeOperation,
   isAncestor,
-  listRefs,
   operationInProgress,
   removeWorktree,
   resolveRevision,
-  userExcludesFile,
-} from '../git/index.js';
+} from '../git/repo.js';
+import { userExcludesFile } from '../git/status.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { exists, isInside, listDir, pathInfo, realPath } from '../kernel/fs.js';
 import type { JsonObject } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
-import { commandNamesRoot, listProcesses } from '../kernel/process/index.js';
-import { type Project, readCheckout } from '../project/index.js';
+import { listProcesses } from '../kernel/process/identity.js';
+import { commandNamesRoot } from '../kernel/process/listing.js';
+import type { Project } from '../project/project.js';
+import { readCheckout } from '../project/project.js';
 import { listProjectWorktrees, type WorktreeRow } from './worktrees.js';
 
 /** How long a worktree must have been unused before it is removed, unless the command says. */

@@ -28,7 +28,7 @@ import { hash } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { s } from '../kernel/schema.js';
 import { mapLimit } from '../kernel/time.js';
-import type { HostPaths } from '../project/index.js';
+import type { HostPaths } from '../project/project.js';
 import { sceneFile, sceneNames } from './compare.js';
 
 /** Sets kept per repository and lane. */

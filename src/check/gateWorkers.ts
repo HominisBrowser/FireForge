@@ -39,7 +39,7 @@
  * and then runs in turn as above: a clone links into the engine source, so
  * no clone may be at work while the engine holds a mutation.
  */
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { toError } from '../kernel/errors.js';
 import { info, logWhole, verbose } from '../kernel/log.js';
 import type { InTurn } from '../kernel/turns.js';
@@ -48,11 +48,11 @@ import {
   type ControlSession,
   controlSession,
   type GreenRun,
-  planKey,
   proveBaselines,
   settleControls,
-  type TestPlan,
-} from '../test/index.js';
+} from '../test/control.js';
+import type { TestPlan } from '../test/plan.js';
+import { planKey } from '../test/run.js';
 import type { Declared } from './gateEntries.js';
 import { isInterrupt, type SpareRun, withSpares } from './gateSpares.js';
 import type { GateEntry } from './record.js';
@@ -380,13 +380,13 @@ export async function runControls(
   const done = new Map<string, GateEntry>();
   if (controls.length === 0) return done;
   const wanted = Math.min(options.project.config.gate?.controlWorkers ?? 2, controls.length);
-  const own = newWorker(options.workspace, controlSession());
+  const own = newWorker(options.workspace, controlSession(options.workspace));
   await withSpares(options, wanted - 1, 'controls', async (spares) => {
-    const workers = [own, ...spares.map((spare) => newWorker(spare, controlSession()))];
+    const workers = [own, ...spares.map((spare) => newWorker(spare, controlSession(spare)))];
     await deal(controls, workers, options);
     const gate = options.project.config.gate;
     const overlay = gate?.controlOverlay === 'on';
-    const browsers = gate?.controlOverlay === 'on' ? gate.browsers : 1;
+    const browsers = overlay ? (gate.controlBrowsers ?? gate.browsers) : 1;
     // A control laid over a clone may wait for its turn at the engine while others run: its output is kept whole too.
     const together = workers.length > 1 || overlay;
     if (workers.length > 1) {
@@ -421,9 +421,15 @@ export async function runControls(
       // An interrupted gate builds nothing more: the next build of the workspace catches up.
       if (!halt.stopped) await whole(() => settle(worker, options));
     };
-    const ended = await Promise.allSettled(workers.map(work));
-    const failed = ended.find((result) => result.status === 'rejected');
-    if (failed !== undefined) throw toError(failed.reason);
+    try {
+      const ended = await Promise.allSettled(workers.map(work));
+      const failed = ended.find((result) => result.status === 'rejected');
+      if (failed !== undefined) throw toError(failed.reason);
+    } finally {
+      await Promise.all(
+        workers.map((worker) => worker.session.overlayPool?.close() ?? Promise.resolve())
+      );
+    }
   });
   return done;
 }

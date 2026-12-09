@@ -54,14 +54,15 @@
  * acceptances (`gateAccept.ts`), the repository's turns of the refs (`gateTurn.ts`)
  * and `gate status` (`gateStatus.ts`).
  */
-import { withHostAwake } from '../engine/index.js';
-import { isAncestor, resolveRevision, updateRef } from '../git/index.js';
+import { withHostAwake } from '../engine/hostLocks.js';
+import { updateRef } from '../git/refs.js';
+import { isAncestor, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { matchesGlob } from '../kernel/glob.js';
 import { info, verbose } from '../kernel/log.js';
-import { withWorkspace } from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import { type ControlRun, shareControlRun } from '../test/index.js';
+import { withWorkspace } from '../mode/workspace.js';
+import type { Project } from '../project/project.js';
+import { type ControlRun, shareControlRuns } from '../test/controlRecord.js';
 import { type CheckReport, runCheck } from './check.js';
 import { type OwedControl, owedControls } from './controls.js';
 import { acceptanceState, type NotOwed } from './gateAccept.js';
@@ -558,8 +559,8 @@ async function executeRun(
     await recorder.close();
     throw error;
   }
-  // Only now is it known that the controls ran on the commit: their proofs go to the other worktrees.
-  for (const run of proofs) await shareControlRun(project, run);
+  // Only now is it known that the controls ran on the commit: their proofs go to the other worktrees in one batch.
+  await shareControlRuns(project, proofs);
   // In the order the gate declares them, with the controls that were carried among those that ran.
   const position = (id: string): number => (planned.order ?? []).indexOf(id);
   const all = [

@@ -7,17 +7,12 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { captureWorktree } from '../git/index.js';
+import { captureWorktree } from '../git/capture.js';
 import { readTextIfExists } from '../kernel/fs.js';
-import { loadProject, type PatchProject } from '../project/index.js';
-import {
-  mutateQueue,
-  type PatchEntry,
-  type QueuePatch,
-  readQueue,
-  regeneratePatchBody,
-  requirePatchMode,
-} from '../queue/index.js';
+import { loadProject, type PatchProject } from '../project/project.js';
+import { regeneratePatchBody } from '../queue/baseline.js';
+import type { PatchEntry } from '../queue/manifest.js';
+import { mutateQueue, type QueuePatch, readQueue, requirePatchMode } from '../queue/queue.js';
 import { MINIMAL_CONFIG } from './config.js';
 import { writeSyntheticFirefox } from './firefox.js';
 import { commitAll, git, initRepo } from './git.js';

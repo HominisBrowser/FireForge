@@ -27,8 +27,9 @@
  *  - A path outside the engine (absolute, `..`, inside `.git`) is refused,
  *    and the working-tree apply refuses a path through a symlink.
  */
-import type { FileDiff, Patch } from '../diff/index.js';
-import { apply, type ApplyConflict, emptyTree, listTree, writeTree } from '../git/index.js';
+import type { FileDiff, Patch } from '../diff/model.js';
+import { apply, type ApplyConflict } from '../git/apply.js';
+import { emptyTree, listTree, writeTree } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { resolveContained } from '../kernel/fs.js';
 import { pathsOf, readQueue } from './queue.js';
@@ -189,32 +190,6 @@ export async function applyToTree(
   const second = await ladder(repo, cleared, patch.body, fuzz);
   if (!('tree' in second)) return refused(first.conflicts, first.message);
   return { applied: true, ...second, replaced: occupied.map((file) => file.path) };
-}
-
-/**
- * Takes a patch back out of a tree, index-only and exactly: the tree the
- * patch, applied, would turn into `tree`.
- *
- * @param repo - The repository holding the tree
- * @param tree - A tree holding the patch's result
- * @param patch - The patch
- */
-export async function unapplyFromTree(
-  repo: string,
-  tree: string,
-  patch: ApplicablePatch
-): Promise<TreeApplyOutcome> {
-  const problems = patchProblems(patch.diff);
-  if (problems.length > 0) {
-    return refused(
-      problems,
-      problems.map((problem) => `${problem.path}: ${problem.reason}`).join('\n')
-    );
-  }
-  const result = await apply(repo, patch.body, { target: { tree }, reverse: true });
-  return result.applied && result.tree !== undefined
-    ? { applied: true, tree: result.tree, fuzz: 0, replaced: [] }
-    : refused(result.conflicts, result.stderr.trim());
 }
 
 /** What {@link applyWithRejects} left in the working tree. */

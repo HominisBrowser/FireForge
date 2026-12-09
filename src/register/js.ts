@@ -17,7 +17,7 @@ import {
   parseJs,
   type Positioned,
   walkJs,
-} from '../syntax/index.js';
+} from '../syntax/js.js';
 
 const GUARD = /typeof\s+\w+\s*!==\s*"undefined"/;
 /** Words that cannot start an expression chain: `class.init` is a syntax error. */

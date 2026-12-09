@@ -1,31 +1,24 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { checkJson, renderCheck } from '../check/check.js';
+import { runGate } from '../check/gate.js';
+import { acceptGate } from '../check/gateAccept.js';
 import {
-  acceptGate,
-  checkJson,
-  clearAfterGate,
-  clearingJson,
-  DEEP_REF,
-  detachGate,
   gateFailure,
-  type GateStatus,
-  gateStatus,
   gateVerdict,
   owedJson,
-  type RefMove,
-  renderCheck,
-  renderClearing,
   renderDeep,
   renderGate,
   renderLanes,
   renderOwed,
-  runGate,
-  runningEntryJson,
-  VERIFIED_REF,
-  type WorktreeGate,
-} from '../check/index.js';
+} from '../check/gateReport.js';
+import { detachGate, type GateStatus, gateStatus } from '../check/gateStatus.js';
+import type { RefMove } from '../check/gateTurn.js';
+import { DEEP_REF, runningEntryJson, VERIFIED_REF } from '../check/record.js';
+import { clearAfterGate, clearingJson, renderClearing } from '../check/worktreeClear.js';
+import type { WorktreeGate } from '../check/worktrees.js';
 import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '../cli/command.js';
 import type { JsonObject } from '../kernel/json.js';
-import { loadProject } from '../project/index.js';
+import { loadProject } from '../project/project.js';
 import { workspaceOptions } from './workspace.js';
 
 const accept = defineCommand({

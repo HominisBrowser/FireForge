@@ -11,12 +11,14 @@ import {
   patchSizeBands,
   type PatchSizeTier,
   type SizeBands,
-} from '../../config/index.js';
-import type { FileDiff } from '../../diff/index.js';
+} from '../../config/schema/lint.js';
+import type { FileDiff } from '../../diff/model.js';
 import { matchesAnyGlob } from '../../kernel/glob.js';
-import type { OwnedChange } from '../../project/index.js';
-import { textContent } from '../../project/index.js';
-import { blankCssComments, blankJsCommentsParsed, fragmentExpansions } from '../../syntax/index.js';
+import type { OwnedChange } from '../../project/changes.js';
+import { textContent } from '../../project/changes.js';
+import { blankCssComments } from '../../syntax/css.js';
+import { fragmentExpansions } from '../../syntax/fragments.js';
+import { blankJsCommentsParsed } from '../../syntax/js.js';
 import { type Draft, isJsFile, isTestFile, type Rule, type RuleContext } from '../rule.js';
 
 type Band = 'notice' | 'warning' | 'error';

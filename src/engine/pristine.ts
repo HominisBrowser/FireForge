@@ -12,23 +12,17 @@
  */
 import { join } from 'node:path';
 
+import { captureWorktree } from '../git/capture.js';
+import { commitTree, listTree, readBlobs, type TreeEntry } from '../git/objects.js';
+import { listRefs, RECOVERY_REF_PREFIX, saveRecoverySnapshot, updateRef } from '../git/refs.js';
 import {
-  captureWorktree,
   cloneRepository,
-  commitTree,
   fetchCommit,
   initRepository,
   isRepository,
-  listRefs,
-  listTree,
-  readBlobs,
-  RECOVERY_REF_PREFIX,
   resolveRevision,
-  saveRecoverySnapshot,
   setConfig,
-  type TreeEntry,
-  updateRef,
-} from '../git/index.js';
+} from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
   appendText,
@@ -45,7 +39,7 @@ import { hashFile } from '../kernel/hash.js';
 import { isRecord, readJsonIfExists, writeJson } from '../kernel/json.js';
 import { tryAcquireLock, withLock } from '../kernel/lock.js';
 import { type Infer, s } from '../kernel/schema.js';
-import type { HostPaths, PatchProject } from '../project/index.js';
+import type { HostPaths, PatchProject } from '../project/project.js';
 import { type DownloadOptions, ensureArchive, extractArchive } from './archive.js';
 import { type FirefoxPin, pinKey } from './pin.js';
 import { OBJDIR_NAME, withEngineLock } from './workspace.js';

@@ -21,8 +21,8 @@
  */
 import { join, posix } from 'node:path';
 
-import { markerComment } from '../config/index.js';
-import { listTree, readBlobs } from '../git/index.js';
+import { markerComment } from '../config/schema/sections.js';
+import { listTree, readBlobs } from '../git/objects.js';
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
 import {
   listDir,
@@ -37,7 +37,8 @@ import { recoverJournal, transaction } from '../kernel/journal.js';
 import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
 import { type Infer, s } from '../kernel/schema.js';
-import { elementJarEntry, type JarFile } from '../register/index.js';
+import { JOURNALS, LOCKS } from '../project/project.js';
+import { elementJarEntry, type JarFile } from '../register/register.js';
 import {
   componentDir,
   type ComponentKind,
@@ -88,8 +89,8 @@ type DeploymentRecord = Infer<typeof DeploymentRecord>;
 type DeployedComponent = Infer<typeof DeployedComponent>;
 
 const RECORD_FILE = 'furnace-deployment.json';
-const JOURNAL_FILE = 'furnace-deployment.journal';
-const LOCK_DIR = 'furnace.lock';
+const JOURNAL_FILE = JOURNALS.furnaceDeploy;
+const LOCK_DIR = LOCKS.furnaceDeploy;
 
 /** Where one component stands against the engine. */
 export type ComponentDeployment = {

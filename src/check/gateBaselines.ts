@@ -19,7 +19,7 @@ import { toError } from '../kernel/errors.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { verbose } from '../kernel/log.js';
 import { s } from '../kernel/schema.js';
-import type { GreenRun } from '../test/index.js';
+import type { GreenRun } from '../test/control.js';
 import type { GateEntry } from './record.js';
 
 const GREEN_FILE = 'green.json';

@@ -7,16 +7,12 @@ import { describe, expect, it } from 'vitest';
 import { initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { parseApplyOutput } from './apply.js';
-import {
-  apply,
-  captureWorktree,
-  diffTrees,
-  listTree,
-  mergeFile,
-  reset,
-  resolveRevision,
-  status,
-} from './index.js';
+import { apply, mergeFile } from './apply.js';
+import { captureWorktree } from './capture.js';
+import { diffTrees } from './diff.js';
+import { listTree } from './objects.js';
+import { resolveRevision } from './repo.js';
+import { reset, status } from './status.js';
 
 const dir = useTempDir();
 const ORIGINAL = Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join('\n') + '\n';

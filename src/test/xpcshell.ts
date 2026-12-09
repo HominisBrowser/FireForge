@@ -33,7 +33,7 @@ import {
 } from '../kernel/fs.js';
 import { isRecord, parseJson } from '../kernel/json.js';
 import { info, warn } from '../kernel/log.js';
-import { defaultValue } from '../mozbuild/index.js';
+import { defaultValue } from '../mozbuild/testManifest.js';
 
 /** The variables the harness's Python reads its temporary directory from. */
 export const TEMP_ENV = ['TMPDIR', 'TEMP', 'TMP'] as const;

@@ -53,20 +53,15 @@
  */
 import { join, relative, sep } from 'node:path';
 
-import { readFirefoxPin } from '../config/index.js';
-import {
-  gitDir,
-  listRefs,
-  listWorktrees,
-  resolveRevision,
-  stagedAgainst,
-  status,
-} from '../git/index.js';
+import { readFirefoxPin } from '../config/load.js';
+import { listRefs } from '../git/refs.js';
+import { gitDir, listWorktrees, resolveRevision, stagedAgainst } from '../git/repo.js';
+import { status } from '../git/status.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { exists, realPath } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
-import { listProcesses } from '../kernel/process/index.js';
-import type { Project } from '../project/index.js';
+import { listProcesses } from '../kernel/process/identity.js';
+import type { Project } from '../project/project.js';
 import { type FirefoxPin, pinKey } from './pin.js';
 import {
   describe,

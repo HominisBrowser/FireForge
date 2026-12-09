@@ -11,7 +11,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { hostPaths } from '../project/index.js';
+import { hostPaths } from '../project/project.js';
 import { runCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { commitAll, git } from '../testing/git.js';

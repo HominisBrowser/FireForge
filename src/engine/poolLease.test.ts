@@ -7,7 +7,8 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 
-import { type Project, updateState } from '../project/index.js';
+import type { Project } from '../project/project.js';
+import { updateState } from '../project/state.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir } from '../testing/temp.js';
 import { addWorkspace, listWorkspaces, place, readWorkspace, workspaceRecord } from './pool.js';

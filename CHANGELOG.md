@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.65.0
+
+Landing gates, negative controls, and affected-test runs are dramatically faster, and FireForge itself is leaner and easier to maintain. Overlay negative controls reuse pooled copy-on-write application clones, start immediately on idle lane workers, bypass `./mach` via the object directory's Python harness when possible, and skip redundant tree snapshots and manifest re-reads. Standing lane passes carry across exact trees and cross-lane test-file edits, and proof/pass validity is decoupled from routine CLI patch bumps. Patch mode is simplified to public-repo export and apply-for-build (`download`, `import`, `build`, `run`, `package`, `status`), the obsolete pre-0.64 `migrate` upgrader is removed, and Windows CI is dropped.
+
+### Upgrading from 0.64
+
+- `fireforge migrate` and interactive patch-authoring commands (`resolve`, `re-export`, `patch`, `discard`, `reset`) are removed. Source mode is the authoring workflow; patch mode remains supported for public patch-queue distribution (`export` in source mode; `download`, `import`, `build`, `run`, `package`, `status` in patch mode).
+- `fireforge test --affected` now defaults to `--no-shard` (`one-browser`) when selecting more than one test file so large affected sets avoid spawning a separate browser per file. Pass `--shard` explicitly if per-file isolation is needed.
+- Proof and standing-pass invalidation now tracks an explicit `PROOF_SEMANTICS_VERSION` rather than the CLI package version, so routine FireForge upgrades no longer invalidate all standing control proofs and lane passes.
+- Windows CI jobs are removed from `.github/workflows/ci.yml` and `scripts/setup-rulesets.sh`. Re-run `scripts/setup-rulesets.sh` if updating repository branch rulesets.
+
+### Gate and Test Speed
+
+- **Fixed spare-workspace self-deadlock**: `withSpares` now excludes the gate's own held workspace (`ownWorkspace`) so single-workspace or saturated pools fail fast instead of stalling up to 10 minutes waiting on their own lease.
+- **Pooled CoW application clones & independent control concurrency**: `OverlayPool` reuses persistent APFS/CoW `.app` clones across overlay controls by restoring only the mutated symlinks between runs (`<1ms`), and `gate.controlBrowsers` allows running more concurrent overlay controls than `gate.browsers`.
+- **Idle-worker overlap for overlay controls**: When `gate.controlOverlay` is `"on"`, lane workers that finish early immediately start draining pending overlay controls while tail lanes wind down (holding off while a `quiet` lane is active).
+- **Eliminated `captureWorktree` storms and redundant `ps` sweeps**: `ControlSession` caches clean `engineTree` and `buildFresh` state across overlay controls; `selectProcesses` runs platform `ps` queries in parallel and `sweepRun` skips the confirmation scan when no stray processes were signalled.
+- **Direct Python harness bypass (`test.directHarness`)**: Defaults to `"auto"`, invoking `runtests.py` / `runxpcshelltests.py` directly via the object directory's virtualenv Python on already-built workspaces to cut ~4–8s of `./mach` startup per invocation, with automatic fallback to `./mach` if direct launch fails before tests start.
+- **Duration-weighted chunking**: Per-file rolling EWMA test durations are recorded under `~/.fireforge/durations/` and used to balance multi-browser chunks by predicted runtime instead of equal file count.
+- **Exact-tree & cross-lane test carry**: Non-deep lanes without `paths` record passes for exact-tree re-gates, and editing a test file owned by one lane no longer invalidates sibling lanes with broad `paths` globs.
+- **Batched git/proof operations & smarter caches**: `affectedTests` batches blob reads, `shareControlRuns` batches ref updates, `readInstallIndex` caches parsed install manifests by mtime+size, `checkjs` hashes only resolved specifiers per unit instead of busting on any module change, and `typecheck` caches clean project results by content hash.
+- **Front-end CoW overlay test runs (`fireforge test --overlay-build`)**: Tests changed symlinked front-end files over a CoW `.app` clone of a freshly built workspace without mutating `engine/` or rebuilding, falling back automatically to normal materialization when compiled, preprocessed, component, or test files changed.
+- **Native `gtest --control` & optional scene flake recheck**: `fireforge test --gtest <filter> --control <diff> --expect <label>` runs journaled negative controls against C++ googletest cases; `scenes.recheckChanged` enables one automatic stability re-capture when a lane produces only pixel-changed diffs.
+
+### Reliability & Codebase Maintenance
+
+- **Fixed `doctor --recover` lock mismatch**: Centralized journal and lock filenames (`JOURNALS` / `LOCKS` in `src/project/project.ts`) so `doctor --recover` acquires `furnace.lock` when recovering `furnace-deployment.journal` instead of the wrong lock.
+- **Fixed `watch` ABA signature race**: `watch` now pins its applied input signature only after a confirming no-op refresh whose inputs did not change mid-flight, preventing missed deletions when files appear between `signature()` and `refresh()`.
+- **Slimmer, modular codebase**: Consolidated `src/config/schema/` (17 → 4 files), `src/commands/` (33 → 12 domain files), `src/tokens/` (8 → 4 files), and small `project/` and `check/` helpers; dropped the `viaIndex` barrel rule (removing 19 pure re-export `index.ts` files) while keeping full `MODULE_IMPORTS` architectural layering and `dpdm` cycle checks.
+- **Faster test suite**: Eliminated 5× `git config` spawns per test repo via direct `.git/config` writes and added per-worker pristine and synthetic-engine repo template caching in `src/testing/`.
+
 ## 0.64.0
 
 Gates of several worktrees no longer undo each other, and a red gate no longer costs a whole gate on the fix. A gate waits for a gate of another worktree that could move the same ref, and a running gate stops as soon as a ref moves under it instead of finding out at its end. A lane that passed in full at an ancestor is not run again on a fix or merge commit that cannot have touched it. A lane can say that its environment and upload directory leave it a control's unmutated run. `fireforge check` keeps the whole output of a failed step, and `fireforge run --screenshot` takes a picture again.

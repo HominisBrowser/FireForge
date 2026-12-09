@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir } from '../testing/temp.js';
 import { build } from './build.js';

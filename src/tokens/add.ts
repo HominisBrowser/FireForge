@@ -7,9 +7,15 @@
  */
 import { usageError } from '../cli/command.js';
 import { FireForgeError } from '../kernel/errors.js';
-import { type CssBlock, parseCss, type Stylesheet } from '../syntax/index.js';
-import { appendToBlock, baseRoot, declarationsIn, isolateClose, terminateBefore } from './css.js';
-import { categories } from './model.js';
+import { type CssBlock, parseCss, type Stylesheet } from '../syntax/css.js';
+import {
+  appendToBlock,
+  baseRoot,
+  categories,
+  declarationsIn,
+  isolateClose,
+  terminateBefore,
+} from './model.js';
 
 /** How a token behaves in dark mode: it follows the platform, never changes, or has its own dark value. */
 export const TOKEN_MODES = ['auto', 'static', 'override'] as const;

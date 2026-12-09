@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { TextStep } from '../../testing/changes.js';
 import { lintSteps } from '../../testing/lint.js';
-import type { Finding } from '../index.js';
+import type { Finding } from '../rule.js';
 import { cssDeclarations, offScaleAtom } from './css.js';
 
 describe('raw-color-value', () => {

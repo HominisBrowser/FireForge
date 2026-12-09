@@ -16,22 +16,17 @@
  */
 import { join, relative } from 'node:path';
 
-import type { FirefoxConfig } from '../config/index.js';
-import { setConfigValue } from '../config/index.js';
-import type { Pristine } from '../engine/index.js';
-import {
-  git,
-  gitDir,
-  listTree,
-  objectFormat,
-  status,
-  type TreeEntry,
-  writeBlobs,
-} from '../git/index.js';
+import { setConfigValue } from '../config/edit.js';
+import type { FirefoxConfig } from '../config/schema/sections.js';
+import type { Pristine } from '../engine/pristine.js';
+import { listTree, type TreeEntry, writeBlobs } from '../git/objects.js';
+import { gitDir, objectFormat } from '../git/repo.js';
+import { git } from '../git/run.js';
+import { status } from '../git/status.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readBytes, toPosixPath } from '../kernel/fs.js';
 import { type Transaction, transaction } from '../kernel/journal.js';
-import type { SourceProject } from '../project/index.js';
+import type { SourceProject } from '../project/project.js';
 import { journalOf, withSourceLock } from './edit.js';
 import { mergeContent } from './merge.js';
 import { readPristineBlobs } from './objects.js';

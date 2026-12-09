@@ -8,11 +8,12 @@
  * then count as untracked here while `git status` calls the tree clean, so
  * cleanliness is judged with that one file read as well.
  */
-import type { Workspace } from '../engine/index.js';
-import { resolveRevision, status, userExcludesFile } from '../git/index.js';
+import type { Workspace } from '../engine/workspace.js';
+import { resolveRevision } from '../git/repo.js';
+import { status, userExcludesFile } from '../git/status.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import type { Project } from '../project/index.js';
-import { materializedFromCommit } from '../source/index.js';
+import type { Project } from '../project/project.js';
+import { materializedFromCommit } from '../source/consumed.js';
 
 /** The checked-out commit. */
 export interface Head {

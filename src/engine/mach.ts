@@ -20,7 +20,9 @@ import { join } from 'node:path';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, readTextIfExists, realPath } from '../kernel/fs.js';
 import { passthrough, warn } from '../kernel/log.js';
-import { backgroundCommand, type ProcessOwnership, run } from '../kernel/process/index.js';
+import { backgroundCommand } from '../kernel/process/priority.js';
+import { run } from '../kernel/process/spawn.js';
+import type { ProcessOwnership } from '../kernel/process/tree.js';
 import { disablesBootstrap, machErrorHints } from './machHints.js';
 import { machPython } from './python.js';
 import { installResourceGuard } from './resourceGuard.js';
@@ -63,6 +65,12 @@ export interface MachOptions {
    * others of the same caller. `onLine` still receives the raw line.
    */
   tag?: string;
+  /** Direct Python command bypassing `./mach` bootstrap while reusing process-group ownership and teardown. */
+  direct?: {
+    readonly python: string;
+    readonly args: readonly string[];
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  };
 }
 
 async function realPathIfExists(path: string): Promise<string> {
@@ -98,22 +106,28 @@ export async function runMach(
   options: MachOptions = {}
 ): Promise<MachResult> {
   const { engineDir } = workspace;
-  const mach = join(engineDir, 'mach');
-  if (!(await exists(mach))) {
-    throw new FireForgeError('engine-missing', `There is no mach in ${engineDir}`, {
-      exitCode: ExitCode.GENERAL_ERROR,
-      hint: 'Run "fireforge download", or "fireforge workspace repair <name>" for a pool workspace.',
+  let direct: { command: string; args: string[] };
+  let guard: Record<string, string> = {};
+  if (options.direct !== undefined) {
+    direct = { command: options.direct.python, args: [...options.direct.args] };
+  } else {
+    const mach = join(engineDir, 'mach');
+    if (!(await exists(mach))) {
+      throw new FireForgeError('engine-missing', `There is no mach in ${engineDir}`, {
+        exitCode: ExitCode.GENERAL_ERROR,
+        hint: 'Run "fireforge download", or "fireforge workspace repair <name>" for a pool workspace.',
+      });
+    }
+    const python = await machPython(engineDir);
+    guard = await installResourceGuard(engineDir, {
+      objDirs: [workspace.releaseObjDir],
+      env: { ...process.env, ...options.env },
     });
+    direct = { command: python, args: [mach, ...args] };
   }
-  const python = await machPython(engineDir);
-  const guard = await installResourceGuard(engineDir, {
-    objDirs: [workspace.releaseObjDir],
-    env: { ...process.env, ...options.env },
-  });
   // A command line may name either spelling of a directory behind a symlink.
   const roots = [engineDir, workspace.objDir, workspace.releaseObjDir];
   const anchors = [...new Set([...roots, ...(await Promise.all(roots.map(realPathIfExists)))])];
-  const direct = { command: python, args: [mach, ...args] };
   const launch =
     options.background === true ? backgroundCommand(direct.command, direct.args) : direct;
   if (launch === undefined) {
@@ -126,7 +140,7 @@ export async function runMach(
   const group: { tree?: ProcessOwnership; stopped: boolean } = { stopped: false };
   const result = await run(launch.command, launch.args, {
     cwd: engineDir,
-    env: { ...guard, ...options.env },
+    env: { ...guard, ...options.direct?.env, ...options.env },
     output: options.terminal === true ? 'inherit' : 'capture',
     processGroup: true,
     timeoutIsResult: true,

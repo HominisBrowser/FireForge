@@ -14,8 +14,10 @@
 import { basename, join } from 'node:path';
 
 import { cliVersion } from '../cli/version.js';
-import { readHostConfig } from '../engine/index.js';
-import { readBlobs, resolveRevision, updateRef, writeBlobs } from '../git/index.js';
+import { readHostConfig } from '../engine/hostLocks.js';
+import { readBlobs, writeBlobs } from '../git/objects.js';
+import { updateRef } from '../git/refs.js';
+import { resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, remove } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
@@ -28,11 +30,11 @@ import {
   tryAcquireLock,
 } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
-import { isProcessAlive } from '../kernel/process/index.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
 import { HOUR_MS, removable } from '../kernel/retention.js';
 import { type Infer, s } from '../kernel/schema.js';
-import type { Project } from '../project/index.js';
-import { sceneCounts } from '../scenes/index.js';
+import type { Project } from '../project/project.js';
+import { sceneCounts } from '../scenes/compare.js';
 
 /** The ref a passed gate moves. */
 export const VERIFIED_REF = 'refs/fireforge/verified';

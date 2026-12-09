@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { runGate } from './gate.js';
 
 /** Whether the host is held while the gate waits, at each wait it reaches. */
@@ -19,8 +19,8 @@ const seen = vi.hoisted(() => {
   return state;
 });
 
-vi.mock('../engine/index.js', async (original) => ({
-  ...(await original<typeof import('../engine/index.js')>()),
+vi.mock('../engine/hostLocks.js', async (original) => ({
+  ...(await original<typeof import('../engine/hostLocks.js')>()),
   withHostAwake: async <T>(_host: unknown, body: () => Promise<T>): Promise<T> => {
     seen.held += 1;
     try {

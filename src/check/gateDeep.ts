@@ -26,21 +26,17 @@
  */
 import { posix as posixPath } from 'node:path';
 
-import {
-  git,
-  isAncestor,
-  readBlobs,
-  resolveRevision,
-  updateRefs,
-  writeBlobs,
-} from '../git/index.js';
+import { readBlobs, writeBlobs } from '../git/objects.js';
+import { updateRefs } from '../git/refs.js';
+import { isAncestor, resolveRevision } from '../git/repo.js';
+import { git } from '../git/run.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { matchesAnyGlob, matchesGlob } from '../kernel/glob.js';
 import { parseJson, stringifyJson } from '../kernel/json.js';
 import { verbose, warn } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
-import type { Project } from '../project/index.js';
-import { isGlob, normalizeRequest } from '../test/index.js';
+import type { Project } from '../project/project.js';
+import { isGlob, normalizeRequest } from '../test/plan.js';
 import { declaredEntries, deepEntryIds } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { engineFiles } from './gateLanes.js';

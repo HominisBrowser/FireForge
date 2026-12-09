@@ -9,8 +9,9 @@
  * `changes.inGroup`; rules about what the engine ends up holding read the
  * net change per path through {@link OwnedFiles}.
  */
-import type { FireForgeConfig, LintRuleId } from '../config/index.js';
-import type { ChangeSet } from '../project/index.js';
+import type { FireForgeConfig } from '../config/schema/index.js';
+import type { LintRuleId } from '../config/schema/lint.js';
+import type { ChangeSet } from '../project/changes.js';
 import type { OwnedFiles } from './input.js';
 
 /** How much a finding matters. Only `error` fails a run; `warning` fails under `--max-warnings`. */

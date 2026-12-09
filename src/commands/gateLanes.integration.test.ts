@@ -8,11 +8,12 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { listWorkspaces, readHostLocks, withQuiet } from '../engine/index.js';
+import { readHostLocks, withQuiet } from '../engine/hostLocks.js';
+import { listWorkspaces } from '../engine/pool.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli, startCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog } from '../testing/firefox.js';

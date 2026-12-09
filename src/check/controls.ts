@@ -17,16 +17,17 @@
 import { posix as posixPath, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { changedPaths, readBlobs } from '../git/index.js';
+import { changedPaths } from '../git/diff.js';
+import { readBlobs } from '../git/objects.js';
 import { toError } from '../kernel/errors.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
 import { isRecord, parseJson } from '../kernel/json.js';
 import { mapLimit } from '../kernel/time.js';
-import type { EngineReader } from '../lint/index.js';
-import { checkoutEngine, mutationRoots } from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import { preflightControl } from '../test/index.js';
+import type { EngineReader } from '../lint/rule.js';
+import { checkoutEngine, mutationRoots } from '../mode/changes.js';
+import type { Project } from '../project/project.js';
+import { preflightControl } from '../test/controlDiff.js';
 import { controlStandings, type OwedControl, type StandingHead } from './proofs.js';
 import { isTestFile } from './testDirectory.js';
 import { harnessPaths, isScript, messagesOf, namesAFile, scriptLoads } from './testLoads.js';

@@ -15,13 +15,14 @@
  */
 import { basename, join, relative } from 'node:path';
 
-import type { Pristine } from '../engine/index.js';
-import { checkAttributes, listFiles, listTree, status, type TreeEntry } from '../git/index.js';
+import type { Pristine } from '../engine/pristine.js';
+import { listTree, type TreeEntry } from '../git/objects.js';
+import { checkAttributes, listFiles, status } from '../git/status.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { pathInfo, toPosixPath } from '../kernel/fs.js';
 import { readJsonIfExists } from '../kernel/json.js';
 import { mapLimit } from '../kernel/time.js';
-import type { SourceProject } from '../project/index.js';
+import type { SourceProject } from '../project/project.js';
 import {
   ancestorsOf,
   compareText,

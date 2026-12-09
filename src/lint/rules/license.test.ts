@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { licenseHeader } from '../../project/index.js';
+import { licenseHeader } from '../../project/license.js';
 import { lintSteps } from '../../testing/lint.js';
 import { acceptsCreatedHeader } from './license.js';
 

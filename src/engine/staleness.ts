@@ -34,19 +34,16 @@
  */
 import { join } from 'node:path';
 
-import {
-  captureWorktree,
-  changedPaths,
-  commitTree,
-  readBlobs,
-  resolveRevision,
-  updateRefs,
-} from '../git/index.js';
+import { captureWorktree } from '../git/capture.js';
+import { changedPaths } from '../git/diff.js';
+import { commitTree, readBlobs } from '../git/objects.js';
+import { updateRefs } from '../git/refs.js';
+import { resolveRevision } from '../git/repo.js';
 import { exists, readTextIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { type Infer, s } from '../kernel/schema.js';
-import { mozBuildChangesInstallsOnly } from '../mozbuild/index.js';
-import { defineStateSection, readStateIfReadable, updateState } from '../project/index.js';
+import { mozBuildChangesInstallsOnly } from '../mozbuild/mozbuild.js';
+import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
 import { deliveryOf, readInstallIndex } from './installManifests.js';
 import { renderMozconfig } from './mozconfig.js';
 import { findBrowserBinary, movedFrom } from './objdir.js';

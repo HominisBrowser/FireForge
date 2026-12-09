@@ -3,9 +3,9 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { engineLockPath } from '../engine/index.js';
+import { engineLockPath } from '../engine/workspace.js';
 import { acquireLock } from '../kernel/lock.js';
-import { hostPaths } from '../project/index.js';
+import { hostPaths } from '../project/project.js';
 import {
   makeEngineProject,
   makeSourceProject,
@@ -14,7 +14,7 @@ import {
 } from '../testing/engine.js';
 import { initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { checkoutEngine, checkoutLacks, mutationRoots } from './index.js';
+import { checkoutEngine, checkoutLacks, mutationRoots } from './changes.js';
 
 const dir = useTempDir();
 useMachSandbox();

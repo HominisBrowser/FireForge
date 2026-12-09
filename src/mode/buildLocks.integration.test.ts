@@ -9,15 +9,17 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { ensureBuilt, readHostLocks, readPoolWaiters } from '../engine/index.js';
+import { ensureBuilt } from '../engine/build.js';
+import { readHostLocks } from '../engine/hostLocks.js';
+import { readPoolWaiters } from '../engine/poolQueue.js';
 import { temporaryTransaction } from '../kernel/journal.js';
 import { acquireLock, type HeldLock } from '../kernel/lock.js';
-import type { SourceProject } from '../project/index.js';
+import type { SourceProject } from '../project/project.js';
 import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
 import { readMachLog } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
-import { withWorkspace } from './index.js';
+import { withWorkspace } from './workspace.js';
 
 const dir = useTempDir();
 const logged = useMachSandbox();

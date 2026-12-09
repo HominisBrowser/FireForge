@@ -6,9 +6,9 @@ import { promisify } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
-import { saveRecoverySnapshot } from '../git/index.js';
+import { saveRecoverySnapshot } from '../git/refs.js';
 import { hashFile } from '../kernel/hash.js';
-import { hostPaths, loadProject, type PatchProject } from '../project/index.js';
+import { hostPaths, loadProject, type PatchProject } from '../project/project.js';
 import { makeSyntheticFirefoxArchive } from '../testing/firefox.js';
 import { git } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';

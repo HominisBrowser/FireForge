@@ -9,8 +9,8 @@ import { posix } from 'node:path';
 import { usageError } from '../cli/command.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { escapeRegExp } from '../kernel/text.js';
-import type { TrackedFiles } from '../project/index.js';
-import { lineStart } from '../syntax/index.js';
+import type { TrackedFiles } from '../project/project.js';
+import { lineStart } from '../syntax/js.js';
 import { EditSession, type Plan, type PlanStep } from './files.js';
 import {
   addDestroy,

@@ -9,8 +9,9 @@
  */
 import { join } from 'node:path';
 
-import type { Pristine } from '../engine/index.js';
-import { changedPaths, listTree, readBlobs, type TreeEntry } from '../git/index.js';
+import type { Pristine } from '../engine/pristine.js';
+import { changedPaths } from '../git/diff.js';
+import { listTree, readBlobs, type TreeEntry } from '../git/objects.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, writeFile } from '../kernel/fs.js';
 import { completedAttributes } from './merge.js';

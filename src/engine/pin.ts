@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** The pin: which Firefox release a project builds on, and the name host state files it under. */
-import type { FirefoxConfig } from '../config/index.js';
+import type { FirefoxConfig } from '../config/schema/sections.js';
 
 /** The `firefox` section of a project's configuration. */
 export type FirefoxPin = FirefoxConfig;

@@ -7,13 +7,13 @@
  */
 import { join } from 'node:path';
 
-import { readHostConfig } from '../engine/index.js';
+import { readHostConfig } from '../engine/hostLocks.js';
 import { toError } from '../kernel/errors.js';
 import { ensureDir, listDir, pathInfo, remove, writeFile } from '../kernel/fs.js';
 import { randomId } from '../kernel/hash.js';
 import { warn } from '../kernel/log.js';
 import { HOUR_MS, removable } from '../kernel/retention.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 
 /** The logs of one check run. */
 export interface CheckLogs {

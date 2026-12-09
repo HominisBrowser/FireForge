@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { updateRef, writeBlobs } from '../git/index.js';
+import { writeBlobs } from '../git/objects.js';
+import { updateRef } from '../git/refs.js';
 import { git, initRepo } from '../testing/git.js';
 import { useTempDir } from '../testing/temp.js';
 import {

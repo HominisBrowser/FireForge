@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FireForgeError } from '../kernel/errors.js';
 import { readLockStatus } from '../kernel/lock.js';
-import { isProcessAlive, terminateByIdentity } from '../kernel/process/index.js';
+import { isProcessAlive, terminateByIdentity } from '../kernel/process/identity.js';
 import { sleep } from '../kernel/time.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -34,8 +34,8 @@ import {
   sweepRun,
 } from './host.js';
 
-vi.mock('../kernel/process/index.js', async (importOriginal) => {
-  const original = await importOriginal<typeof import('../kernel/process/index.js')>();
+vi.mock('../kernel/process/identity.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../kernel/process/identity.js')>();
   return { ...original, terminateByIdentity: vi.fn(original.terminateByIdentity) };
 });
 

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { git, gitBytes, gitResult, withPrivateIndex } from './index.js';
+import { git, gitBytes, gitResult, withPrivateIndex } from './run.js';
 import { chunkPaths, nulFields } from './run.js';
 
 const dir = useTempDir();

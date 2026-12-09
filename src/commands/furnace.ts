@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { arg, defineCommand, lockOptions, lockWaitMs, opt } from '../cli/command.js';
 import type { CommandContext } from '../cli/context.js';
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
+import { loadFurnaceConfig } from '../furnace/config.js';
+import { type DeploymentResult, deploymentStatus } from '../furnace/deploy.js';
+import { componentDiff } from '../furnace/diff.js';
+import type { EditResult } from '../furnace/edit.js';
 import {
-  componentDiff,
   createComponent,
-  type DeploymentResult,
-  deploymentStatus,
-  type EditResult,
-  loadFurnaceConfig,
   overrideComponent,
   removeComponent,
   renameComponent,
-  TEST_STYLES,
-  typingDrift,
   updateTypingFiles,
-  validateComponents,
-  validationPasses,
-} from '../furnace/index.js';
+} from '../furnace/operations.js';
+import { TEST_STYLES } from '../furnace/scaffold.js';
+import { typingDrift } from '../furnace/typing.js';
+import { validateComponents, validationPasses } from '../furnace/validate.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { deployComponents, trackedFiles, withWorkspace } from '../mode/index.js';
-import { loadProject, type Project, type TrackedFiles } from '../project/index.js';
+import { trackedFiles } from '../mode/tracked.js';
+import { deployComponents, withWorkspace } from '../mode/workspace.js';
+import type { TrackedFiles } from '../project/project.js';
+import { loadProject, type Project } from '../project/project.js';
 import { workspaceOptions } from './workspace.js';
 
 interface FurnaceTarget {

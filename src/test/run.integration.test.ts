@@ -11,10 +11,11 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { build, type Workspace } from '../engine/index.js';
+import { build } from '../engine/build.js';
+import type { Workspace } from '../engine/workspace.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
-import { isProcessAlive } from '../kernel/process/index.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
 import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';

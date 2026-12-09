@@ -2,9 +2,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { memoryFiles } from '../testing/files.js';
-import { measureCoverage } from './coverage.js';
-import { lintTokens } from './lint.js';
-import type { OwnedFiles, TokenSettings } from './settings.js';
+import { lintTokens, measureCoverage, siblingSheets } from './lint.js';
+import { type OwnedFiles, type TokenSettings, tokenSettings } from './model.js';
 
 const TOKEN_FILE = 'browser/themes/shared/acme-tokens.css';
 
@@ -182,12 +181,57 @@ describe('measureCoverage', () => {
     expect(report.foreignDeclarations).toEqual(['--stray']);
   });
 
-  it('is fully covered when there is nothing to cover', async () => {
+  it('is fully covered when there is nothing to cover and ignores non-value colors', async () => {
     const report = await measureCoverage(
       TOKEN_FILE,
-      owned({ 'a.css': 'a { color: red; }' }),
+      owned({
+        'a.css':
+          '/* #fff */\n#add-button, #fade-in { gap: 0 }\n.a { color: red; content: "#fff"; filter: url(#bee); }\n',
+      }),
       SETTINGS
     );
-    expect(report.percent).toBe(100);
+    expect(report).toMatchObject({ rawColors: 0, percent: 100, foreignDeclarations: [] });
+  });
+});
+
+describe('siblingSheets', () => {
+  const plain = (siblings: Map<string, Set<string>>): Record<string, string[]> =>
+    Object.fromEntries([...siblings].map(([sheet, set]) => [sheet, [...set].sort()]));
+
+  it('pairs linked sheets through jar.mn, relative URLs, @import, and configured globs', async () => {
+    const files = owned({
+      'browser/base/jar.mn':
+        'browser.jar:\n  content/browser/a.css  (content/a.css)\n  skin/classic/browser/b.css  (content/b.css)\n',
+      'browser/base/content/doc.xhtml': [
+        '<?xml-stylesheet href="chrome://browser/content/a.css"?>',
+        '<html:link rel="stylesheet" href="chrome://browser/skin/b.css"/>',
+        '<link rel="stylesheet" href="c.css">',
+      ].join('\n'),
+      'browser/base/content/a.css': '',
+      'browser/base/content/b.css': '',
+      'browser/base/content/c.css': '',
+      'x/main.css': '/* @import "gone.css"; */\n@import url(parts/one.css);\n',
+      'x/parts/one.css': '',
+      'y/panel.css': '',
+      'y/base.css': '',
+    });
+    const sheets = [
+      'browser/base/content/a.css',
+      'browser/base/content/b.css',
+      'browser/base/content/c.css',
+      'x/main.css',
+      'x/parts/one.css',
+      'y/panel.css',
+      'y/base.css',
+    ];
+    const settings = tokenSettings({ tokenSiblingSheets: { 'y/p*.css': ['y/base.css'] } }, 'acme');
+    expect(plain(await siblingSheets(files, sheets, settings))).toEqual({
+      'browser/base/content/a.css': ['browser/base/content/b.css', 'browser/base/content/c.css'],
+      'browser/base/content/b.css': ['browser/base/content/a.css', 'browser/base/content/c.css'],
+      'browser/base/content/c.css': ['browser/base/content/a.css', 'browser/base/content/b.css'],
+      'x/main.css': ['x/parts/one.css'],
+      'x/parts/one.css': ['x/main.css'],
+      'y/panel.css': ['y/base.css'],
+    });
   });
 });

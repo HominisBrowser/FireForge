@@ -16,25 +16,25 @@
  */
 import { isAbsolute, join, relative } from 'node:path';
 
-import type { Pristine } from '../engine/index.js';
+import type { Pristine } from '../engine/pristine.js';
+import { mergeFile } from '../git/apply.js';
+import { listTree, readBlobs } from '../git/objects.js';
 import {
   getConfig,
-  git,
-  listTree,
   listWorktrees,
   matchConfig,
-  mergeFile,
-  readBlobs,
   removeConfigSection,
   resolveRevision,
   setConfig,
-} from '../git/index.js';
+} from '../git/repo.js';
+import { git } from '../git/run.js';
 import { toError } from '../kernel/errors.js';
 import { exists, readBytes, readTextIfExists, toPosixPath, writeFile } from '../kernel/fs.js';
 import { parseJson } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
 import { escapeRegExp } from '../kernel/text.js';
-import { type SourceProject, textContent } from '../project/index.js';
+import { textContent } from '../project/changes.js';
+import type { SourceProject } from '../project/project.js';
 import { readPristineBlobs } from './objects.js';
 import { overrideRecordSchema } from './records.js';
 import { layoutOf, recordFile } from './tree.js';

@@ -12,9 +12,12 @@ import { describe, expect, it } from 'vitest';
 
 import { exists } from '../kernel/fs.js';
 import { sleep } from '../kernel/time.js';
-import { checkoutEngine, deployComponents, mutationRoots, withWorkspace } from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import { planTests, preflightControl, runControl } from '../test/index.js';
+import { checkoutEngine, mutationRoots } from '../mode/changes.js';
+import { deployComponents, withWorkspace } from '../mode/workspace.js';
+import type { Project } from '../project/project.js';
+import { runControl } from '../test/control.js';
+import { preflightControl } from '../test/controlDiff.js';
+import { planTests } from '../test/plan.js';
 import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing/engine.js';
 import { scriptMach } from '../testing/firefox.js';
 import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';

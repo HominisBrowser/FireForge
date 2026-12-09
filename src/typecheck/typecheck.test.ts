@@ -6,14 +6,14 @@ import { describe, expect, it } from 'vitest';
 import { engineFiles, textChangeSet, type TextStep } from '../testing/changes.js';
 import { testConfig } from '../testing/config.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { explainTypecheck } from './explain.js';
 import {
-  explainTypecheck,
   renderTypecheckReport,
   runTypecheck,
   type TypecheckReport,
   type TypecheckRequest,
   typecheckVerdict,
-} from './index.js';
+} from './typecheck.js';
 
 const dir = useTempDir();
 
@@ -283,6 +283,38 @@ describe('runTypecheck', () => {
     expect(
       report.projects.map((result) => [result.project, result.filesChecked, result.issues.length])
     ).toEqual([['a/jsconfig.json', 1, 0]]);
+  });
+
+  it('invalidates the project cache when a file is added or an extended base config changes', async () => {
+    await writeTree(dir(), {
+      'project/base.json': JSON.stringify({
+        compilerOptions: { checkJs: true, strictNullChecks: false },
+      }),
+      'project/sub/jsconfig.json': JSON.stringify({
+        extends: '../base.json',
+        include: ['*.js'],
+      }),
+      'project/sub/a.js': '/** @type {string} */\nconst s = null;\nexport const ok = s;\n',
+    });
+    const req = request({ typecheck: { projects: ['sub/jsconfig.json'] } });
+    // Clean under strictNullChecks: false -> cached.
+    expect(issues(await runTypecheck(req))).toEqual([]);
+
+    // Adding a new broken file matching include must invalidate the cached clean result.
+    await writeTree(dir(), {
+      'project/sub/b.js': '/** @type {number} */\nexport const bad = "nope";\n',
+    });
+    expect(issues(await runTypecheck(req)).map((row) => row[1])).toEqual(['sub/b.js']);
+
+    // Remove the broken file, re-cache clean, then flip strictNullChecks in the extended base config.
+    await writeTree(dir(), { 'project/sub/b.js': 'export const bad = 1;\n' });
+    expect(issues(await runTypecheck(req))).toEqual([]);
+    await writeTree(dir(), {
+      'project/base.json': JSON.stringify({
+        compilerOptions: { checkJs: true, strictNullChecks: true },
+      }),
+    });
+    expect(issues(await runTypecheck(req)).map((row) => row[1])).toEqual(['sub/a.js']);
   });
 });
 

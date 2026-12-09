@@ -6,16 +6,11 @@ import { describe, expect, it } from 'vitest';
 
 import { git as testGit, gitBytes as testGitBytes, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import {
-  captureWorktree,
-  changedPaths,
-  diffTrees,
-  emptyTree,
-  git,
-  initRepository,
-  resolveRevision,
-  writeTree as writeTreeObject,
-} from './index.js';
+import { captureWorktree } from './capture.js';
+import { changedPaths, diffTrees } from './diff.js';
+import { emptyTree, writeTree as writeTreeObject } from './objects.js';
+import { initRepository, resolveRevision } from './repo.js';
+import { git } from './run.js';
 
 const dir = useTempDir();
 const LATIN1 = Buffer.from('caf\xe9=Caf\xe9\ngr\xfcsse=Gr\xfcsse\n', 'latin1');

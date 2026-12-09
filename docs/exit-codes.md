@@ -109,10 +109,7 @@ The clearing a verified gate runs under `worktree.clear: "after-gate"` never cha
 | Result                                                                                                                                                                                                                          | Exit |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---: |
 | `status --check` with something unaccounted for (`status-not-clean`); the JSON report is written first                                                                                                                          |    1 |
-| `migrate` stopped by a key or file that needs a decision (`migrate-blocked`); nothing was written                                                                                                                               |    2 |
-| `migrate` or `migrate --to-source` on a tree with uncommitted changes (`migrate-needs-clean-tree`)                                                                                                                              |    4 |
 | `run` whose browser ended abnormally (`browser-exited`), or a `run --screenshot` whose browser ended without writing the file (`screenshot-missing`)                                                                            |    5 |
-| `migrate --to-source` with a `src/` or `.fireforge-sources/` that is not an empty directory, or a `patches/` holding files of no patch (`migrate-destination-occupied`)                                                         |    8 |
 | `furnace validate` found an error, or more warnings than `--max-warnings` (`furnace-validation-failed`); `furnace types --check` found a generated file out of date (`furnace-typing-drift`); each writes its JSON report first |    9 |
 
 ### `doctor`

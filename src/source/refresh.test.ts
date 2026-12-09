@@ -7,7 +7,9 @@ import { describe, expect, it } from 'vitest';
 import { git, gitBytes } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import { override, refreshPin, verifySource } from './index.js';
+import { verifySource } from './changes.js';
+import { override } from './edit.js';
+import { refreshPin } from './refresh.js';
 
 const dir = useTempDir();
 const TEXT = Array.from({ length: 15 }, (_, index) => `line ${index + 1}\n`).join('');

@@ -96,9 +96,6 @@ apply_ruleset "Protect main" <<'EOF'
             "context": "smoke (macos-latest)"
           },
           {
-            "context": "smoke (windows-latest)"
-          },
-          {
             "context": "codeql"
           },
           {

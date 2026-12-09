@@ -14,7 +14,8 @@
 import { join, posix } from 'node:path';
 
 import { listDir, readTextIfExists } from '../kernel/fs.js';
-import { listTests, manifestPrefs, testManifestFlavor } from '../mozbuild/index.js';
+import { testManifestFlavor } from '../mozbuild/paths.js';
+import { listTests, manifestPrefs } from '../mozbuild/testManifest.js';
 
 /** How far above a test its manifest may sit, as the planner reads them. */
 const MANIFEST_DEPTH = 4;

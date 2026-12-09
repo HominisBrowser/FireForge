@@ -11,33 +11,36 @@
  */
 import { dirname, isAbsolute, join, relative } from 'node:path';
 
-import type { FireForgeConfig, TypecheckConfig } from '../config/index.js';
+import type { FireForgeConfig } from '../config/schema/index.js';
+import type { TypecheckConfig } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import {
   ensureDir,
   exists,
   isInside,
   listDir,
+  readBytesIfExists,
   readLink,
   remove,
   toPosixPath,
   writeLink,
 } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import type { JsonObject } from '../kernel/json.js';
+import { type JsonObject, readJsonIfExists, writeJson } from '../kernel/json.js';
+import { s } from '../kernel/schema.js';
+import type { EngineReader, Finding } from '../lint/rule.js';
+import { checkOwnedTypes } from '../lint/run.js';
 import {
-  checkOwnedTypes,
   compilerFailure,
   composeShim,
-  type EngineReader,
-  type Finding,
   judgeDiagnostic,
   loadTypeScript,
   type Shim,
   type TypeScript,
   withGeckoDomTypes,
-} from '../lint/index.js';
-import { type ChangeSet, configuredPath, projectPaths } from '../project/index.js';
+} from '../lint/typescript.js';
+import type { ChangeSet } from '../project/changes.js';
+import { configuredPath, projectPaths } from '../project/project.js';
 
 /** What a typecheck run reads. */
 export interface TypecheckRequest {
@@ -247,21 +250,61 @@ export function optsOut(parsed: import('typescript').ParsedCommandLine): boolean
   return parsed.options.checkJs === false;
 }
 
-function checkProject(run: ProjectRun, configFile: string): ProjectResult {
-  const { ts, project } = run;
-  const read = parseProject(ts, configFile);
-  if ('problem' in read) {
-    const judged = {
-      severity: 'error' as const,
-      message: ts.flattenDiagnosticMessageText(read.problem.messageText, '\n'),
-    };
-    return {
-      project,
-      filesChecked: 0,
-      issues: [diagnosticIssue(run, read.problem, judged, configFile)],
-    };
+const projectCacheSchema = s.object({
+  version: s.literal(1),
+  filesChecked: s.int({ min: 0 }),
+  inputs: s.record(s.string()),
+  issues: s.array(
+    s.object({
+      path: s.string(),
+      line: s.int(),
+      column: s.int(),
+      code: s.int(),
+      severity: s.enum(['error', 'warning']),
+      message: s.string(),
+    })
+  ),
+});
+
+async function readProjectCache(
+  cacheDir: string | undefined,
+  key: string,
+  project: string
+): Promise<ProjectResult | undefined> {
+  if (cacheDir === undefined) return undefined;
+  const cached = await readJsonIfExists(
+    join(cacheDir, 'projects', `${key}.json`),
+    projectCacheSchema
+  ).catch(() => undefined);
+  if (cached === undefined) return undefined;
+  for (const [filePath, digest] of Object.entries(cached.inputs)) {
+    const bytes = await readBytesIfExists(filePath);
+    if (bytes === undefined || hash(bytes) !== digest) return undefined;
   }
-  const { parsed } = read;
+  return { project, filesChecked: cached.filesChecked, issues: cached.issues };
+}
+
+async function writeProjectCache(
+  cacheDir: string | undefined,
+  key: string,
+  result: ProjectResult,
+  inputs: Record<string, string>
+): Promise<void> {
+  if (cacheDir === undefined) return;
+  await writeJson(join(cacheDir, 'projects', `${key}.json`), {
+    version: 1,
+    filesChecked: result.filesChecked,
+    inputs,
+    issues: result.issues,
+  }).catch(() => undefined);
+}
+
+function checkProject(
+  run: ProjectRun,
+  configFile: string,
+  parsed: import('typescript').ParsedCommandLine
+): { result: ProjectResult; inputs: Record<string, string>; cacheable: boolean } {
+  const { ts, project } = run;
   const issues: TypecheckIssue[] = [];
   const shimPath = join(dirname(configFile), `.fireforge-${run.shim.fileName}`).replaceAll(
     '\\',
@@ -289,7 +332,7 @@ function checkProject(run: ProjectRun, configFile: string): ProjectResult {
         'warning'
       )
     );
-    return { project, filesChecked: 0, issues };
+    return { result: { project, filesChecked: 0, issues }, inputs: {}, cacheable: false };
   }
   const options: import('typescript').CompilerOptions = {
     ...parsed.options,
@@ -321,7 +364,9 @@ function checkProject(run: ProjectRun, configFile: string): ProjectResult {
   };
   // Semantic diagnostics are asked file by file, so a compiler that throws names the file it was on.
   const semantic: import('typescript').Diagnostic[] = [];
+  const inputs: Record<string, string> = {};
   let checking: string | undefined;
+  let cacheable = true;
   try {
     const program = ts.createProgram([...parsed.fileNames, shimPath], options, host);
     for (const diagnostic of [
@@ -332,15 +377,24 @@ function checkProject(run: ProjectRun, configFile: string): ProjectResult {
       keep(diagnostic, isResolved);
     }
     for (const file of program.getSourceFiles()) {
+      if (file.fileName !== shimPath && !file.fileName.includes('/node_modules/typescript/')) {
+        // Hash the exact source text TypeScript compiled, never re-reading disk after checking.
+        inputs[file.fileName] = hash(file.getFullText());
+      }
       checking = file.fileName;
       semantic.push(...program.getSemanticDiagnostics(file));
     }
   } catch (error: unknown) {
+    cacheable = false;
     const where = checking === undefined ? project : displayPath(run.request, run.layout, checking);
     issues.push(fileIssue(where, compilerFailure(error, `project ${project}`)));
   }
   for (const diagnostic of ts.sortAndDeduplicateDiagnostics(semantic)) keep(diagnostic, isResolved);
-  return { project, filesChecked: parsed.fileNames.length, issues };
+  return {
+    result: { project, filesChecked: parsed.fileNames.length, issues },
+    inputs,
+    cacheable,
+  };
 }
 
 /**
@@ -385,19 +439,52 @@ export async function runTypecheck(request: TypecheckRequest): Promise<Typecheck
         });
         continue;
       }
-      results.push(
-        checkProject(
-          {
-            ts,
-            request,
-            layout,
-            project,
-            shim,
-            undefinedIdentifiers: settings?.undefinedIdentifiers ?? 'warning',
-          },
-          configFile
-        )
+      const undefinedIdentifiers = settings?.undefinedIdentifiers ?? 'warning';
+      const runInfo: ProjectRun = {
+        ts,
+        request,
+        layout,
+        project,
+        shim,
+        undefinedIdentifiers,
+      };
+      const read = parseProject(ts, configFile);
+      if ('problem' in read) {
+        const judged = {
+          severity: 'error' as const,
+          message: ts.flattenDiagnosticMessageText(read.problem.messageText, '\n'),
+        };
+        results.push({
+          project,
+          filesChecked: 0,
+          issues: [diagnosticIssue(runInfo, read.problem, judged, configFile)],
+        });
+        continue;
+      }
+      const { parsed } = read;
+      // Include resolved options (covering `extends` chains) and matched file list (covering added/removed files).
+      const cacheKey = hash(
+        JSON.stringify([
+          ts.version,
+          project,
+          configFile,
+          shim.fileName,
+          hash(shim.source),
+          undefinedIdentifiers,
+          parsed.options,
+          [...parsed.fileNames].sort(),
+        ])
       );
+      const cached = await readProjectCache(request.cacheDir, cacheKey, project);
+      if (cached !== undefined) {
+        results.push(cached);
+        continue;
+      }
+      const checked = checkProject(runInfo, configFile, parsed);
+      results.push(checked.result);
+      if (checked.cacheable) {
+        await writeProjectCache(request.cacheDir, cacheKey, checked.result, checked.inputs);
+      }
     }
   }
   const owned = await checkOwnedTypes(request.changes, request.engine, request.config, {

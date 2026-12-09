@@ -1,61 +1,79 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { type Affected, affectedJson, affectedTests, renderAffected } from '../check/index.js';
+import { type Affected, affectedJson, affectedTests, renderAffected } from '../check/affected.js';
 import { arg, defineCommand, lockWaitMs, opt, usageError } from '../cli/command.js';
 import type { Out, VerdictFields } from '../cli/output.js';
-import { withHostAwake } from '../engine/index.js';
+import { withHostAwake } from '../engine/hostLocks.js';
+import { buildStaleness } from '../engine/staleness.js';
+import type { Workspace } from '../engine/workspace.js';
+import { toPosixPath } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
+import { checkoutEngine, checkoutLacks, mutationRoots } from '../mode/changes.js';
 import {
-  checkoutEngine,
-  checkoutLacks,
   deployComponents,
-  mutationRoots,
+  materializeIn,
+  pendingCheckoutOverlay,
   withWorkspace,
-} from '../mode/index.js';
-import { loadProject, type Project } from '../project/index.js';
+} from '../mode/workspace.js';
+import { loadProject, type Project } from '../project/project.js';
+import { runControl, runHeld } from '../test/control.js';
+import { preflightControl } from '../test/controlDiff.js';
+import { cleanCheckout, recordControlRun } from '../test/controlRecord.js';
 import {
-  cleanCheckout,
-  controlReport,
-  describeLostPref,
-  envAssignments,
+  gtestControlReport,
   gtestReport,
-  heldReport,
-  type LostPref,
-  lostPrefs,
   planGtest,
+  runGtest,
+  runGtestControl,
+} from '../test/gtest.js';
+import { requireThrottle, resolveProfileFiles } from '../test/options.js';
+import { planOverlay, withOverlay } from '../test/overlay.js';
+import {
+  envAssignments,
   planTests,
-  preflightControl,
-  recordControlRun,
+  refuseMissingPaths,
+  type TestPlan,
+  type TestRequest,
+} from '../test/plan.js';
+import { describeLostPref, type LostPref, lostPrefs } from '../test/prefPins.js';
+import { buildIdentity, runTests } from '../test/run.js';
+import {
+  controlReport,
+  heldReport,
   refusalLines,
   refusalVerdict,
-  refuseMissingPaths,
-  requireThrottle,
-  resolveProfileFiles,
-  runControl,
-  runGtest,
-  runHeld,
   runReport,
-  runTests,
   type TestReport,
-  type TestRequest,
   writeResults,
-} from '../test/index.js';
+} from '../test/verdict.js';
 import { workspaceOptions } from './workspace.js';
 
 /** The files a change affects, as the paths a run takes. */
 const affectedPaths = (found: Affected | undefined): string[] =>
   found === undefined ? [] : found.tests.map((test) => test.path);
 
+/** Strips a leading `<source.root>/` prefix in source mode so repository paths work beside engine-relative ones. */
+function stripSourceRoot(project: Project, rawPaths: readonly string[]): string[] {
+  if (project.mode !== 'source') return [...rawPaths];
+  const prefix = `${project.config.source.root}/`;
+  return rawPaths.map((path) => {
+    const clean = toPosixPath(path).replace(/^\.\//, '');
+    return clean.startsWith(prefix) ? clean.slice(prefix.length) : path;
+  });
+}
+
 /** The report of a run that starts no harness: the listing of what is affected, or a change that affects nothing. */
 function idleReport(
   found: Affected | undefined,
   listing: boolean,
-  requested: readonly string[]
+  requested: readonly string[],
+  explicit: readonly string[]
 ): TestReport | undefined {
   if (found === undefined || !(listing || requested.length === 0)) return undefined;
   const fields = { note: listing ? 'list' : 'nothing-affected' };
+  const listed = listing ? explicit.map((path) => ({ path })) : [];
   return {
     lines: [],
-    document: { verdict: 'pass', pass: true, tests: [], ...fields },
+    document: { verdict: 'pass', pass: true, tests: listed, ...fields },
     pass: true,
     fields,
   };
@@ -64,7 +82,8 @@ function idleReport(
 /** The options that shape what a plan holds and how it is cut. */
 interface PlanOptions {
   standalone: boolean;
-  shard: boolean;
+  shard: boolean | undefined;
+  affected: boolean;
   headed: boolean;
   browsers: number | undefined;
   repeat: number;
@@ -82,9 +101,18 @@ function requestOf(
   profileFiles: readonly string[],
   configuredBrowsers: number
 ): TestRequest {
+  // Large --affected runs use one-browser by default so 100s of affected files
+  // do not spawn 100s of separate mach + Firefox cold startups; explicit --shard opts back in.
+  const dispatch = opts.standalone
+    ? 'standalone'
+    : opts.shard === true
+      ? 'shards'
+      : opts.shard === false || (opts.affected && paths.length > 1)
+        ? 'one-browser'
+        : 'shards';
   return {
     paths,
-    dispatch: opts.standalone ? 'standalone' : opts.shard ? 'shards' : 'one-browser',
+    dispatch,
     headed: opts.headed,
     // The project's number is for runs that can be split: a window or a coverage run is one browser.
     browsers:
@@ -103,7 +131,8 @@ function requestOf(
 async function announceAffected(
   out: Out,
   project: Project,
-  since: string | undefined
+  since: string | undefined,
+  explicit: readonly string[] = []
 ): Promise<Affected> {
   const found = await affectedTests(project, since === undefined ? {} : { since });
   for (const note of found.notes) warn(note);
@@ -111,7 +140,164 @@ async function announceAffected(
     `${found.tests.length} test file(s) affected by the ${found.changed} path(s) changed since ${found.since}.`
   );
   for (const line of renderAffected(found)) out.line(line);
+  if (explicit.length > 0) {
+    const affectedSet = new Set(affectedPaths(found));
+    for (const extraPath of explicit) {
+      if (!affectedSet.has(extraPath)) out.line(`${extraPath}  (explicit)`);
+    }
+  }
   return found;
+}
+
+/**
+ * Attempts a front-end CoW overlay test run without materializing into the
+ * workspace engine or rebuilding; returns undefined when overlay cannot cover
+ * the checkout's changes so the caller falls back to normal materialization.
+ */
+async function tryOverlayBuildRun(
+  workspace: Workspace,
+  buildPlan: () => Promise<TestPlan>,
+  run: { build: boolean; waitMs: number; keepLog?: string },
+  extra: Readonly<Record<string, string | number | undefined>>
+): Promise<TestReport | undefined> {
+  const staleness = await buildStaleness(workspace);
+  if (staleness.state !== 'fresh') {
+    info(
+      `Overlay build skipped (workspace build is ${staleness.state}); falling back to normal build.`
+    );
+    return undefined;
+  }
+  const pending = await pendingCheckoutOverlay(workspace);
+  if ('refused' in pending) {
+    info(`Overlay build skipped (${pending.refused}); falling back to normal materialize.`);
+    return undefined;
+  }
+  const { files } = pending;
+  if (files.some((file) => file.original === undefined || file.mutated === undefined)) {
+    info(
+      'Overlay build skipped (checkout adds or removes engine files); falling back to normal materialize.'
+    );
+    return undefined;
+  }
+  const plan = await buildPlan();
+  if (files.length === 0) {
+    info('Overlay build: workspace already matches checkout with a fresh build.');
+    return runReport(await runTests(workspace, plan, { ...run, build: false }), extra);
+  }
+  const overlay = await planOverlay(workspace, plan, files, await buildIdentity(workspace));
+  if ('refused' in overlay) {
+    info(`Overlay build skipped (${overlay.refused}); falling back to normal materialize.`);
+    return undefined;
+  }
+  const ran = await withOverlay(workspace, overlay, files, (app) => {
+    info(
+      `Overlay build: testing ${files.length} front-end file(s) over a CoW application clone without rebuilding.`
+    );
+    return runTests(workspace, plan, { ...run, build: false, app });
+  });
+  if ('refused' in ran) {
+    info(`Overlay build skipped (${ran.refused}); falling back to normal materialize.`);
+    return undefined;
+  }
+  return runReport(ran, extra);
+}
+
+/** Executes the requested test, gtest, or control inside a leased workspace. */
+async function executeInWorkspace(
+  workspace: Workspace,
+  params: {
+    project: Project;
+    paths: readonly string[];
+    requested: readonly string[];
+    profileFiles: readonly string[];
+    gtest:
+      | {
+          filters: readonly string[];
+          repeat: number;
+          machArgs: readonly string[];
+          env: Readonly<Record<string, string>>;
+        }
+      | undefined;
+    opts: PlanOptions & {
+      overlayBuild: boolean;
+      control: string | undefined;
+      expect: readonly string[];
+      allow: readonly string[];
+      expectGreen: boolean;
+      overlay: 'off' | 'on' | undefined;
+    };
+    run: { build: boolean; waitMs: number; keepLog?: string };
+    extra: Readonly<Record<string, string | number | undefined>>;
+    against: { commit: string; tree: string } | undefined;
+    onLost: (prefs: readonly LostPref[]) => void;
+  }
+): Promise<TestReport> {
+  const { project, paths, requested, profileFiles, gtest, opts, run, extra, against } = params;
+  const planFor = async (): Promise<TestPlan> => {
+    const plan = await planTests(
+      workspace.engineDir,
+      requestOf(opts, requested, profileFiles, workspace.project.config.test.browsers)
+    );
+    const lost = await lostPrefs(workspace.engineDir, plan.tests, opts.machArg);
+    for (const pref of lost) warn(describeLostPref(pref));
+    params.onLost(lost);
+    return plan;
+  };
+  if (opts.overlayBuild) {
+    const overlaid = await tryOverlayBuildRun(workspace, planFor, run, extra);
+    if (overlaid !== undefined) return overlaid;
+    await materializeIn(workspace);
+  }
+  await deployComponents(workspace, { waitMs: run.waitMs });
+  if (gtest !== undefined) {
+    if (opts.control === undefined) {
+      return gtestReport(await runGtest(workspace, gtest, run), extra);
+    }
+    const roots = await mutationRoots(project);
+    return gtestControlReport(
+      await runGtestControl(
+        workspace,
+        gtest,
+        {
+          diff: opts.control,
+          expect: opts.expect,
+          allow: opts.allow,
+          roots,
+          expectGreen: opts.expectGreen,
+        },
+        run
+      ),
+      extra
+    );
+  }
+  const plan = await planFor();
+  if (opts.control === undefined) return runReport(await runTests(workspace, plan, run), extra);
+  const roots = await mutationRoots(project);
+  if (opts.expectGreen) {
+    return heldReport(await runHeld(workspace, plan, { diff: opts.control, roots }, run), extra);
+  }
+  const result = await runControl(
+    workspace,
+    plan,
+    {
+      diff: opts.control,
+      expect: opts.expect,
+      allow: opts.allow,
+      roots,
+      overlay: opts.overlay ?? project.config.gate?.controlOverlay ?? 'off',
+    },
+    run
+  );
+  await recordControlRun(project, {
+    source: 'test',
+    diff: opts.control,
+    tests: paths,
+    expect: opts.expect,
+    allow: opts.allow,
+    result,
+    against,
+  });
+  return controlReport(result, extra);
 }
 
 /** The fields of the verdict line: the count of affected files first, the run's own after. */
@@ -155,12 +341,8 @@ export const test = defineCommand({
       { negatable: true, default: true }
     ),
     headed: opt.flag('Show the browser, holding the host display lock (default headless)'),
-    shard: opt.flag(
-      'Give each mochitest file a browser of its own; --no-shard runs them all in one',
-      {
-        negatable: true,
-        default: true,
-      }
+    shard: opt.toggle(
+      'Give each mochitest file a browser of its own (default on, except --affected with multiple files where --no-shard is default; pass --shard to opt back in)'
     ),
     standalone: opt.flag(
       'Run each mochitest file in an invocation of its own that tells the harness it runs standalone'
@@ -223,6 +405,9 @@ export const test = defineCommand({
       'With --control: "on" lays the mutation over a copy-on-write clone of the built application where the build allows it, instead of mutating the engine (default: gate.controlOverlay, else off)',
       { valueName: 'way' }
     ),
+    overlayBuild: opt.flag(
+      'Source mode: test changed symlinked front-end files over a CoW clone of a freshly built workspace without mutating the engine or rebuilding; falls back automatically if non-overlay files changed'
+    ),
     ...workspaceOptions,
   },
   constraints: {
@@ -233,6 +418,7 @@ export const test = defineCommand({
       ['gtest', 'paths'],
       ['control', 'affected'],
       ['expectGreen', 'overlay'],
+      ['overlayBuild', 'control'],
       ...(
         [
           'affected',
@@ -242,7 +428,8 @@ export const test = defineCommand({
           'browsers',
           'shuffle',
           'coverage',
-          'control',
+          'overlay',
+          'overlayBuild',
           'throttle',
           'profileFile',
         ] as const
@@ -279,9 +466,17 @@ export const test = defineCommand({
     }
     try {
       const project = await loadProject(ctx.cwd, ctx.env);
+      const normalizedPaths = stripSourceRoot(project, paths);
       // What the change affects, found from the repository alone, before any wait for a workspace.
-      if (opts.affected) found = await announceAffected(ctx.out, project, opts.since);
-      const requested = [...paths, ...affectedPaths(found)];
+      if (opts.affected) {
+        found = await announceAffected(
+          ctx.out,
+          project,
+          opts.since,
+          opts.list ? normalizedPaths : []
+        );
+      }
+      const requested = [...normalizedPaths, ...affectedPaths(found)];
       const gtest =
         opts.gtest.length === 0
           ? undefined
@@ -302,7 +497,7 @@ export const test = defineCommand({
           expect: opts.expect,
           green: opts.expectGreen,
           allow: opts.allow,
-          tests: paths,
+          tests: normalizedPaths,
           roots: await mutationRoots(project),
           engine: await checkoutEngine(project),
         });
@@ -314,57 +509,35 @@ export const test = defineCommand({
       // What the control runs against, read before the workspace is brought to the checkout.
       const against = opts.control === undefined ? undefined : await cleanCheckout(project);
       // A listing, or a change that affects no test file: nothing to run, so no workspace.
-      const idle = idleReport(found, opts.list, requested);
+      const idle = idleReport(found, opts.list, requested, normalizedPaths);
       // Held from before the lease, so preparing the workspace is covered too.
       report =
         idle ??
         (await withHostAwake(project.host, () =>
           withWorkspace(
             project,
-            { command: 'test', workspace: opts.workspace, waitMs, giveBack: true },
-            async (workspace) => {
-              // The project's components first, so a --build builds what the project holds now.
-              await deployComponents(workspace, { waitMs });
-              if (gtest !== undefined)
-                return gtestReport(await runGtest(workspace, gtest, run), extra);
-              const plan = await planTests(
-                workspace.engineDir,
-                requestOf(opts, requested, profileFiles, workspace.project.config.test.browsers)
-              );
-              lost = await lostPrefs(workspace.engineDir, plan.tests, opts.machArg);
-              for (const pref of lost) warn(describeLostPref(pref));
-              if (opts.control === undefined)
-                return runReport(await runTests(workspace, plan, run), extra);
-              const roots = await mutationRoots(project);
-              // The claim is about the mutated engine alone: no unmutated run, and nothing recorded as a control.
-              if (opts.expectGreen)
-                return heldReport(
-                  await runHeld(workspace, plan, { diff: opts.control, roots }, run),
-                  extra
-                );
-              const result = await runControl(
-                workspace,
-                plan,
-                {
-                  diff: opts.control,
-                  expect: opts.expect,
-                  allow: opts.allow,
-                  roots,
-                  overlay: opts.overlay ?? project.config.gate?.controlOverlay ?? 'off',
-                },
-                run
-              );
-              await recordControlRun(project, {
-                source: 'test',
-                diff: opts.control,
-                tests: paths,
-                expect: opts.expect,
-                allow: opts.allow,
-                result,
+            {
+              command: 'test',
+              workspace: opts.workspace,
+              waitMs,
+              giveBack: true,
+              materialize: !opts.overlayBuild,
+            },
+            (workspace) =>
+              executeInWorkspace(workspace, {
+                project,
+                paths: normalizedPaths,
+                requested,
+                profileFiles,
+                gtest,
+                opts,
+                run,
+                extra,
                 against,
-              });
-              return controlReport(result, extra);
-            }
+                onLost: (prefs) => {
+                  lost = prefs;
+                },
+              })
           )
         ));
     } catch (error: unknown) {

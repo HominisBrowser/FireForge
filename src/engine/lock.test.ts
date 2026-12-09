@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { useTempDir } from '../testing/temp.js';
-import { withEngineLock } from './index.js';
+import { withEngineLock } from './workspace.js';
 
 const dir = useTempDir();
 

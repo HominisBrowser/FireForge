@@ -7,10 +7,12 @@
  */
 import { join } from 'node:path';
 
-import { configSchema } from '../config/index.js';
-import type { FurnaceProject, FurnaceWorkspace } from '../furnace/index.js';
+import { configSchema } from '../config/schema/index.js';
+import type { FurnaceProject } from '../furnace/config.js';
+import type { FurnaceWorkspace } from '../furnace/deploy.js';
 import { exists, readTextIfExists } from '../kernel/fs.js';
-import { projectPaths, type TrackedFiles } from '../project/index.js';
+import type { TrackedFiles } from '../project/project.js';
+import { projectPaths } from '../project/project.js';
 import { writeSyntheticFirefox } from './firefox.js';
 import { initRepo } from './git.js';
 import { type FileTree, writeTree } from './temp.js';

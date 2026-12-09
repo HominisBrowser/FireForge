@@ -9,12 +9,13 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { holdBrowserSlot, type Workspace } from '../engine/index.js';
+import { holdBrowserSlot } from '../engine/hostLocks.js';
+import type { Workspace } from '../engine/workspace.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
-import { makeTestWorkspace } from '../testing/harness.js';
+import { makeTestWorkspace, writeScriptMutation } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { gtestReport, planGtest, runGtest } from './gtest.js';
+import { gtestControlReport, gtestReport, planGtest, runGtest, runGtestControl } from './gtest.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -217,5 +218,27 @@ describe('runGtest', () => {
       exitCode: 5,
     });
     expect(await calls(ws, 'gtest')).toEqual([]);
+  });
+
+  it('runs a negative control against gtest, catches expected failures, and restores the engine', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const green = gtestScript(['Layers.Clip', 'Layers.Radius']);
+    const red = gtestScript(['Layers.Clip', 'Layers.Radius'], ['Layers.Clip']);
+    await scriptMach(ws.engineDir, 'gtest', green);
+    const diffPath = join(dir(), 'clip.diff');
+    await writeScriptMutation(ws.engineDir, 'gtest', red, diffPath);
+    const result = await runGtestControl(
+      ws,
+      { filters: ['Layers.*'] },
+      { diff: diffPath, expect: ['Layers.Clip'] }
+    );
+    expect(result.outcome).toBe('caught');
+    expect(result.targets).toEqual(['.mach-state/script-gtest.json']);
+    expect(result.restoreBuild).toBe('done');
+    const report = gtestControlReport(result);
+    expect(report.pass).toBe(true);
+    expect(report.fields).toMatchObject({ control: 'caught', targets: 1 });
+    // Restored script passes again.
+    expect((await runGtest(ws, { filters: ['Layers.*'] })).pass).toBe(true);
   });
 });

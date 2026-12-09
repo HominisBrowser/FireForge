@@ -3,7 +3,7 @@
  * License headers of the fork's files: the header text of each project
  * license per comment style, and recognising a header at the top of a file.
  */
-import { PROJECT_LICENSES } from '../config/index.js';
+import { PROJECT_LICENSES } from '../config/schema/sections.js';
 
 /** A project license. */
 export type License = (typeof PROJECT_LICENSES)[number];

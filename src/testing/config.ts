@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { configSchema, type FireForgeConfig } from '../config/index.js';
+import { configSchema, type FireForgeConfig } from '../config/schema/index.js';
 
 /** The pin every test project builds on. */
 export const TEST_PIN = { version: '140.9.0esr', product: 'firefox-esr' } as const;

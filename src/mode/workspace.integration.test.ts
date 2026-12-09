@@ -9,12 +9,13 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { addWorkspace, listWorkspaces, readPoolWaiters, repairWorkspace } from '../engine/index.js';
+import { addWorkspace, listWorkspaces, repairWorkspace } from '../engine/pool.js';
+import { readPoolWaiters } from '../engine/poolQueue.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { sleep } from '../kernel/time.js';
-import type { SourceProject } from '../project/index.js';
-import { override } from '../source/index.js';
+import type { SourceProject } from '../project/project.js';
+import { override } from '../source/edit.js';
 import {
   makeEngineProject,
   makeProjectEngine,
@@ -24,7 +25,8 @@ import {
 import { SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
-import { deployComponents, pinnedPristine, withSpareWorkspace, withWorkspace } from './index.js';
+import { pinnedPristine } from './pristine.js';
+import { deployComponents, withSpareWorkspace, withWorkspace } from './workspace.js';
 
 const dir = useTempDir();
 useMachSandbox();

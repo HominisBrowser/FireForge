@@ -16,16 +16,16 @@
  */
 import { join } from 'node:path';
 
-import type { WorkspaceSetupStep } from '../config/index.js';
+import type { WorkspaceSetupStep } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { pathInfo, readBytesIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { COMMAND_WAIT_MS, withLock } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
-import { run } from '../kernel/process/index.js';
+import { run } from '../kernel/process/spawn.js';
 import { s } from '../kernel/schema.js';
 import { formatDuration } from '../kernel/time.js';
-import { defineStateSection, readStateIfReadable, updateState } from '../project/index.js';
+import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
 import type { Workspace } from './workspace.js';
 
 /** The steps that ran in a workspace, by name: what each was run for, and when. */

@@ -13,8 +13,9 @@
 import { isUtf8 } from 'node:buffer';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
-import { applyFileDiff, parseLoosePatch } from '../diff/index.js';
-import { gitResult } from '../git/index.js';
+import { applyFileDiff } from '../diff/apply.js';
+import { parseLoosePatch } from '../diff/loose.js';
+import { gitResult } from '../git/run.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import {
   ensureDir,
@@ -26,7 +27,7 @@ import {
   toPosixPath,
   writeFile,
 } from '../kernel/fs.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { type EngineFiles, type MutationRoot, preflightControl } from './controlDiff.js';
 import { refusal } from './plan.js';
 
@@ -162,7 +163,7 @@ function neuteredText(subject: Subject, mutation: Mutation, written: string): Bu
         ? `The text to replace does not occur in ${written}.`
         : `The text to replace occurs ${occurrences} times in ${written}; a mutation names one place.`,
       occurrences === 0
-        ? 'The file is read as the working tree holds it, uncommitted edits included.'
+        ? 'The file is read as the working tree holds it, uncommitted edits included. If the text contains escape sequences or special characters, write the modified copy and pass --neutered <file>.'
         : 'Extend the text with the lines around it until it occurs once.'
     );
   }

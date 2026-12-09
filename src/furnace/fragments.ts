@@ -17,7 +17,7 @@ import {
   fragmentExpansions,
   fragmentInclude,
   fragmentIncludes,
-} from '../syntax/index.js';
+} from '../syntax/fragments.js';
 import { furnaceError } from './config.js';
 
 /** Drops fenced expansions, leaving the bare directives, so expansion is idempotent. */

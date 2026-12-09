@@ -11,7 +11,7 @@ import { performance } from 'node:perf_hooks';
 
 import { exists, makeTempDir, remove } from '../kernel/fs.js';
 import { verbose } from '../kernel/log.js';
-import { run } from '../kernel/process/index.js';
+import { run } from '../kernel/process/spawn.js';
 import { sleep } from '../kernel/time.js';
 import { isolatedGitEnvironment } from './env.js';
 

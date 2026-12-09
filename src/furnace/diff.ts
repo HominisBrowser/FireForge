@@ -9,7 +9,7 @@
  */
 import { join } from 'node:path';
 
-import { gitResult } from '../git/index.js';
+import { gitResult } from '../git/run.js';
 import { ensureDir, makeTempDir, readBytesIfExists, remove, writeFile } from '../kernel/fs.js';
 import {
   components,

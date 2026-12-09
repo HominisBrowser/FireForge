@@ -7,13 +7,8 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
 import { s } from '../kernel/schema.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import {
-  defineStateSection,
-  projectPaths,
-  readState,
-  readStateIfReadable,
-  updateState,
-} from './index.js';
+import { projectPaths } from './project.js';
+import { defineStateSection, readState, readStateIfReadable, updateState } from './state.js';
 
 const dir = useTempDir();
 

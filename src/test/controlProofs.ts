@@ -15,7 +15,9 @@
  * winner's proofs and adds its own to them, so two gates that finish
  * together both keep what they proved.
  */
-import { readBlobs, resolveRevision, updateRef, writeBlobs } from '../git/index.js';
+import { readBlobs, writeBlobs } from '../git/objects.js';
+import { updateRef } from '../git/refs.js';
+import { resolveRevision } from '../git/repo.js';
 import { isRecord, parseJson, stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
 

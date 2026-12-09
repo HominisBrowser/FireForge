@@ -3,12 +3,8 @@ import { describe, expect, it } from 'vitest';
 
 import { makeFurnaceFixture } from '../testing/furnace.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import {
-  applyComponents,
-  validateComponents,
-  validationPasses,
-  type ValidationReport,
-} from './index.js';
+import { applyComponents } from './deploy.js';
+import { validateComponents, validationPasses, type ValidationReport } from './validate.js';
 import { hasHardcodedText } from './validate.js';
 
 const dir = useTempDir();

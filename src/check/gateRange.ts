@@ -22,7 +22,8 @@ import { posix as posixPath, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { packageName } from '../cli/version.js';
-import { changedPaths, readBlobs } from '../git/index.js';
+import { changedPaths } from '../git/diff.js';
+import { readBlobs } from '../git/objects.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { isRecord, parseJson } from '../kernel/json.js';
 

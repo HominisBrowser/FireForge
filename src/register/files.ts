@@ -5,7 +5,7 @@
  * tracked files under `src/`) and runs {@link applyEdits} in its transaction.
  */
 import type { Transaction } from '../kernel/journal.js';
-import type { TrackedFiles } from '../project/index.js';
+import type { TrackedFiles } from '../project/project.js';
 
 /** One file's new content. */
 export interface FileEdit {

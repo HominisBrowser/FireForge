@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
-import { hostPaths } from '../project/index.js';
+import { hostPaths } from '../project/project.js';
 import { runCli } from '../testing/cli.js';
 import { makeEngineProject, seedPristine } from '../testing/engine.js';
 import { createSourceFixture } from '../testing/source.js';

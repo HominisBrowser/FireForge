@@ -29,7 +29,9 @@ describe('version', () => {
     expect(manifest.bin.fireforge).toBeDefined();
     expect(await packageVersion()).toBe(manifest.version);
     expect(await cliVersion()).toMatch(
-      new RegExp(`^${escapeRegExp(manifest.version)}(\\+g[0-9a-f]{12}(\\.dirty)?)?$`)
+      new RegExp(
+        `^${escapeRegExp(manifest.version)}(\\+g[0-9a-f]{12}(\\.dirty(\\.[0-9a-f]{8})?)?)?$`
+      )
     );
   });
 });

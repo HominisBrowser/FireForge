@@ -7,7 +7,9 @@ import { describe, expect, it } from 'vitest';
 import { git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import { exportedPatchName, override, planQueueExport, type QueueExportPlan } from './index.js';
+import { override } from './edit.js';
+import { planQueueExport, type QueueExportPlan } from './export.js';
+import { exportedPatchName } from './groups.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';

@@ -5,12 +5,13 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { configureLog } from '../kernel/log.js';
-import type { SourceProject } from '../project/index.js';
+import type { SourceProject } from '../project/project.js';
 import { git } from '../testing/git.js';
 import { sourceUrl, startScript } from '../testing/script.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import { materialize, type MaterializeResult, override, recordDeployment } from './index.js';
+import { override } from './edit.js';
+import { materialize, type MaterializeResult, recordDeployment } from './materialize.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';

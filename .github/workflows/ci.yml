@@ -124,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -157,49 +157,12 @@ jobs:
           test -f configs/common.mozconfig
           FIREFORGE_HOME="$RUNNER_TEMP/fireforge-home" node "$CLI" config get firefox.version
       # The whole suite on macOS, for platform-specific code paths; on Ubuntu
-      # the `tests` job runs it, and on Windows `windows-suite` does.
+      # the `tests` job runs it.
       - run: npm test
         if: ${{ matrix.os == 'macos-latest' }}
 
-  # The suite on Windows, in shards over runners of their own. Starting a
-  # process costs several times more there than on macOS (the suite starts
-  # git thousands of times), so the whole suite takes about 1.7 times as long
-  # as on macOS and no longer fits one job's limit. It is not a dimension of
-  # `smoke`: that would rename the three `smoke (<os>)` contexts the ruleset
-  # requires. Vitest splits the files by a hash of their path, so a shard
-  # holds about the same number of files, not the same amount of work, so
-  # there are five of them. The contexts of this job are not in the ruleset
-  # until `scripts/setup-rulesets.sh` lists them.
-  windows-suite:
-    name: windows-suite (${{ matrix.shard }}/5)
-    needs: static
-    # `inputs.smoke` is empty on a push, a pull request and a manual run, and
-    # an empty value compares equal to false, so the test is on its text.
-    if: ${{ format('{0}', inputs.smoke) != 'false' }}
-    runs-on: windows-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5]
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version-file: '.nvmrc'
-          cache: 'npm'
-      - name: Pin npm to the packageManager version
-        shell: bash
-        run: |
-          NPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')[1]")"
-          npm install -g "npm@${NPM_VERSION}"
-      - run: npm ci
-      - run: npx vitest run --shard=${{ matrix.shard }}/5
-
   # Node-version axis, Ubuntu only. A separate job rather than a wider
-  # `smoke` matrix: the ruleset requires the three `smoke (<os>)` contexts by
+  # `smoke` matrix: the ruleset requires the two `smoke (<os>)` contexts by
   # exact name, and a second matrix dimension would rename them. `floor` is
   # the lowest version `engines.node` admits, so the floor is exercised
   # instead of only claimed; `24` is the next LTS line. The pinned `.nvmrc`

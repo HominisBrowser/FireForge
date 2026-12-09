@@ -9,7 +9,7 @@ Start with [getting-started.md](getting-started.md). `fireforge <command> --help
 | Page                                     | Covers                                                                                                                                |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | [getting-started.md](getting-started.md) | From an empty directory to a running fork in either mode, and the daily loop                                                          |
-| [patch-workflow.md](patch-workflow.md)   | Patch mode: the queue and manifest, import, export, re-export, queue operations, rebase                                               |
+| [patch-workflow.md](patch-workflow.md)   | Patch mode: the queue and manifest, exporting from source mode, importing and building in patch mode                                  |
 | [source-workflow.md](source-workflow.md) | Source mode: `src/`, overrides, materialization, exporting a queue, the merge driver, rebase                                          |
 | [workspaces.md](workspaces.md)           | Worktrees and clearing them, the workspace pool and renewing it, locks, host state, disk use                                          |
 | [quality.md](quality.md)                 | Lint rules and waivers, policy, typecheck, and `check`                                                                                |
@@ -18,7 +18,7 @@ Start with [getting-started.md](getting-started.md). `fireforge <command> --help
 | [furnace.md](furnace.md)                 | Components: create, override, deploy, validate, shared CSS fragments, typing files                                                    |
 | [authoring.md](authoring.md)             | Design tokens, build-manifest registration, chrome script wiring                                                                      |
 | [configuration.md](configuration.md)     | Every key of `fireforge.json`, `furnace.json` and `host.json`, and the environment variables                                          |
-| [migrating.md](migrating.md)             | Upgrading a project to the current format, and converting a patch-mode project to source mode                                         |
+| [migrating.md](migrating.md)             | Upgrading a project between FireForge releases                                                                                        |
 
 ## For scripts and CI
 

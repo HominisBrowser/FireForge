@@ -10,12 +10,12 @@ import { waitUntil } from '../testing/wait.js';
 import {
   listRefs,
   RECOVERY_REF_PREFIX,
-  resolveRevision,
   saveRecoverySnapshot,
-  status,
   updateRef,
   updateRefs,
-} from './index.js';
+} from './refs.js';
+import { resolveRevision } from './repo.js';
+import { status } from './status.js';
 
 const dir = useTempDir();
 

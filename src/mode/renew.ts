@@ -8,22 +8,20 @@
  * A static one is only removed: the next command that reads the source
  * clones a new one.
  */
+import { readHostConfig } from '../engine/hostLocks.js';
+import { pinKey } from '../engine/pin.js';
+import { addWorkspace, type PoolWorkspace, readPool } from '../engine/pool.js';
 import {
-  addWorkspace,
   explainEngineChangesWith,
-  findPristine,
   type OldWorkspace,
-  pinKey,
-  type PoolWorkspace,
-  readHostConfig,
-  readPool,
   removeOldWorkspaces,
-} from '../engine/index.js';
-import { unaccountedByDeployment } from '../furnace/index.js';
+} from '../engine/poolRenew.js';
+import { findPristine } from '../engine/pristine.js';
+import { unaccountedByDeployment } from '../furnace/deploy.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { formatDuration } from '../kernel/time.js';
-import type { Project } from '../project/index.js';
-import { unaccountedByLedger } from '../source/index.js';
+import type { Project } from '../project/project.js';
+import { unaccountedByLedger } from '../source/materialize.js';
 import { buildNewWorkspace } from './workspace.js';
 
 /**

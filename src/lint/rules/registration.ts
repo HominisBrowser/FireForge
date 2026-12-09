@@ -12,10 +12,12 @@
  * reference `creates` (created by a later group).
  */
 import { isRecord } from '../../kernel/json.js';
-import { manifestKind, manifestReferences, mozBuildSortViolations } from '../../mozbuild/index.js';
-import type { ChangeGroup, OwnedChange } from '../../project/index.js';
-import { textContent } from '../../project/index.js';
-import { importSpecifiers } from '../../syntax/index.js';
+import { mozBuildSortViolations } from '../../mozbuild/mozbuild.js';
+import { manifestKind } from '../../mozbuild/paths.js';
+import { manifestReferences } from '../../mozbuild/references.js';
+import type { ChangeGroup, OwnedChange } from '../../project/changes.js';
+import { textContent } from '../../project/changes.js';
+import { importSpecifiers } from '../../syntax/js.js';
 import { basename, type Draft, isJsFile, type Rule, type RuleContext } from '../rule.js';
 
 const sortedLists: Rule = {

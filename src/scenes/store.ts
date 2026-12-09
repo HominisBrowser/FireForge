@@ -28,7 +28,7 @@ import { hash } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { s } from '../kernel/schema.js';
 import { mapLimit } from '../kernel/time.js';
-import type { HostPaths } from '../project/index.js';
+import type { HostPaths } from '../project/project.js';
 import { sceneFile, sceneNames } from './compare.js';
 
 /** Sets kept per repository and lane. */
@@ -183,4 +183,66 @@ export async function storeScenes(
       { cause: error, hint: 'The next verified gate stores its scenes again.' }
     );
   }
+}
+
+/** Result of exporting stored scenes to a destination directory. */
+export interface ExportedScenes {
+  commit: string;
+  lane: string;
+  to: string;
+  exported: string[];
+}
+
+/**
+ * Copies named scenes (or all scenes when `scenes` is empty) from a commit's
+ * stored set into `to`.
+ *
+ * @throws `scenes-export-missing` when no stored set exists for the commit/lane or a named scene is absent
+ */
+export async function exportStoredScenes(
+  host: Store,
+  request: {
+    repository: string;
+    commit: string;
+    lane: string;
+    scenes: readonly string[];
+    to: string;
+  }
+): Promise<ExportedScenes> {
+  const { repository, commit, lane, scenes, to } = request;
+  const sets = await storedSets(host, repository, lane);
+  const found =
+    commit === 'latest'
+      ? sets[0]
+      : sets.find((set) => set.commit === commit || set.commit.startsWith(commit));
+  if (found === undefined) {
+    const known = sets.map((set) => set.commit.slice(0, 12)).join(', ');
+    throw new FireForgeError(
+      'scenes-export-missing',
+      `No stored scene set for lane "${lane}" at ${commit}.`,
+      {
+        hint:
+          known === ''
+            ? 'Run a verified gate on a commit with this scenes lane first.'
+            : `Stored commits for "${lane}": ${known}.`,
+      }
+    );
+  }
+  const available = await sceneNames(found.dir);
+  const availableSet = new Set(available);
+  const wanted =
+    scenes.length === 0 ? available : scenes.map((name) => name.replace(/\.png$/i, ''));
+  const missing = wanted.filter((name) => !availableSet.has(name));
+  if (missing.length > 0) {
+    throw new FireForgeError(
+      'scenes-export-missing',
+      `Scene(s) not found in stored set for "${lane}" at ${found.commit.slice(0, 12)}: ${missing.join(', ')}.`,
+      { hint: `The stored set holds ${available.length} scene(s).` }
+    );
+  }
+  await ensureDir(to);
+  await mapLimit(wanted, IN_FLIGHT, (name) =>
+    copyFile(sceneFile(found.dir, name), sceneFile(to, name), { durable: false })
+  );
+  return { commit: found.commit, lane, to, exported: wanted };
 }

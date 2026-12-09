@@ -17,16 +17,18 @@
 import { posix as posixPath, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { changedPaths, readBlobs } from '../git/index.js';
+import { changedPaths } from '../git/diff.js';
+import { readBlobs } from '../git/objects.js';
 import { toError } from '../kernel/errors.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
 import { isRecord, parseJson } from '../kernel/json.js';
 import { mapLimit } from '../kernel/time.js';
-import type { EngineReader } from '../lint/index.js';
-import { checkoutEngine, mutationRoots } from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import { preflightControl } from '../test/index.js';
+import type { EngineReader } from '../lint/rule.js';
+import { checkoutEngine, mutationRoots } from '../mode/changes.js';
+import type { Project } from '../project/project.js';
+import { preflightControl } from '../test/controlDiff.js';
+import { planGtest } from '../test/gtest.js';
 import { controlStandings, type OwedControl, type StandingHead } from './proofs.js';
 import { isTestFile } from './testDirectory.js';
 import { harnessPaths, isScript, messagesOf, namesAFile, scriptLoads } from './testLoads.js';
@@ -313,18 +315,19 @@ export async function judgeControls(project: Project): Promise<ControlJudgement>
   // A judgement mostly waits for git to read a file, so several are at work at once; the findings keep the declared order.
   const found = await mapLimit(declared, CONTROLS_AT_ONCE, async (control) => {
     try {
+      if (control.gtest !== undefined) planGtest({ filters: [control.gtest] });
       await preflightControl(project, {
         diff: control.diff,
         expect: control.assertions,
         allow: control.allowed,
-        tests: [control.test],
+        tests: control.test === undefined ? [] : [control.test],
         roots,
         engine,
       });
     } catch (error: unknown) {
       return [{ id: control.id, message: toError(error).message }];
     }
-    if (engine === undefined) return [];
+    if (engine === undefined || control.test === undefined) return [];
     const labels = await unknownLabels(engine, control.test, control.assertions);
     return labels.map((label) => ({
       id: control.id,

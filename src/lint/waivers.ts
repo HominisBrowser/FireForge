@@ -13,7 +13,7 @@
  * attributed to and every group with a step on its path.
  */
 import { matchesAnyGlob } from '../kernel/glob.js';
-import type { ChangeSet, LintIgnoreEntry } from '../project/index.js';
+import type { ChangeSet, LintIgnoreEntry } from '../project/changes.js';
 import type { Finding, SizeShare } from './rule.js';
 
 type Narrowed = Exclude<LintIgnoreEntry, string>;

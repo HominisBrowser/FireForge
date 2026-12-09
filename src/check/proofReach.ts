@@ -7,8 +7,8 @@
  */
 import { basename, posix as posixPath } from 'node:path';
 
-import { listTree } from '../git/index.js';
-import { fragmentIncludes } from '../syntax/index.js';
+import { listTree } from '../git/objects.js';
+import { fragmentIncludes } from '../syntax/fragments.js';
 import {
   asText,
   blobsAt,

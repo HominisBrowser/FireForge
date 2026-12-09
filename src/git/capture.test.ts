@@ -7,7 +7,9 @@ import { describe, expect, it } from 'vitest';
 import { commitAll, git as testGit, gitBytes as testGitBytes, initRepo } from '../testing/git.js';
 import { type FileTree, useTempDir, writeTree } from '../testing/temp.js';
 import { captureFresh, captureWorktree } from './capture.js';
-import { initRepository, listTree, status } from './index.js';
+import { listTree } from './objects.js';
+import { initRepository } from './repo.js';
+import { status } from './status.js';
 
 const dir = useTempDir();
 

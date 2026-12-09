@@ -4,9 +4,9 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { describeKeys } from '../../kernel/schema.js';
-import { DEFAULT_LICENSE } from './identity.js';
 import { configSchema } from './index.js';
 import { fileSizeBands, patchSizeBands } from './lint.js';
+import { DEFAULT_LICENSE } from './sections.js';
 
 const MINIMAL = {
   name: 'Mine',
@@ -40,7 +40,7 @@ describe('defaults', () => {
     const config = configSchema.parse(MINIMAL);
     expect(config.mode).toBe('patches');
     expect(config.firefox.allowUnverifiedDownload).toBe(false);
-    expect(config.test).toEqual({ mochitestPorts: 'auto', browsers: 1 });
+    expect(config.test).toEqual({ mochitestPorts: 'auto', browsers: 1, directHarness: 'auto' });
     expect(config.patchLint.undefinedIdentifiers).toBe('warning');
     expect(config.check.failOnSkipped).toBe(false);
     expect(config.exportQueue.maxGroupBytes).toBe(1_048_576);
@@ -70,6 +70,7 @@ describe('defaults', () => {
       dispatch: 'shards',
       headed: false,
       quiet: false,
+      shuffle: false,
       uploadDir: false,
       deep: false,
     });
@@ -569,6 +570,19 @@ describe('gate', () => {
       'gate.lanes[0].files: must have a length of at least 1 (got 0)',
     ],
     [{ lanes: [{ ...lane, quiet: 'yes' }] }, 'gate.lanes[0].quiet: must be'],
+    [{ lanes: [{ ...lane, shuffle: 'yes' }] }, 'gate.lanes[0].shuffle: must be'],
+    [
+      { controls: [{ id: 'g', diff: 'g.diff', assertions: ['x'] }] },
+      'gate.controls[0]: must set either test or gtest, not both',
+    ],
+    [
+      { controls: [{ id: 'g', diff: 'g.diff', test: 'a/b.js', gtest: 'S.*', assertions: ['x'] }] },
+      'gate.controls[0]: must set either test or gtest, not both',
+    ],
+    [
+      { controls: [{ id: 'g', diff: 'g.diff', gtest: 'S.*', headed: true, assertions: ['x'] }] },
+      'gate.controls[0]: a gtest control cannot set headed or lane',
+    ],
     [
       { controls: [{ id: 'g', diff: 'g.diff', test: 'a/b.js', assertions: ['x'], allowed: [] }] },
       'gate.controls[0].allowed: must have a length of at least 1 (got 0)',
@@ -780,10 +794,12 @@ describe('gate.lanes[].scenes', () => {
       configSchema.parse(withScenes(scenes)).gate?.lanes?.[0]?.scenes;
     expect(scenesOf({ dir: '{artifacts}/captures' })).toEqual({
       dir: '{artifacts}/captures',
+      recheckChanged: false,
       tolerance: { channel: 24, ratio: 0.0005 },
     });
     expect(scenesOf({ dir: '{artifacts}', tolerance: { channel: 0 } })).toEqual({
       dir: '{artifacts}',
+      recheckChanged: false,
       tolerance: { channel: 0, ratio: 0.0005 },
     });
     expect(scenesOf({ dir: '{artifacts}/a/b', tolerance: { ratio: 1 } })).toMatchObject({

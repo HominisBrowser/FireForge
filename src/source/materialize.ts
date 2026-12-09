@@ -27,14 +27,22 @@
  */
 import { join } from 'node:path';
 
-import type { Pristine } from '../engine/index.js';
-import { listTree, objectFormat, resolveRevision } from '../git/index.js';
+import type { Pristine } from '../engine/pristine.js';
+import { listTree } from '../git/objects.js';
+import { objectFormat, resolveRevision } from '../git/repo.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
-import { listDir, pathInfo, readBytes, walkFiles, writeFile } from '../kernel/fs.js';
+import {
+  listDir,
+  pathInfo,
+  readBytes,
+  readBytesIfExists,
+  walkFiles,
+  writeFile,
+} from '../kernel/fs.js';
 import { recoverJournal, transaction } from '../kernel/journal.js';
 import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
-import type { SourceProject } from '../project/index.js';
+import { JOURNALS, type SourceProject } from '../project/project.js';
 import { blobId, type ObjectFormat, readPristineBlobs } from './objects.js';
 import { compareText, type RegularMode } from './records.js';
 import { readSourceTree, type SourceEntry, type SourceTree } from './tree.js';
@@ -91,7 +99,7 @@ export interface MaterializeTarget {
 }
 
 const LEDGER = 'source-ledger.json';
-const JOURNAL = 'source-materialize.journal';
+const JOURNAL = JOURNALS.sourceMaterialize;
 
 /**
  * How much older than the reading run a file's timestamps must be before its
@@ -332,28 +340,20 @@ async function emptiedDirectories(
   return ordered.filter((directory) => empty.has(directory));
 }
 
-/**
- * Brings an engine checkout of the pristine commit to exactly pristine plus
- * the checkout's owned files: writes owned files that differ, restores the
- * pristine bytes of upstream paths no longer owned, deletes tombstoned paths
- * and created files no longer owned, and keeps executable modes. A run an
- * earlier process left unfinished is undone first. See the module comment
- * for which engine paths it may change.
- *
- * @param project - A source-mode project
- * @param pristine - The pinned pristine repository
- * @param target - The engine and where its ledger and journal live
- * @throws `source-invalid` when an owned path is undefined, `materialize-drift`
- *   when an engine file changed outside FireForge, `materialize-pin-mismatch`,
- *   `materialize-wrong-engine`, and the journal recovery errors
- */
-export async function materialize(
+/** One pending engine file difference between checkout owned files and an existing workspace engine. */
+export interface PendingChange {
+  readonly path: string;
+  readonly original: Uint8Array | undefined;
+  readonly mutated: Uint8Array | undefined;
+}
+
+/** Plans materialization steps without modifying the workspace or ledger. */
+async function prepareSteps(
   project: SourceProject,
   pristine: Pristine,
   target: MaterializeTarget
-): Promise<MaterializeResult> {
+): Promise<{ planner: Planner; steps: Step[] }> {
   const { engineDir, stateDir } = target;
-  await recoverJournal(join(stateDir, JOURNAL));
   const readAt = Date.now();
   const tree = await readSourceTree(project, pristine);
   refuseBlocked(tree);
@@ -403,6 +403,69 @@ export async function materialize(
       { hint: 'Save anything you need from them, then run "fireforge workspace repair".' }
     );
   }
+  return { planner, steps };
+}
+
+/**
+ * Computes the pending file differences between the checkout and an existing
+ * workspace engine without mutating the engine or ledger. Used by CoW overlay
+ * test runs to lay front-end edits over a built bundle without rebuilding.
+ */
+export async function planMaterializeChanges(
+  project: SourceProject,
+  pristine: Pristine,
+  target: MaterializeTarget
+): Promise<PendingChange[]> {
+  const { planner, steps } = await prepareSteps(project, pristine, target);
+  const changing = steps.filter((step) => step.action !== 'keep');
+  if (changing.length === 0) return [];
+  const restoredBlobs = changing.flatMap((step) =>
+    step.action === 'restore' && step.target !== null ? [step.target.blob] : []
+  );
+  const pristineBytes = await readPristineBlobs(pristine, restoredBlobs);
+  const changes: PendingChange[] = [];
+  for (const step of changing) {
+    const original = await readBytesIfExists(join(target.engineDir, step.path));
+    if (step.target === null) {
+      changes.push({ path: step.path, original, mutated: undefined });
+      continue;
+    }
+    const mutated =
+      step.entry === undefined
+        ? pristineBytes.get(step.target.blob)
+        : (planner.bytes.get(step.path) ?? (await readBytes(step.entry.file?.absolute ?? '')));
+    changes.push({
+      path: step.path,
+      original,
+      mutated: defined(mutated, () => `the content of ${step.path} was read`),
+    });
+  }
+  return changes;
+}
+
+/**
+ * Brings an engine checkout of the pristine commit to exactly pristine plus
+ * the checkout's owned files: writes owned files that differ, restores the
+ * pristine bytes of upstream paths no longer owned, deletes tombstoned paths
+ * and created files no longer owned, and keeps executable modes. A run an
+ * earlier process left unfinished is undone first. See the module comment
+ * for which engine paths it may change.
+ *
+ * @param project - A source-mode project
+ * @param pristine - The pinned pristine repository
+ * @param target - The engine and where its ledger and journal live
+ * @throws `source-invalid` when an owned path is undefined, `materialize-drift`
+ *   when an engine file changed outside FireForge, `materialize-pin-mismatch`,
+ *   `materialize-wrong-engine`, and the journal recovery errors
+ */
+export async function materialize(
+  project: SourceProject,
+  pristine: Pristine,
+  target: MaterializeTarget
+): Promise<MaterializeResult> {
+  const { engineDir, stateDir } = target;
+  await recoverJournal(join(stateDir, JOURNAL));
+  const { planner, steps } = await prepareSteps(project, pristine, target);
   return apply(planner, steps, { pristine, engineDir, stateDir });
 }
 

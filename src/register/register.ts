@@ -11,23 +11,19 @@ import { posix } from 'node:path';
 import { usageError } from '../cli/command.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { escapeRegExp } from '../kernel/text.js';
+import { findJarEntries, insertJarEntry, type NewJarEntry } from '../mozbuild/jar.js';
 import {
-  addTest,
   addToMozBuildList,
-  findJarEntries,
   findMozBuildLists,
-  insertJarEntry,
   type MozBuildList,
   mozBuildTestManifests,
-  type NewJarEntry,
-  type NewTest,
-  newTestManifest,
   parseMozBuild,
-  type Placement,
-  TEST_MANIFEST_VARIABLES,
-  testManifestFlavor,
-} from '../mozbuild/index.js';
-import { type License, licenseHeader, type TrackedFiles } from '../project/index.js';
+} from '../mozbuild/mozbuild.js';
+import { TEST_MANIFEST_VARIABLES, testManifestFlavor } from '../mozbuild/paths.js';
+import { addTest, type NewTest, newTestManifest } from '../mozbuild/testManifest.js';
+import type { Placement } from '../mozbuild/text.js';
+import { type License, licenseHeader } from '../project/license.js';
+import type { TrackedFiles } from '../project/project.js';
 import { EditSession, type Plan, type PlanStep } from './files.js';
 
 /** What to register and where the fork keeps its modules. */

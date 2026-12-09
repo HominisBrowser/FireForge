@@ -7,7 +7,7 @@
  * validator are closed.
  */
 import { type Infer, s, type Schema } from '../../kernel/schema.js';
-import { enginePath, positive, projectPath, text, uniqueBy } from './common.js';
+import { enginePath, positive, projectPath, text, uniqueBy } from './sections.js';
 
 /** Stands for the step's private output directory in a declared value. */
 export const ARTIFACTS_PLACEHOLDER = '{artifacts}';
@@ -202,6 +202,12 @@ const laneKeys = {
       'Globs of repository paths that can affect the lane (a pattern without a slash matches a file name at any depth): the lane is owed only when a path changed since the verified commit matches one'
     )
     .optional(),
+  shuffle: s
+    .boolean()
+    .describe(
+      'Permutes the mochitest files with a fresh random seed per run (printed on the lane line)'
+    )
+    .default(false),
   deep,
 };
 
@@ -302,6 +308,12 @@ const scenesSchema = s.object({
       'The gate.acceptance entry this comparison decides: owed exactly when a scene changed, was added or was removed'
     )
     .optional(),
+  recheckChanged: s
+    .boolean()
+    .describe(
+      'When true and a passing lane has only changed scenes (no added, removed or resized), re-run the capture once to clear transient paint flakes'
+    )
+    .default(false),
 });
 
 /** What a lane declares neutral that it does not set: a name not in its env, or an upload directory it has none of. */
@@ -353,17 +365,16 @@ const stressSchema = s
   .refine(splitProblem)
   .refine(neutralProblem);
 
+const gtestFilter = s.string({
+  pattern: /^[A-Za-z0-9_.*?/:-]+$/,
+  format: 'a googletest filter such as "Suite.*"',
+});
+
 const gtestSchema = s
   .object({
     id: id.describe('Native test entry ID'),
     filters: s
-      .array(
-        s.string({
-          pattern: /^[A-Za-z0-9_.*?/:-]+$/,
-          format: 'a googletest filter such as "Suite.*"',
-        }),
-        { min: 1 }
-      )
+      .array(gtestFilter, { min: 1 })
       .describe('googletest filters of the native tests the entry runs, joined into one run'),
     repeat: positive.describe('How many times the tests run; every repeat must pass').optional(),
     env: environment.optional(),
@@ -378,7 +389,10 @@ const gtestSchema = s
 const controlObject = s.object({
   id: id.describe('Control ID'),
   diff: projectPath.describe('Committed diff holding the mutation'),
-  test: enginePath.describe('Engine-relative test that must catch it'),
+  test: enginePath.describe('Engine-relative test that must catch it').optional(),
+  gtest: gtestFilter
+    .describe('googletest filter that must catch it (alternative to test)')
+    .optional(),
   assertions: s
     .array(text, { min: 1 })
     .describe('Labels of the reds it must produce, every one, and no other but those in allowed'),
@@ -400,12 +414,28 @@ const controlObject = s.object({
   deep,
 });
 
-const controlSchema = controlObject.refine(({ assertions, allowed }) => {
-  const both = (allowed ?? []).find((label) => assertions.includes(label));
-  return both === undefined
-    ? undefined
-    : `names ${JSON.stringify(both)} in both assertions and allowed; a label is either required or allowed`;
-});
+const controlSchema = controlObject
+  .refine(({ test, gtest, headed, lane }) => {
+    if ((test === undefined) === (gtest === undefined)) {
+      return 'must set either test or gtest, not both';
+    }
+    if (gtest !== undefined && (headed || lane !== undefined)) {
+      return 'a gtest control cannot set headed or lane';
+    }
+    return undefined;
+  })
+  .refine(({ assertions, allowed }) => {
+    const both = (allowed ?? []).find((label) => assertions.includes(label));
+    return both === undefined
+      ? undefined
+      : `names ${JSON.stringify(both)} in both assertions and allowed; a label is either required or allowed`;
+  });
+
+/** Canonical target identifier recorded for a declared control (`<test>` or `gtest:<filter>`). */
+export const controlTarget = (control: {
+  test?: string | undefined;
+  gtest?: string | undefined;
+}): string => (control.gtest !== undefined ? `gtest:${control.gtest}` : (control.test ?? ''));
 
 const runSchema = s.object({
   id: id.describe('Run ID'),
@@ -521,6 +551,12 @@ const gateObject = s.object({
       'The most browsers one workspace of a gate has at work at once: lanes and stress runs are spread over that many and run beside each other up to it; a headed or quiet entry and a native test entry run alone in their workspace'
     )
     .default(1),
+  controlBrowsers: s
+    .int({ min: 1 })
+    .describe(
+      'The most overlay negative controls one workspace of a gate runs side by side, independent of gate.browsers (defaults to gate.browsers)'
+    )
+    .optional(),
   budgetMinutes: s
     .number({ min: 0 })
     .refine((minutes) => (minutes > 0 ? undefined : 'must be above 0'))

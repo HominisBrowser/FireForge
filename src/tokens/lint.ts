@@ -10,11 +10,191 @@
  *   sheet, in a sibling sheet, and the settings' exempt names do not count
  *   as missing, and neither does a reference with a fallback.
  */
-import { cssVarReferences, customProperties, parseCss } from '../syntax/index.js';
-import { baseRoot } from './css.js';
-import { blockPath, declaredTokens } from './model.js';
-import { type OwnedFiles, readTokenFile, type TokenSettings } from './settings.js';
-import { siblingSheets } from './siblings.js';
+import { posix } from 'node:path';
+
+import { matchesAnyGlob } from '../kernel/glob.js';
+import { parseJar } from '../mozbuild/jar.js';
+import { manifestKind, resolveManifestPath } from '../mozbuild/paths.js';
+import {
+  blankCssComments,
+  cssVarReferences,
+  customProperties,
+  parseCss,
+  rawColors,
+} from '../syntax/css.js';
+import {
+  baseRoot,
+  blockPath,
+  declaredTokens,
+  type OwnedFiles,
+  readTokenFile,
+  type TokenSettings,
+} from './model.js';
+
+const LINK_TAG = /<(?:html:)?link\b[^>]*>/gi;
+const STYLESHEET_PI = /<\?xml-stylesheet\b[^?]*?href\s*=\s*["']([^"']+)["']/gi;
+const CSS_IMPORT = /@import\s+(?:(?:url\(\s*)?["']([^"']+)["']|url\(\s*([^)\s"']+))/gi;
+
+function stylesheetUrls(file: string, content: string): string[] {
+  if (file.endsWith('.css')) {
+    return [...blankCssComments(content).matchAll(CSS_IMPORT)].map((m) => m[1] ?? m[2] ?? '');
+  }
+  const urls: string[] = [];
+  for (const [tag] of content.matchAll(LINK_TAG)) {
+    if (!/\brel\s*=\s*["']stylesheet["']/i.test(tag)) continue;
+    const href = /\bhref\s*=\s*["']([^"'$]+)["']/i.exec(tag)?.[1];
+    if (href !== undefined) urls.push(href);
+  }
+  for (const match of content.matchAll(STYLESHEET_PI)) urls.push(match[1] ?? '');
+  return urls.filter((url) => url.endsWith('.css'));
+}
+
+async function jarTargets(owned: OwnedFiles): Promise<Map<string, string>> {
+  const targets = new Map<string, string>();
+  for (const manifest of owned.paths.filter((path) => manifestKind(path) === 'jar')) {
+    for (const entry of parseJar((await owned.read(manifest)) ?? '').entries) {
+      if (entry.source === undefined || entry.localized) continue;
+      const exact = resolveManifestPath(manifest, entry.source)?.exact;
+      if (exact !== undefined) targets.set(entry.target, exact);
+    }
+  }
+  return targets;
+}
+
+function resolveUrl(
+  url: string,
+  from: string,
+  targets: ReadonlyMap<string, string>,
+  sheets: ReadonlySet<string>
+): string | undefined {
+  const chrome = /^chrome:\/\/([\w.-]+)\/(content|skin|locale)\/(.+)$/.exec(url);
+  if (chrome !== null) {
+    const [, pkg = '', kind = '', path = ''] = chrome;
+    const candidates =
+      kind === 'skin'
+        ? [`skin/classic/${pkg}/${path}`, `skin/${pkg}/${path}`]
+        : [`${kind}/${pkg}/${path}`];
+    return candidates.map((target) => targets.get(target)).find((source) => source !== undefined);
+  }
+  if (/^[a-z][\w+.-]*:/i.test(url)) return undefined;
+  const resolved = posix.normalize(posix.join(posix.dirname(from), url));
+  return sheets.has(resolved) ? resolved : undefined;
+}
+
+/** Maps each sheet to the sheets that load beside it. */
+export async function siblingSheets(
+  owned: OwnedFiles,
+  sheets: readonly string[],
+  settings: TokenSettings
+): Promise<Map<string, Set<string>>> {
+  const known = new Set(sheets);
+  const targets = await jarTargets(owned);
+  const siblings = new Map<string, Set<string>>();
+  const link = (group: readonly string[]): void => {
+    for (const sheet of group) {
+      const set = siblings.get(sheet) ?? new Set<string>();
+      for (const other of group) if (other !== sheet) set.add(other);
+      if (set.size > 0) siblings.set(sheet, set);
+    }
+  };
+  for (const file of owned.paths.filter((path) => /\.(?:css|xhtml|html|xml|mjs|js)$/.test(path))) {
+    const linked = stylesheetUrls(file, (await owned.read(file)) ?? '')
+      .map((url) => resolveUrl(url, file, targets, known))
+      .filter((sheet): sheet is string => sheet !== undefined);
+    link(file.endsWith('.css') ? [file, ...linked] : linked);
+  }
+  for (const [pattern, partners] of Object.entries(settings.siblingSheets)) {
+    for (const owner of sheets.filter((sheet) => matchesAnyGlob(sheet, [pattern]))) {
+      const set = siblings.get(owner) ?? new Set<string>();
+      for (const partner of partners) {
+        for (const sheet of /[*?]/.test(partner)
+          ? sheets.filter((s) => matchesAnyGlob(s, [partner]))
+          : [partner]) {
+          if (sheet !== owner) set.add(sheet);
+        }
+      }
+      if (set.size > 0) siblings.set(owner, set);
+    }
+  }
+  return siblings;
+}
+
+/** Counts for one stylesheet. */
+export interface CoverageFile {
+  file: string;
+  tokenUsages: number;
+  allowlisted: number;
+  unknownVars: number;
+  rawColors: number;
+}
+
+/** Coverage over a set of stylesheets. */
+export interface CoverageReport {
+  files: CoverageFile[];
+  percent: number;
+  tokenUsages: number;
+  allowlisted: number;
+  unknownVars: number;
+  rawColors: number;
+  foreignDeclarations: string[];
+}
+
+function measureFile(file: string, css: string, settings: TokenSettings): CoverageFile {
+  const sheet = parseCss(css);
+  const entry: CoverageFile = {
+    file,
+    tokenUsages: 0,
+    allowlisted: 0,
+    unknownVars: 0,
+    rawColors: 0,
+  };
+  for (const { name } of cssVarReferences(sheet)) {
+    if (name.startsWith(settings.prefix)) entry.tokenUsages++;
+    else if (
+      settings.exempt.has(name) ||
+      settings.platformPrefixes.some((prefix) => name.startsWith(prefix))
+    ) {
+      entry.allowlisted++;
+    } else entry.unknownVars++;
+  }
+  entry.rawColors = rawColors(sheet).length;
+  return entry;
+}
+
+/** Measures owned stylesheets for token usages, unknown variables, and raw colors. */
+export async function measureCoverage(
+  tokenFile: string,
+  owned: OwnedFiles,
+  settings: TokenSettings
+): Promise<CoverageReport> {
+  const files: CoverageFile[] = [];
+  for (const path of owned.paths.filter((p) => p.endsWith('.css') && p !== tokenFile).sort()) {
+    const css = await owned.read(path);
+    if (css !== undefined) files.push(measureFile(path, css, settings));
+  }
+  const sum = (pick: (file: CoverageFile) => number): number =>
+    files.reduce((total, file) => total + pick(file), 0);
+  const tokenUsages = sum((f) => f.tokenUsages);
+  const unknownVars = sum((f) => f.unknownVars);
+  const rawColorsCount = sum((f) => f.rawColors);
+  const total = tokenUsages + unknownVars + rawColorsCount;
+  const tokens = owned.paths.includes(tokenFile) ? await owned.read(tokenFile) : undefined;
+  return {
+    files,
+    percent: total === 0 ? 100 : Math.round((tokenUsages / total) * 100),
+    tokenUsages,
+    allowlisted: sum((f) => f.allowlisted),
+    unknownVars,
+    rawColors: rawColorsCount,
+    foreignDeclarations: [
+      ...new Set(
+        (tokens === undefined ? [] : customProperties(parseCss(tokens)))
+          .map((declaration) => declaration.name)
+          .filter((name) => !name.startsWith(settings.prefix))
+      ),
+    ].sort(),
+  };
+}
 
 /** One finding. */
 export interface TokenLintFinding {

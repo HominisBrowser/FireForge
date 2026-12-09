@@ -9,9 +9,10 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { DEFAULT_LICENSE } from '../config/index.js';
+import { DEFAULT_LICENSE } from '../config/schema/sections.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths, licenseHeader } from '../project/index.js';
+import { licenseHeader } from '../project/license.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { commitAll, git } from '../testing/git.js';
@@ -25,8 +26,8 @@ const around = vi.hoisted(() => ({
   beforeCheck: undefined as (() => Promise<void>) | undefined,
 }));
 
-vi.mock('../mode/index.js', async (original) => {
-  const real = await original<typeof import('../mode/index.js')>();
+vi.mock('../mode/workspace.js', async (original) => {
+  const real = await original<typeof import('../mode/workspace.js')>();
   return {
     ...real,
     withWorkspace: (
@@ -52,8 +53,8 @@ vi.mock('../mode/index.js', async (original) => {
   };
 });
 
-vi.mock('../source/index.js', async (original) => {
-  const real = await original<typeof import('../source/index.js')>();
+vi.mock('../source/materialize.js', async (original) => {
+  const real = await original<typeof import('../source/materialize.js')>();
   return {
     ...real,
     materialize: async (...args: Parameters<typeof real.materialize>) => {

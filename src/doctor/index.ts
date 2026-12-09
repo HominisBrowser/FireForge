@@ -8,29 +8,30 @@
  */
 import { join, resolve } from 'node:path';
 
-import { readCallMs } from '../check/index.js';
-import type { FireForgeConfig } from '../config/index.js';
-import {
-  engineLockPath,
-  listWorkspaces,
-  readHostConfig,
-  workspaceLockPath,
-} from '../engine/index.js';
-import { loadFurnaceConfig, typingDrift } from '../furnace/index.js';
+import { readCallMs } from '../check/hostSpeed.js';
+import type { FireForgeConfig } from '../config/schema/index.js';
+import { readHostConfig } from '../engine/hostLocks.js';
+import { listWorkspaces, workspaceLockPath } from '../engine/pool.js';
+import { engineLockPath } from '../engine/workspace.js';
+import { loadFurnaceConfig } from '../furnace/config.js';
+import { typingDrift } from '../furnace/typing.js';
 import { diskReader, GIB, gib } from '../kernel/disk.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { exists, listDir } from '../kernel/fs.js';
 import { inspectJournal, recoverJournal } from '../kernel/journal.js';
-import { readLockStatus, tryAcquireLock } from '../kernel/lock.js';
-import { findExecutable, run } from '../kernel/process/index.js';
-import { diagnose, type Diagnosis, trackedFiles } from '../mode/index.js';
+import { type HeldLock, readLockStatus, tryAcquireLock } from '../kernel/lock.js';
+import { findExecutable, run } from '../kernel/process/spawn.js';
+import { diagnose, type Diagnosis } from '../mode/diagnose.js';
+import { trackedFiles } from '../mode/tracked.js';
 import {
   type Environment,
   type HostPaths,
   hostPaths,
+  JOURNALS,
   loadProject,
+  LOCKS,
   type Project,
-} from '../project/index.js';
+} from '../project/project.js';
 
 /** One row of the report. */
 export type DoctorCheck = Diagnosis;
@@ -84,67 +85,69 @@ async function python(): Promise<Answer> {
     : { status: 'ok', detail: found };
 }
 
-/** A journal on disk and the lock whose holder owns what it changes. */
+/** A journal on disk and the locks whose holders own what it changes. */
 interface JournalFile {
   path: string;
-  /** Undefined when nothing known serialises the resource, so doctor cannot undo it safely. */
-  lock: string | undefined;
+  /** Empty when nothing known serialises the resource, so doctor cannot undo it safely. */
+  locks: readonly string[];
 }
 
 /**
- * The lock a project's own journal is written under, by the lock that its
- * owner holds: the engine lock for everything that changes the engine or the
- * queue of a patch-mode project, the module's own lock where it has one.
+ * The locks a project's own journal is written under, matching the locks its
+ * writer acquires (centralized in `JOURNALS` / `LOCKS`).
  */
-function projectLock(project: Project, name: string): string | undefined {
+function projectLocks(project: Project, name: string): readonly string[] {
   const { stateDir } = project.paths;
-  if (name === 'furnace-edit.journal') return join(stateDir, 'furnace-edit.lock');
-  if (name === 'source.journal') return join(stateDir, 'source.lock');
-  if (name === 'tracked-edit.journal' && project.mode === 'source') {
-    return join(stateDir, 'tracked-edit.lock');
+  if (name === JOURNALS.furnaceEdit) return [join(stateDir, LOCKS.furnaceEdit)];
+  if (name === JOURNALS.furnaceDeploy) return [join(stateDir, LOCKS.furnaceDeploy)];
+  if (name === JOURNALS.sourceEdit) return [join(stateDir, LOCKS.sourceEdit)];
+  if (name === JOURNALS.trackedEdit && project.mode === 'source') {
+    return [join(stateDir, LOCKS.trackedEdit)];
   }
-  const engineWork = [
-    'engine.journal',
-    'queue.journal',
-    'tracked-edit.journal',
-    'furnace-deployment.journal',
-    'source-materialize.journal',
+  const engineWork: readonly string[] = [
+    JOURNALS.engine,
+    JOURNALS.queue,
+    JOURNALS.trackedEdit,
+    JOURNALS.sourceMaterialize,
   ];
   if (project.mode === 'patches' && (engineWork.includes(name) || name.startsWith('journals/'))) {
-    return engineLockPath(project);
+    return [engineLockPath(project)];
   }
-  return undefined;
+  return [];
 }
 
 /** Where transactions keep their journals: the project state and every pool workspace. */
 async function journalPaths({ host, project }: Context): Promise<JournalFile[]> {
-  const homes: { directory: string; lockOf: (name: string) => string | undefined }[] = [
+  const homes: { directory: string; locksOf: (name: string) => readonly string[] }[] = [
     ...(project === undefined
       ? []
       : [
           {
             directory: project.paths.stateDir,
-            lockOf: (name: string) => projectLock(project, name),
+            locksOf: (name: string) => projectLocks(project, name),
           },
         ]),
     ...(await listWorkspaces(host)).map((workspace) => ({
       directory: workspace.dir,
-      // The lease is held for the whole of a command in the workspace.
-      lockOf: () => workspaceLockPath(host, workspace.name),
+      // Pool commands hold the workspace lease; furnace deployments also guard with furnace.lock.
+      locksOf: (name: string) =>
+        name === JOURNALS.furnaceDeploy
+          ? [workspaceLockPath(host, workspace.name), join(workspace.dir, LOCKS.furnaceDeploy)]
+          : [workspaceLockPath(host, workspace.name)],
     })),
   ];
   const found: JournalFile[] = [];
-  for (const { directory, lockOf } of homes) {
+  for (const { directory, locksOf } of homes) {
     for (const entry of await listDir(directory)) {
       if (entry.kind === 'file' && entry.name.endsWith('.journal')) {
-        found.push({ path: join(directory, entry.name), lock: lockOf(entry.name) });
+        found.push({ path: join(directory, entry.name), locks: locksOf(entry.name) });
       }
     }
     for (const entry of await listDir(join(directory, 'journals'))) {
       if (entry.kind === 'file') {
         found.push({
           path: join(directory, 'journals', entry.name),
-          lock: lockOf(`journals/${entry.name}`),
+          locks: locksOf(`journals/${entry.name}`),
         });
       }
     }
@@ -153,32 +156,36 @@ async function journalPaths({ host, project }: Context): Promise<JournalFile[]> 
 }
 
 /**
- * Undoes one interrupted journal while holding the lock that serialises what
- * it changes, and reads the journal again once the lock is held: a command
+ * Undoes one interrupted journal while holding every lock that serialises what
+ * it changes, and reads the journal again once the locks are held: a command
  * that held the lock first may have recovered it, or begun a new transaction.
  *
  * @returns Whether it was undone (false when another command already had), or why it was left alone
  */
 async function recoverUnderLock(file: JournalFile): Promise<boolean | string> {
-  if (file.lock === undefined) {
+  if (file.locks.length === 0) {
     return 'no known lock serialises it, so it is left for the command that wrote it';
   }
-  const lock = await tryAcquireLock(file.lock, {
-    label: 'journal recovery',
-    info: { command: 'doctor' },
-  });
-  if (lock === undefined) {
-    const { holders } = await readLockStatus(file.lock);
-    const who = holders.map((holder) => `PID ${holder.pid}`).join(', ');
-    return `${file.lock} is held${who === '' ? '' : ` by ${who}`}`;
-  }
+  const acquired: HeldLock[] = [];
   try {
+    for (const lockPath of file.locks) {
+      const lock = await tryAcquireLock(lockPath, {
+        label: 'journal recovery',
+        info: { command: 'doctor' },
+      });
+      if (lock === undefined) {
+        const { holders } = await readLockStatus(lockPath);
+        const who = holders.map((holder) => `PID ${holder.pid}`).join(', ');
+        return `${lockPath} is held${who === '' ? '' : ` by ${who}`}`;
+      }
+      acquired.push(lock);
+    }
     const pending = await inspectJournal(file.path);
     if (pending === undefined) return false;
     if (pending.ownerAlive) return `PID ${pending.pid} is running it`;
     return await recoverJournal(file.path);
   } finally {
-    await lock.release();
+    for (const lock of acquired.reverse()) await lock.release();
   }
 }
 

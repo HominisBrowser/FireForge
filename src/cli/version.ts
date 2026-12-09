@@ -12,8 +12,9 @@ import { fileURLToPath } from 'node:url';
 
 import { invariant } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
+import { hash } from '../kernel/hash.js';
 import { readJsonIfExists } from '../kernel/json.js';
-import { run } from '../kernel/process/index.js';
+import { run } from '../kernel/process/spawn.js';
 import { s, type Schema } from '../kernel/schema.js';
 
 const PackageManifest = s.object(
@@ -117,7 +118,10 @@ async function buildIdentity(packagePath: string): Promise<BuildIdentity | undef
     if (head.exitCode !== 0 || !/^[0-9a-f]{7,40}$/.test(commit)) return undefined;
     const status = await run('git', ['status', '--porcelain'], { cwd: packagePath });
     if (status.exitCode !== 0) return undefined;
-    return { shortCommit: commit.slice(0, 12), dirty: status.stdout.length > 0 };
+    if (status.stdout.length === 0) return { shortCommit: commit.slice(0, 12), dirty: false };
+    const diff = await run('git', ['diff', 'HEAD'], { cwd: packagePath });
+    const dirtyHash = hash(`${status.stdout}\0${diff.stdout}`).slice(0, 8);
+    return { shortCommit: commit.slice(0, 12), dirty: true, dirtyHash };
   }
   const info = await readJsonIfExists(join(packagePath, 'dist', 'build-info.json'), BuildInfo);
   if (typeof info?.shortCommit !== 'string' || info.shortCommit === '') return undefined;
@@ -128,9 +132,36 @@ async function buildIdentity(packagePath: string): Promise<BuildIdentity | undef
   };
 }
 
+/**
+ * Monotonic version of proof and standing-pass semantics. Bump only when test
+ * execution, verdict classification, or control-proof invalidation semantics
+ * change — not on routine FireForge patch/minor releases.
+ */
+const PROOF_SEMANTICS_VERSION = '1';
+
+let cachedIdentity: Promise<BuildIdentity | undefined> | undefined;
+
+function resolvedIdentity(): Promise<BuildIdentity | undefined> {
+  cachedIdentity ??= packageRoot()
+    .then((path) => buildIdentity(path))
+    .catch(() => undefined);
+  return cachedIdentity;
+}
+
+/**
+ * Proof and standing-pass tool tag: `PROOF_SEMANTICS_VERSION` on clean builds,
+ * or tagged with the dirty-worktree identity + content hash on local uncommitted
+ * dev builds so experimental builds never share proofs or passes with clean releases.
+ */
+export async function proofSemanticsVersion(): Promise<string> {
+  const identity = await resolvedIdentity();
+  if (identity?.dirty !== true) return PROOF_SEMANTICS_VERSION;
+  return formatVersion(PROOF_SEMANTICS_VERSION, identity);
+}
+
 /** The string `fireforge --version` prints. Never throws: it degrades to the plain version. */
 export async function cliVersion(): Promise<string> {
   const version = await packageVersion();
-  const identity = await buildIdentity(await packageRoot()).catch(() => undefined);
+  const identity = await resolvedIdentity();
   return formatVersion(version, identity);
 }

@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest';
 
 import { makeFurnaceFixture } from '../testing/furnace.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { applyComponents, componentDiff } from './index.js';
+import { applyComponents } from './deploy.js';
+import { componentDiff } from './diff.js';
 
 const dir = useTempDir();
 

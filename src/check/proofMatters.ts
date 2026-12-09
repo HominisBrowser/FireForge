@@ -12,7 +12,7 @@ import { posix as posixPath } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { isRecord, parseJson } from '../kernel/json.js';
-import { mozBuildEntryChanges } from '../mozbuild/index.js';
+import { mozBuildEntryChanges } from '../mozbuild/mozbuild.js';
 import {
   asText,
   blobsAt,

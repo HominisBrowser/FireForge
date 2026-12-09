@@ -12,8 +12,9 @@
  * both.
  */
 import type { DirEntry } from '../kernel/fs.js';
-import { parseJar } from '../mozbuild/index.js';
-import { blankCssComments, blankJsComments } from '../syntax/index.js';
+import { parseJar } from '../mozbuild/jar.js';
+import { blankCssComments } from '../syntax/css.js';
+import { blankJsComments } from '../syntax/js.js';
 import { type CustomComponent, ELEMENTS_URL, type OverrideComponent } from './config.js';
 import { customDeploys, overrideDeploys } from './deploy.js';
 

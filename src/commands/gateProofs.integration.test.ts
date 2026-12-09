@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog } from '../testing/firefox.js';

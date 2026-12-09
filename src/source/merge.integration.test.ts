@@ -14,7 +14,8 @@ import { GIT_PASSES_ANCESTOR_LABEL } from '../testing/git.js';
 import { REPO_ROOT } from '../testing/script.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import { installMergeDriver, override, staleMergeDrivers } from './index.js';
+import { override } from './edit.js';
+import { installMergeDriver, staleMergeDrivers } from './merge.js';
 
 const dir = useTempDir();
 const PATH = 'browser/manifest.txt';

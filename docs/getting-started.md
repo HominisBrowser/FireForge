@@ -4,10 +4,10 @@
 
 This page takes you from an empty directory to a built, running fork, then shows the loop you repeat every day. It covers both ways a project can store its changes:
 
-- **Patch mode**: you edit Firefox in place under `engine/`, and FireForge stores your changes as a numbered queue of `.patch` files in `patches/`.
-- **Source mode**: your changes are ordinary files under `src/`, tracked by git. `src/<path>` supplies the Firefox file `<path>`. FireForge builds them in a workspace it keeps on the host, and can write a patch queue from them whenever you want one.
+- **Source mode** (default): your changes are ordinary files under `src/`, tracked by git. `src/<path>` supplies the Firefox file `<path>`. FireForge builds them in a workspace it keeps on the host, and can write a patch queue from them whenever you want one.
+- **Patch mode**: public patch-queue distribution. A source-mode repository exports `.patch` files under `patches/`, and a patch-mode checkout downloads Firefox, imports the queue, and builds from `engine/`.
 
-Both modes use the same daily commands with the same flags. Pick source mode when several people or several checkouts work at once; pick patch mode for a small fork kept by one person. `fireforge migrate --to-source` converts a patch-mode project to source mode later ([migrating.md](migrating.md)).
+Use source mode for authoring, testing, rebasing, and gating; use patch mode for publishing and building a patch queue.
 
 ## Requirements
 
@@ -29,18 +29,18 @@ npm init -y
 npm install --save-dev @hominis/fireforge
 ```
 
-Then create the project. `--name`, `--vendor` and `--firefox-version` are required; on a terminal, each one left out is asked for. `--app-id` (default `org.<name>.browser`), `--binary-name` (default the name in lowercase) and `--product` (default from the version's shape) are derived when left out. `--license` (default `EUPL-1.2`) and `--mode` (default `patches`) are asked for only when the name is answered at a prompt.
+Then create the project. `--name`, `--vendor` and `--firefox-version` are required; on a terminal, each one left out is asked for. `--app-id` (default `org.<name>.browser`), `--binary-name` (default the name in lowercase) and `--product` (default from the version's shape) are derived when left out. `--license` (default `EUPL-1.2`) and `--mode` (default `source`) are asked for only when the name is answered at a prompt.
 
-Patch mode:
+Source mode (default):
+
+```sh
+npx fireforge setup --name MyBrowser --vendor "My Company" --firefox-version 140.9.0esr
+```
+
+Patch mode (for a public patch-consumer repository):
 
 ```sh
 npx fireforge setup --name MyBrowser --vendor "My Company" --firefox-version 140.9.0esr --mode patches
-```
-
-Source mode:
-
-```sh
-npx fireforge setup --name MyBrowser --vendor "My Company" --firefox-version 140.9.0esr --mode source
 ```
 
 `setup` writes:
@@ -82,13 +82,7 @@ In source mode there is no `engine/` in the project. `bootstrap`, `build`, `run`
 
 ## Make a first change
 
-Patch mode: edit the file inside `engine/`.
-
-```sh
-$EDITOR engine/browser/base/content/browser.js
-```
-
-Source mode: a Firefox file is touched only after `override` records which upstream version you started from. It copies the pristine file to `src/` for you to edit:
+In source mode, a Firefox file is touched only after `override` records which upstream version you started from. It copies the pristine file to `src/` for you to edit:
 
 ```sh
 npx fireforge override browser/base/content/browser.js
@@ -104,39 +98,24 @@ $EDITOR src/browser/base/content/mybrowser/panel.mjs
 
 ## The daily loop
 
-The loop is the same in both modes. Only the step that records your work differs.
-
 ```sh
 npx fireforge status
 npx fireforge lint
 npx fireforge typecheck
 npx fireforge build --ui
 npx fireforge test browser/base/content/test/mybrowser/browser_panel.js
-```
-
-Patch mode records the work as a patch, then checks and commits it:
-
-```sh
-npx fireforge export browser/base/content/mybrowser --name ui-panel -d "The MyBrowser panel"
-npx fireforge check
-git add patches && git commit -m "Add the panel"
-```
-
-Source mode: git is the record.
-
-```sh
 npx fireforge check
 git add src .fireforge-sources && git commit -m "Add the panel"
 ```
 
 What each step does:
 
-- `status` counts the owned changes (every path the project adds, modifies or deletes relative to the pinned Firefox) and lists anything unaccounted for: in patch mode, edits no patch holds yet; in source mode, upstream files edited without an override. `status --groups` lists the groups by ID, and `status --json` names every owned path. `status --check` exits 1 when anything is unaccounted for.
+- `status` counts the owned changes (every path the project adds, modifies or deletes relative to the pinned Firefox) and lists anything unaccounted for: in source mode, upstream files edited without an override; in patch mode, unapplied or edited queue entries. `status --groups` lists the groups by ID, and `status --json` names every owned path. `status --check` exits 1 when anything is unaccounted for.
 - `lint` runs the quality rules over the owned changes ([quality.md](quality.md)).
 - `typecheck` checks the `jsconfig` projects in `typecheck.projects` and the strict typing of owned files.
 - `build --ui` rebuilds only the front end (`mach build faster`). When a compiled source or a build definition changed since the last build, it runs a full build instead; a `moz.build` that only lists other test manifests or script modules regenerates the build backend (`mach build-backend`) and stays a UI build.
-- `test` runs mochitest, xpcshell and reftest files through mach and ends with one `FIREFORGE-VERDICT:` line ([testing.md](testing.md)). A build older than the source is built first; `--no-build` refuses it instead.
-- In patch mode, `export` captures edits into a new patch and `re-export` rewrites existing patches from what `engine/` holds ([patch-workflow.md](patch-workflow.md)). In source mode git is the record; `fireforge export` writes a patch queue from `src/` when you want one ([source-workflow.md](source-workflow.md)).
+- `test` runs mochitest, xpcshell and reftest files and ends with one `FIREFORGE-VERDICT:` line ([testing.md](testing.md)). A build older than the source is built first; `--no-build` refuses it instead.
+- `fireforge export` writes a patch queue from `src/` when you want to publish a patch-mode repository ([source-workflow.md](source-workflow.md), [patch-workflow.md](patch-workflow.md)).
 - `check` runs status, verify, lint, typecheck, component validation, the token checks and your own extra steps as one judgement ([quality.md](quality.md)).
 
 Before you push, `fireforge gate` runs `check`, a build and the test lanes `fireforge.json` declares on the committed tree, and marks the commit verified ([gate.md](gate.md)).

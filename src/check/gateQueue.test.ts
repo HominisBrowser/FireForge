@@ -4,11 +4,11 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { configureLog, info, type LogConfig, passthrough } from '../kernel/log.js';
 import { resetShutdown, runShutdown } from '../kernel/signals.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { useTempDir } from '../testing/temp.js';
 import type { Declared } from './gateEntries.js';
 import { type QueueRun, runQueue } from './gateQueue.js';
@@ -37,18 +37,21 @@ const state = vi.hoisted(() => {
   };
 });
 
-vi.mock('../engine/index.js', () => ({
+vi.mock('../engine/staleness.js', () => ({
   buildStaleness: () =>
     state.probeError === undefined
       ? Promise.resolve(state.staleness)
       : Promise.reject(state.probeError),
+}));
+
+vi.mock('../engine/build.js', () => ({
   ensureBuilt: (workspace: { name: string }) => {
     state.built.push(workspace.name);
     return Promise.resolve();
   },
 }));
 
-vi.mock('../mode/index.js', () => ({
+vi.mock('../mode/workspace.js', () => ({
   withSpareWorkspace: async (
     _project: unknown,
     options: {
@@ -651,5 +654,23 @@ describe('runQueue', () => {
       line,
       'summary of lane:b',
     ]);
+  });
+
+  it('calls onWorkerIdle on a free workspace once no lanes remain and no quiet lane is running', async () => {
+    const slow = held();
+    const idleCalls: string[] = [];
+    const done = await runQueue(['a', 'b'].map(lane), {
+      ...options({ laneWorkers: 2 }, async (queued) => {
+        if (queued.id === 'lane:a') await slow.until;
+        return entry(queued.id);
+      }),
+      onWorkerIdle: (where) => {
+        idleCalls.push(where.name);
+        if (where.name === 'w2') slow.end();
+        return Promise.resolve();
+      },
+    });
+    expect([...done.keys()].sort()).toEqual(['lane:a', 'lane:b']);
+    expect(idleCalls).toEqual(['w2']);
   });
 });

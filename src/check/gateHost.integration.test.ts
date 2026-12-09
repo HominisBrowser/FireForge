@@ -11,7 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog } from '../testing/firefox.js';

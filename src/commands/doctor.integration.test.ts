@@ -5,12 +5,12 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { engineLockPath } from '../engine/index.js';
-import { speedReader } from '../git/index.js';
+import { engineLockPath } from '../engine/workspace.js';
+import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
 import {
@@ -100,7 +100,7 @@ describe('fireforge doctor', () => {
     } finally {
       await held.release();
     }
-    const unguarded = join(project.root, '.fireforge', 'migrate.journal');
+    const unguarded = join(project.root, '.fireforge', 'unknown.journal');
     await writeFile(unguarded, dead);
     const partly = await cli(project, 'doctor', '--recover', '--json');
     expect(checks(partly)['journals']).toMatchObject({
@@ -110,6 +110,26 @@ describe('fireforge doctor', () => {
     expect(await exists(journal)).toBe(false);
     expect(await exists(unguarded)).toBe(true);
     await rm(unguarded);
+
+    // Furnace deployment journals are guarded by furnace.lock (not the engine lock).
+    const furnaceJournal = join(project.root, '.fireforge', 'furnace-deployment.journal');
+    const furnaceLock = join(project.root, '.fireforge', 'furnace.lock');
+    await writeFile(furnaceJournal, dead);
+    const heldFurnace = await acquireLock(furnaceLock);
+    try {
+      const blockedFurnace = await cli(project, 'doctor', '--recover', '--json');
+      expect(blockedFurnace.exitCode).toBe(ExitCode.GENERAL_ERROR);
+      expect(checks(blockedFurnace)['journals']).toMatchObject({
+        status: 'fail',
+        detail: expect.stringContaining('furnace.lock is held') as unknown,
+      });
+      expect(await exists(furnaceJournal)).toBe(true);
+    } finally {
+      await heldFurnace.release();
+    }
+    const recoveredFurnace = await cli(project, 'doctor', '--recover', '--json');
+    expect(recoveredFurnace.exitCode).toBe(ExitCode.SUCCESS);
+    expect(await exists(furnaceJournal)).toBe(false);
 
     await git(join(project.root, 'engine'), ['commit', '--quiet', '--allow-empty', '-m', 'moved']);
     const moved = await cli(project, 'doctor', '--json');

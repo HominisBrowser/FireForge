@@ -7,8 +7,8 @@
  */
 import { isUtf8 } from 'node:buffer';
 
-import { readBlobs } from '../git/index.js';
-import type { Project } from '../project/index.js';
+import { readBlobs } from '../git/objects.js';
+import type { Project } from '../project/project.js';
 import { type Mapping, posix, type Root } from './proofMapping.js';
 import type { Load, Script } from './testLoads.js';
 

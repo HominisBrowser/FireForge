@@ -10,11 +10,12 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { DEFAULT_LICENSE } from '../config/index.js';
-import { writeTree as writeGitTree } from '../git/index.js';
+import { DEFAULT_LICENSE } from '../config/schema/sections.js';
+import { writeTree as writeGitTree } from '../git/objects.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths, licenseHeader, type Project } from '../project/index.js';
-import { replayQueue } from '../queue/index.js';
+import { licenseHeader } from '../project/license.js';
+import { type HostPaths, hostPaths, type Project } from '../project/project.js';
+import { replayQueue } from '../queue/apply.js';
 import { cliJson as json, type CliResult, runCli, spawnCli } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
 import {

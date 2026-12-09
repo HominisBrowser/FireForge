@@ -12,11 +12,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { runProgram } from '../cli/program.js';
 import { program } from '../commands/index.js';
-import { DEFAULT_LICENSE } from '../config/index.js';
-import { speedReader } from '../git/index.js';
+import { DEFAULT_LICENSE } from '../config/schema/sections.js';
+import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { type HostPaths, hostPaths, licenseHeader } from '../project/index.js';
+import { licenseHeader } from '../project/license.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import {
   makeEngineProject,

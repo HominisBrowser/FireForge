@@ -8,14 +8,14 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { VERIFIED_REF } from '../check/index.js';
+import { VERIFIED_REF } from '../check/record.js';
 import { ExitCode } from '../kernel/errors.js';
-import { hostPaths, type SourceProject } from '../project/index.js';
+import { hostPaths, type SourceProject } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog } from '../testing/firefox.js';
 import { git } from '../testing/git.js';
-import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
+import { TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
 import { useTempDir } from '../testing/temp.js';
 
 const dir = useTempDir();
@@ -35,13 +35,7 @@ const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =
 async function project(): Promise<SourceProject> {
   await seedPristine(hostPaths({ FIREFORGE_HOME: home() }), {
     ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify({
-      byArg: {
-        [Z]: harnessScript([Z]),
-        [Y]: harnessScript([Y]),
-        [A]: harnessScript([A]),
-      },
-    }),
+    '.mach-state/script-mochitest.json': JSON.stringify({ harness: {} }),
   });
   const made = await makeSourceProject(dir(), {
     config: { test: { mochitestPorts: 'auto' } },
@@ -148,4 +142,31 @@ describe('fireforge test --affected', () => {
       (JSON.parse(union.stdout) as { tests: { path: string }[] }).tests.map((test) => test.path)
     ).toEqual([Z, A]);
   }, 120_000);
+
+  it('defaults --affected to one-browser for multiple files and restores per-file sharding on explicit --shard', async () => {
+    const made = await project();
+    await writeFile(join(made.root, 'src', Z), 'add_task(async function z() { ok(true); });\n');
+    await writeFile(join(made.root, 'src', Y), 'add_task(async function y() { ok(true); });\n');
+    const engine = join(home(), 'workspaces', 'w1', 'engine');
+
+    const unsharded = await cli(made, 'test', '--affected', '--json');
+    expect(unsharded.exitCode).toBe(ExitCode.SUCCESS);
+    const afterDefault = (await readMachLog(engine)).filter((call) => call.args[0] === 'mochitest');
+    expect(afterDefault).toHaveLength(1);
+
+    const sharded = await cli(made, 'test', '--affected', '--shard', '--no-build', '--json');
+    expect(sharded.exitCode).toBe(ExitCode.SUCCESS);
+    const afterShard = (await readMachLog(engine)).filter((call) => call.args[0] === 'mochitest');
+    expect(afterShard.length - afterDefault.length).toBe(2);
+  }, 120_000);
+
+  it('normalizes leading src/ paths and includes explicit paths in --affected --list', async () => {
+    const made = await project();
+    await writeFile(join(made.root, 'src', Z), 'add_task(async function z() { ok(true); });\n');
+    const listed = await cli(made, 'test', '--affected', `src/${Y}`, '--list');
+    expect(listed.exitCode).toBe(ExitCode.SUCCESS);
+    expect(listed.stdout).toContain(`${Z}  (changed)`);
+    expect(listed.stdout).toContain(`${Y}  (explicit)`);
+    expect(await pool()).toEqual([]);
+  }, 60_000);
 });

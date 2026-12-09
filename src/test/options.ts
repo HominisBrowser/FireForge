@@ -7,7 +7,7 @@ import { basename, join, resolve } from 'node:path';
 
 import { usageError } from '../cli/command.js';
 import { isInside, listDir, pathInfo, realPath } from '../kernel/fs.js';
-import { backgroundCommand } from '../kernel/process/index.js';
+import { backgroundCommand } from '../kernel/process/priority.js';
 
 /**
  * Refuses `--throttle` on a platform that cannot run a program at

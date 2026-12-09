@@ -190,6 +190,20 @@ export const opt = {
       convert: (raw) => (typeof raw === 'boolean' ? raw : (config.default ?? false)),
     };
   },
+  /** Negatable boolean switch that stays `undefined` when neither `--flag` nor `--no-flag` is given. */
+  toggle(description: string, config: Common = {}): OptionSpec<boolean | undefined> {
+    return {
+      description,
+      kind: 'flag',
+      short: config.short,
+      valueName: '',
+      negatable: true,
+      env: config.env,
+      hidden: config.hidden ?? false,
+      note: undefined,
+      convert: (raw) => (typeof raw === 'boolean' ? raw : undefined),
+    };
+  },
   /** Free text. */
   string<const C extends ValueConfig<string>>(description: string, config?: C) {
     return valueOption<string, C>(description, config, { valueName: 'value' }, (text) => text);

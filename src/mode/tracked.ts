@@ -14,13 +14,15 @@
  */
 import { isAbsolute, join, posix, relative } from 'node:path';
 
-import { listPristineTree, type Pristine, withEngineLock } from '../engine/index.js';
+import { listPristineTree, type Pristine } from '../engine/pristine.js';
+import { withEngineLock } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, isInside, readTextIfExists, resolveContained, toPosixPath } from '../kernel/fs.js';
 import { type Transaction, transaction } from '../kernel/journal.js';
 import { withLock } from '../kernel/lock.js';
-import type { Project, SourceProject, TrackedFiles } from '../project/index.js';
-import { override, readSourceFile, writeSourceFile } from '../source/index.js';
+import type { TrackedFiles } from '../project/project.js';
+import { JOURNALS, LOCKS, type Project, type SourceProject } from '../project/project.js';
+import { override, readSourceFile, writeSourceFile } from '../source/edit.js';
 import { pinnedPristine } from './pristine.js';
 
 /** The directory holding the project's tracked engine files: `engine/`, or the source root. */
@@ -161,11 +163,11 @@ export function editTracked<T>(
   body: (tx: Transaction) => Promise<T>
 ): Promise<T> {
   const run = (): Promise<T> =>
-    transaction(join(project.paths.stateDir, 'tracked-edit.journal'), options.label, body);
+    transaction(join(project.paths.stateDir, JOURNALS.trackedEdit), options.label, body);
   return project.mode === 'patches'
     ? withEngineLock(project, { command: options.command, waitMs: options.waitMs }, run)
     : withLock(
-        join(project.paths.stateDir, 'tracked-edit.lock'),
+        join(project.paths.stateDir, LOCKS.trackedEdit),
         {
           label: 'tracked edit',
           ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),

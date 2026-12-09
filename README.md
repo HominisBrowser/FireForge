@@ -13,8 +13,8 @@ Original patch mode was inspired by [fern.js](https://github.com/ghostery/user-a
 ## What It Does
 
 - **Source mode** Keep your changes as ordinary tracked files in Git. Edit them in any checkout or `git worktree`, run builds and tests in their own separate workspaces and let `gate` work out what a change still needs.
-- **Patch mode** Edit inside `engine/` and export `.patch` files with manifest metadata. In source mode the patches are generated from your source (`export`), one per component, so you can publish a readable queue, let CI import or roll back to the queue workflow.
-- **Source rebasing** `rebase --to` three-way merges your source onto the new pin and hands you only the real conflicts. Patch mode still rebases the queue the old way.
+- **Patch mode** Public patch-queue distribution: export `.patch` files with manifest metadata from source mode (`export`), and let downstream users `download`, `import`, `build`, `run`, `package` and inspect `status` in patch mode.
+- **Source rebasing** `rebase --to` three-way merges your source onto the new pin and hands you only the real conflicts.
 - **Firefox source and build helpers** Download, bootstrap, build, run, test, package, smoke-check, etc.
 - **Wiring and registration** Add chrome scripts, DOM fragments, modules, styles, tests and manifest entries through commands built by learning from existing Firefox conventions.
 - **Furnace components** Create or override `MozLitElement` widgets easily to add new or adapt existing UI components to your needs.
@@ -39,23 +39,17 @@ npm init -y
 npm install --save-dev @hominis/fireforge
 ```
 
-Then initialise and build once (a project starts out in patch mode unless `setup --mode source` says otherwise, so this first `run` still opens straight from `engine/`):
+Then initialise and build once (`fireforge setup` defaults to source mode; pass `--mode patches` for a patch-consumer repository):
 
 ```bash
 npx fireforge setup
 npx fireforge download
 npx fireforge bootstrap
-npx fireforge import
 npx fireforge build
 npx fireforge run
 ```
 
-After setup you should have a `fireforge.json`, and after `download` an `engine/` directory containing Firefox source; the `patches/` directory with the patch manifest appears with your first `export`. That is a patch mode project, which is where a project starts unless `setup --mode source` says otherwise. To switch it to source mode, migrate via the following commands:
-
-```bash
-git add -A && git commit -m "Before migration"
-npx fireforge migrate --to-source
-```
+After setup you should have a `fireforge.json` and `src/` tracked in Git; `build` and `run` lease a workspace from `~/.fireforge/workspaces/` and materialize your changes into it.
 
 ## Source Mode Workflow
 
@@ -75,33 +69,28 @@ npx fireforge gate                                                # before you p
 
 ## Patch Mode Workflow
 
-The original patch-based workflow that I fell in love with but had to accept was not scalable is retained. In a source mode project its commands (`import`, `re-export`, `patch` and friends) refuse and tell you what to use instead.
+Patch mode is designed for publishing a readable patch queue from a source-mode repository (`fireforge export`) so downstream users or CI can download upstream Firefox, apply the patches, and build without maintaining a full fork workspace:
 
 ```bash
+npx fireforge download
+npx fireforge import
 npx fireforge status
-npx fireforge export browser/base/content/browser.js --name ui-custom-toolbar
-npx fireforge re-export ui-custom-toolbar
-npx fireforge lint --per-patch
-npx fireforge verify
 npx fireforge build
-npx fireforge test browser/base/content/test/browser/
+npx fireforge run
+npx fireforge package
 ```
+
+In a source-mode project, `import` refuses and directs you to the source workflow. Authoring, linting, rebasing, and gating live in source mode.
 
 ## Rebasing Firefox Source
 
-When Mozilla publishes a new Firefox release, source mode fetches the new pristine tree and proposes a merge you review before adopting it:
+When Mozilla publishes a new Firefox release, source mode fetches the new pristine tree and three-way merges your changes onto it:
 
 ```bash
 npx fireforge rebase --to 145.0.0esr --product firefox-esr --sha256 <archive-sha256>
 ```
 
-In patch mode you update the configured version/product, download the new source code and reapply the patches:
-
-```bash
-npx fireforge rebase --to 145.0.0esr --product firefox-esr --sha256 <archive-sha256>
-```
-
-If a patch fails, fix the reject inside the `engine/` directory, then run `npx fireforge rebase --continue`.
+Resolve any Git conflict markers in `src/`, commit, and re-run `fireforge export` if you maintain a public patch-mode repository.
 
 ## Furnace
 
@@ -123,7 +112,7 @@ In source mode `apply` happens inside every build, run and test and `furnace typ
 - [Source workflow](docs/source-workflow.md) — source mode: overrides, materialization, exporting a queue, the merge driver, rebase
 - [Workspaces](docs/workspaces.md) — worktrees, the workspace pool, locks, host state and disk use
 - [Gate](docs/gate.md) — `gate`: lanes, controls, acceptances, the verified ref
-- [Patch workflow](docs/patch-workflow.md) — export, re-export, queue maintenance, per-patch lint, CI gating
+- [Patch workflow](docs/patch-workflow.md) — exporting a public patch queue from source mode, importing and building in patch mode
 - [Testing](docs/testing.md) — `fireforge test` scope, modes, build freshness, the verdict line
 - [Furnace](docs/furnace.md) — components, shared CSS fragments, typed imports
 - [Configuration](docs/configuration.md) — `fireforge.json`, design tokens, lock waits, environment variables

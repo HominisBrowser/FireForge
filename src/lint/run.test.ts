@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { LINT_RULE_IDS } from '../config/index.js';
-import type { ChangeGroup, LintIgnoreEntry } from '../project/index.js';
+import { LINT_RULE_IDS } from '../config/schema/lint.js';
+import type { ChangeGroup, LintIgnoreEntry } from '../project/changes.js';
 import { engineFiles, textChangeSet, type TextStep } from '../testing/changes.js';
 import { testConfig } from '../testing/config.js';
 import { lintReport } from '../testing/lint.js';
-import {
-  type LintReport,
-  lintReportJson,
-  lintVerdict,
-  renderLintReport,
-  RULES,
-  runLint,
-} from './index.js';
+import { type LintReport, lintReportJson, lintVerdict, renderLintReport } from './report.js';
+import { RULES, runLint } from './run.js';
 
 const big = (group: string, count: number): TextStep[] =>
   Array.from({ length: count }, (_, i) => ({

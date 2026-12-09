@@ -7,36 +7,29 @@
  */
 import { join, relative } from 'node:path';
 
-import type { FireForgeConfig, ProjectMode } from '../config/index.js';
-import {
-  engineLockPath,
-  listPristineTree,
-  readPristineFiles,
-  type Workspace,
-} from '../engine/index.js';
-import {
-  componentFiles,
-  componentHostFiles,
-  type ComponentSources,
-  componentSources,
-  loadFurnaceConfig,
-} from '../furnace/index.js';
+import type { FireForgeConfig } from '../config/schema/index.js';
+import type { ProjectMode } from '../config/schema/sections.js';
+import { listPristineTree, readPristineFiles } from '../engine/pristine.js';
+import { engineLockPath, type Workspace } from '../engine/workspace.js';
+import { componentHostFiles, loadFurnaceConfig } from '../furnace/config.js';
+import { componentFiles } from '../furnace/deploy.js';
+import { type ComponentSources, componentSources } from '../furnace/sources.js';
 import { defined, errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, listDir, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
-import type { EngineReader, TokenPolicy } from '../lint/index.js';
+import type { EngineReader, TokenPolicy } from '../lint/rule.js';
 import {
   type ChangeGroup,
   type ChangeSet,
   createChangeSet,
   type LintIgnoreEntry,
   type OwnedChange,
-  type Project,
-  type SourceProject,
   textContent,
-} from '../project/index.js';
-import { engineChanges, queueChanges } from '../queue/index.js';
-import { readSourceFile, sourceChanges } from '../source/index.js';
+} from '../project/changes.js';
+import type { Project, SourceProject } from '../project/project.js';
+import { engineChanges, queueChanges } from '../queue/changes.js';
+import { sourceChanges } from '../source/changes.js';
+import { readSourceFile } from '../source/edit.js';
 import { pinnedPristine, requireEngine } from './pristine.js';
 import { trackedFiles } from './tracked.js';
 

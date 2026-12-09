@@ -49,7 +49,8 @@ import {
 } from '../kernel/lock.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { formatDuration, sleep } from '../kernel/time.js';
-import { type Project, updateState } from '../project/index.js';
+import type { Project } from '../project/project.js';
+import { updateState } from '../project/state.js';
 import { readHostConfig } from './hostLocks.js';
 import { pinKey } from './pin.js';
 import {

@@ -8,19 +8,15 @@
 import { join } from 'node:path';
 
 import { packageRoot } from '../cli/version.js';
-import {
-  CONFIG_FILE,
-  configSchema,
-  type FirefoxProduct,
-  type PROJECT_LICENSES,
-  type ProjectMode,
-} from '../config/index.js';
-import { ensurePristine } from '../engine/index.js';
+import { CONFIG_FILE } from '../config/load.js';
+import { configSchema } from '../config/schema/index.js';
+import type { FirefoxProduct, PROJECT_LICENSES, ProjectMode } from '../config/schema/sections.js';
+import { ensurePristine } from '../engine/pristine.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, listDir, readText, readTextIfExists, writeFile } from '../kernel/fs.js';
 import { stringifyJson } from '../kernel/json.js';
-import { type Environment, hostPaths } from '../project/index.js';
-import { completedAttributes } from '../source/index.js';
+import { type Environment, hostPaths } from '../project/project.js';
+import { completedAttributes } from '../source/merge.js';
 
 /** What a new project is. */
 export interface ProjectSpec {

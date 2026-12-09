@@ -20,11 +20,12 @@
  */
 import { posix } from 'node:path';
 
-import type { PatchLintConfig } from '../config/index.js';
+import type { PatchLintConfig } from '../config/schema/lint.js';
 import { hash } from '../kernel/hash.js';
-import { installedPaths, manifestKind, resolveManifestPath } from '../mozbuild/index.js';
-import { textContent } from '../project/index.js';
-import { importSpecifiers } from '../syntax/index.js';
+import { manifestKind, resolveManifestPath } from '../mozbuild/paths.js';
+import { installedPaths } from '../mozbuild/testManifest.js';
+import { textContent } from '../project/changes.js';
+import { importSpecifiers } from '../syntax/js.js';
 import { type CachedFinding, cacheWarner, pruneCache, readCached, writeCached } from './cache.js';
 import type { OwnedFiles } from './input.js';
 import { basename, directoryOf, type Draft, type EngineReader, isTestFile } from './rule.js';
@@ -440,6 +441,29 @@ export async function checkOwnedJs(input: CheckJsInput): Promise<Draft[]> {
   const used = new Set<string>();
   const cacheFailed = input.cacheDir === undefined ? undefined : cacheWarner(input.cacheDir);
   for (const unit of units) {
+    // Module units depend on the full module table. Test units walk their
+    // transitive `resource:`/`chrome:` imports so adding an unrelated module
+    // does not bust unaffected test caches; any non-resource/chrome import
+    // (such as `moz-src:///`, relative, or bare) falls back to the full table.
+    const isModuleUnit = unit.roots.some((root) => root.endsWith('.sys.mjs'));
+    const unitModules = ((): unknown => {
+      if (isModuleUnit) return modules;
+      const visited = new Set<string>();
+      const queue = [...unit.roots];
+      const bindings = new Set<string>();
+      while (queue.length > 0) {
+        const current = queue.shift();
+        if (current === undefined || visited.has(current)) continue;
+        visited.add(current);
+        for (const specifier of specifiersOf(files.get(current) ?? '')) {
+          if (!/^(?:resource|chrome):/.test(specifier)) return modules;
+          const target = shared.resolveModule(specifier);
+          bindings.add(`${specifier}=${target ?? ''}`);
+          if (target !== undefined && !visited.has(target)) queue.push(target);
+        }
+      }
+      return [...bindings].sort();
+    })();
     const key = hash(
       JSON.stringify([
         ts.version,
@@ -447,7 +471,7 @@ export async function checkOwnedJs(input: CheckJsInput): Promise<Draft[]> {
         [...unit.report],
         unit.shim.fileName,
         options,
-        modules,
+        unitModules,
         [...mapped],
         input.lint.undefinedIdentifiers,
       ])

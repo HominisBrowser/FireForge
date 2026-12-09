@@ -7,21 +7,19 @@
  */
 import { basename } from 'node:path';
 
-import { type Pristine, withEngineLock } from '../engine/index.js';
-import { changedPaths, writeTree } from '../git/index.js';
+import type { Pristine } from '../engine/pristine.js';
+import { changedPaths } from '../git/diff.js';
+import { writeTree } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, move, pathInfo, remove, tempPathFor } from '../kernel/fs.js';
 import { warn } from '../kernel/log.js';
-import type { ChangeSet, SourceProject } from '../project/index.js';
-import type { Project } from '../project/index.js';
-import {
-  exportPatch,
-  type LintIgnoreEntry,
-  readQueue,
-  replayQueue,
-  writeQueue,
-} from '../queue/index.js';
-import { planQueueExport } from '../source/index.js';
+import type { ChangeSet } from '../project/changes.js';
+import type { Project, SourceProject } from '../project/project.js';
+import { replayQueue } from '../queue/apply.js';
+import type { LintIgnoreEntry } from '../queue/manifest.js';
+import { readQueue, writeQueue } from '../queue/queue.js';
+import { requireSourceMode } from '../source/edit.js';
+import { planQueueExport } from '../source/export.js';
 import { ownedChanges } from './changes.js';
 import { pinnedPristine } from './pristine.js';
 
@@ -41,7 +39,7 @@ export type QueueExport = {
  * @param pristine - The pinned pristine repository
  * @param changes - The owned changes, one step per path
  */
-export async function ownedTree(pristine: Pristine, changes: ChangeSet): Promise<string> {
+async function ownedTree(pristine: Pristine, changes: ChangeSet): Promise<string> {
   const edits = await Promise.all(
     changes.changes.map(async (change) =>
       change.kind === 'delete'
@@ -193,88 +191,17 @@ async function writeVerified(project: SourceProject, out: string): Promise<Queue
   }
 }
 
-/** What `export` is asked for; each mode reads its own fields and refuses the other's. */
+/** Options for {@link exportChanges}. */
 export interface ExportRequest {
-  /** Patch mode: engine files or directories to capture. */
-  paths: readonly string[];
-  /** Patch mode: capture every edit no patch holds. */
-  all: boolean;
-  /** Patch mode: the new patch's name. */
-  name?: string | undefined;
-  /** Patch mode: what the patch does. */
-  description?: string | undefined;
-  /** Patch mode: where the new patch goes. */
-  order?: number | undefined;
-  before?: string | undefined;
-  after?: string | undefined;
-  /** Patch mode: the size tier the patch is held to. */
-  tier?: 'branding' | undefined;
-  /** Source mode: the queue directory. */
+  /** Directory the queue is written to (default: `patches/`). */
   out?: string | undefined;
-  /** Patch mode: how long to wait for the engine lock, in milliseconds. */
-  waitMs?: number | undefined;
 }
 
-/** What `export` wrote. */
-export type ExportOutcome =
-  { kind: 'queue'; queue: QueueExport } | { kind: 'patch'; patch: string; files: string[] };
-
-function usage(message: string): FireForgeError {
-  return new FireForgeError('invalid-argument', message, { exitCode: ExitCode.INVALID_ARGUMENT });
-}
-
-/**
- * `export`: a source-mode project writes its generated queue
- * ({@link exportQueue}); a patch-mode project captures engine edits into a
- * new patch, under the engine lock.
- *
- * @param project - The project
- * @param request - See {@link ExportRequest}
- * @throws `invalid-argument` for a field the project's mode does not take,
- *   and what the mode's export throws
- */
+/** Exports a source-mode project's owned changes as a verified patch queue. */
 export async function exportChanges(
   project: Project,
-  request: ExportRequest
-): Promise<ExportOutcome> {
-  if (project.mode === 'source') {
-    const given = [
-      ...(request.paths.length > 0 ? ['paths'] : []),
-      ...Object.entries({
-        '--all': request.all,
-        '--name': request.name,
-        '--description': request.description,
-        '--order': request.order,
-        '--before': request.before,
-        '--after': request.after,
-        '--tier': request.tier,
-      }).flatMap(([flag, value]) => (value === undefined || value === false ? [] : [flag])),
-    ];
-    if (given.length > 0) {
-      throw usage(`A source-mode export writes the whole queue; it takes no ${given.join(', ')}.`);
-    }
-    return {
-      kind: 'queue',
-      queue: await writeVerified(project, request.out ?? project.paths.patches),
-    };
-  }
-  if (request.out !== undefined) throw usage('--out applies to a source-mode project.');
-  const { name } = request;
-  if (name === undefined) throw usage('--name is required.');
-  if (request.paths.length === 0 && !request.all) {
-    throw usage('Name the paths to capture, or pass --all.');
-  }
-  const result = await withEngineLock(project, { command: 'export', waitMs: request.waitMs }, () =>
-    exportPatch(project, {
-      name,
-      ...(request.paths.length === 0 ? {} : { paths: [...request.paths] }),
-      ...(request.all ? { all: true } : {}),
-      ...(request.description === undefined ? {} : { description: request.description }),
-      ...(request.order === undefined ? {} : { order: request.order }),
-      ...(request.before === undefined ? {} : { before: request.before }),
-      ...(request.after === undefined ? {} : { after: request.after }),
-      ...(request.tier === undefined ? {} : { tier: request.tier }),
-    })
-  );
-  return { kind: 'patch', patch: result.patch.filename, files: [...result.files] };
+  request: ExportRequest = {}
+): Promise<QueueExport> {
+  const source = requireSourceMode(project);
+  return writeVerified(source, request.out ?? source.paths.patches);
 }

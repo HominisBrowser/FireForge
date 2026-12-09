@@ -115,7 +115,7 @@ describe('the packed package', () => {
     await fireforge(
       'setup',
       ...['--name', 'Packed', '--vendor', 'Example', '--app-id', 'org.example.packed'],
-      ...['--binary-name', 'packed', '--firefox-version', '140.9.0esr']
+      ...['--binary-name', 'packed', '--firefox-version', '140.9.0esr', '--mode', 'patches']
     );
     expect(await readFile(join(project, 'configs/common.mozconfig'), 'utf8')).not.toBe('');
     const config = JSON.parse(await readFile(join(project, 'fireforge.json'), 'utf8')) as {

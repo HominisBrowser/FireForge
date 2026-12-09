@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import type { Project } from '../project/index.js';
-import type { ControlSession, GreenRun, TestPlan } from '../test/index.js';
+import type { Project } from '../project/project.js';
+import type { ControlSession, GreenRun } from '../test/control.js';
+import type { TestPlan } from '../test/plan.js';
 import type { Declared } from './gateEntries.js';
 import { runControls } from './gateWorkers.js';
 import type { GateEntry } from './record.js';
@@ -24,8 +25,8 @@ const state = vi.hoisted(() => ({
   settled: [] as string[],
 }));
 
-vi.mock('../test/index.js', async (original) => ({
-  ...(await original<typeof import('../test/index.js')>()),
+vi.mock('../test/control.js', async (original) => ({
+  ...(await original<typeof import('../test/control.js')>()),
   controlSession: () => ({ baselines: new Map(), green: new Map(), from: new Map() }),
   proveBaselines: (workspace: { name: string }, plans: TestPlan[]) => {
     state.proved.push({
@@ -58,12 +59,15 @@ vi.mock('../test/index.js', async (original) => ({
   },
 }));
 
-vi.mock('../engine/index.js', () => ({
+vi.mock('../engine/staleness.js', () => ({
   buildStaleness: () => Promise.resolve({ state: 'fresh' }),
+}));
+
+vi.mock('../engine/build.js', () => ({
   ensureBuilt: () => Promise.resolve(),
 }));
 
-vi.mock('../mode/index.js', () => ({
+vi.mock('../mode/workspace.js', () => ({
   withSpareWorkspace: async (
     _project: unknown,
     options: {

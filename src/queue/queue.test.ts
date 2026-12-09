@@ -11,7 +11,7 @@ import { transaction } from '../kernel/journal.js';
 import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import { createPatchProject, type PatchFixture } from '../testing/patch-project.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { mutateQueue, readQueue, writeQueue } from './index.js';
+import { mutateQueue, readQueue, writeQueue } from './queue.js';
 import { loadQueue, queueJournal, resolvePatch, selectPatches } from './queue.js';
 
 const dir = useTempDir();

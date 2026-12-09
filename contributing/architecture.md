@@ -16,9 +16,9 @@ running process: exiting, signals, locks and rollback.
 - **Owned change**: one path the project adds, modifies or deletes relative to the pin. Every
   quality rule (lint, policy, typecheck scope) is defined over the set of owned changes, never over
   a mode's storage format.
-- **Patch mode**: the project edits `engine/` in place. Owned changes are stored as a numbered patch
-  queue in `patches/` with a manifest. `import` applies the queue, `export` and `re-export` capture
-  edits back into it.
+- **Patch mode**: public patch-queue distribution and consumer builds. Owned changes are exported from
+  source mode into a numbered patch queue in `patches/` with a manifest. `download`, `import`,
+  `build`, `run`, `package` and `status` apply and build the queue in `engine/`.
 - **Source mode**: owned files are ordinary tracked files under `src/`, where `src/<path>` supplies
   engine file `<path>`. An upstream file is touched only after `override` records its upstream
   identity. The patch queue is generated output (`export`).
@@ -55,24 +55,25 @@ src/
   engine/            acquisition (archive, pristine repository), workspaces and the pool, host locks,
                      mach (mozconfig, invocation, output hints), build and staleness, run and smoke starts,
                      package, watch
-  queue/             patch mode: manifest, transactions, apply, baseline, capture, queue operations, rebase
+  queue/             patch mode distribution: manifest, transactions, apply, baseline, import
   source/            source mode: override records, materialize, queue export plan, adoption, merge driver, pin refresh
   lint/              rules over owned changes, policy, checkJs, cache
   typecheck/         project typecheck
-  test/              test runs: preflight, harness invocation, crash classification, verdict, negative controls
+  test/              test runs: preflight, direct/mach harness invocation, crash classification, verdict, negative controls
   scenes/            screenshots a lane writes: PNG decoding, comparing two sets, the page that shows
                      them, the per-host store of the sets of verified commits
   furnace/           component deployment, registration, validation, scaffolding, generated typing files
   tokens/            design-token files
   register/          build-manifest registration and chrome subscript wiring
   mode/              the dispatch facade over both modes: each operation (owned changes, workspace
-                     acquisition, tracked files, status and verify, queue export, migration, the upgrade
-                     of a project in the previous format, rebase, project setup, watch, the
-                     mode-dependent diagnostics) dispatches on the project's mode by itself
+                     acquisition, tracked files, status and verify, queue export, rebase, project setup,
+                     watch, the mode-dependent diagnostics) dispatches on the project's mode by itself
   check/             the composed static check, the gate, and the repository's worktrees as sessions:
                      listing them and clearing the landed ones
   doctor/            diagnostics
-  commands/          one file per top-level command: declares the command and calls its feature module
+  commands/          domain-grouped CLI command modules (`project`, `engine`, `build`, `quality`,
+                     `source`, `authoring`, plus dedicated suites `gate`, `test`, `workspace`, `furnace`,
+                     `token`, and `index.ts`): declare commands and call feature modules
   testing/           fixtures shared by tests (temporary git repositories, synthetic Firefox trees, projects
                      of either mode, the stand-in mach)
 ```
@@ -87,9 +88,9 @@ commands  →  doctor  →  check  →  mode  →  feature modules  →  project
 
 - `kernel` imports nothing from the rest of `src`.
 - Feature modules (`engine`, `queue`, `source`, `lint`, `typecheck`, `test`, `scenes`, `furnace`,
-  `tokens`, `register`) do not import `commands`, and import each other only through the other module's
-  `index.ts`, along the edges `MODULE_IMPORTS` allows: most of them read `engine`, `typecheck` reads
-  `lint`, and `furnace` reads `register` and `tokens`.
+  `tokens`, `register`) do not import `commands`, and import each other directly along the edges
+  `MODULE_IMPORTS` allows: most of them read `engine`, `typecheck` reads `lint`, and `furnace` reads
+  `register` and `tokens`.
 - `queue` and `source` never import each other. What both need (the owned-change model, diff
   writing, the engine) is below them.
 - `mode` is where an operation dispatches on the project's mode. Each of its operations does so by
@@ -98,15 +99,15 @@ commands  →  doctor  →  check  →  mode  →  feature modules  →  project
   (`withWorkspace`) and its writer for tracked engine files (`trackedFiles`). Feature modules that
   judge, build or edit (`lint`, `typecheck`, `test`, `furnace`, `register`, `tokens`) take a change
   set, a workspace or a `TrackedFiles` as an argument and never ask where it came from. Below
-  `mode` the mode appears only where the two project shapes are built (`config/schema/source.ts`,
+  `mode` the mode appears only where the two project shapes are built (`config/schema/sections.ts`,
   `project/project.ts`) and where a mode-only command narrows its project (`requirePatchMode`,
   `requireSourceMode`). Above it, the gate and the diagnostics branch on the mode where only one
   mode has the thing they judge: `check/controls.ts`, `check/gateQueue.ts`, `check/gateHead.ts`,
   `check/worktrees.ts`, `check/proofs.ts`, `doctor/index.ts`, and `commands/workspace.ts` for
   `workspace add --build`.
-- The exact allowed imports per module are the `MODULE_IMPORTS` table in `eslint.config.js`.
-- A module exposes its API from `index.ts`. Files inside a module are free to import each other.
-  `kernel`, `cli` and `testing` are open: their files are imported directly.
+- The exact allowed imports per module are the `MODULE_IMPORTS` table in `eslint.config.js`, paired
+  with `dpdm` circular-dependency checks. Modules import target files directly (no pure re-export
+  `index.ts` barrels).
 - `testing` holds the fixtures. Tests and fixtures may import it, and it may import every module
   through its index; no production file imports it.
 - No barrel exists only to keep old import paths alive, and no file re-exports another module's API.
@@ -226,13 +227,9 @@ errors name the key path, unknown keys are refused with the nearest known key, a
 - Multi-file changes run inside a `kernel/journal.ts` transaction; [lifecycle.md](lifecycle.md#multi-file-changes)
   lists them and the commands that order their writes instead.
 
-### The previous format
+### Configuration schema
 
-What the previous release wrote is read in one clearly bounded file per owning module, named
-`previous.ts` (`config/previous.ts`, `source/previous.ts`), and nowhere else. Each is a pure
-conversion to the current format that reports what it rewrote or dropped and refuses what it cannot
-convert without a decision. `mode/upgrade.ts` runs them as one journaled change (`fireforge
-migrate`). No other code branches on a format.
+`fireforge.json`, `furnace.json`, and `host.json` are validated strictly against schemas in `src/config/schema/` on load; unknown keys are rejected with the nearest known key. No runtime code branches on legacy pre-0.64 configuration formats.
 
 ### Tests
 

@@ -11,8 +11,9 @@ import { dirname, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { readHostLocks, type Workspace } from '../engine/index.js';
-import { captureWorktree } from '../git/index.js';
+import { readHostLocks } from '../engine/hostLocks.js';
+import type { Workspace } from '../engine/workspace.js';
+import { captureWorktree } from '../git/capture.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo } from '../kernel/fs.js';
 import { useMachSandbox } from '../testing/engine.js';

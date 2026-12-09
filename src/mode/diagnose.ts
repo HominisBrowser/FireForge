@@ -6,18 +6,21 @@
  */
 import { join } from 'node:path';
 
-import { pinKey, type Pristine, readPool } from '../engine/index.js';
-import { deploymentStatus } from '../furnace/index.js';
-import { getConfig, git, isRepository, resolveRevision } from '../git/index.js';
+import { pinKey } from '../engine/pin.js';
+import { readPool } from '../engine/pool.js';
+import type { Pristine } from '../engine/pristine.js';
+import { deploymentStatus } from '../furnace/deploy.js';
+import { getConfig, isRepository, resolveRevision } from '../git/repo.js';
+import { git } from '../git/run.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import type { PatchProject, Project, SourceProject } from '../project/index.js';
+import type { PatchProject, Project, SourceProject } from '../project/project.js';
 import {
   MERGE_DRIVER,
   mergeDriverCommand,
   missingDriverProgram,
   staleMergeDrivers,
-} from '../source/index.js';
+} from '../source/merge.js';
 import { pinnedPristine } from './pristine.js';
 import { verify } from './report.js';
 
@@ -131,7 +134,7 @@ async function mergeDriver(project: SourceProject): Promise<Answer> {
       problems.push({
         status: 'fail',
         detail: `merge.${stale.name}.driver runs ${stale.missing}, which does not exist (${used})`,
-        fix: `${install.slice(0, -1)}, which removes it; a file that still names it then merges as plain text until its checkout is upgraded with "fireforge migrate".`,
+        fix: `${install.slice(0, -1)}, which removes it; update any .gitattributes still naming it to merge=${MERGE_DRIVER}.`,
       });
     } else {
       problems.push({
@@ -140,7 +143,7 @@ async function mergeDriver(project: SourceProject): Promise<Answer> {
         fix:
           stale.usedBy.length === 0
             ? `${install.slice(0, -1)}, which removes it.`
-            : `Upgrade those checkouts with "fireforge migrate", then run "fireforge merge-driver install", which removes it.`,
+            : `Update .gitattributes in those checkouts to merge=${MERGE_DRIVER}, then run "fireforge merge-driver install", which removes it.`,
       });
     }
   }

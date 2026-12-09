@@ -27,7 +27,8 @@
  */
 import { dirname, join, sep } from 'node:path';
 
-import { cleanPaths, gitResult, reset } from '../git/index.js';
+import { gitResult } from '../git/run.js';
+import { cleanPaths, reset } from '../git/status.js';
 import { diskReader, GIB, gib } from '../kernel/disk.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { cloneTree, exists, listDir, move, remove, tempPathFor } from '../kernel/fs.js';
@@ -40,16 +41,17 @@ import {
   tryAcquireLock,
   withLock,
 } from '../kernel/lock.js';
-import { listProcesses, run } from '../kernel/process/index.js';
+import { listProcesses } from '../kernel/process/identity.js';
+import { run } from '../kernel/process/spawn.js';
 import { type Infer, s } from '../kernel/schema.js';
+import type { HostPaths } from '../project/project.js';
 import {
   defineStateSection,
-  type HostPaths,
   isUnreadableState,
   readState,
   readStateIfReadable,
   updateState,
-} from '../project/index.js';
+} from '../project/state.js';
 import { readHostConfig } from './hostLocks.js';
 import { type FirefoxPin, pinKey } from './pin.js';
 import { checkoutPristine, findPristine } from './pristine.js';

@@ -53,7 +53,7 @@ import {
 import { hash, hashFile } from './hash.js';
 import { parseJson } from './json.js';
 import { verbose, warn } from './log.js';
-import { ownIdentity, processHasExited } from './process/index.js';
+import { ownIdentity, processHasExited } from './process/identity.js';
 import { type Infer, s } from './schema.js';
 import { isShuttingDown, onShutdown } from './signals.js';
 

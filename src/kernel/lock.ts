@@ -45,10 +45,10 @@ import {
   isIdentityAlive,
   isProcessAlive,
   isProcessGroupAlive,
-  onProcessGroup,
   ownIdentity,
   processHasExited,
-} from './process/index.js';
+} from './process/identity.js';
+import { onProcessGroup } from './process/spawn.js';
 import { type Infer, s } from './schema.js';
 import { onShutdown } from './signals.js';
 import { formatDuration, sleep } from './time.js';

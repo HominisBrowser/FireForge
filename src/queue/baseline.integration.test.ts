@@ -10,15 +10,11 @@ import { git } from '../testing/git.js';
 import { createPatchProject, type PatchFixture } from '../testing/patch-project.js';
 import { useTempDir } from '../testing/temp.js';
 import { projectQueue, writeStates } from './baseline.js';
-import {
-  engineChanges,
-  importQueue,
-  mutateQueue,
-  queueChanges,
-  queueStatus,
-  verifyQueue,
-} from './index.js';
+import { engineChanges, queueChanges } from './changes.js';
+import { importQueue } from './import.js';
+import { mutateQueue } from './queue.js';
 import { loadQueue } from './queue.js';
+import { queueStatus, verifyQueue } from './status.js';
 
 const dir = useTempDir();
 const BROWSER = 'browser/base/content/browser.js';

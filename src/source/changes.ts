@@ -5,7 +5,7 @@
  * policy, typecheck scope, `status` and `verify` read this and never learn
  * the storage.
  */
-import type { Pristine } from '../engine/index.js';
+import type { Pristine } from '../engine/pristine.js';
 import { defined } from '../kernel/errors.js';
 import { readBytes } from '../kernel/fs.js';
 import { mapLimit } from '../kernel/time.js';
@@ -15,9 +15,9 @@ import {
   type ContentReader,
   createChangeSet,
   type OwnedChange,
-  type SourceProject,
   textContent,
-} from '../project/index.js';
+} from '../project/changes.js';
+import type { SourceProject } from '../project/project.js';
 import { planGroups } from './groups.js';
 import { diffSections, readPristineBlobs, writeDeltaTrees } from './objects.js';
 import { readSourceTree, type SourceEntry, type SourceProblem, type SourceTree } from './tree.js';

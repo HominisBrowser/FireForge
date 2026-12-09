@@ -6,7 +6,7 @@
 //
 //   node --import tsx scripts/replay-proofs.mjs <project directory> <from>..<to> [--json]
 import { renderReplay, replayProofs } from '../src/check/proofReplay.ts';
-import { loadProject } from '../src/project/index.ts';
+import { loadProject } from '../src/project/project.ts';
 
 const [directory, range, ...rest] = process.argv.slice(2);
 if (directory === undefined || range === undefined) {

@@ -5,9 +5,9 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { speedReader } from '../git/index.js';
+import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { useTempDir } from '../testing/temp.js';
 import { readCallMs, SLOW_RECHECK_MS, slowHost } from './hostSpeed.js';
 

@@ -26,13 +26,13 @@
  */
 import { isAbsolute, join, posix as posixPath, relative } from 'node:path';
 
-import { ARTIFACTS_PLACEHOLDER, type GateLane, LANE_PLACEHOLDER } from '../config/index.js';
-import { resolveRevision } from '../git/index.js';
+import { ARTIFACTS_PLACEHOLDER, type GateLane, LANE_PLACEHOLDER } from '../config/schema/gate.js';
+import { resolveRevision } from '../git/repo.js';
 import { toError } from '../kernel/errors.js';
 import { toPosixPath } from '../kernel/fs.js';
-import { mutationRoots } from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import { isGlob, normalizeRequest } from '../test/index.js';
+import { mutationRoots } from '../mode/changes.js';
+import type { Project } from '../project/project.js';
+import { isGlob, normalizeRequest } from '../test/plan.js';
 import { ownedTests, selectTests } from './affected.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';

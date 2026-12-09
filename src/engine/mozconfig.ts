@@ -17,19 +17,6 @@ import { OBJDIR_NAME, type Workspace } from './workspace.js';
 /** A `MOZ_OBJDIR` declaration in either spelling mach honours. */
 const MOZ_OBJDIR = /^\s*(?:mk_add_options\s+|export\s+)?MOZ_OBJDIR\s*=/m;
 
-/**
- * A mozconfig template without its `MOZ_OBJDIR` declarations, which the
- * generated mozconfig refuses because FireForge places the object directory
- * itself. Undefined when the template declares none.
- *
- * @param text - The template's content
- */
-export function withoutObjdir(text: string): string | undefined {
-  const lines = text.split('\n');
-  const kept = lines.filter((line) => !MOZ_OBJDIR.test(line));
-  return kept.length === lines.length ? undefined : kept.join('\n');
-}
-
 /** The last `--with-branding=<path>` wins, as in any shell-evaluated mozconfig. */
 const WITH_BRANDING = /^\s*(?:ac_add_options\s+)?--with-branding\s*=\s*(\S+)/gm;
 

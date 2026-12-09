@@ -12,14 +12,16 @@
  */
 import { join } from 'node:path';
 
-import { git, isAncestor, resolveRevision } from '../git/index.js';
+import { isAncestor, resolveRevision } from '../git/repo.js';
+import { git } from '../git/run.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { COMMAND_WAIT_MS, PROGRESS_EVERY_MS } from '../kernel/lock.js';
 import { info } from '../kernel/log.js';
-import { isProcessAlive, startDetached } from '../kernel/process/index.js';
+import { startDetached } from '../kernel/process/detach.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import { formatDuration, sleep } from '../kernel/time.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { type OwedControl, owedControls } from './controls.js';
 import { acceptanceState, type NotOwed } from './gateAccept.js';
 import { type DeepStatus, deepStatus } from './gateDeep.js';

@@ -20,17 +20,19 @@
  */
 import { join } from 'node:path';
 
-import { build, readHostConfig, type Workspace } from '../engine/index.js';
-import { captureWorktree } from '../git/index.js';
+import { build } from '../engine/build.js';
+import { readHostConfig } from '../engine/hostLocks.js';
+import type { Workspace } from '../engine/workspace.js';
+import { captureWorktree } from '../git/capture.js';
 import { ExitCode, FireForgeError, invariant, toError } from '../kernel/errors.js';
 import { ensureDir, move, remove } from '../kernel/fs.js';
 import { COMMAND_WAIT_MS, tallyingWaits } from '../kernel/lock.js';
-import { info, logWhole, step } from '../kernel/log.js';
+import { info, logWhole, step, warn } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import { inTurns } from '../kernel/turns.js';
-import { deployComponents } from '../mode/index.js';
-import type { HostPaths, Project } from '../project/index.js';
-import type { ControlSession } from '../test/index.js';
+import { deployComponents } from '../mode/workspace.js';
+import type { HostPaths, Project } from '../project/project.js';
+import { type ControlSession, controlSession, settleControls } from '../test/control.js';
 import { type CheckReport, renderCheck, runCheck } from './check.js';
 import { diskLow } from './disk.js';
 import { readGreens } from './gateBaselines.js';
@@ -269,12 +271,13 @@ const DISTURBED_DIR = 'disturbed';
 /** What a spare workspace is asked for, by the lanes and by the controls alike. */
 function sparesFor(
   project: Project,
-  context: Pick<RunContext, 'waitMs' | 'waitWorkers' | 'source' | 'head'>,
+  context: Pick<RunContext, 'workspace' | 'waitMs' | 'waitWorkers' | 'source' | 'head'>,
   reference: string
 ): SpareRun {
   const { waitMs } = context;
   return {
     project,
+    ownWorkspace: context.workspace.name,
     waitMs,
     ...(context.waitWorkers === true ? { spareWaitMs: waitMs ?? COMMAND_WAIT_MS } : {}),
     // A full gate judges one commit: a workspace prepared while the checkout moved is no workspace for it.
@@ -304,37 +307,81 @@ function buildEntry(
   );
 }
 
-/**
- * Deploys the components, builds, and runs `entries`. An entry in
- * `context.reuse` is taken as it stands; after a red build the rest is
- * skipped. The build and the smoke starts run in the held workspace; the
- * lanes, stress runs and native test entries, and after them the controls,
- * also use further built workspaces that are free.
- *
- * @param project - The project
- * @param entries - The declared entries to run, in order
- * @param context - The workspace and what the run records
- * @param dir - The run's directory of outputs
- * @returns The build's entry, then one per entry of `entries`
- */
-export async function buildAndRun(
+/** Creates an idle-worker callback that drains immediately following overlay controls while lanes wind down. */
+function makeEarlyOverlayDrainer(
   project: Project,
   entries: readonly Declared[],
+  startIndex: number,
+  options: {
+    reuse: ReadonlyMap<string, GateEntry> | undefined;
+    afterCheck: ((what: string) => Promise<void>) | undefined;
+    waitMs: number | undefined;
+    earlyControls: Map<string, GateEntry>;
+    runEntry: (
+      entry: Declared,
+      session: ControlSession | undefined,
+      where?: Workspace
+    ) => Promise<GateEntry>;
+  }
+): ((idleWorkspace: Workspace) => Promise<void>) | undefined {
+  if (project.config.gate?.controlOverlay !== 'on') return undefined;
+  let blockEnd = startIndex;
+  while (isQueued(entries[blockEnd])) blockEnd += 1;
+  let ctrlEnd = blockEnd;
+  while (isControl(entries[ctrlEnd])) ctrlEnd += 1;
+  // Only drain controls eligible for overlay (skipping gtest/artifact-bound controls without a static plan).
+  const pending = entries
+    .slice(blockEnd, ctrlEnd)
+    .filter((c) => options.reuse?.has(c.id) !== true && c.plan !== undefined);
+  if (pending.length === 0) return undefined;
+  return async (idleWorkspace: Workspace): Promise<void> => {
+    await options.afterCheck?.('the controls');
+    const session = controlSession(idleWorkspace);
+    session.engineTurn = inTurns();
+    let failed: unknown;
+    try {
+      while (pending.length > 0 && !isShuttingDown()) {
+        const nextCtrl = pending.shift();
+        if (nextCtrl === undefined) break;
+        const ran = await logWhole(() => options.runEntry(nextCtrl, session, idleWorkspace));
+        options.earlyControls.set(nextCtrl.id, ran);
+      }
+    } catch (error: unknown) {
+      failed = error;
+    } finally {
+      // Restore the workspace build if any control fell back to mutating the engine.
+      try {
+        const settled = await settleControls(
+          idleWorkspace,
+          session,
+          options.waitMs === undefined ? {} : { waitMs: options.waitMs }
+        );
+        if (settled === 'failed') {
+          warn(
+            `Gate: restoring the build of "${idleWorkspace.name}" after early controls failed; ` +
+              'the next command in that workspace will rebuild.'
+          );
+        }
+      } catch (error: unknown) {
+        if (failed === undefined) failed = error;
+      } finally {
+        await session.overlayPool?.close();
+      }
+    }
+    if (failed !== undefined) throw toError(failed);
+  };
+}
+
+/** Runs one declared entry in a workspace with its own artifacts directory and disturbance handling. */
+function makeEntryRunner(
+  project: Project,
   context: Omit<RunContext, 'session' | 'turns'>,
-  dir: string
-): Promise<GateEntry[]> {
-  const { workspace, recorder, reuse } = context;
-  const built = await buildEntry(project, context);
-  const results = [built];
-  // The gate's own workspace is the reference for every other: its engine, as the build left it.
-  const reference = built.status === 'pass' ? await captureWorktree(workspace.engineDir) : '';
+  dir: string,
+  reference: string
+): (entry: Declared, session: ControlSession | undefined, where?: Workspace) => Promise<GateEntry> {
+  const { workspace, recorder } = context;
   const turns = { validator: inTurns(), ports: inTurns() };
-  /** Runs one entry in a workspace, with a directory of its own for what it writes. */
-  const runEntry = async (
-    entry: Declared,
-    session: ControlSession | undefined,
-    where: Workspace = workspace
-  ): Promise<GateEntry> => {
+  return async (entry, session, where = workspace) => {
     const artifacts = entry.id.replace(':', '-');
     const output = join(dir, artifacts);
     const aside = `${DISTURBED_DIR}/${artifacts}`;
@@ -343,11 +390,9 @@ export async function buildAndRun(
     return timed(
       entry.id,
       async () => {
-        // What an earlier run left of this entry goes first, once: a second run keeps the output set aside from the first.
         if (!cleared) await remove(join(dir, DISTURBED_DIR, artifacts));
         if (!cleared) await remove(join(dir, `${artifacts}.${PRINTED_FILE}`));
         cleared = true;
-        // An entry that runs again leaves nothing of an earlier run in its directory.
         await remove(output);
         await ensureDir(output);
         const spare = where === workspace ? {} : { reference };
@@ -363,7 +408,6 @@ export async function buildAndRun(
         artifacts,
         recorder,
         headed: entry.headed,
-        // The output of a run the host disturbed is kept beside the one that decides.
         setAside: async () => {
           try {
             await ensureDir(join(dir, DISTURBED_DIR));
@@ -376,8 +420,25 @@ export async function buildAndRun(
       }
     );
   };
+}
+
+/**
+ * Builds the workspace and runs the declared entries of a gate or feedback
+ * run. Any entry in `context.reuse` is taken as it stands; after a red build
+ * the rest is skipped.
+ */
+export async function buildAndRun(
+  project: Project,
+  entries: readonly Declared[],
+  context: Omit<RunContext, 'session' | 'turns'>,
+  dir: string
+): Promise<GateEntry[]> {
+  const { workspace, reuse } = context;
+  const built = await buildEntry(project, context);
+  const results = [built];
+  const reference = built.status === 'pass' ? await captureWorktree(workspace.engineDir) : '';
+  const runEntry = makeEntryRunner(project, context, dir, reference);
   const spares = sparesFor(project, context, reference);
-  /** The entries of `kind` that follow each other from `index`, and what each came to: run in this gate, or taken from an earlier run. */
   const runBlock = async (
     index: number,
     kind: (entry: Declared | undefined) => boolean,
@@ -393,11 +454,18 @@ export async function buildAndRun(
     }
     return end - 1;
   };
+  const earlyControls = new Map<string, GateEntry>();
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
     if (entry === undefined) continue;
     if (built.status === 'pass' && isQueued(entry)) {
-      // The lanes that follow each other share the workspaces: every one has ended before the block does.
+      const onWorkerIdle = makeEarlyOverlayDrainer(project, entries, index, {
+        reuse,
+        afterCheck: context.afterCheck,
+        waitMs: context.waitMs,
+        earlyControls,
+        runEntry,
+      });
       index = await runBlock(index, isQueued, async (owed) =>
         runQueue(owed, {
           ...spares,
@@ -405,22 +473,24 @@ export async function buildAndRun(
           durations: await recordedDurations(project).catch(() => undefined),
           run: (queued, where) => runEntry(queued, undefined, where),
           keptAt: (queued) => join(dir, `${queued.id.replace(':', '-')}.${PRINTED_FILE}`),
+          ...(onWorkerIdle === undefined ? {} : { onWorkerIdle }),
         })
       );
       continue;
     }
     if (built.status === 'pass' && isControl(entry)) {
       await context.afterCheck?.('the controls');
-      // The controls that follow each other run as one block, which leaves every build restored.
-      index = await runBlock(index, isControl, async (owed) =>
-        runControls(owed, {
+      index = await runBlock(index, isControl, async (owed) => {
+        const remaining = owed.filter((c) => !earlyControls.has(c.id));
+        const ran = await runControls(remaining, {
           ...spares,
           workspace,
-          // Only a full gate's lanes speak for the tree the controls then mutate.
           greens: context.source === 'gate' ? await readGreens(dir, results) : [],
           run: (control, where, session) => runEntry(control, session, where),
-        })
-      );
+        });
+        for (const [id, result] of earlyControls) ran.set(id, result);
+        return ran;
+      });
       continue;
     }
     const reused = reuse?.get(entry.id);
@@ -429,7 +499,6 @@ export async function buildAndRun(
       continue;
     }
     if (built.status !== 'pass') {
-      // A build the run did not start says why; the entries after it were not started for the same reason.
       const detail =
         built.status === 'skipped'
           ? built.detail

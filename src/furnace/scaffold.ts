@@ -12,14 +12,14 @@ import type { Transaction } from '../kernel/journal.js';
 import { escapeRegExp } from '../kernel/text.js';
 import {
   findMozBuildLists,
-  listTests,
   mozBuildTestManifests,
-  type NewTest,
   removeFromMozBuildList,
-  removeTest,
-} from '../mozbuild/index.js';
-import { type License, licenseHeader, type TrackedFiles } from '../project/index.js';
-import { applyEdits, planRegister, type PlanStep } from '../register/index.js';
+} from '../mozbuild/mozbuild.js';
+import { listTests, type NewTest, removeTest } from '../mozbuild/testManifest.js';
+import { type License, licenseHeader } from '../project/license.js';
+import type { TrackedFiles } from '../project/project.js';
+import { applyEdits, type PlanStep } from '../register/files.js';
+import { planRegister } from '../register/register.js';
 import { className, ELEMENTS_URL } from './config.js';
 
 /** What a new component's sources say about it. */

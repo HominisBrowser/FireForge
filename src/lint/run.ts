@@ -4,8 +4,8 @@
  * then one sorted report. The strict typing pass is also offered alone, for
  * `typecheck`, judged and waived the same way.
  */
-import type { FireForgeConfig } from '../config/index.js';
-import type { ChangeSet } from '../project/index.js';
+import type { FireForgeConfig } from '../config/schema/index.js';
+import type { ChangeSet } from '../project/changes.js';
 import { type CheckJsInput, checkOwnedJs, explainOwnedJs, type OwnedTypesView } from './checkjs.js';
 import { loadOwnedFiles } from './input.js';
 import type { LintReport } from './report.js';

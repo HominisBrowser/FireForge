@@ -19,17 +19,16 @@ import { join } from 'node:path';
 
 import { listDir, readTextIfExists } from '../kernel/fs.js';
 import { escapeRegExp } from '../kernel/text.js';
-import type { TrackedFiles } from '../project/index.js';
+import type { TrackedFiles } from '../project/project.js';
 import {
   blankCssComments,
   cssVarReferences,
   foreignVariables,
-  jsTokens,
   parseCss,
   rawColors,
-  relativeImportLines,
   type Stylesheet,
-} from '../syntax/index.js';
+} from '../syntax/css.js';
+import { jsTokens, relativeImportLines } from '../syntax/js.js';
 import {
   componentDir,
   type ComponentKind,

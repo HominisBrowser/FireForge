@@ -9,14 +9,15 @@
  */
 import { join } from 'node:path';
 
-import type { Pristine } from '../engine/index.js';
-import { listTree, objectFormat, resolveRevision } from '../git/index.js';
+import type { Pristine } from '../engine/pristine.js';
+import { listTree } from '../git/objects.js';
+import { objectFormat, resolveRevision } from '../git/repo.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { pathInfo, readBytesIfExists, readTextIfExists, writeFile } from '../kernel/fs.js';
 import { type Transaction, transaction } from '../kernel/journal.js';
 import { readJsonIfExists } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
-import type { Project, SourceProject } from '../project/index.js';
+import { JOURNALS, LOCKS, type Project, type SourceProject } from '../project/project.js';
 import { attributesFile, completedAttributes, installMergeDriver } from './merge.js';
 import { blobId, readPristineBlobs } from './objects.js';
 import {
@@ -41,10 +42,10 @@ export function requireSourceMode(project: Project): SourceProject {
   if (project.mode === 'source') return project;
   throw new FireForgeError(
     'source-mode-required',
-    'This command works on source-mode projects; this project keeps a patch queue.',
+    'This command works on source-mode projects; this project is configured in patch mode.',
     {
       exitCode: ExitCode.INVALID_ARGUMENT,
-      hint: 'Edit engine/ directly and capture with "fireforge export".',
+      hint: 'Patch mode is for applying and building exported patch queues; author changes in a source-mode project.',
     }
   );
 }
@@ -61,13 +62,13 @@ export function withSourceLock<T>(
   waitMs: number | undefined,
   body: () => Promise<T>
 ): Promise<T> {
-  const lock = join(project.paths.stateDir, 'source.lock');
+  const lock = join(project.paths.stateDir, LOCKS.sourceEdit);
   return withLock(lock, { label: 'source', ...(waitMs === undefined ? {} : { waitMs }) }, body);
 }
 
 /** The journal of changes to owned files and records in one checkout. */
 export function journalOf(project: SourceProject): string {
-  return join(project.paths.stateDir, 'source.journal');
+  return join(project.paths.stateDir, JOURNALS.sourceEdit);
 }
 
 interface Located {

@@ -23,21 +23,18 @@
  */
 import { join, posix as posixPath, relative } from 'node:path';
 
-import {
-  captureWorktree,
-  changedPaths,
-  listTree,
-  mergeBase,
-  readBlobs,
-  resolveRevision,
-} from '../git/index.js';
+import { captureWorktree } from '../git/capture.js';
+import { changedPaths } from '../git/diff.js';
+import { listTree, readBlobs } from '../git/objects.js';
+import { mergeBase, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { globToRegExp, matchesGlob } from '../kernel/glob.js';
 import type { JsonObject } from '../kernel/json.js';
-import { mutationRoots } from '../mode/index.js';
-import { listTests } from '../mozbuild/index.js';
-import type { Project } from '../project/index.js';
-import { controlDiffPaths, isGlob, normalizeRequest } from '../test/index.js';
+import { mutationRoots } from '../mode/changes.js';
+import { listTests } from '../mozbuild/testManifest.js';
+import type { Project } from '../project/project.js';
+import { controlDiffPaths } from '../test/controlDiff.js';
+import { isGlob, normalizeRequest } from '../test/plan.js';
 import { heldAt, posix, type Root } from './proofMapping.js';
 import { testsReached } from './proofs.js';
 import { VERIFIED_REF } from './record.js';
@@ -214,6 +211,43 @@ function addReason(
   found.set(test, reasons);
 }
 
+async function addControlAffected(
+  project: Project,
+  context: {
+    repository: string;
+    head: string;
+    at: (path: string) => string;
+    projectRoots: readonly { directory: string; engine: string }[];
+    changed: readonly string[];
+    select: (spec: string, owner: string) => Promise<string[]>;
+    found: Map<string, AffectedReason[]>;
+    notes: string[];
+  }
+): Promise<void> {
+  const controls = project.config.gate?.controls ?? [];
+  const diffSpecs = controls.map((control) => `${context.head}:${context.at(control.diff)}`);
+  const diffBlobs =
+    diffSpecs.length === 0
+      ? new Map<string, Buffer>()
+      : await readBlobs(context.repository, diffSpecs);
+  for (let i = 0; i < controls.length; i += 1) {
+    const control = controls[i];
+    if (control === undefined || control.test === undefined) continue;
+    const diff = diffBlobs.get(diffSpecs[i] ?? '');
+    const patched = patchedFiles(project, context.projectRoots, diff);
+    if (patched === undefined) {
+      context.notes.push(
+        `control ${control.id}: its diff cannot be read, so it names no affected test`
+      );
+      continue;
+    }
+    if (!context.changed.some((path) => patched.includes(path))) continue;
+    for (const test of await context.select(control.test, `control ${control.id}`)) {
+      addReason(context.found, test, { kind: 'control', id: control.id });
+    }
+  }
+}
+
 /**
  * The test files a change affects.
  *
@@ -302,21 +336,17 @@ export async function affectedTests(
     }
   }
 
-  // A control names the product file its test guards.
-  for (const control of project.config.gate?.controls ?? []) {
-    const diff = (await readBlobs(repository, [`${head}:${at(control.diff)}`])).get(
-      `${head}:${at(control.diff)}`
-    );
-    const patched = patchedFiles(project, projectRoots, diff);
-    if (patched === undefined) {
-      notes.push(`control ${control.id}: its diff cannot be read, so it names no affected test`);
-      continue;
-    }
-    if (!changed.some((path) => patched.includes(path))) continue;
-    for (const test of await select(control.test, `control ${control.id}`)) {
-      addReason(found, test, { kind: 'control', id: control.id });
-    }
-  }
+  // A control names the product file its test guards — read all diffs in one batched cat-file call.
+  await addControlAffected(project, {
+    repository,
+    head,
+    at,
+    projectRoots,
+    changed,
+    select,
+    found,
+    notes,
+  });
 
   // A project maps the product code no control reaches.
   for (const entry of project.config.test.affected ?? []) {

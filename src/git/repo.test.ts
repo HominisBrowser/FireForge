@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { commitAll, git as testGit, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { updateRef } from './refs.js';
 import {
   branchesInOperation,
   cloneRepository,
@@ -15,7 +16,6 @@ import {
   describeOperation,
   fetchCommit,
   getConfig,
-  git,
   gitDir,
   initRepository,
   isAncestor,
@@ -27,9 +27,9 @@ import {
   resolveRevision,
   setConfig,
   stagedAgainst,
-  updateRef,
   userName,
-} from './index.js';
+} from './repo.js';
+import { git } from './run.js';
 
 const dir = useTempDir();
 

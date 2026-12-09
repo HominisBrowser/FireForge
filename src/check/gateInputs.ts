@@ -11,7 +11,7 @@ import { resolve } from 'node:path';
 
 import { readBytesIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { declarationHash } from './record.js';
 
 /**

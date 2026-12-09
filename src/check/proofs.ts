@@ -45,22 +45,19 @@
  */
 import { join, posix as posixPath, relative } from 'node:path';
 
-import { cliVersion } from '../cli/version.js';
-import type { GateConfig, GateLane } from '../config/index.js';
-import { ftlDir, loadFurnaceConfig } from '../furnace/index.js';
-import { changedPaths, isAncestor, readBlobs, resolveRevision } from '../git/index.js';
+import { proofSemanticsVersion } from '../cli/version.js';
+import { controlTarget, type GateConfig, type GateLane } from '../config/schema/gate.js';
+import { ftlDir, loadFurnaceConfig } from '../furnace/config.js';
+import { changedPaths } from '../git/diff.js';
+import { readBlobs } from '../git/objects.js';
+import { isAncestor, resolveRevision } from '../git/repo.js';
 import { exists, readBytesIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import { mutationRoots } from '../mode/index.js';
-import type { Project } from '../project/index.js';
-import {
-  controlDiffPaths,
-  controlPin,
-  type ControlProof,
-  type ControlRun,
-  readControlProofs,
-  readControlRuns,
-} from '../test/index.js';
+import { mutationRoots } from '../mode/changes.js';
+import type { Project } from '../project/project.js';
+import { controlDiffPaths } from '../test/controlDiff.js';
+import { type ControlProof, readControlProofs } from '../test/controlProofs.js';
+import { controlPin, type ControlRun, readControlRuns } from '../test/controlRecord.js';
 import {
   add,
   type CausedChange,
@@ -160,7 +157,7 @@ export function controlWay(gate: GateConfig | undefined, control: Control): Cont
 /** Whether a recorded run is of the control as declared: same diff file, tests and labels, required and allowed. */
 const sameDeclaration = (run: ControlRun, control: Control): boolean =>
   run.diff.path === posix(control.diff) &&
-  sameSet(run.tests, [control.test]) &&
+  sameSet(run.tests, [controlTarget(control)]) &&
   sameSet(run.expect, control.assertions) &&
   sameSet(run.allow ?? [], control.allowed ?? []);
 
@@ -211,7 +208,7 @@ const union = (a: Inputs, b: Inputs): Inputs => ({
 function inputsOf(
   context: Context,
   control: Control,
-  selection: Selection,
+  selection: Selection | undefined,
   diff: Uint8Array,
   mapping: Mapping
 ): Inputs | undefined {
@@ -255,7 +252,7 @@ function inputsOf(
   if (sourceRoots.length === 0) {
     add(inputs.directories, at(relative(project.root, project.paths.patches)), 'patch-queue');
   }
-  addPlaces(inputs, selection);
+  if (selection !== undefined) addPlaces(inputs, selection);
   return inputs;
 }
 
@@ -346,7 +343,7 @@ function fromShared(proof: ControlProof, control: Control, way: ControlWay): Can
     commit: proof.commit,
     diff: proof.diff,
     declared:
-      proof.test === control.test &&
+      proof.test === controlTarget(control) &&
       sameSet(proof.assertions, control.assertions) &&
       sameSet(proof.allowed ?? [], control.allowed ?? []) &&
       proof.headed === way.headed &&
@@ -491,8 +488,8 @@ async function refusal(
       detail: 'the tree it was last caught on is not in this repository',
     };
   }
-  const selection = selected(control.test);
-  if (selection === undefined) {
+  const selection = control.test === undefined ? undefined : selected(control.test);
+  if (control.test !== undefined && selection === undefined) {
     return {
       reason: 'tree-changed',
       detail: 'its test is not an engine path, so its inputs are unknown',
@@ -515,6 +512,18 @@ async function refusal(
     { proof: candidate.tree, head: head.tree },
     changed
   );
+  // For a native gtest control, any changed C++ gtest file also owes the control.
+  if (control.gtest !== undefined) {
+    const seen = new Set(counted.map((change) => change.path));
+    for (const path of changed) {
+      if (
+        !seen.has(path) &&
+        (/(?:^|\/)gtest\//i.test(path) || /Test[^/]*\.(?:cpp|cc|h|mm)$/i.test(path))
+      ) {
+        counted.push({ path, cause: 'test' });
+      }
+    }
+  }
   if (counted.length === 0) return undefined;
   const rest = counted.length - NAMED_PATHS;
   return {
@@ -621,7 +630,7 @@ async function contextOf(
     repository,
     prefix: repository === undefined ? '' : posix(relative(repository, project.root)),
     mapping: { roots: await mutationRoots(project), fluent },
-    tool: await cliVersion().catch(() => 'unknown'),
+    tool: await proofSemanticsVersion(),
     pin: controlPin(project),
     head,
     changed: new Map(),
@@ -668,9 +677,9 @@ export async function replayInputs(
   const changed = await changedSince(context, trees.proof, trees.head);
   const judged = new Map<string, CausedChange[] | undefined>();
   for (const { control, diff } of controls) {
-    const selection = selected(control.test);
+    const selection = control.test === undefined ? undefined : selected(control.test);
     const inputs =
-      changed === undefined || selection === undefined
+      changed === undefined || (control.test !== undefined && selection === undefined)
         ? undefined
         : await inputsBetween(
             context,

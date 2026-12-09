@@ -6,7 +6,7 @@
  */
 import type * as estree from 'estree';
 
-import { markerComment } from '../../config/index.js';
+import { markerComment } from '../../config/schema/sections.js';
 import {
   blankJsComments,
   isStringLiteral,
@@ -14,7 +14,7 @@ import {
   parseEither,
   relativeImportLines,
   walkJs,
-} from '../../syntax/index.js';
+} from '../../syntax/js.js';
 import type { OwnedFile } from '../input.js';
 import { basename, type Draft, isJsFile, type Rule, type RuleContext } from '../rule.js';
 import { moduleJsDocProblems, scriptJsDocProblems } from './jsdoc.js';

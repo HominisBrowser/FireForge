@@ -3,11 +3,12 @@
  * `status` and `verify` as one report shape, whichever storage the project
  * keeps its owned changes in.
  */
-import type { ProjectMode } from '../config/index.js';
+import type { ProjectMode } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import type { Project } from '../project/index.js';
-import { type EnginePath, queueStatus, verifyQueue } from '../queue/index.js';
-import { sourceStatus, verifySource } from '../source/index.js';
+import type { Project } from '../project/project.js';
+import type { EnginePath } from '../queue/baseline.js';
+import { queueStatus, verifyQueue } from '../queue/status.js';
+import { sourceStatus, verifySource } from '../source/changes.js';
 import { componentGroups } from './changes.js';
 import { pinnedPristine, requireEngine } from './pristine.js';
 
@@ -55,15 +56,15 @@ export type StatusReport = {
 const PENDING: Readonly<
   Partial<Record<EnginePath['state'], (path: string) => Omit<Problem, 'subject'>>>
 > = {
-  modified: (path) => ({
+  modified: () => ({
     code: 'unexported',
-    message: 'edited since its patch was written',
-    hint: `fireforge re-export, or fireforge discard ${path}`,
+    message: 'edited since the patch queue was imported',
+    hint: 'fireforge import --force',
   }),
-  unmanaged: (path) => ({
+  unmanaged: () => ({
     code: 'unmanaged',
     message: 'changed, and no patch holds it',
-    hint: `fireforge export ${path}, or fireforge discard ${path}`,
+    hint: 'fireforge import --force',
   }),
   unapplied: () => ({
     code: 'unapplied',
@@ -75,10 +76,10 @@ const PENDING: Readonly<
     message: 'the engine still holds what an earlier import wrote, and the queue has moved on',
     hint: 'fireforge import',
   }),
-  missing: (path) => ({
+  missing: () => ({
     code: 'missing',
     message: 'absent from the engine, where the queue leaves a file',
-    hint: `fireforge discard ${path}`,
+    hint: 'fireforge import --force',
   }),
 };
 
@@ -114,15 +115,6 @@ export async function status(project: Project): Promise<StatusReport> {
   await requireEngine(project);
   const report = await queueStatus(project);
   const pending: Problem[] = [];
-  if (report.session !== undefined) {
-    const { kind, done, total, current } = report.session;
-    pending.push({
-      code: 'session-paused',
-      ...(current === undefined ? {} : { subject: current.patch }),
-      message: `the ${kind} is unfinished at patch ${done} of ${total}`,
-      hint: `fireforge ${kind} --continue`,
-    });
-  }
   if (report.failure !== undefined) {
     pending.push({
       code: 'does-not-apply',

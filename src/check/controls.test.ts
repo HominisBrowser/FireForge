@@ -4,14 +4,9 @@ import { dirname, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { loadProject, type Project } from '../project/index.js';
-import {
-  cleanCheckout,
-  type ControlOutcome,
-  type ControlResult,
-  readControlRuns,
-  recordControlRun,
-} from '../test/index.js';
+import { loadProject, type Project } from '../project/project.js';
+import type { ControlOutcome, ControlResult } from '../test/control.js';
+import { cleanCheckout, readControlRuns, recordControlRun } from '../test/controlRecord.js';
 import { makeEngineProject } from '../testing/engine.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';

@@ -6,27 +6,13 @@
  */
 import { join } from 'node:path';
 
-import { isRepository } from '../git/index.js';
+import { isRepository } from '../git/repo.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { listDir } from '../kernel/fs.js';
-import type { PatchProject } from '../project/index.js';
+import type { PatchProject } from '../project/project.js';
 import { patchProblems } from './apply.js';
 import { classifyEngine, type EnginePath, projectQueue } from './baseline.js';
-import { policyProblems } from './placement.js';
 import { type Queue, readQueue } from './queue.js';
-import { readSession, type SessionPatchStatus } from './session.js';
-
-/** A paused or unfinished import or rebase, as status reports it. */
-export interface SessionSummary {
-  readonly kind: 'import' | 'rebase';
-  /** Patches processed so far, of `total`. */
-  readonly done: number;
-  readonly total: number;
-  /** The patch the session is paused on, with its status. */
-  readonly current?: { readonly patch: string; readonly status: SessionPatchStatus };
-  /** `.rej` files the paused patch left. */
-  readonly rejects: readonly string[];
-}
 
 /** How the engine compares with the patch queue. */
 export interface QueueStatus {
@@ -34,46 +20,20 @@ export interface QueueStatus {
   readonly digest: string;
   /** The first patch that does not apply to the engine's HEAD, when one does not. */
   readonly failure?: { readonly patch: string; readonly message: string };
-  readonly session?: SessionSummary;
   /** Every path the queue touches and every other changed path, sorted. */
   readonly paths: readonly EnginePath[];
 }
 
-/**
- * The engine against the queue baseline, path by path, and any paused session.
- *
- * @param project - A patch-mode project with an engine
- */
+/** The engine against the queue baseline, path by path. */
 export async function queueStatus(project: PatchProject): Promise<QueueStatus> {
   const queue = await readQueue(project.paths.patches);
   const projection = await projectQueue(project, queue);
-  const session = await readSession(project);
-  const filenames = new Map(queue.patches.map((patch) => [patch.name, patch.filename]));
-  const current = session?.patches[session.index];
   return {
     patches: queue.patches.length,
     digest: queue.digest,
     ...(projection.failure === undefined
       ? {}
       : { failure: { patch: projection.failure.patch, message: projection.failure.message } }),
-    ...(session === undefined
-      ? {}
-      : {
-          session: {
-            kind: session.kind,
-            done: Math.min(session.index, session.last + 1),
-            total: session.last + 1,
-            ...(current === undefined || session.index > session.last
-              ? {}
-              : {
-                  current: {
-                    patch: filenames.get(current.name) ?? current.name,
-                    status: current.status,
-                  },
-                }),
-            rejects: current?.rejects ?? [],
-          },
-        }),
     paths: await classifyEngine(project, projection),
   };
 }
@@ -147,14 +107,7 @@ export async function verifyQueue(project: PatchProject): Promise<QueueVerificat
       replayed: false,
     };
   }
-  const problems = [
-    ...(await strayFiles(queue)),
-    ...bodyProblems(queue),
-    ...policyProblems(project.config.patchPolicy, queue.patches, queue.retired).map((message) => ({
-      code: 'patch-policy',
-      message,
-    })),
-  ];
+  const problems = [...(await strayFiles(queue)), ...bodyProblems(queue)];
   if (!(await isRepository(project.paths.engine))) {
     return { patches: queue.patches.length, problems, replayed: false };
   }
@@ -164,7 +117,7 @@ export async function verifyQueue(project: PatchProject): Promise<QueueVerificat
       problems.push({
         code: 'replaces-upstream-file',
         patch: step.patch,
-        message: `${step.patch} creates ${path}, which upstream already has; re-export it so it modifies the file.`,
+        message: `${step.patch} creates ${path}, which upstream already has; regenerate the queue from source mode with "fireforge export" so it modifies the file.`,
       });
     }
   }

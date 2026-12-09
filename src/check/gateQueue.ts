@@ -37,7 +37,7 @@
  * since the entry began, the build and the set-up of the test backend
  * included, which the harness log does not have.
  */
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { toError } from '../kernel/errors.js';
 import { info, logWhole } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
@@ -62,6 +62,8 @@ export interface QueueRun extends SpareRun {
   keptAt: (entry: Declared) => string;
   /** How long each entry took when it last ran, in milliseconds, by entry ID, where a result says. */
   durations?: ReadonlyMap<string, number> | undefined;
+  /** Called on a workspace once the lane queue is empty and no quiet lane is active, so it can start overlay controls immediately. */
+  onWorkerIdle?: ((workspace: Workspace) => Promise<void>) | undefined;
 }
 
 /** The entries with the longest recorded time first; one without a time keeps its declared place after them. */
@@ -111,6 +113,29 @@ async function browsersTaken(
   return costs;
 }
 
+/** Coordinates quiet-lane exclusivity and idle-worker handoff across concurrent lane workers. */
+interface QueueState {
+  stopped: boolean;
+  activeQuiet: number;
+  activeWorkers: number;
+  readonly waiters: (() => void)[];
+}
+
+function wakeIdleWaiters(state: QueueState): void {
+  if (state.activeQuiet > 0 && state.activeWorkers > 0 && !state.stopped) return;
+  for (const wake of state.waiters.splice(0)) wake();
+}
+
+/** Waits until no quiet lane is running, then returns whether another worker is still finishing lanes. */
+async function waitForIdleOverlap(state: QueueState): Promise<boolean> {
+  while (!state.stopped && state.activeQuiet > 0 && state.activeWorkers > 0) {
+    await new Promise<void>((resolve) => {
+      state.waiters.push(resolve);
+    });
+  }
+  return !state.stopped && state.activeWorkers > 0 && !isShuttingDown();
+}
+
 /**
  * Runs the lanes, stress runs and native test entries of a gate, each to its
  * own entry of the result, in as many workspaces as `gate.laneWorkers`
@@ -149,7 +174,12 @@ export async function runQueue(
     const queue = together ? longestFirst(entries, options.durations) : [...entries];
     /** Entries a workspace is emptying for; another workspace that is idle first still takes them. */
     const kept = new Set<Declared>();
-    let stopped = false;
+    const state: QueueState = {
+      stopped: false,
+      activeQuiet: 0,
+      activeWorkers: workspaces.length,
+      waiters: [],
+    };
     const one = (entry: Declared, workspace: Workspace): Promise<GateEntry> => {
       if (!together) return options.run(entry, workspace);
       info(`Gate: ${entry.id} runs in workspace "${workspace.name}".`);
@@ -169,17 +199,22 @@ export async function runQueue(
       const start = (entry: Declared): void => {
         const takes = cost(entry);
         free -= takes;
+        if (entry.quiet === true) state.activeQuiet += 1;
         const running: Promise<void> = one(entry, workspace)
           .then(
             (result) => {
               done.set(entry.id, result);
             },
             (error: unknown) => {
-              stopped = true;
+              state.stopped = true;
               failure ??= error;
             }
           )
           .finally(() => {
+            if (entry.quiet === true) {
+              state.activeQuiet -= 1;
+              wakeIdleWaiters(state);
+            }
             free += takes;
             atWork.delete(running);
           });
@@ -205,10 +240,10 @@ export async function runQueue(
         if (waiting !== undefined) kept.add(waiting);
         return undefined;
       };
-      while (!stopped) {
+      while (!state.stopped) {
         // An interrupt can arrive while the entry before was being saved, before any sibling has recorded it.
         if (isShuttingDown()) {
-          stopped = true;
+          state.stopped = true;
           failure ??= interrupted();
           break;
         }
@@ -221,7 +256,12 @@ export async function runQueue(
         await Promise.race(atWork);
       }
       await Promise.all(atWork);
+      state.activeWorkers -= 1;
+      wakeIdleWaiters(state);
       if (failure !== undefined) throw toError(failure);
+      if (options.onWorkerIdle !== undefined && (await waitForIdleOverlap(state))) {
+        await options.onWorkerIdle(workspace);
+      }
     };
     const ended = await Promise.allSettled(workspaces.map(work));
     const failed = ended.find((result) => result.status === 'rejected');

@@ -12,7 +12,7 @@
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { info, verbose } from '../kernel/log.js';
 import { mapLimit } from '../kernel/time.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import { CONTROLS_AT_ONCE } from './controls.js';
 import type { Declared } from './gateEntries.js';
 import { controlStandings } from './proofs.js';

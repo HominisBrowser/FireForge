@@ -12,12 +12,13 @@ import { basename, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { leaseWorkspace, workspaceLockPath } from '../engine/index.js';
+import { workspaceLockPath } from '../engine/pool.js';
+import { leaseWorkspace } from '../engine/poolLease.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
 import { escapeRegExp } from '../kernel/text.js';
-import { hostPaths, loadProject } from '../project/index.js';
+import { hostPaths, loadProject } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import {
   makeEngineProject,

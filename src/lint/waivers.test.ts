@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import type { ChangeSet, LintIgnoreEntry } from '../project/index.js';
+import type { ChangeSet, LintIgnoreEntry } from '../project/changes.js';
 import { textChangeSet } from '../testing/changes.js';
 import type { Finding } from './rule.js';
 import { applyWaivers } from './waivers.js';

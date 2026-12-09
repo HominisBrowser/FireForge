@@ -4,13 +4,14 @@ import { delimiter, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { build } from '../engine/index.js';
+import { build } from '../engine/build.js';
 import { sleep } from '../kernel/time.js';
-import { hostPaths } from '../project/index.js';
+import { hostPaths } from '../project/project.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
-import { watch, withWorkspace } from './index.js';
+import { watch } from './watch.js';
+import { withWorkspace } from './workspace.js';
 
 const dir = useTempDir();
 const logged = useMachSandbox();
@@ -38,29 +39,35 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
       const engineFile = (path: string): Promise<string> =>
         readFile(join(workspace.engineDir, path), 'utf8');
       const watching = watch(workspace, { env, pollMs: 50 });
-      await sleep(200);
-      await writeTree(project.root, {
-        [`src/${PANEL}`]: 'export const panel = "second, edited";\n',
-        'src/browser/base/content/added.mjs': 'export {};\n',
-      });
-      // A busy host follows an edit late: the wait is on the engine files, not on a time.
-      await waitUntil(
-        async () =>
-          (await engineFile(PANEL)).includes('"second, edited"') &&
-          (await engineFile('browser/base/content/added.mjs').catch(() => '')) === 'export {};\n',
-        'both edits to reach the engine',
-        8_000
-      );
-      await rm(join(project.root, 'src/browser/base/content/added.mjs'));
-      await waitUntil(
-        async () =>
-          (await engineFile('browser/base/content/added.mjs').catch(() => undefined)) === undefined,
-        'the removal to reach the engine',
-        8_000
-      );
-      await endWatch(workspace.engineDir);
-      await watching;
-      expect(logged()).toContain('Brought 2 changed file(s) into workspace "w1".');
+      try {
+        await sleep(200);
+        await writeTree(project.root, {
+          [`src/${PANEL}`]: 'export const panel = "second, edited";\n',
+          'src/browser/base/content/added.mjs': 'export {};\n',
+        });
+        // A busy host follows an edit late: the wait is on the engine files, not on a time.
+        await waitUntil(
+          async () =>
+            (await engineFile(PANEL)).includes('"second, edited"') &&
+            (await engineFile('browser/base/content/added.mjs').catch(() => '')) === 'export {};\n',
+          'both edits to reach the engine',
+          8_000
+        );
+        await rm(join(project.root, 'src/browser/base/content/added.mjs'));
+        await waitUntil(
+          async () =>
+            (await engineFile('browser/base/content/added.mjs').catch(() => undefined)) ===
+            undefined,
+          'the removal to reach the engine',
+          8_000
+        );
+        await endWatch(workspace.engineDir);
+        await watching;
+        expect(logged()).toContain('Brought 2 changed file(s) into workspace "w1".');
+      } finally {
+        await endWatch(workspace.engineDir).catch(() => undefined);
+        await watching.catch(() => undefined);
+      }
     });
   }, 60_000);
 
@@ -80,14 +87,19 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
       await build(workspace);
       await writeTree(project.root, { [`src/${PANEL}`]: 'export const panel = "early edit";\n' });
       const watching = watch(workspace, { env, pollMs: 50 });
-      await waitUntil(
-        async () =>
-          (await readFile(join(workspace.engineDir, PANEL), 'utf8')).includes('early edit'),
-        'the early edit to reach the engine',
-        8_000
-      );
-      await endWatch(workspace.engineDir);
-      await watching;
+      try {
+        await waitUntil(
+          async () =>
+            (await readFile(join(workspace.engineDir, PANEL), 'utf8')).includes('early edit'),
+          'the early edit to reach the engine',
+          8_000
+        );
+        await endWatch(workspace.engineDir);
+        await watching;
+      } finally {
+        await endWatch(workspace.engineDir).catch(() => undefined);
+        await watching.catch(() => undefined);
+      }
     });
   }, 60_000);
 
@@ -107,39 +119,44 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
       await build(workspace);
       const enginePath = join(workspace.engineDir, PANEL);
       const watching = watch(workspace, { env, pollMs: 50 });
-      await sleep(200);
-      // Someone edits the engine file by hand, so the next refresh stops on it.
-      await writeFile(enginePath, 'export const panel = "by hand";\n');
-      await writeTree(project.root, { [`src/${PANEL}`]: 'export const panel = "second";\n' });
-      await waitUntil(
-        () => logged().includes('The workspace was not updated'),
-        'the failed refresh to be logged',
-        8_000
-      );
-      expect(await readFile(enginePath, 'utf8')).toContain('by hand');
-      // The engine file is as the last refresh left it: the same input now goes through.
-      await writeFile(enginePath, 'export const panel = "first";\n');
-      await waitUntil(
-        async () => (await readFile(enginePath, 'utf8')).includes('"second"'),
-        'the second edit to reach the engine',
-        8_000
-      );
-      // One warning per failing state, not one per retry: the edit can be seen
-      // half-written, which is a second state.
-      const warnings = logged().match(/The workspace was not updated/g) ?? [];
-      expect(warnings.length).toBeGreaterThanOrEqual(1);
-      expect(warnings.length).toBeLessThanOrEqual(2);
-
-      if (process.platform !== 'win32') {
-        await chmod(join(project.root, `src/${PANEL}`), 0o755);
+      try {
+        await sleep(200);
+        // Someone edits the engine file by hand, so the next refresh stops on it.
+        await writeFile(enginePath, 'export const panel = "by hand";\n');
+        await writeTree(project.root, { [`src/${PANEL}`]: 'export const panel = "second";\n' });
         await waitUntil(
-          async () => ((await stat(enginePath)).mode & 0o111) !== 0,
-          'the mode change to reach the engine',
+          () => logged().includes('The workspace was not updated'),
+          'the failed refresh to be logged',
           8_000
         );
+        expect(await readFile(enginePath, 'utf8')).toContain('by hand');
+        // The engine file is as the last refresh left it: the same input now goes through.
+        await writeFile(enginePath, 'export const panel = "first";\n');
+        await waitUntil(
+          async () => (await readFile(enginePath, 'utf8')).includes('"second"'),
+          'the second edit to reach the engine',
+          8_000
+        );
+        // One warning per failing state, not one per retry: the edit can be seen
+        // half-written, which is a second state.
+        const warnings = logged().match(/The workspace was not updated/g) ?? [];
+        expect(warnings.length).toBeGreaterThanOrEqual(1);
+        expect(warnings.length).toBeLessThanOrEqual(2);
+
+        if (process.platform !== 'win32') {
+          await chmod(join(project.root, `src/${PANEL}`), 0o755);
+          await waitUntil(
+            async () => ((await stat(enginePath)).mode & 0o111) !== 0,
+            'the mode change to reach the engine',
+            8_000
+          );
+        }
+        await endWatch(workspace.engineDir);
+        await watching;
+      } finally {
+        await endWatch(workspace.engineDir).catch(() => undefined);
+        await watching.catch(() => undefined);
       }
-      await endWatch(workspace.engineDir);
-      await watching;
     });
   }, 60_000);
 });

@@ -5,7 +5,7 @@
  * the thresholds it actually produces, and the rules read the same table.
  */
 import { type Infer, s, type Schema } from '../../kernel/schema.js';
-import { positive, projectPath, severity, text } from './common.js';
+import { positive, projectPath, severity, text } from './sections.js';
 
 /** Notice, warning and error bands of one size rule. A null `error` never fires. */
 export interface SizeBands {

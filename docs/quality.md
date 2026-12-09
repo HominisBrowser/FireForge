@@ -105,17 +105,7 @@ A component that vendors a bundle beside its own code waives the rules for the b
 
 Where they live:
 
-- **Patch mode**: in the patch's `lintIgnore` in `patches/patches.json`, edited with `patch set`:
-
-  ```sh
-  npx fireforge patch set ui-sidebar --lint-ignore file-too-large --reason "Generated table"
-  npx fireforge patch set ui-sidebar --lint-ignore large-patch-lines --max 1800 --reason "Reviewed: one feature"
-  npx fireforge patch set ui-sidebar --remove-lint-ignore file-too-large
-  ```
-
-  `patch set` writes bare rules and ceilings. An entry with `files` has the same keys in the manifest and is written there by hand, or kept in `patchLint.waivers`.
-
-- **Either mode**: in `patchLint.waivers` in `fireforge.json`:
+- **Source mode** (and exported into `patches/patches.json` as `lintIgnore` by `fireforge export`): in `patchLint.waivers` in `fireforge.json`:
 
   ```json
   {
@@ -132,13 +122,13 @@ Where they live:
   }
   ```
 
-  `group` names the group. In patch mode that is the patch's name (`ui-sidebar`) or its file name (`012-ui-sidebar.patch`). In source mode it is the group's ID exactly as `fireforge status --groups` lists it: the component, the `exportQueue` group, `created-<directory>`, or the Furnace component. In source mode this is the only place for waivers; `migrate --to-source` moves each patch's `lintIgnore` here, and `export` writes them into the generated manifest.
+  `group` names the group's ID exactly as `fireforge status --groups` lists it: the component, the `exportQueue` group, `created-<directory>`, or the Furnace component. `fireforge export` writes matching waivers into each generated patch's `lintIgnore` entry in `patches/patches.json`.
 
 A finding is judged against the group it is attributed to and every group that changes its path.
 
 ## Policy
 
-`patchPolicy` says which upstream files owned changes may touch and how. The `lint` rules `upstream-allowlist`, `add-only`, `scope` and `policy-document-missing` enforce it in both modes. The ordering half (`ranges`, `filenamePattern`, `requireDescription`, `allowGaps`) governs the patch queue and is described in [patch-workflow.md](patch-workflow.md#queue-operations-patch).
+`patchPolicy` says which upstream files owned changes may touch and how. The `lint` rules `upstream-allowlist`, `add-only`, `scope` and `policy-document-missing` enforce it. The ordering half (`ranges`, `filenamePattern`, `requireDescription`, `allowGaps`) governs the patch queue exported by `fireforge export`.
 
 ```json
 {

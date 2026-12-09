@@ -8,7 +8,9 @@ import { isAbsolute, join, relative } from 'node:path';
 
 import { exists, isInside, toPosixPath } from '../kernel/fs.js';
 import type { JsonObject } from '../kernel/json.js';
-import { explainOwnedTypes, loadTypeScript, type OwnedTypesView } from '../lint/index.js';
+import type { OwnedTypesView } from '../lint/checkjs.js';
+import { explainOwnedTypes } from '../lint/run.js';
+import { loadTypeScript } from '../lint/typescript.js';
 import {
   displayPath,
   optsOut,

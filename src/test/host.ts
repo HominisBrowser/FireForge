@@ -34,13 +34,13 @@ import {
 } from '../kernel/lock.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import {
-  commandNamesRoot,
   listProcesses,
   type ProcessIdentity,
-  run,
   snapshotProcesses,
   terminateByIdentity,
-} from '../kernel/process/index.js';
+} from '../kernel/process/identity.js';
+import { commandNamesRoot } from '../kernel/process/listing.js';
+import { run } from '../kernel/process/spawn.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import { refusal } from './plan.js';
 
@@ -124,17 +124,14 @@ async function selectProcesses(
   select: (entry: { parent: number; command: string; environment: string }) => boolean
 ): Promise<HostProcess[] | undefined> {
   if (process.platform === 'win32') return [];
-  const snapshot = await snapshotProcesses();
+  const [snapshot, commandRows, envRows] = await Promise.all([
+    snapshotProcesses(),
+    listProcesses(['pid', 'command']),
+    listProcesses(['pid', 'command'], { environment: true }),
+  ]);
   if (snapshot === undefined) return undefined;
-  const commands = new Map(
-    (await listProcesses(['pid', 'command'])).map((row) => [row.pid, row.command])
-  );
-  const environments = new Map(
-    (await listProcesses(['pid', 'command'], { environment: true })).map((row) => [
-      row.pid,
-      row.command,
-    ])
-  );
+  const commands = new Map(commandRows.map((row) => [row.pid, row.command]));
+  const environments = new Map(envRows.map((row) => [row.pid, row.command]));
   const excluded = ancestors(new Map([...snapshot].map(([pid, entry]) => [pid, entry.parent])));
   const selected: HostProcess[] = [];
   for (const [pid, entry] of snapshot) {
@@ -233,16 +230,18 @@ export async function sweepRun(
 ): Promise<{ reaped: number; survivors: HostProcess[] }> {
   const ours = (entry: { environment: string }): boolean =>
     carriesMarker(entry.environment, RUN_MARKER, runId);
-  const strays = await selectProcesses(
-    (entry) => ours(entry) && namesWorkspace(entry.command, workspace)
-  );
-  const { signalled, survivors } = await terminateByIdentity(strays ?? [], GRACE_MS);
+  const matched = (await selectProcesses(ours)) ?? [];
+  const strays = matched.filter((entry) => namesWorkspace(entry.command, workspace));
+  const { signalled, survivors } = await terminateByIdentity(strays, GRACE_MS);
   if (signalled.length > 0) {
     verbose(
       `Terminated ${signalled.length} harness helper(s) that outlived the harness: PID ${signalled.map((entry) => entry.pid).join(', ')}.`
     );
   }
-  const left = (await selectProcesses(ours)) ?? [];
+  const left =
+    strays.length === 0
+      ? matched.filter((entry) => !namesWorkspace(entry.command, workspace))
+      : ((await selectProcesses(ours)) ?? []);
   for (const entry of left) {
     warn(
       `A process of this test run is still alive: PID ${entry.pid} (${entry.command.slice(0, 120)}).`

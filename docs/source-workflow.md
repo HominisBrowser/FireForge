@@ -238,22 +238,20 @@ npx fireforge status
 git commit -am "Rebase onto 140.10.0esr"
 ```
 
-`--continue`, `--abort` and `--dry-run` belong to patch mode; in source mode git is the undo.
+In source mode, git is the undo for a rebase.
 
-## Coming from patch mode, going back
+## Publishing as a patch queue
 
-`fireforge migrate --to-source` converts a committed patch-mode project in place ([patch-workflow.md](patch-workflow.md#moving-to-source-mode)). Each patch becomes a component, and `exportQueue.groups` keeps each patch's created files together (as `<patch>-created` when the patch also changed upstream files), so a later `export` writes a queue shaped like the one you had.
-
-To go back to patch mode:
+To publish a patch-mode repository from source mode:
 
 ```sh
 npx fireforge export
 ```
 
-Then edit `fireforge.json` by hand: set `"mode": "patches"` and remove the `source` block (`config set` refuses to change `mode`, because the two keys change together). Remove `src/` and the metadata root, and apply the queue to a fresh engine:
+Copy `patches/` (plus `configs/` and a `fireforge.json` with `"mode": "patches"` and no `source` block) into the patch-consumer repository, where downstream users build with:
 
 ```sh
-git rm -r src .fireforge-sources
 npx fireforge download
 npx fireforge import
+npx fireforge build
 ```

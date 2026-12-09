@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { installFile, type MachScript, readMachLog } from '../testing/firefox.js';
@@ -119,7 +119,7 @@ describe.skipIf(process.platform !== 'darwin')('fireforge gate with gate.control
     expect(entry(full, 'control:title')).toMatchObject({ control: 'caught', via: 'overlay' });
     expect(entry(full, 'control:version')).toMatchObject({ control: 'caught', via: 'overlay' });
     expect(entry(full, 'control:panel')).toMatchObject({ control: 'caught', via: 'engine' });
-    // Two runs were pointed at a clone, each at one of its own, and none is left.
+    // Two concurrent overlay controls each borrow their own pooled CoW clone, and none is left after close.
     const apps = await pointedAt(made.engine);
     expect(apps).toHaveLength(2);
     expect(new Set(apps).size).toBe(2);

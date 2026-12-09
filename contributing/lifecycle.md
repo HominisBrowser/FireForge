@@ -71,7 +71,7 @@ Anything that changes more than one file (the patch queue, the engine during imp
 
 `temporaryTransaction` journals the same way and undoes the body's changes when it returns as well as when it fails: a negative control's mutation is one. A control laid over a clone of the built application (`test/overlay.ts`) journals nothing: it writes only into the clone, which is removed when the run ends and, after a kill, by the next test run of the workspace.
 
-A single-file write uses the atomic replace in `kernel/fs.ts` and needs no journal. Two commands write several files without one, and git is their undo: `setup` writes each file once, into a directory that holds no project; `migrate --to-source` puts `fireforge.json` back and removes the source roots it wrote when the conversion fails, and removes `patches/` and installs the merge driver only after it succeeded.
+A single-file write uses the atomic replace in `kernel/fs.ts` and needs no journal. `setup` writes several files without one, because it writes each file once into a directory that holds no project (and git is the undo).
 
 ## State documents
 

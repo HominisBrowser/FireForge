@@ -21,7 +21,7 @@
  * not share an ID. What a group is called in an exported queue is derived
  * from its ID by {@link exportedPatchName} and is no part of its identity.
  */
-import type { ExportQueueConfig } from '../config/index.js';
+import type { ExportQueueConfig } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
 import { compareText } from './records.js';

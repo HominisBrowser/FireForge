@@ -9,7 +9,7 @@ import { hash } from '../kernel/hash.js';
 import { sleep } from '../kernel/time.js';
 import { paintPng } from '../testing/png.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { storedSets, storeScenes } from './store.js';
+import { exportStoredScenes, storedSets, storeScenes } from './store.js';
 
 const dir = useTempDir();
 
@@ -160,5 +160,45 @@ describe('storeScenes', () => {
     const stored = await store('a', []);
     expect(stored.scenes).toBe(0);
     expect(await readdir(stored.dir)).toEqual(['set.json']);
+  });
+
+  it('exports named or all scenes from a stored set and refuses missing commits or scenes', async () => {
+    await store('a', ['home', 'menu', 'sidebar']);
+    const subset = join(dir(), 'exported-sub');
+    const one = await exportStoredScenes(host(), {
+      repository: REPOSITORY,
+      commit: commit('a').slice(0, 8),
+      lane: 'captures',
+      scenes: ['home', 'menu.png'],
+      to: subset,
+    });
+    expect(one).toEqual({
+      commit: commit('a'),
+      lane: 'captures',
+      to: subset,
+      exported: ['home', 'menu'],
+    });
+    expect((await readdir(subset)).sort()).toEqual(['home.png', 'menu.png']);
+
+    const all = join(dir(), 'exported-all');
+    const latest = await exportStoredScenes(host(), {
+      repository: REPOSITORY,
+      commit: 'latest',
+      lane: 'captures',
+      scenes: [],
+      to: all,
+    });
+    expect(latest.exported).toEqual(['home', 'menu', 'sidebar']);
+    expect((await readdir(all)).sort()).toEqual(['home.png', 'menu.png', 'sidebar.png']);
+
+    await expect(
+      exportStoredScenes(host(), {
+        repository: REPOSITORY,
+        commit: 'latest',
+        lane: 'captures',
+        scenes: ['nonexistent'],
+        to: all,
+      })
+    ).rejects.toMatchObject({ code: 'scenes-export-missing' });
   });
 });

@@ -1,9 +1,22 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { parseCss } from '../syntax/index.js';
+import { defined } from '../kernel/errors.js';
+import { type CssBlock, parseCss } from '../syntax/css.js';
 import { TOKENS_CSS } from '../testing/tokens.js';
-import { categories, declaredTokens, listTokens, tokenValues } from './model.js';
+import {
+  appendToBlock,
+  baseRoot,
+  categories,
+  declarationsIn,
+  declaredTokens,
+  isolateClose,
+  listTokens,
+  readTokenFile,
+  tokenFilePath,
+  tokenSettings,
+  tokenValues,
+} from './model.js';
 
 const css = (...rows: string[]): string => `${rows.join('\n')}\n`;
 
@@ -92,5 +105,54 @@ describe('tokenValues and declaredTokens', () => {
 
   it('collects the names declared in any block, not names in comments or references', () => {
     expect([...declaredTokens(`/* --x: 1 */ a { color: var(--y); --z: 1; }`)]).toEqual(['--z']);
+  });
+});
+
+describe('editing blocks', () => {
+  const rootOf = (text: string): CssBlock =>
+    defined(baseRoot(parseCss(text)), 'the stylesheet has a :root block');
+
+  it('finds the base :root among top-level rules only', () => {
+    const sheet = parseCss(
+      '@media (x) { :root { --a: 1; } }\n:root, :host {\n  --b: 2;\n}\n:root[a] { --c: 3; }\n'
+    );
+    const root = baseRoot(sheet);
+    expect(root?.open).toBe(1);
+    expect(declarationsIn(sheet, defined(root, 'a root')).map((d) => d.name)).toEqual(['--b']);
+  });
+
+  it('appends after the last non-blank line, into empty/tight blocks, and splits one-line blocks', () => {
+    const lines = ':root {\n  --a: 1;\n\n}\n'.split('\n');
+    appendToBlock(lines, rootOf(lines.join('\n')), ['  --b: 2;']);
+    expect(lines.join('\n')).toBe(':root {\n  --a: 1;\n  --b: 2;\n\n}\n');
+    const empty = ':root {\n}\n'.split('\n');
+    appendToBlock(empty, rootOf(empty.join('\n')), ['  --a: 1;']);
+    expect(empty.join('\n')).toBe(':root {\n  --a: 1;\n}\n');
+    const tight = ':root {\n  --a: 1; }\n'.split('\n');
+    appendToBlock(tight, rootOf(tight.join('\n')), ['  --b: 2;']);
+    expect(tight.join('\n')).toBe(':root {\n  --a: 1;\n  --b: 2;\n}\n');
+    const oneLine = ['  :root { --a: 1; }'];
+    expect(isolateClose(oneLine, rootOf(oneLine.join('\n')))).toBe(2);
+    expect(oneLine).toEqual(['  :root {', '    --a: 1;', '  }']);
+  });
+});
+
+describe('tokenSettings and readTokenFile', () => {
+  it('resolves defaults from binaryName and overrides from furnace keys', async () => {
+    expect(tokenSettings(undefined, 'acme')).toEqual({
+      file: 'browser/themes/shared/acme-tokens.css',
+      prefix: '--acme-',
+      exempt: new Set(),
+      platformPrefixes: ['--moz-'],
+      siblingSheets: {},
+    });
+    expect(tokenFilePath('acme', { tokenFile: 'a/t.css' })).toBe('a/t.css');
+    const files = {
+      read: (path: string) => Promise.resolve(path === 'a.css' ? ':root {}' : undefined),
+    };
+    expect(await readTokenFile(files, 'a.css')).toBe(':root {}');
+    await expect(readTokenFile(files, 'b.css')).rejects.toMatchObject({
+      code: 'token-file-missing',
+    });
   });
 });

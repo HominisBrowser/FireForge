@@ -10,18 +10,14 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import {
-  leaseWorkspace,
-  oldWorkspaces,
-  removeOldWorkspaces,
-  withPoolLock,
-  workspaceLockPath,
-} from '../engine/index.js';
+import { withPoolLock, workspaceLockPath } from '../engine/pool.js';
+import { leaseWorkspace } from '../engine/poolLease.js';
+import { oldWorkspaces, removeOldWorkspaces } from '../engine/poolRenew.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
 import { configureLog, type LogConfig } from '../kernel/log.js';
-import { loadProject, type Project } from '../project/index.js';
+import { loadProject, type Project } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { TEST_PIN, TEST_PIN_KEY } from '../testing/config.js';
 import {

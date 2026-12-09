@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { makeEngineProject, makeProjectEngine } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { brandingDirectory, renderMozconfig, withoutObjdir, writeMozconfig } from './mozconfig.js';
+import { brandingDirectory, renderMozconfig, writeMozconfig } from './mozconfig.js';
 
 const dir = useTempDir();
 const PLATFORM = `configs/${process.platform}.mozconfig`;
@@ -95,17 +95,6 @@ describe('writeMozconfig', () => {
     });
     await writeTree(workspace.engineDir, { 'browser/branding/testbrowser/moz.build': '' });
     expect(await writeMozconfig(workspace)).toBe(true);
-  });
-});
-
-describe('withoutObjdir', () => {
-  it('drops every MOZ_OBJDIR declaration and nothing else', () => {
-    expect(
-      withoutObjdir(
-        'ac_add_options --enable-debug\nmk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-x\n# MOZ_OBJDIR is set above\nexport MOZ_OBJDIR=/tmp/o\n'
-      )
-    ).toBe('ac_add_options --enable-debug\n# MOZ_OBJDIR is set above\n');
-    expect(withoutObjdir('ac_add_options --enable-debug\n')).toBeUndefined();
   });
 });
 

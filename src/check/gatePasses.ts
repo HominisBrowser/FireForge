@@ -37,16 +37,18 @@
  */
 import { join } from 'node:path';
 
-import { cliVersion } from '../cli/version.js';
-import { isAncestor, readBlobs, resolveRevision, updateRef, writeBlobs } from '../git/index.js';
+import { proofSemanticsVersion } from '../cli/version.js';
+import { readBlobs, writeBlobs } from '../git/objects.js';
+import { updateRef } from '../git/refs.js';
+import { isAncestor, resolveRevision } from '../git/repo.js';
 import { toError } from '../kernel/errors.js';
 import { cloneTree, pathInfo, remove, walkFiles } from '../kernel/fs.js';
 import { hash, hashFile } from '../kernel/hash.js';
 import { isRecord, parseJson, stringifyJson } from '../kernel/json.js';
 import { info, verbose } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
-import type { Project } from '../project/index.js';
-import { controlPin } from '../test/index.js';
+import type { Project } from '../project/project.js';
+import { controlPin } from '../test/controlRecord.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { type EntryState, owedSincePass, type RunScope } from './gateLanes.js';
@@ -195,9 +197,13 @@ function outputLooked(project: Project, id: string): boolean {
   return evidence.includes(id) || scenesLanes(project).some((lane) => `lane:${lane.id}` === id);
 }
 
-/** Whether an entry takes part: a lane or stress run with `paths` that is not deep. */
+/** Whether an entry records passes: any non-deep lane or stress run (exact-tree carry works without `paths`). */
+const recordsPass = (entry: Pick<Declared, 'id' | 'deep'>): boolean =>
+  /^(?:lane|stress):/.test(entry.id) && !entry.deep;
+
+/** Whether an entry takes part in ancestor-commit carry: a lane or stress run with `paths` that is not deep. */
 const takesPart = (entry: Pick<Declared, 'id' | 'paths' | 'deep'>): boolean =>
-  /^(?:lane|stress):/.test(entry.id) && entry.paths !== undefined && !entry.deep;
+  recordsPass(entry) && entry.paths !== undefined;
 
 /**
  * A digest of an entry's output directory: every file's path and content,
@@ -237,7 +243,7 @@ export function openPassRecorder(
   dir: string
 ): PassRecorder {
   let writing: Promise<unknown> = Promise.resolve();
-  const eligible = new Set(declared.filter(takesPart).map((entry) => entry.id));
+  const eligible = new Set(declared.filter(recordsPass).map((entry) => entry.id));
   return {
     record(entry) {
       if (
@@ -261,7 +267,7 @@ export function openPassRecorder(
           const pass: EntryPass = {
             commit: head.commit,
             tree: head.tree,
-            tool: await cliVersion(),
+            tool: await proofSemanticsVersion(),
             pin: controlPin(project),
             platform: process.platform,
             arch: process.arch,
@@ -326,25 +332,22 @@ export async function standingPasses(
   scope: PassScope
 ): Promise<Map<string, Standing>> {
   const standing = new Map<string, Standing>();
-  const candidates = owed.filter(takesPart);
+  const candidates = owed.filter(recordsPass);
   if (scope.fresh || scope.allLanes || candidates.length === 0) return standing;
   let recorded: Passes;
+  let hasVerifiedAncestor: boolean;
   try {
-    // Without a verified commit HEAD descends from, the paths of an entry say nothing (`gateLanes.ts`).
-    if (
-      scope.verified === undefined ||
-      !(await isAncestor(head.repository, scope.verified, head.commit))
-    ) {
-      return standing;
-    }
+    hasVerifiedAncestor =
+      scope.verified !== undefined &&
+      (await isAncestor(head.repository, scope.verified, head.commit));
     recorded = (await readRef(head.repository)).passes;
   } catch (error: unknown) {
     verbose(`${PASSES_REF} was not read, so every entry runs: ${toError(error).message}`);
     return standing;
   }
-  const tool = await cliVersion();
+  const tool = await proofSemanticsVersion();
   const pin = controlPin(project);
-  const judge = owedSincePass(project, head, scope);
+  const judge = hasVerifiedAncestor ? owedSincePass(project, head, scope) : undefined;
   for (const entry of candidates) {
     const declaration = entryDeclaration(project, entry.id);
     const output = outputLooked(project, entry.id);
@@ -361,6 +364,22 @@ export async function standingPasses(
       )
       .sort(newestFirst);
     for (const pass of passes) {
+      // Exact-tree carry: identical tree on a distinct commit needs no diff check and works even without `paths`.
+      if (pass.tree === head.tree) {
+        const tree = await resolveRevision(head.repository, pass.commit, 'tree').catch(
+          () => undefined
+        );
+        if (tree !== pass.tree) continue;
+        if (output && !(await outputIntact(pass))) continue;
+        standing.set(entry.id, {
+          id: entry.id,
+          pass,
+          why: 'passed on this exact tree',
+          output,
+        });
+        break;
+      }
+      if (!takesPart(entry) || judge === undefined) continue;
       const state = await judge(entry, pass.commit).catch(() => undefined);
       if (state?.state !== 'not-owed') continue;
       // A pass names the tree its commit had; a commit rewritten under the same name is no such pass.

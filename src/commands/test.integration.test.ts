@@ -4,9 +4,9 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { ExitCode } from '../kernel/errors.js';
-import { hostPaths } from '../project/index.js';
+import { hostPaths } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import {
   makeEngineProject,
@@ -37,7 +37,7 @@ describe('fireforge test', () => {
   it('says in its help which way of dispatching mochitest files is the default', async () => {
     const help = (await runCli(['test', '--help'], { cwd: dir() })).stdout.replace(/\s+/g, ' ');
     expect(help).toContain(
-      '--shard Give each mochitest file a browser of its own; --no-shard runs them all in one (on by default)'
+      '--shard Give each mochitest file a browser of its own (default on, except --affected with multiple files where --no-shard is default; pass --shard to opt back in)'
     );
     expect(help).toContain('--no-shard Turn off --shard');
   });

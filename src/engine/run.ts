@@ -24,7 +24,7 @@ import {
   writeFile,
 } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
-import { isProcessAlive, listProcesses } from '../kernel/process/index.js';
+import { isProcessAlive, listProcesses } from '../kernel/process/identity.js';
 import { onShutdown } from '../kernel/signals.js';
 import { withDisplay } from './hostLocks.js';
 import { runMach } from './mach.js';

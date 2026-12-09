@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest';
 
 import { git, gitBytes, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { applyFileDiff, type FileDiff, parsePatch } from './index.js';
+import { applyFileDiff } from './apply.js';
+import { type FileDiff, parsePatch } from './model.js';
 
 /** The one section of a diff for `path`, built from its hunk lines. */
 function section(body: string[], header: string[] = []): FileDiff {

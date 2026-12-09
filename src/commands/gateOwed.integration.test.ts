@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 
 import { packageName } from '../cli/version.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths } from '../project/index.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import {
   makeEngineProject,

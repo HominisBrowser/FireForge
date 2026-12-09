@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { sourceUrl, type StartedProcess, startScript } from '../testing/script.js';
 import { useTempDir } from '../testing/temp.js';
 import { acquireLock, readLockStatus, tryAcquireLock } from './lock.js';
-import { isProcessGroupAlive } from './process/index.js';
+import { isProcessGroupAlive } from './process/identity.js';
 
 const dir = useTempDir();
 const lockPath = (): string => join(dir(), 'engine.lock');
@@ -33,7 +33,7 @@ async function script(name: string, source: string, args: string[] = []): Promis
   await writeFile(
     path,
     `import { acquireLock, withLock } from ${JSON.stringify(sourceUrl('kernel/lock.ts'))};\n` +
-      `import { run } from ${JSON.stringify(sourceUrl('kernel/process/index.ts'))};\n` +
+      `import { run } from ${JSON.stringify(sourceUrl('kernel/process/spawn.ts'))};\n` +
       `const lockPath = ${JSON.stringify(lockPath())};\n${source}`
   );
   const child = startScript(path, args, { cwd: dir() });

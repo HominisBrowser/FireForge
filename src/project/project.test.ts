@@ -8,13 +8,8 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
 import { git, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import {
-  findProjectRoot,
-  hostPaths,
-  loadProject,
-  loadProjectIfAny,
-  readCheckout,
-} from './index.js';
+import { readCheckout } from './project.js';
+import { findProjectRoot, hostPaths, loadProject, loadProjectIfAny } from './project.js';
 
 const dir = useTempDir();
 

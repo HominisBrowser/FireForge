@@ -33,9 +33,9 @@ import { randomId } from '../kernel/hash.js';
 import { parseJson } from '../kernel/json.js';
 import { acquireLock, type HeldLock } from '../kernel/lock.js';
 import { verbose } from '../kernel/log.js';
-import { isIdentityAlive, ownIdentity } from '../kernel/process/index.js';
+import { isIdentityAlive, ownIdentity } from '../kernel/process/identity.js';
 import { type Infer, s } from '../kernel/schema.js';
-import type { HostPaths } from '../project/index.js';
+import type { HostPaths } from '../project/project.js';
 
 /** What a waiter asks for: any workspace it can build in, or only the source. */
 export type WorkspaceNeed = 'build' | 'source';

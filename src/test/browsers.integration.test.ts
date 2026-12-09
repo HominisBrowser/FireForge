@@ -11,7 +11,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { Workspace } from '../engine/index.js';
+import type { Workspace } from '../engine/workspace.js';
 import { exists } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
 import { useMachSandbox } from '../testing/engine.js';

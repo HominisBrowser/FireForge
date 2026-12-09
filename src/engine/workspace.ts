@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { COMMAND_WAIT_MS, type LockMode, withLock } from '../kernel/lock.js';
-import type { PatchProject, Project, ProjectPaths } from '../project/index.js';
+import type { PatchProject, Project, ProjectPaths } from '../project/project.js';
 
 /** Name of the development object directory inside every engine. */
 export const OBJDIR_NAME = 'obj-fireforge';

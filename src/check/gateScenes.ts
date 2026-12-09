@@ -20,26 +20,24 @@ import {
   DEFAULT_SCENE_TOLERANCE,
   type GateScenes,
   leadingPlaceholder,
-} from '../config/index.js';
-import { countAhead, isAncestor, resolveRevision } from '../git/index.js';
+} from '../config/schema/gate.js';
+import { countAhead, isAncestor, resolveRevision } from '../git/repo.js';
 import { toError } from '../kernel/errors.js';
 import { pathInfo, remove, writeFile } from '../kernel/fs.js';
 import { hashFile } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { info, warn } from '../kernel/log.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import {
   compareScenes,
   describeCounts,
-  renderScenesPage,
   sceneFile,
   sceneNames,
   type ScenesDocument,
   scenesDocument,
-  type StoredSet,
-  storedSets,
-  storeScenes,
-} from '../scenes/index.js';
+} from '../scenes/compare.js';
+import { renderScenesPage } from '../scenes/page.js';
+import { type StoredSet, storedSets, storeScenes } from '../scenes/store.js';
 import { gateDir, type GateEntry, VERIFIED_REF } from './record.js';
 
 const DOCUMENT_FILE = 'scenes.json';

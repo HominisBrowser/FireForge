@@ -7,8 +7,9 @@
  */
 import { posix } from 'node:path';
 
-import { installedPaths, testManifestFlavor } from '../mozbuild/index.js';
-import { globBase, isGlob, normalizeRequest } from '../test/index.js';
+import { testManifestFlavor } from '../mozbuild/paths.js';
+import { installedPaths } from '../mozbuild/testManifest.js';
+import { globBase, isGlob, normalizeRequest } from '../test/plan.js';
 
 /** A test file by its name: one the harness runs on its own, as opposed to a helper script, a manifest or a support file. */
 const TEST_FILE = /^(?:browser|test)_.+\.(?:js|mjs|html|xhtml)$/;

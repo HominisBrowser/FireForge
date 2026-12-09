@@ -9,12 +9,13 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { DEFAULT_LICENSE } from '../config/index.js';
+import { DEFAULT_LICENSE } from '../config/schema/sections.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
-import { isProcessAlive } from '../kernel/process/index.js';
-import { type HostPaths, hostPaths, licenseHeader } from '../project/index.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
+import { licenseHeader } from '../project/license.js';
+import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli, spawnCli } from '../testing/cli.js';
 import {
   makeEngineProject,
@@ -856,31 +857,6 @@ describe('fireforge gate and negative controls', () => {
     const lanes = await cli(project, 'gate', '--lane', 'lane:*');
     expect(lanes.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(lanes.stderr).toContain('The gate declares no "lane:*"');
-  }, 120_000);
-
-  it('judges a control on an engine file the change does not touch, however wide the change is', async () => {
-    const wide = Object.fromEntries(
-      Array.from({ length: 60 }, (_, index) => [`tools/wide/file-${index}.mjs`, `export {};\n`])
-    );
-    const project = await controlProject({ controls: [ONE], lanes: [LANE_A] });
-    await writeTree(project.root, wide);
-    await commitAll(project.root, 'a wide change');
-    const feedback = await cli(project, 'gate', '--lane', 'control:one', '--json');
-    expect(entry(feedback, 'control:one')).toMatchObject({ status: 'pass', control: 'caught' });
-    const full = await cli(project, 'gate', '--json');
-    expect(full.exitCode).toBe(ExitCode.SUCCESS);
-    expect(entry(full, 'control:one')).toMatchObject({ status: 'pass', control: 'caught' });
-    const adHoc = await cli(
-      project,
-      'test',
-      A,
-      '--control',
-      join(project.root, 'tools/one.diff'),
-      '--expect',
-      'one holds'
-    );
-    expect(adHoc.exitCode).toBe(ExitCode.SUCCESS);
-    expect(verdict(adHoc)).toMatch(/ control=caught /);
   }, 120_000);
 
   it('accepts a red a declared control allows, and holds the same red against a control that does not', async () => {

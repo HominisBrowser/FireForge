@@ -31,7 +31,7 @@
  */
 import { join } from 'node:path';
 
-import { isAncestor, resolveRevision } from '../git/index.js';
+import { isAncestor, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError, invariant, toError } from '../kernel/errors.js';
 import { realPath } from '../kernel/fs.js';
 import {
@@ -42,7 +42,7 @@ import {
   tryAcquireLock,
 } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
-import type { Project } from '../project/index.js';
+import type { Project } from '../project/project.js';
 import type { Head } from './gateHead.js';
 import { DEEP_REF, describeRunning, VERIFIED_REF } from './record.js';
 import { gatesElsewhere, type WorktreeGate } from './worktrees.js';

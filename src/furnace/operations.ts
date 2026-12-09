@@ -8,12 +8,12 @@
  */
 import { join, posix } from 'node:path';
 
-import { resolveRevision } from '../git/index.js';
+import { resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, readBytes } from '../kernel/fs.js';
 import type { Transaction } from '../kernel/journal.js';
 import { isRecord, type JsonObject } from '../kernel/json.js';
-import type { TrackedFiles } from '../project/index.js';
+import type { TrackedFiles } from '../project/project.js';
 import {
   componentDir,
   type ComponentKind,

@@ -33,7 +33,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 
 import { errnoCode, ExitCode, FireForgeError, toError } from './errors.js';
 import { randomId } from './hash.js';
-import { run } from './process/index.js';
+import { run } from './process/spawn.js';
 import { sleep } from './time.js';
 
 /** What a path is, without following a final symlink. */

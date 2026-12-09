@@ -4,10 +4,11 @@
  * decoded once, and each change's added and removed lines, read from the
  * provider's unified diff.
  */
-import { addedLines, type FileDiff, parsePatch } from '../diff/index.js';
+import { type FileDiff, parsePatch } from '../diff/model.js';
+import { addedLines } from '../diff/query.js';
 import { defined } from '../kernel/errors.js';
-import type { ChangeSet, CreateChange, ModifyChange, OwnedChange } from '../project/index.js';
-import { textContent } from '../project/index.js';
+import type { ChangeSet, CreateChange, ModifyChange, OwnedChange } from '../project/changes.js';
+import { textContent } from '../project/changes.js';
 
 /** A path the project owns that exists after its changes. */
 export interface OwnedFile {

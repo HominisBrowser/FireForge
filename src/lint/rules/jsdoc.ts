@@ -10,7 +10,7 @@
 import type * as estree from 'estree';
 
 import { toError } from '../../kernel/errors.js';
-import { type JsComment, lineAt, parseJs, type Positioned } from '../../syntax/index.js';
+import { type JsComment, lineAt, parseJs, type Positioned } from '../../syntax/js.js';
 
 /** One JSDoc problem; `classMethod` marks those of `jsdoc-class-method`. */
 export interface JsDocProblem {

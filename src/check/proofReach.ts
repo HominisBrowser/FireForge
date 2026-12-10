@@ -498,6 +498,7 @@ async function componentReach(
       const text = bytes === undefined ? null : asText(bytes);
       return text === null ? [] : [text];
     });
+  const followComponents = context.project.config.gate?.controlComponentReach !== 'direct';
   for (const tree of [trees.proof, trees.head]) {
     const queue = [...inputs.components];
     const seen = new Set<string>();
@@ -511,8 +512,10 @@ async function componentReach(
         .map((entry) => entry.path);
       const pending = await texts(tree, files);
       for (let text = pending.shift(); text !== undefined; text = pending.shift()) {
-        for (const other of others) {
-          if (!seen.has(other) && namesFile(text, basename(other))) queue.push(other);
+        if (followComponents) {
+          for (const other of others) {
+            if (!seen.has(other) && namesFile(text, basename(other))) queue.push(other);
+          }
         }
         const fragments = fragmentIncludes(text)
           .map((name) => `${shared}/${name}`)

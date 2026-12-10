@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
+import type { Workspace } from '../engine/workspace.js';
 import {
+  adoptBaselines,
+  type ControlSession,
+  controlSession,
   describeLabels,
   greenDispatches,
   greenFor,
@@ -517,5 +521,123 @@ describe('greenFor', () => {
 
   it('takes nothing under the run rule', () => {
     expect(greenFor(plan(), [green()], 'tree-1', 'built-1', 'run')).toBeUndefined();
+  });
+});
+
+describe('adoptBaselines', () => {
+  const A = 'browser/test/browser_a.js';
+  const dispatch = (path: string): GreenRun['dispatches'][number] => ({
+    suite: 'mochitest',
+    paths: [path],
+    restart: false,
+  });
+  const plan = (extra: Record<string, unknown> = {}): TestPlan =>
+    ({
+      repeat: 1,
+      headed: false,
+      dispatches: [dispatch(A)],
+      tests: [{ path: A }],
+      ...extra,
+    }) as unknown as TestPlan;
+  const workspaceOf = (
+    engineDir: string,
+    controlBaseline?: 'invocation' | 'file' | 'run'
+  ): Workspace =>
+    ({
+      engineDir,
+      project: {
+        config: { gate: { ...(controlBaseline === undefined ? {} : { controlBaseline }) } },
+      },
+    }) as unknown as Workspace;
+  const readySession = (engineTree = 'tree-1', buildId = 'built-1'): ControlSession => {
+    const session = controlSession();
+    session.engineTree = engineTree;
+    session.buildFreshFor = engineTree;
+    session.buildIdentity = buildId;
+    return session;
+  };
+  const green = (extra: Partial<GreenRun> = {}): GreenRun => ({
+    from: 'lane:a',
+    engineDir: '/w1/engine',
+    tree: 'tree-1',
+    headed: false,
+    build: 'built-w1',
+    currentRun: true,
+    dispatches: [dispatch(A)],
+    ...extra,
+  });
+
+  it('adopts a matching-tree current-run lane from another workspace when crossWorkspace is true', async () => {
+    const session = readySession('tree-1', 'built-w2');
+    const p = plan();
+    const adopted = await adoptBaselines(workspaceOf('/w2/engine'), session, [p], [green()], {
+      crossWorkspace: true,
+    });
+    expect(adopted).toEqual([p]);
+    expect([...session.green.values()]).toEqual([{ engine: 'tree-1', from: 'lane:a' }]);
+  });
+
+  it('rejects cross-workspace baselines when disabled, on tree or window mismatch, or on resumed/unbuilt runs', async () => {
+    const p = plan();
+    // Disabled by default:
+    expect(await adoptBaselines(workspaceOf('/w2/engine'), readySession(), [p], [green()])).toEqual(
+      []
+    );
+    // Tree mismatch:
+    expect(
+      await adoptBaselines(
+        workspaceOf('/w2/engine'),
+        readySession('tree-2', 'built-w2'),
+        [p],
+        [green()],
+        { crossWorkspace: true }
+      )
+    ).toEqual([]);
+    // Headed mismatch:
+    expect(
+      await adoptBaselines(
+        workspaceOf('/w2/engine'),
+        readySession('tree-1', 'built-w2'),
+        [plan({ headed: true })],
+        [green({ headed: false })],
+        { crossWorkspace: true }
+      )
+    ).toEqual([]);
+    // Resumed (currentRun: false / omitted):
+    const omitted = green();
+    delete omitted.currentRun;
+    for (const candidate of [green({ currentRun: false }), omitted]) {
+      expect(
+        await adoptBaselines(
+          workspaceOf('/w2/engine'),
+          readySession('tree-1', 'built-w2'),
+          [p],
+          [candidate],
+          { crossWorkspace: true }
+        )
+      ).toEqual([]);
+    }
+    // Interrupted or unbuilt build identity:
+    for (const build of ['interrupted', 'unbuilt']) {
+      expect(
+        await adoptBaselines(
+          workspaceOf('/w2/engine'),
+          readySession('tree-1', 'built-w2'),
+          [p],
+          [green({ build })],
+          { crossWorkspace: true }
+        )
+      ).toEqual([]);
+    }
+    // Same-workspace stale build is still rejected even when crossWorkspace is true:
+    expect(
+      await adoptBaselines(
+        workspaceOf('/w1/engine'),
+        readySession('tree-1', 'built-newer'),
+        [p],
+        [green({ engineDir: '/w1/engine', build: 'built-older', currentRun: true })],
+        { crossWorkspace: true }
+      )
+    ).toEqual([]);
   });
 });

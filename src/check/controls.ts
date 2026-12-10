@@ -26,6 +26,7 @@ import { isRecord, parseJson } from '../kernel/json.js';
 import { mapLimit } from '../kernel/time.js';
 import type { EngineReader } from '../lint/rule.js';
 import { checkoutEngine, mutationRoots } from '../mode/changes.js';
+import { parseTestManifest } from '../mozbuild/testManifest.js';
 import type { Project } from '../project/project.js';
 import { preflightControl } from '../test/controlDiff.js';
 import { planGtest } from '../test/gtest.js';
@@ -221,14 +222,79 @@ const NAMED_FUNCTION = /\bfunction\s*\*?\s*([\w$]+)/g;
 /** Scripts read while following what a test loads, at most. */
 const SCRIPT_LIMIT = 64;
 
+/** Manifest file names that may install relative `support-files` from other directories into a test's directory. */
+const SUPPORT_MANIFESTS = [
+  'browser.toml',
+  'mochitest.toml',
+  'chrome.toml',
+  'a11y.toml',
+  'xpcshell.toml',
+  'browser.ini',
+  'mochitest.ini',
+  'chrome.ini',
+  'a11y.ini',
+  'xpcshell.ini',
+] as const;
+
+/** Maps installed script basenames from relative `support-files` entries in `directory`'s manifests to engine paths. */
+async function supportScripts(
+  engine: EngineReader,
+  directory: string
+): Promise<Map<string, string>> {
+  const mapped = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const name of SUPPORT_MANIFESTS) {
+    const manifestPath = `${directory}/${name}`;
+    const bytes = await engine.read(manifestPath);
+    if (bytes === undefined) continue;
+    let parsed;
+    try {
+      parsed = parseTestManifest(manifestPath, Buffer.from(bytes).toString('utf8'));
+    } catch {
+      continue;
+    }
+    for (const section of parsed.sections) {
+      for (const key of section.keys) {
+        if (key.name !== 'support-files') continue;
+        for (const item of key.items) {
+          const cleaned = item.value.trim();
+          // Skip globs, deferred `!/...` installs (placed elsewhere) and rooted `/...` installs.
+          if (
+            cleaned === '' ||
+            cleaned.includes('*') ||
+            cleaned.includes('?') ||
+            cleaned.startsWith('!/') ||
+            cleaned.startsWith('/')
+          ) {
+            continue;
+          }
+          const resolved = posixPath.normalize(`${directory}/${cleaned}`);
+          if (resolved.startsWith('../') || !isScript(resolved)) continue;
+          const base = posixPath.basename(resolved);
+          const existing = mapped.get(base);
+          if (existing !== undefined && existing !== resolved) {
+            ambiguous.add(base);
+          } else {
+            mapped.set(base, resolved);
+          }
+        }
+      }
+    }
+  }
+  for (const base of ambiguous) mapped.delete(base);
+  return mapped;
+}
+
 /**
  * The texts of a test and of what it loads statically: `head.js` of its
- * directory and the scripts it and those load by a name written out (as
+ * directory, scripts installed via `support-files` in its directory's
+ * manifests, and the scripts it and those load by a name written out (as
  * `proofs.ts` follows them). Undefined when one of them cannot be read or
  * parsed, or a load cannot be placed, so nothing can be said of a label.
  */
 async function testTexts(engine: EngineReader, test: string): Promise<string[] | undefined> {
   const directory = posixPath.dirname(test);
+  const support = await supportScripts(engine, directory);
   const texts: string[] = [];
   const seen = new Set<string>();
   const pending = [test, `${directory}/head.js`];
@@ -236,7 +302,14 @@ async function testTexts(engine: EngineReader, test: string): Promise<string[] |
     if (seen.has(path)) continue;
     seen.add(path);
     if (seen.size > SCRIPT_LIMIT) return undefined;
-    const bytes = await engine.read(path);
+    let bytes = await engine.read(path);
+    if (bytes === undefined && path !== test) {
+      const redirected = support.get(posixPath.basename(path));
+      if (redirected !== undefined && !seen.has(redirected)) {
+        bytes = await engine.read(redirected);
+        if (bytes !== undefined) seen.add(redirected);
+      }
+    }
     if (bytes === undefined) {
       if (path === test) return undefined;
       continue;
@@ -308,9 +381,12 @@ export const CONTROLS_AT_ONCE = 8;
  *
  * @param project - The project
  */
-export async function judgeControls(project: Project): Promise<ControlJudgement> {
+export async function judgeControls(
+  project: Project,
+  engineOverride?: EngineReader
+): Promise<ControlJudgement> {
   const declared = project.config.gate?.controls ?? [];
-  const engine = await checkoutEngine(project);
+  const engine = engineOverride ?? (await checkoutEngine(project));
   const roots = await mutationRoots(project);
   // A judgement mostly waits for git to read a file, so several are at work at once; the findings keep the declared order.
   const found = await mapLimit(declared, CONTROLS_AT_ONCE, async (control) => {

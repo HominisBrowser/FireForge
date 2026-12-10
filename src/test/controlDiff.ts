@@ -486,6 +486,8 @@ export interface ControlPreflight {
   roots?: readonly MutationRoot[] | undefined;
   /** The engine as the checkout builds it, when it can be read without a workspace. */
   engine?: EngineFiles | undefined;
+  /** Called for each target whose hunks were not verified against the checkout engine (e.g., component-deployed or unreadable files). */
+  onSkipped?: ((path: string, why: string) => void) | undefined;
 }
 
 /** A function a test file declares by name, which is how it declares a task or a test. */
@@ -514,6 +516,39 @@ function refuseListedFunctions(labels: readonly string[], declared: ReadonlySet<
 
 /** Whether a requested test path names one file: no glob, and a file extension. */
 const namesOneFile = (path: string): boolean => !/[*?[\]{}]/.test(path) && /\.[^./]+$/.test(path);
+
+/** Verifies each non-component target's hunks against the checkout engine, notifying `onSkipped` for targets left to a workspace. */
+async function verifyTargetsAgainstEngine(
+  diff: string,
+  targets: readonly DiffTarget[],
+  deployed: (path: string) => boolean,
+  read: (path: string) => Promise<{ bytes: Uint8Array | undefined } | undefined>,
+  onSkipped?: (path: string, why: string) => void
+): Promise<void> {
+  for (const target of targets) {
+    // A component source was judged where it was read: against the checkout's own text.
+    if (target.deployed !== undefined) continue;
+    if (deployed(target.path)) {
+      onSkipped?.(target.path, 'component-deployed');
+      continue;
+    }
+    const held = await read(target.path);
+    if (held === undefined) {
+      onSkipped?.(target.path, 'unreadable');
+      continue;
+    }
+    const original = held.bytes;
+    if (original === undefined && target.sections[0]?.status !== 'added') {
+      const named = target.written === target.path ? '' : `, written as ${target.written},`;
+      throw refusal(
+        'negative-control',
+        `${diff} changes ${target.path}${named} which the engine of this checkout does not hold.`,
+        PATH_FORMS
+      );
+    }
+    mutated(target, original);
+  }
+}
 
 /**
  * Judges everything about a control that needs no workspace, so a control
@@ -563,22 +598,7 @@ export async function preflightControl(
     }
   );
   if (engine === undefined) return targets.map((target) => target.path);
-  for (const target of targets) {
-    // A component source was judged where it was read: against the checkout's own text.
-    if (target.deployed !== undefined || deployed(target.path)) continue;
-    const held = await read(target.path);
-    if (held === undefined) continue;
-    const original = held.bytes;
-    if (original === undefined && target.sections[0]?.status !== 'added') {
-      const named = target.written === target.path ? '' : `, written as ${target.written},`;
-      throw refusal(
-        'negative-control',
-        `${diff} changes ${target.path}${named} which the engine of this checkout does not hold.`,
-        PATH_FORMS
-      );
-    }
-    mutated(target, original);
-  }
+  await verifyTargetsAgainstEngine(diff, targets, deployed, read, request.onSkipped);
   const declared = new Set<string>();
   for (const test of request.tests) {
     const path = toPosixPath(test)

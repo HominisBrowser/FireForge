@@ -23,6 +23,10 @@ const state = vi.hoisted(() => ({
   spare: true,
   /** The workspaces whose restored engine was built, in order. */
   settled: [] as string[],
+  /** Tree hash returned by captureWorktree after an overlay wave (defaults to 'tree'). */
+  afterTree: 'tree',
+  /** Control IDs invalidated via invalidateControlRuns. */
+  invalidated: [] as string[],
 }));
 
 vi.mock('../test/control.js', async (original) => ({
@@ -65,6 +69,18 @@ vi.mock('../engine/staleness.js', () => ({
 
 vi.mock('../engine/build.js', () => ({
   ensureBuilt: () => Promise.resolve(),
+}));
+
+vi.mock('../git/capture.js', () => ({
+  captureWorktree: () => Promise.resolve(state.afterTree),
+}));
+
+vi.mock('../test/controlRecord.js', async (original) => ({
+  ...(await original<typeof import('../test/controlRecord.js')>()),
+  invalidateControlRuns: (_project: unknown, ids: ReadonlySet<string>) => {
+    state.invalidated.push(...ids);
+    return Promise.resolve();
+  },
 }));
 
 vi.mock('../mode/workspace.js', () => ({
@@ -119,6 +135,8 @@ beforeEach(() => {
   state.asked = [];
   state.spare = true;
   state.settled = [];
+  state.afterTree = 'tree';
+  state.invalidated = [];
 });
 
 const interrupt = (): FireForgeError =>
@@ -204,7 +222,7 @@ describe('runControls', () => {
     expect(where.get('control:c6')).toBe('w1');
   });
 
-  it('gives a control the baseline of a lane that ran in the workspace the control runs in, and of no lane that ran in another', async () => {
+  it('prefers same-workspace lane baselines first, then adopts cross-workspace lane baselines for remaining and stolen groups', async () => {
     // A lane passed X in the spare workspace and Y in the gate's own; no lane passed Z.
     state.adopted = ['Y'];
     state.adoptedIn = new Map([['w2', ['X']]]);
@@ -223,19 +241,19 @@ describe('runControls', () => {
       hold: 'control:c3',
       until: ['control:c1', 'control:c2'],
     });
-    // Dealt by size alone, X would go to the gate's own workspace and Y to the spare.
+    // Pass 1 keeps locality: X stays in w2 and Y stays in w1.
     expect(where.get('control:c1')).toBe('w2');
     expect(where.get('control:c2')).toBe('w1');
-    // Each workspace was asked only about the tests no other had taken, planned in that workspace.
-    expect(state.asked).toEqual([
+    // Pass 1 asks w1 about all groups and w2 only about what w1 did not adopt locally;
+    // Pass 2/3 pre-populate cross-workspace lane baselines so remaining and stolen groups skip unmutated runs.
+    expect(state.asked.slice(0, 2)).toEqual([
       { workspace: 'w1', files: ['X', 'Y', 'Z'] },
       { workspace: 'w2', files: ['X', 'Z'] },
     ]);
     expect(planned).toEqual(expect.arrayContaining(['X in w2', 'Z in w2']));
-    expect(planned).not.toContain('Y in w2');
   });
 
-  it('takes no baseline from a lane that ran in a workspace the controls do not run in', async () => {
+  it('adopts cross-workspace lane baselines even when controls run in a single workspace', async () => {
     state.spare = false;
     state.adoptedIn = new Map([['w2', ['X']]]);
     const where = await ranIn([control('c1', 'X'), control('c2', 'Y')], {
@@ -243,8 +261,8 @@ describe('runControls', () => {
       greens: [green('w2')],
     });
     expect([...where.values()]).toEqual(['w1', 'w1']);
-    // The lane ran elsewhere: the gate's own workspace is not even asked.
-    expect(state.asked).toEqual([]);
+    // Even without a spare control worker, w1 checks cross-workspace lane greens from w2.
+    expect(state.asked).toEqual([{ workspace: 'w1', files: ['X', 'Y'] }]);
   });
 
   it('lets an interrupt of the unmutated tests end the gate before any control is applied', async () => {
@@ -589,5 +607,94 @@ describe('runControls with controls laid over clones of the application', () => 
       engineTree: () => Promise.resolve('tree'),
     });
     expect(turns).toEqual([undefined, undefined]);
+  });
+
+  it('marks overlay-wave controls inconclusive, amends them, cancels parked controls, and invalidates local records on tree drift', async () => {
+    state.afterTree = 'drifted-tree';
+    state.invalidated = [];
+    const amended: GateEntry[] = [];
+    const parkedEngine = vi.fn(() => Promise.resolve());
+    let observedSession: ControlSession | undefined;
+    state.spare = false;
+    const done = await runControls([control('c1', 'X'), control('c2', 'Y'), control('c3', 'Z')], {
+      project: overlaid(3),
+      workspace: workspace('w1'),
+      waitMs: undefined,
+      greens: [],
+      run: async (entry, _ws, session) => {
+        observedSession = session;
+        session.engineTree = 'tree';
+        session.buildFreshFor = 'tree';
+        session.buildIdentity = 'built-1';
+        session.green.set('k', { engine: 'tree', from: 'lane:a' });
+        if (entry.id === 'control:c3') {
+          await session.engineTurn?.(parkedEngine);
+        }
+        return passed(entry.id);
+      },
+      amend: (entry) => {
+        amended.push(entry);
+        return Promise.resolve();
+      },
+      hasRoom: () => Promise.resolve(true),
+      reference: 'tree',
+      engineTree: () => Promise.resolve('tree'),
+    });
+    expect(done.get('control:c1')).toMatchObject({
+      status: 'fail',
+      blocked: 'inconclusive',
+      control: 'inconclusive',
+    });
+    expect(done.get('control:c2')).toMatchObject({
+      status: 'fail',
+      blocked: 'inconclusive',
+      control: 'inconclusive',
+    });
+    expect(done.get('control:c3')).toMatchObject({
+      status: 'fail',
+      blocked: 'inconclusive',
+      control: 'inconclusive',
+    });
+    expect(parkedEngine).not.toHaveBeenCalled();
+    expect(amended.map((e) => e.id).sort()).toEqual(['control:c1', 'control:c2']);
+    expect(state.invalidated.sort()).toEqual(['c1', 'c2']);
+    expect(observedSession?.engineTree).toBeUndefined();
+    expect(observedSession?.buildFreshFor).toBeUndefined();
+    expect(observedSession?.buildIdentity).toBeUndefined();
+    expect(observedSession?.green.size).toBe(0);
+    state.afterTree = 'tree';
+  });
+
+  it('invalidates already-completed overlay passes when the wave is interrupted before tree verification', async () => {
+    state.invalidated = [];
+    const amended: GateEntry[] = [];
+    const second = held();
+    state.spare = false;
+    const run = runControls([control('c1', 'X'), control('c2', 'Y')], {
+      project: overlaid(2),
+      workspace: workspace('w1'),
+      waitMs: undefined,
+      greens: [],
+      run: async (entry, _ws, session) => {
+        session.engineTree = 'tree';
+        if (entry.id === 'control:c1') return passed(entry.id);
+        await second.done;
+        return passed(entry.id);
+      },
+      amend: (entry) => {
+        amended.push(entry);
+        return Promise.resolve();
+      },
+      hasRoom: () => Promise.resolve(true),
+      reference: 'tree',
+      engineTree: () => Promise.resolve('tree'),
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    second.fail(interrupt());
+    await expect(run).rejects.toMatchObject({ exitCode: ExitCode.USER_CANCELLED });
+    expect(amended).toMatchObject([
+      { id: 'control:c1', status: 'fail', blocked: 'inconclusive', control: 'inconclusive' },
+    ]);
+    expect(state.invalidated).toEqual(['c1']);
   });
 });

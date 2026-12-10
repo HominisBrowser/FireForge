@@ -61,7 +61,7 @@ export function scenesLanes(project: Project): ScenesLane[] {
 }
 
 /** Where a lane wrote its scenes, given its output directory. */
-const scenesDir = (lane: ScenesLane, artifacts: string): string =>
+export const scenesDir = (lane: ScenesLane, artifacts: string): string =>
   join(
     artifacts,
     lane.scenes.dir.slice((leadingPlaceholder(lane.scenes.dir) ?? ARTIFACTS_PLACEHOLDER).length)

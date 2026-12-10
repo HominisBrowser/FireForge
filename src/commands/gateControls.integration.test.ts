@@ -587,9 +587,9 @@ describe('fireforge gate and controls in several workspaces', () => {
       'control:one',
       'control:two',
     ]);
-    // The lanes ran in the gate's own workspace: their green is a baseline there and nowhere else.
+    // Both workspaces share the gate's verified engine tree, so lane:a and lane:b stand as baselines across both.
     expect(entry(full, 'control:one')).toMatchObject({ control: 'caught', baseline: 'lane:a' });
-    expect(entry(full, 'control:two')).toMatchObject({ control: 'caught', baseline: 'run' });
+    expect(entry(full, 'control:two')).toMatchObject({ control: 'caught', baseline: 'lane:b' });
     await expectRestored(['w1', 'w2']);
 
     const status = json(await cli(project, 'gate', 'status', '--json'));

@@ -16,10 +16,10 @@
  * engine's. The controls that run the same tests are dealt together, so the
  * unmutated tests of a test file run once in a worker and not once in each.
  * A worker takes first the groups whose test file a lane of the same gate
- * passed in its workspace (`gateBaselines.ts`): the lane's result is their
- * baseline, which holds for that engine and build only, so a lane that ran
- * in a spare workspace gives a baseline to the worker of that workspace and
- * to no other. The other groups go, the largest first, to the worker with
+ * passed in its own workspace (`gateBaselines.ts`), preserving locality; any
+ * remaining groups can also adopt a passing lane baseline from another
+ * workspace of the same gate invocation when both hold the exact same verified
+ * engine tree. The remaining groups go, the largest first, to the worker with
  * the least. A worker that has run its share takes the last group not yet
  * started from the worker with the most such groups; a group is only ever
  * taken whole, so a group that a worker has started stays with it and its
@@ -40,8 +40,9 @@
  * no clone may be at work while the engine holds a mutation.
  */
 import type { Workspace } from '../engine/workspace.js';
-import { toError } from '../kernel/errors.js';
-import { info, logWhole, verbose } from '../kernel/log.js';
+import { captureWorktree } from '../git/capture.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { info, logWhole, verbose, warn } from '../kernel/log.js';
 import type { InTurn } from '../kernel/turns.js';
 import {
   adoptBaselines,
@@ -51,6 +52,7 @@ import {
   proveBaselines,
   settleControls,
 } from '../test/control.js';
+import { invalidateControlRuns } from '../test/controlRecord.js';
 import type { TestPlan } from '../test/plan.js';
 import { planKey } from '../test/run.js';
 import type { Declared } from './gateEntries.js';
@@ -65,6 +67,8 @@ export interface ControlRun extends SpareRun {
   greens: readonly GreenRun[];
   /** Runs one control in a workspace and gives its entry. It throws only an interrupt. */
   run: (entry: Declared, workspace: Workspace, session: ControlSession) => Promise<GateEntry>;
+  /** Persists a rewritten control entry when post-wave verification invalidates an earlier pass. */
+  amend?: (entry: GateEntry) => Promise<void>;
 }
 
 /** One workspace the controls run in. */
@@ -104,8 +108,10 @@ interface Group {
 
 /**
  * Takes the result of a lane as the baseline of the groups whose tests it
- * passed, in the worker whose workspace the lane ran in: a lane speaks for
- * the engine and the build it tested, and for no other workspace.
+ * passed. First matches same-workspace lanes (preserving locality), then
+ * matches remaining groups against any passing lane of the same gate whose
+ * engine tree equals the worker's own so workers stay balanced without
+ * repeating unmutated baseline runs.
  *
  * @throws An interrupt
  */
@@ -115,18 +121,21 @@ async function adopt(
   options: ControlRun
 ): Promise<void> {
   const [own] = workers;
-  for (const worker of workers) {
-    const here = worker.workspace.engineDir;
-    if (!options.greens.some((green) => green.engineDir === here)) continue;
-    const open = groups.filter((group) => group.worker === undefined && group.own !== undefined);
+  const adoptIn = async (
+    worker: Worker,
+    open: readonly Group[],
+    crossWorkspace: boolean
+  ): Promise<void> => {
+    if (open.length === 0) return;
     try {
-      // A plan is made in the workspace whose engine it is asked about.
       const plans = await Promise.all(
         open.map(async (group) => (worker === own ? group.own : group.plan?.(worker.workspace)))
       );
       const known = plans.flatMap((plan) => (plan === undefined ? [] : [plan]));
       const taken = new Set(
-        await adoptBaselines(worker.workspace, worker.session, known, options.greens)
+        await adoptBaselines(worker.workspace, worker.session, known, options.greens, {
+          crossWorkspace,
+        })
       );
       for (const [index, group] of open.entries()) {
         const plan = plans[index];
@@ -138,16 +147,68 @@ async function adopt(
         `No lane result was taken as a baseline in workspace "${worker.workspace.name}": ${toError(error).message}`
       );
     }
+  };
+  // Pass 1: same-workspace lanes keep groups local to the workspace that ran them.
+  for (const worker of workers) {
+    const here = worker.workspace.engineDir;
+    if (!options.greens.some((green) => green.engineDir === here)) continue;
+    const open = groups.filter((group) => group.worker === undefined && group.own !== undefined);
+    await adoptIn(worker, open, false);
+  }
+  // Pass 2: cross-workspace lanes in the same gate (identical verified engineTree) avoid redundant baselines.
+  if (options.greens.length > 0) {
+    const remaining = groups
+      .filter((group) => group.worker === undefined && group.own !== undefined)
+      .sort((a, b) => b.controls.length - a.controls.length);
+    if (remaining.length > 0) {
+      const assigned = new Map<Worker, Group[]>(workers.map((worker) => [worker, []]));
+      const load = (worker: Worker): number =>
+        groups
+          .filter((group) => group.worker === worker)
+          .reduce((sum, group) => sum + group.controls.length, 0) +
+        (assigned.get(worker) ?? []).reduce((sum, group) => sum + group.controls.length, 0);
+      for (const group of remaining) {
+        const least = workers.reduce((a, b) => (load(b) < load(a) ? b : a));
+        assigned.get(least)?.push(group);
+      }
+      await Promise.all(workers.map((worker) => adoptIn(worker, assigned.get(worker) ?? [], true)));
+    }
+  }
+  // Pre-populate cross-workspace lane baselines in every worker's session so stolen groups keep them.
+  if (workers.length > 1 && options.greens.length > 0) {
+    await Promise.all(
+      workers.map(async (worker) => {
+        const others = groups.filter((group) => group.worker !== worker && group.own !== undefined);
+        if (others.length === 0) return;
+        try {
+          const plans = await Promise.all(
+            others.map(async (group) =>
+              worker === own ? group.own : group.plan?.(worker.workspace)
+            )
+          );
+          const known = plans.flatMap((plan) => (plan === undefined ? [] : [plan]));
+          await adoptBaselines(worker.workspace, worker.session, known, options.greens, {
+            crossWorkspace: true,
+          });
+        } catch (error: unknown) {
+          if (isInterrupt(error)) throw error;
+          verbose(
+            `Cross-workspace lane baselines were not pre-populated in workspace "${worker.workspace.name}": ${toError(error).message}`
+          );
+        }
+      })
+    );
   }
 }
 
 /**
- * Takes the lanes' results as baselines in the workspaces the lanes ran in,
- * and deals the controls to the workers by test file: controls with the same
- * plan go to the same worker. A worker first gets the groups whose baseline
- * it holds, then each remaining group, the largest first, goes to the worker
- * with the smallest share. A worker's groups keep the order of their first
- * control, and a group the order its controls were declared in.
+ * Takes the lanes' results as baselines (same-workspace first for locality,
+ * then cross-workspace across the same gate invocation where verified engine
+ * trees match) and deals the controls to the workers by test file: controls
+ * with the same plan go to the same worker. A worker first gets the groups
+ * whose baseline it holds, then each remaining group, the largest first, goes
+ * to the worker with the smallest share. A worker's groups keep the order of
+ * their first control, and a group the order its controls were declared in.
  *
  * @throws An interrupt
  */
@@ -189,7 +250,7 @@ async function deal(
   const count = adopted.reduce((sum, group) => sum + group.controls.length, 0);
   if (count > 0) {
     info(
-      `Gate: ${count} control(s) take the result of a lane of this gate as their baseline: the lane passed their test file in the workspace they run in, on its engine and build.`
+      `Gate: ${count} control(s) take the result of a lane of this gate as their baseline: the lane passed their test file on the same engine tree.`
     );
   }
   const size = (worker: Worker): number =>
@@ -290,6 +351,37 @@ interface Parked {
   cancel: (error: unknown) => void;
 }
 
+/** Invalidates completed passing overlay-wave entries when post-wave tree verification fails or is interrupted. */
+async function invalidateOverlayWave(
+  worker: Worker,
+  shared: Shared,
+  waveIds: readonly string[],
+  waveStartedAt: string,
+  reason: string
+): Promise<void> {
+  const { options, done } = shared;
+  const invalidatedIds = new Set<string>();
+  for (const id of waveIds) {
+    const previous = done.get(id);
+    if (previous === undefined || previous.status !== 'pass') continue;
+    const rewritten: GateEntry = {
+      ...previous,
+      status: 'fail',
+      blocked: 'inconclusive',
+      control: 'inconclusive',
+      detail: `inconclusive: ${reason}`,
+    };
+    done.set(id, rewritten);
+    await options.amend?.(rewritten);
+    if (id.startsWith('control:')) invalidatedIds.add(id.slice('control:'.length));
+  }
+  await invalidateControlRuns(options.project, invalidatedIds, waveStartedAt);
+  worker.session.engineTree = undefined;
+  worker.session.buildFreshFor = undefined;
+  worker.session.buildIdentity = undefined;
+  worker.session.green.clear();
+}
+
 /**
  * Runs a worker's controls with several at work at once. Each control gets
  * the session's turn for what changes the engine: asking for it parks the
@@ -302,6 +394,9 @@ interface Parked {
 async function runBeside(worker: Worker, shared: Shared): Promise<void> {
   const { workers, options, done, whole, browsers, halt } = shared;
   const parked: Parked[] = [];
+  const waveStartedAt = new Date().toISOString();
+  const waveIds: string[] = [];
+  let driftError: FireForgeError | undefined;
   let atWork = 0;
   let notify: () => void = () => undefined;
   const changed = (): void => {
@@ -319,6 +414,7 @@ async function runBeside(worker: Worker, shared: Shared): Promise<void> {
     });
   const start = (entry: Declared): void => {
     atWork += 1;
+    waveIds.push(entry.id);
     void whole(() => options.run(entry, worker.workspace, worker.session))
       .then(
         (result) => {
@@ -326,6 +422,19 @@ async function runBeside(worker: Worker, shared: Shared): Promise<void> {
           worker.last = result;
         },
         (error: unknown) => {
+          if (driftError !== undefined && error === driftError) {
+            const blocked: GateEntry = {
+              id: entry.id,
+              status: 'fail',
+              blocked: 'inconclusive',
+              control: 'inconclusive',
+              detail: `inconclusive: ${driftError.message}`,
+              durationMs: 0,
+            };
+            done.set(entry.id, blocked);
+            worker.last = blocked;
+            return;
+          }
           halt.stopped = true;
           halt.error ??= error;
         }
@@ -344,6 +453,37 @@ async function runBeside(worker: Worker, shared: Shared): Promise<void> {
     // With none at work, the loop above found no control left to start.
     if (atWork === 0) break;
     await change();
+  }
+  // Verify once per worker that the clean engine tree stayed untouched across the overlay wave.
+  // An interrupted wave could not verify its tree, so any completed passes are invalidated too.
+  if (waveIds.length > 0 && worker.session.engineTree !== undefined) {
+    if (halt.stopped) {
+      await invalidateOverlayWave(
+        worker,
+        shared,
+        waveIds,
+        waveStartedAt,
+        'the overlay wave was interrupted before the engine tree was verified'
+      );
+    } else {
+      const after = await captureWorktree(worker.workspace.engineDir).catch(() => undefined);
+      if (after === undefined || after !== worker.session.engineTree) {
+        const reason = 'the engine changed while overlay controls ran';
+        warn(
+          `Gate: workspace "${worker.workspace.name}" engine tree changed during overlay controls; marking those overlay controls inconclusive.`
+        );
+        await invalidateOverlayWave(worker, shared, waveIds, waveStartedAt, reason);
+        // Parked controls captured baselines against the drifted tree; cancel them as inconclusive instead of running.
+        driftError = new FireForgeError('inconclusive', reason, {
+          exitCode: ExitCode.INCONCLUSIVE,
+        });
+        for (const turn of parked.splice(0)) {
+          atWork += 1;
+          turn.cancel(driftError);
+        }
+        while (atWork > 0) await change();
+      }
+    }
   }
   while (!halt.stopped) {
     const turn = parked.shift();

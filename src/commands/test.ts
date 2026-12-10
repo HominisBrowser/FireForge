@@ -5,6 +5,7 @@ import type { Out, VerdictFields } from '../cli/output.js';
 import { withHostAwake } from '../engine/hostLocks.js';
 import { buildStaleness } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
+import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import { checkoutEngine, checkoutLacks, mutationRoots } from '../mode/changes.js';
@@ -315,6 +316,101 @@ function verdictFields(
   };
 }
 
+/** Validates mutually dependent `test` CLI arguments before loading the project. */
+function validateTestArgs(
+  paths: readonly string[],
+  opts: {
+    control: string | undefined;
+    checkOnly: boolean;
+    expectGreen: boolean;
+    expect: readonly string[];
+    gtest: readonly string[];
+    affected: boolean;
+    repeat: number;
+  }
+): void {
+  if (opts.checkOnly && opts.repeat !== 1) {
+    throw usageError('--check-only cannot be combined with --repeat');
+  }
+  if (
+    opts.control !== undefined &&
+    !opts.checkOnly &&
+    !opts.expectGreen &&
+    opts.expect.length === 0
+  ) {
+    throw usageError('--control requires --expect or --expect-green');
+  }
+  if (paths.length === 0 && opts.gtest.length === 0 && !opts.affected && !opts.checkOnly) {
+    throw usageError('One of <paths>, --affected, --gtest is required');
+  }
+}
+
+/** Preflights a `--control` diff before leasing a workspace, returning checked and skipped target paths. */
+async function preflightControlOption(
+  project: Project,
+  normalizedPaths: readonly string[],
+  opts: {
+    control: string;
+    expect: readonly string[];
+    allow: readonly string[];
+    expectGreen: boolean;
+    checkOnly: boolean;
+  }
+): Promise<{ targets: string[]; skipped: string[] }> {
+  const engine = await checkoutEngine(project);
+  if (opts.checkOnly && engine === undefined) {
+    throw new FireForgeError(
+      'negative-control',
+      'Cannot check the control diff: the engine of this checkout could not be read.',
+      { exitCode: ExitCode.GENERAL_ERROR }
+    );
+  }
+  const skipped: string[] = [];
+  const targets = await preflightControl(project, {
+    diff: opts.control,
+    expect: opts.expect,
+    green: opts.expectGreen || (opts.checkOnly && opts.expect.length === 0),
+    allow: opts.allow,
+    tests: normalizedPaths,
+    roots: await mutationRoots(project),
+    engine,
+    ...(opts.checkOnly
+      ? {
+          onSkipped: (path) => {
+            skipped.push(path);
+          },
+        }
+      : {}),
+  });
+  return { targets, skipped };
+}
+
+/** Builds the dry-run report for `fireforge test --control <diff> --check-only`. */
+function checkOnlyReport(targets: readonly string[], skipped: readonly string[]): TestReport {
+  const checked = targets.filter((target) => !skipped.includes(target));
+  const lines = [
+    checked.length > 0
+      ? `Control diff fits: ${checked.join(', ')}.`
+      : 'Control diff parsed cleanly.',
+    ...(skipped.length > 0
+      ? [`Not verified without a workspace (deployed or unreadable): ${skipped.join(', ')}.`]
+      : []),
+  ];
+  return {
+    lines,
+    document: {
+      schemaVersion: 1,
+      verdict: 'pass',
+      pass: true,
+      checkOnly: true,
+      targets: [...targets],
+      ...(skipped.length > 0 ? { skipped: [...skipped] } : {}),
+    },
+    pass: true,
+    fields: { note: 'check-only' },
+  };
+}
+
 export const test = defineCommand({
   name: 'test',
   summary: 'Run tests in the workspace and judge the result',
@@ -408,6 +504,9 @@ export const test = defineCommand({
     overlayBuild: opt.flag(
       'Source mode: test changed symlinked front-end files over a CoW clone of a freshly built workspace without mutating the engine or rebuilding; falls back automatically if non-overlay files changed'
     ),
+    checkOnly: opt.flag(
+      'With --control: verify the control diff applies cleanly to the checkout engine without leasing a workspace or running tests'
+    ),
     ...workspaceOptions,
   },
   constraints: {
@@ -419,6 +518,22 @@ export const test = defineCommand({
       ['control', 'affected'],
       ['expectGreen', 'overlay'],
       ['overlayBuild', 'control'],
+      ['checkOnly', 'affected'],
+      ['checkOnly', 'overlayBuild'],
+      ['checkOnly', 'headed'],
+      ['checkOnly', 'shard'],
+      ['checkOnly', 'standalone'],
+      ['checkOnly', 'browsers'],
+      ['checkOnly', 'shuffle'],
+      ['checkOnly', 'coverage'],
+      ['checkOnly', 'overlay'],
+      ['checkOnly', 'throttle'],
+      ['checkOnly', 'profileFile'],
+      ['checkOnly', 'workspace'],
+      ['checkOnly', 'gtest'],
+      ['checkOnly', 'machArg'],
+      ['checkOnly', 'env'],
+      ['checkOnly', 'keepLog'],
       ...(
         [
           'affected',
@@ -442,6 +557,7 @@ export const test = defineCommand({
       since: ['affected'],
       list: ['affected'],
       overlay: ['control'],
+      checkOnly: ['control'],
     },
   },
   json: true,
@@ -458,12 +574,7 @@ export const test = defineCommand({
     let found: Affected | undefined;
     // The command-line prefs a manifest of the plan overrides, read once the plan exists.
     let lost: readonly LostPref[] = [];
-    if (opts.control !== undefined && !opts.expectGreen && opts.expect.length === 0) {
-      throw usageError('--control requires --expect or --expect-green');
-    }
-    if (paths.length === 0 && opts.gtest.length === 0 && !opts.affected) {
-      throw usageError('One of <paths>, --affected, --gtest is required');
-    }
+    validateTestArgs(paths, opts);
     try {
       const project = await loadProject(ctx.cwd, ctx.env);
       const normalizedPaths = stripSourceRoot(project, paths);
@@ -491,55 +602,58 @@ export const test = defineCommand({
       if (opts.throttle) requireThrottle();
       const profileFiles = await resolveProfileFiles(project.root, ctx.cwd, opts.profileFile);
       // A control that cannot run is refused before the wait for a workspace.
-      if (opts.control !== undefined) {
-        await preflightControl(project, {
-          diff: opts.control,
-          expect: opts.expect,
-          green: opts.expectGreen,
-          allow: opts.allow,
-          tests: normalizedPaths,
-          roots: await mutationRoots(project),
-          engine: await checkoutEngine(project),
-        });
-      }
+      const preflighted =
+        opts.control === undefined
+          ? undefined
+          : await preflightControlOption(project, normalizedPaths, {
+              control: opts.control,
+              expect: opts.expect,
+              allow: opts.allow,
+              expectGreen: opts.expectGreen,
+              checkOnly: opts.checkOnly,
+            });
       // A path the checkout's engine does not hold is refused before the wait for a workspace.
-      if (gtest === undefined) {
+      if (gtest === undefined && requested.length > 0) {
         await refuseMissingPaths(requested, (named) => checkoutLacks(project, named));
       }
-      // What the control runs against, read before the workspace is brought to the checkout.
-      const against = opts.control === undefined ? undefined : await cleanCheckout(project);
-      // A listing, or a change that affects no test file: nothing to run, so no workspace.
-      const idle = idleReport(found, opts.list, requested, normalizedPaths);
-      // Held from before the lease, so preparing the workspace is covered too.
-      report =
-        idle ??
-        (await withHostAwake(project.host, () =>
-          withWorkspace(
-            project,
-            {
-              command: 'test',
-              workspace: opts.workspace,
-              waitMs,
-              giveBack: true,
-              materialize: !opts.overlayBuild,
-            },
-            (workspace) =>
-              executeInWorkspace(workspace, {
-                project,
-                paths: normalizedPaths,
-                requested,
-                profileFiles,
-                gtest,
-                opts,
-                run,
-                extra,
-                against,
-                onLost: (prefs) => {
-                  lost = prefs;
-                },
-              })
-          )
-        ));
+      if (opts.checkOnly) {
+        report = checkOnlyReport(preflighted?.targets ?? [], preflighted?.skipped ?? []);
+      } else {
+        // What the control runs against, read before the workspace is brought to the checkout.
+        const against = opts.control === undefined ? undefined : await cleanCheckout(project);
+        // A listing, or a change that affects no test file: nothing to run, so no workspace.
+        const idle = idleReport(found, opts.list, requested, normalizedPaths);
+        // Held from before the lease, so preparing the workspace is covered too.
+        report =
+          idle ??
+          (await withHostAwake(project.host, () =>
+            withWorkspace(
+              project,
+              {
+                command: 'test',
+                workspace: opts.workspace,
+                waitMs,
+                giveBack: true,
+                materialize: !opts.overlayBuild,
+              },
+              (workspace) =>
+                executeInWorkspace(workspace, {
+                  project,
+                  paths: normalizedPaths,
+                  requested,
+                  profileFiles,
+                  gtest,
+                  opts,
+                  run,
+                  extra,
+                  against,
+                  onLost: (prefs) => {
+                    lost = prefs;
+                  },
+                })
+            )
+          ));
+      }
     } catch (error: unknown) {
       for (const line of refusalLines(error)) ctx.out.line(line);
       ctx.out.verdict(false, refusalVerdict(error));

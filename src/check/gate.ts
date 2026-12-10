@@ -296,6 +296,8 @@ async function feedback(
     // What `gate status` names the entries at work from: no result, and gone when the run ends.
     const order = ['build', ...entries.map((entry) => entry.id)];
     const recorder = await openFeedbackRecord(project, dir, order);
+    const proofs: ControlRun[] = [];
+    let againstHead: { commit: string; tree: string } | undefined;
     const results = await withWorkspace(
       project,
       { command: 'gate', waitMs: options.waitMs, workspace: options.workspace },
@@ -309,7 +311,7 @@ async function feedback(
               () => true,
               () => false
             ));
-        const against = kept ? head : undefined;
+        againstHead = kept ? head : undefined;
         return buildAndRun(
           project,
           entries,
@@ -318,13 +320,19 @@ async function feedback(
             waitMs: options.waitMs,
             waitWorkers: options.waitWorkers,
             source: 'feedback',
-            head: against,
+            head: againstHead,
             recorder,
+            proofs,
           },
           dir
         );
       }
     ).finally(() => recorder.close());
+    // Share feedback control proofs only after the overlay wave and checkout verification have finished.
+    const stillUnmoved =
+      againstHead === undefined ||
+      (await cleanHead(project).catch(() => undefined))?.commit === againstHead.commit;
+    if (stillUnmoved) await sharePassingControlRuns(project, proofs, results);
     return { dir, results };
   };
   const { dir, results } = await withFeedbackDir(project, options.waitMs, run);
@@ -464,6 +472,23 @@ interface RunPlanned {
   watch?: RefWatch;
 }
 
+/** Shares proofs only for controls whose final gate entry passed. */
+async function sharePassingControlRuns(
+  project: Project,
+  proofs: readonly ControlRun[],
+  entries: readonly GateEntry[]
+): Promise<void> {
+  const passed = new Set(
+    entries
+      .filter((entry) => entry.status === 'pass' && entry.id.startsWith('control:'))
+      .map((entry) => entry.id.slice('control:'.length))
+  );
+  await shareControlRuns(
+    project,
+    proofs.filter((proof) => proof.id === undefined || passed.has(proof.id))
+  );
+}
+
 /** Leases a workspace and runs the check, beside it the build and `entries`, recording each entry as it ends. */
 async function executeRun(
   project: Project,
@@ -559,8 +584,8 @@ async function executeRun(
     await recorder.close();
     throw error;
   }
-  // Only now is it known that the controls ran on the commit: their proofs go to the other worktrees in one batch.
-  await shareControlRuns(project, proofs);
+  // Only now is it known that the controls ran cleanly on the commit: share proofs only for passing control entries.
+  await sharePassingControlRuns(project, proofs, ran.entries);
   // In the order the gate declares them, with the controls that were carried among those that ran.
   const position = (id: string): number => (planned.order ?? []).indexOf(id);
   const all = [
@@ -860,14 +885,17 @@ async function partialRun(
   light: { declared: Declared[]; documentsOnly: boolean }
 ): Promise<Ran> {
   const { options, declaration } = running;
-  const notRun: NotRun[] = light.declared
-    .filter((entry) => entry.deep)
-    .map((entry) => ({
-      id: entry.id,
-      state: 'deep',
-      why: 'a landing gate leaves it to "fireforge gate --deep"',
-    }));
-  const entries = light.declared.filter((entry) => !entry.deep);
+  const runDeepChanged = project.config.gate?.deepControlsOnChange === true;
+  const notRun: NotRun[] = runDeepChanged
+    ? []
+    : light.declared
+        .filter((entry) => entry.deep)
+        .map((entry) => ({
+          id: entry.id,
+          state: 'deep',
+          why: 'a landing gate leaves it to "fireforge gate --deep"',
+        }));
+  const entries = runDeepChanged ? light.declared : light.declared.filter((entry) => !entry.deep);
   if (entries.length === 0) {
     return checkAlone(project, head.commit, options, {
       documentsOnly: light.documentsOnly,

@@ -44,6 +44,7 @@ import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { type RangeChange, rangeChange } from './gateRange.js';
 import { namedChange, namedFiles, testTakes } from './gateTakes.js';
+import { controlStandings } from './proofs.js';
 import type { NotRun } from './record.js';
 import { isTestFile } from './testDirectory.js';
 
@@ -310,6 +311,16 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
   };
 }
 
+/** Whether an owed control is owed because its own diff, declaration or inputs changed (not a tool/pin bump or unreadable history). */
+function isOwnControlChange(owed: {
+  reason: string;
+  cause?: 'diff' | 'declaration' | 'tool' | 'pin' | undefined;
+  inputs?: readonly unknown[] | undefined;
+}): boolean {
+  if (owed.reason === 'tree-changed') return (owed.inputs?.length ?? 0) > 0;
+  return owed.reason === 'changed' && (owed.cause === 'diff' || owed.cause === 'declaration');
+}
+
 /**
  * For every declared entry, whether a gate of `head` runs it. Controls are
  * `owed` here unless they are deep: whether a proof of one stands is asked
@@ -327,10 +338,28 @@ export async function entryStates(
   scope: RunScope
 ): Promise<EntryState[]> {
   const judge = owedRule(project, head, scope);
+  const hasDeepControl = declared.some((entry) => entry.deep && entry.id.startsWith('control:'));
+  const changedDeepControls =
+    !scope.deep && hasDeepControl && project.config.gate?.deepControlsOnChange === true
+      ? new Map(
+          (await controlStandings(project, head))
+            .filter((standing) => standing.owed !== undefined && isOwnControlChange(standing.owed))
+            .map((standing) => [`control:${standing.id}`, standing.owed?.detail ?? ''])
+        )
+      : undefined;
   const states: EntryState[] = [];
   for (const entry of declared) {
     const { id, paths } = entry;
     if (entry.deep && !scope.deep) {
+      const changedWhy = changedDeepControls?.get(id);
+      if (changedWhy !== undefined) {
+        states.push({
+          id,
+          state: 'owed',
+          why: `deepControlsOnChange: ${changedWhy}`,
+        });
+        continue;
+      }
       states.push({
         id,
         state: 'deep',

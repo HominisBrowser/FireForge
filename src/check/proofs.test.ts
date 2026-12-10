@@ -373,6 +373,49 @@ describe('controlStandings', () => {
     }
   });
 
+  it('tracks only directly patched components and their shared fragments when controlComponentReach is direct', async () => {
+    const f = await fixture();
+    const raw = JSON.parse(await readFile(join(f.root, 'fireforge.json'), 'utf8')) as {
+      gate: Record<string, unknown>;
+    };
+    const base = JSON.parse(FURNACE) as Record<string, unknown> & {
+      custom: Record<string, object>;
+    };
+    await f.write({
+      'fireforge.json': JSON.stringify({
+        ...raw,
+        gate: { ...raw.gate, controlComponentReach: 'direct' },
+      }),
+      'furnace.json': JSON.stringify({
+        ...base,
+        custom: {
+          ...base.custom,
+          'moz-badge': {
+            description: 'badge',
+            targetPath: 'toolkit/content/widgets/moz-badge',
+            register: true,
+            localized: false,
+          },
+        },
+      }),
+      'components/shared/base.css': '/* base */\n',
+      'components/custom/moz-chip/moz-chip.mjs': 'html`<moz-badge></moz-badge>`;\n',
+      'components/custom/moz-chip/moz-chip.css': 'a\n/* @fireforge-include base.css */\n',
+      'components/custom/moz-badge/moz-badge.css': 'b {}\n',
+    });
+    await f.commit('direct component reach');
+    await ran(await f.load(), CONTROL);
+    await ran(await f.load(), CHIP);
+    // Changing a transitively named widget (moz-badge) does not owe chip under direct reach.
+    expect(
+      await owedBy(f, { 'components/custom/moz-badge/moz-badge.css': 'b { color: red; }\n' })
+    ).toEqual({});
+    // Changing chip's own directly included shared fragment still owes chip.
+    expect(await owedBy(f, { 'components/shared/base.css': '/* edited */\n' })).toEqual({
+      chip: ['components/shared/base.css'],
+    });
+  });
+
   it('makes every component an input of a control on a shared fragment', async () => {
     const f = await fixture();
     await f.write({
@@ -1379,6 +1422,21 @@ describe('controlStandings and the directory of the test', () => {
     ]);
     const stamped = await controlStandings(await made.load(), await head(made.root));
     expect(stamped.map((standing) => standing.proof)).toEqual([undefined, undefined]);
+    // Clean 0.64.x proof tags carry under semantics version 1; dirty 0.64.x tags do not.
+    await writeRecords('0.64.0+g6572fd861327');
+    if (tool === '1') {
+      expect(await owedIds(made)).toEqual(['manifest:tree-changed', 'beside:tree-changed']);
+      const carried = await controlStandings(await made.load(), caughtOn);
+      expect(carried).toMatchObject([
+        { id: 'manifest', proof: { tree: caughtOn.tree, source: 'local' } },
+        { id: 'beside', proof: { tree: caughtOn.tree, source: 'shared' } },
+      ]);
+    }
+    await writeRecords('0.64.0+g6572fd861327.dirty.12345678');
+    expect(await owedIds(made)).toEqual(['manifest:changed', 'beside:changed']);
+    const dirtyStandings = await controlStandings(await made.load(), caughtOn);
+    expect(dirtyStandings.map((standing) => standing.proof)).toEqual([undefined, undefined]);
+
     // Another build of the same version is another FireForge too.
     expect(tool).not.toBe(await packageVersion());
     await writeRecords(await packageVersion());

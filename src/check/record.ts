@@ -477,7 +477,9 @@ export async function openRunRecord(
     async complete(entry) {
       running.delete(entry.id);
       show();
-      record.entries.push(entry);
+      const existing = record.entries.findIndex((other) => other.id === entry.id);
+      if (existing === -1) record.entries.push(entry);
+      else record.entries[existing] = entry;
       await save();
     },
     async interrupted(id, load) {

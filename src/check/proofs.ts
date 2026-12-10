@@ -45,7 +45,7 @@
  */
 import { join, posix as posixPath, relative } from 'node:path';
 
-import { proofSemanticsVersion } from '../cli/version.js';
+import { isCompatibleProofTool, proofSemanticsVersion } from '../cli/version.js';
 import { controlTarget, type GateConfig, type GateLane } from '../config/schema/gate.js';
 import { ftlDir, loadFurnaceConfig } from '../furnace/config.js';
 import { changedPaths } from '../git/diff.js';
@@ -95,6 +95,8 @@ export interface OwedControl {
   reason: OwedReason;
   /** One sentence for a person. */
   detail: string;
+  /** Structured cause for `reason: 'changed'` (internal; omitted from JSON). */
+  cause?: 'diff' | 'declaration' | 'tool' | 'pin';
   /** For `tree-changed` by inputs: the first of the inputs that changed. */
   inputs?: InputChange[];
   /** How many inputs changed in all. */
@@ -446,6 +448,40 @@ async function inputsBetween(
   });
 }
 
+/** Why a proof candidate fails declaration, diff, tool or pin checks, or undefined when all four match. */
+function changedRefusal(
+  context: Context,
+  candidate: Candidate,
+  identity: string
+): Omit<OwedControl, 'id'> | undefined {
+  if (candidate.diff !== identity) {
+    return { reason: 'changed', cause: 'diff', detail: 'its diff changed since it last ran' };
+  }
+  if (!candidate.declared) {
+    return {
+      reason: 'changed',
+      cause: 'declaration',
+      detail:
+        'its declaration (test, assertions, allowed labels, window or lane) changed since it last ran',
+    };
+  }
+  if (!isCompatibleProofTool(candidate.tool, context.tool)) {
+    return {
+      reason: 'changed',
+      cause: 'tool',
+      detail: 'FireForge changed since it was last caught',
+    };
+  }
+  if (candidate.pin !== context.pin) {
+    return {
+      reason: 'changed',
+      cause: 'pin',
+      detail: 'the pinned Firefox changed since it was last caught',
+    };
+  }
+  return undefined;
+}
+
 /** Why a candidate does not stand for the head, or undefined when it does. */
 async function refusal(
   context: Context,
@@ -455,18 +491,8 @@ async function refusal(
   control: Control
 ): Promise<Omit<OwedControl, 'id'> | undefined> {
   const { head } = context;
-  if (candidate.diff !== identity || !candidate.declared) {
-    const what =
-      candidate.diff !== identity
-        ? 'its diff'
-        : 'its declaration (test, assertions, allowed labels, window or lane)';
-    return { reason: 'changed', detail: `${what} changed since it last ran` };
-  }
-  // Before any shortcut by tree: the same tree judged by another FireForge, or on another Firefox, is another proof.
-  if (candidate.tool !== context.tool || candidate.pin !== context.pin) {
-    const what = candidate.tool !== context.tool ? 'FireForge' : 'the pinned Firefox';
-    return { reason: 'changed', detail: `${what} changed since it was last caught` };
-  }
+  const changedMeta = changedRefusal(context, candidate, identity);
+  if (changedMeta !== undefined) return changedMeta;
   if (head === undefined || candidate.tree === head.tree) return undefined;
   if (candidate.tree === undefined) {
     return {

@@ -62,8 +62,13 @@ export async function recordGreen(artifacts: string, green: GreenRun): Promise<v
  *
  * @param dir - The run's directory of outputs
  * @param entries - The entries that ended so far, run in this gate or taken from the run being continued
+ * @param options - Optional set of reused entry IDs from an earlier run (ineligible for cross-workspace adoption)
  */
-export async function readGreens(dir: string, entries: readonly GateEntry[]): Promise<GreenRun[]> {
+export async function readGreens(
+  dir: string,
+  entries: readonly GateEntry[],
+  options: { reused?: ReadonlySet<string> } = {}
+): Promise<GreenRun[]> {
   const found: GreenRun[] = [];
   for (const entry of entries) {
     const lane = entry.id.startsWith('lane:') || entry.id.startsWith('stress:');
@@ -71,7 +76,13 @@ export async function readGreens(dir: string, entries: readonly GateEntry[]): Pr
     const green = await readJsonIfExists(join(dir, entry.artifacts, GREEN_FILE), greenSchema).catch(
       () => undefined
     );
-    if (green?.from === entry.id) found.push(green);
+    if (green?.from === entry.id) {
+      const currentRun =
+        options.reused?.has(entry.id) !== true &&
+        green.build !== 'interrupted' &&
+        green.build !== 'unbuilt';
+      found.push({ ...green, currentRun });
+    }
   }
   return found;
 }

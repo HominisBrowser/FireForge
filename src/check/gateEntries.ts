@@ -4,7 +4,7 @@
  * stress run, negative control and smoke start of `fireforge.json`, in the
  * order the gate runs them, and the selection of some of them by name.
  */
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { usageError } from '../cli/command.js';
 import {
@@ -17,7 +17,7 @@ import {
 import { withQuiet } from '../engine/hostLocks.js';
 import { runBrowser } from '../engine/run.js';
 import type { Workspace } from '../engine/workspace.js';
-import { copyFile, ensureDir } from '../kernel/fs.js';
+import { copyFile, ensureDir, exists, move, remove } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import { run } from '../kernel/process/spawn.js';
 import type { InTurn } from '../kernel/turns.js';
@@ -48,7 +48,7 @@ import {
 } from '../test/run.js';
 import { controlReport, runReport, writeResults } from '../test/verdict.js';
 import { recordGreen } from './gateBaselines.js';
-import { compareLaneScenes, compareRedLaneScenes, sceneSuffix } from './gateScenes.js';
+import { compareLaneScenes, compareRedLaneScenes, scenesDir, sceneSuffix } from './gateScenes.js';
 import type { Failed } from './hostWatch.js';
 import { type ControlWay, controlWay } from './proofs.js';
 import type { Blocked, GateEntry, RunRecorder } from './record.js';
@@ -389,7 +389,7 @@ async function judgeLaneScenes(
     head: { commit: string; tree: string } | undefined;
     rerun: () => Promise<TestRunResult>;
   }
-): Promise<{ scenes: GateEntry['scenes']; retryFailure?: TestRunResult }> {
+): Promise<{ scenes: GateEntry['scenes']; retryResult?: TestRunResult }> {
   if (!context.passed) {
     // A red lane still wrote its captures, and the comparison is what one reads to judge the red.
     await compareRedLaneScenes(project, sceneLane, context.artifacts);
@@ -407,12 +407,24 @@ async function judgeLaneScenes(
     info(
       `scenes: ${id} had ${scenes.counts.changed} changed scene(s) with recheckChanged enabled; re-running capture once to verify.`
     );
+    // Move the first run's capture directory aside so appending JSONL writers do not duplicate rows on rerun.
+    const targetDir = scenesDir(sceneLane, context.artifacts);
+    if (await exists(targetDir)) {
+      const aside =
+        targetDir === context.artifacts
+          ? join(dirname(targetDir), `${basename(targetDir)}-recheck-first`)
+          : join(context.artifacts, 'recheck-first');
+      await remove(aside);
+      await move(targetDir, aside);
+    }
+    await ensureDir(targetDir);
     const retry = await context.rerun();
     if (!retry.pass) {
       await compareRedLaneScenes(project, sceneLane, context.artifacts);
-      return { scenes: undefined, retryFailure: retry };
+      return { scenes: undefined, retryResult: retry };
     }
     scenes = await compareLaneScenes(project, sceneLane, context.artifacts, context.head);
+    return { scenes, retryResult: retry };
   }
   return { scenes };
 }
@@ -453,19 +465,8 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
       const validateExit = await validateRed({ workspace, turns }, plan);
       if (validateExit !== undefined) result = { ...result, validateExit };
     }
-    const redChunks = await keepChunkLogs(result, artifacts);
+    let redChunks = await keepChunkLogs(result, artifacts);
     await writeResults(join(artifacts, 'results.json'), runReport(result).document);
-    // What a full gate's lane passed stands as the unmutated run of the controls that follow.
-    if (source === 'gate') {
-      await recordGreen(artifacts, {
-        from: id,
-        engineDir: workspace.engineDir,
-        tree: result.tree,
-        headed: plan.headed,
-        build,
-        dispatches: greenDispatches(result, declared.neutral),
-      });
-    }
     // Only a full gate compares for its commit; a feedback run compares the working tree.
     let scenes: GateEntry['scenes'];
     if (declared.scenes !== undefined) {
@@ -481,10 +482,26 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
         }
       );
       scenes = judged.scenes;
-      if (judged.retryFailure !== undefined) {
-        result = judged.retryFailure;
+      if (judged.retryResult !== undefined) {
+        result = judged.retryResult;
+        if (result.reason === 'test-failures') {
+          const validateExit = await validateRed({ workspace, turns }, plan);
+          if (validateExit !== undefined) result = { ...result, validateExit };
+        }
+        redChunks = await keepChunkLogs(result, artifacts);
         await writeResults(join(artifacts, 'results.json'), runReport(result).document);
       }
+    }
+    // What a full gate's lane passed stands as the unmutated run of the controls that follow.
+    if (source === 'gate') {
+      await recordGreen(artifacts, {
+        from: id,
+        engineDir: workspace.engineDir,
+        tree: result.tree,
+        headed: plan.headed,
+        build,
+        dispatches: greenDispatches(result, declared.neutral),
+      });
     }
     const spread = result.chunks === undefined ? '' : ` in ${result.chunks.length} browsers`;
     const shuffled = shuffleSeed === undefined ? '' : `, shuffle=${shuffleSeed}`;
@@ -552,24 +569,34 @@ const controlPlan = async (
   });
 
 function gtestControl(project: Project, declared: Control): Declared['run'] {
-  return async ({ workspace, waitMs, source, head, proofs, reference }, artifacts) => {
+  return async ({ workspace, waitMs, session, source, head, proofs, reference }, artifacts) => {
     const filter = declared.gtest ?? '';
     const diff = join(project.root, declared.diff);
-    const result = await runGtestControl(
-      workspace,
-      { filters: [filter] },
-      {
-        diff,
-        expect: declared.assertions,
-        ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
-        roots: await mutationRoots(project),
-      },
-      {
-        build: false,
-        keepLog: join(artifacts, 'output.log'),
-        ...(waitMs === undefined ? {} : { waitMs }),
+    const turn: InTurn = session?.engineTurn ?? ((body) => body());
+    const result = await turn(async () => {
+      try {
+        return await runGtestControl(
+          workspace,
+          { filters: [filter] },
+          {
+            diff,
+            expect: declared.assertions,
+            ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
+            roots: await mutationRoots(project),
+          },
+          {
+            build: false,
+            keepLog: join(artifacts, 'output.log'),
+            ...(waitMs === undefined ? {} : { waitMs }),
+          }
+        );
+      } finally {
+        if (session !== undefined) {
+          session.buildFreshFor = undefined;
+          session.buildIdentity = undefined;
+        }
       }
-    );
+    });
     if (reference !== undefined && result.engine !== undefined && result.engine !== reference) {
       return {
         pass: false,

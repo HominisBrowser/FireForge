@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { GateConfig, GateLane } from '../config/schema/gate.js';
 import type { Workspace } from '../engine/workspace.js';
+import { ensureDir, exists } from '../kernel/fs.js';
 import { inTurns } from '../kernel/turns.js';
 import type { Project } from '../project/project.js';
+import { useTempDir } from '../testing/temp.js';
 import { declaredEntries, laneBrowsers, type RunContext } from './gateEntries.js';
+import type { GateEntry } from './record.js';
 
 const state = vi.hoisted(() => ({
   exclusive: false,
@@ -18,6 +24,12 @@ const state = vi.hoisted(() => ({
   recorded: [] as string[],
   /** Why the run of the tests was red; a pass when undefined. */
   reason: undefined as string | undefined,
+  /** Sequence of reasons for consecutive runTests calls (overrides `reason` when non-empty). */
+  reasons: [] as (string | undefined)[],
+  /** Sequence of scene comparison results for consecutive compareLaneScenes calls. */
+  scenes: [] as (GateEntry['scenes'] | undefined)[],
+  /** Count of writeResults calls. */
+  resultsWritten: 0,
 }));
 
 vi.mock('../kernel/process/spawn.js', async (original) => ({
@@ -51,9 +63,10 @@ vi.mock('../test/run.js', async (original) => ({
   ) => {
     state.validating = options.validating;
     state.events.push('tests');
+    const reason = state.reasons.length > 0 ? state.reasons.shift() : state.reason;
     return Promise.resolve({
-      pass: state.reason === undefined,
-      ...(state.reason === undefined ? {} : { reason: state.reason }),
+      pass: reason === undefined,
+      ...(reason === undefined ? {} : { reason }),
       tree: 'engine-tree',
       dispatches: [],
     });
@@ -67,6 +80,11 @@ vi.mock('../test/gtest.js', async (original) => ({
     return Promise.resolve({ pass: true, tree: 'engine-tree', runs: [] });
   },
   gtestReport: () => ({ document: {} }),
+  runGtestControl: () => {
+    state.events.push('gtest-control');
+    return Promise.resolve({ outcome: 'caught', engine: 'engine-tree' });
+  },
+  gtestControlReport: () => ({ document: {} }),
 }));
 
 vi.mock('../test/control.js', async (original) => ({
@@ -87,8 +105,19 @@ vi.mock('../test/verdict.js', async (original) => ({
   ...(await original<typeof import('../test/verdict.js')>()),
   controlReport: () => ({ document: {} }),
   runReport: () => ({ document: {} }),
-  writeResults: () => Promise.resolve(),
+  writeResults: () => {
+    state.resultsWritten += 1;
+    return Promise.resolve();
+  },
 }));
+
+vi.mock('./gateScenes.js', async (original) => ({
+  ...(await original<typeof import('./gateScenes.js')>()),
+  compareLaneScenes: () => Promise.resolve(state.scenes.shift()),
+  compareRedLaneScenes: () => Promise.resolve(),
+}));
+
+const dir = useTempDir();
 
 const project = {
   root: '/project',
@@ -121,6 +150,9 @@ beforeEach(() => {
   state.events = [];
   state.validating = undefined;
   state.reason = undefined;
+  state.reasons = [];
+  state.scenes = [];
+  state.resultsWritten = 0;
 });
 
 describe('laneBrowsers', () => {
@@ -238,6 +270,39 @@ describe('a declared control', () => {
     expect(await runIn(undefined)).toMatchObject({ pass: true });
     expect(state.recorded).toEqual(['c', 'c']);
   });
+
+  it('parks a gtest control on session.engineTurn and clears cached build state after mutating the engine', async () => {
+    const gtestControlled = {
+      ...project,
+      paths: { furnace: '/project/furnace.json' },
+      config: {
+        gate: { controls: [{ id: 'gc', diff: 'c.diff', gtest: 'Suite.*', assertions: ['x'] }] },
+      },
+    } as unknown as Project;
+    const entry = declaredEntries(gtestControlled).find((c) => c.id === 'control:gc');
+    const session = {
+      engineTree: 'engine-tree',
+      buildFreshFor: 'engine-tree',
+      buildIdentity: 'built-1',
+      green: new Map(),
+      engineTurn: async <T>(body: () => Promise<T>): Promise<T> => {
+        state.events.push('engine-turn');
+        return body();
+      },
+    };
+    const res = await entry?.run(
+      {
+        workspace: { engineDir: '/engine', name: 'w1' } as unknown as Workspace,
+        session,
+        source: 'gate',
+      } as RunContext,
+      '/artifacts'
+    );
+    expect(res).toMatchObject({ pass: true, control: 'caught' });
+    expect(state.events).toEqual(['engine-turn', 'gtest-control']);
+    expect(session.buildFreshFor).toBeUndefined();
+    expect(session.buildIdentity).toBeUndefined();
+  });
 });
 
 describe('a declared native test entry', () => {
@@ -254,5 +319,89 @@ describe('a declared native test entry', () => {
       '/artifacts'
     );
     expect(state.gtestEnv).toEqual({ OUT: '/artifacts/capture.json' });
+  });
+});
+
+describe('scenes.recheckChanged', () => {
+  const counts = (changed: number): NonNullable<GateEntry['scenes']>['counts'] => ({
+    before: 4,
+    after: 4,
+    same: 4 - changed,
+    small: 0,
+    changed,
+    resized: 0,
+    added: 0,
+    removed: 0,
+    renamed: 0,
+    volatile: 0,
+  });
+
+  const makeSceneProject = (scenesDir: string, withValidate = false): Project =>
+    ({
+      ...project,
+      config: {
+        gate: {
+          lanes: [
+            {
+              id: 'a',
+              files: ['a.js'],
+              deep: false,
+              scenes: { dir: scenesDir, recheckChanged: true },
+              ...(withValidate
+                ? { validate: { command: ['node', 'judge.mjs', '{artifacts}'] } }
+                : {}),
+            },
+          ],
+        },
+      },
+    }) as unknown as Project;
+
+  const runScene = (from: Project, artifacts: string): Promise<unknown> => {
+    const [entry] = declaredEntries(from);
+    const context = {
+      workspace: { engineDir: '/engine', project: from } as unknown as Workspace,
+      waitMs: undefined,
+      session: undefined,
+      source: 'feedback',
+      turns,
+    } satisfies RunContext;
+    return entry?.run(context, artifacts) ?? Promise.resolve();
+  };
+
+  it('moves the first capture dir to recheck-first, reruns once, and rewrites results.json', async () => {
+    const artifacts = join(dir(), 'lane-a');
+    const captures = join(artifacts, 'captures');
+    await ensureDir(captures);
+    await writeFile(join(captures, 'manifest.jsonl'), '{"name":"s1"}\n');
+    state.scenes = [
+      { differing: 1, counts: counts(1) },
+      { differing: 0, counts: counts(0) },
+    ];
+    const judged = await runScene(makeSceneProject('{artifacts}/captures'), artifacts);
+    expect(judged).toMatchObject({ pass: true, scenes: { differing: 0 } });
+    expect(state.events).toEqual(['tests', 'tests']);
+    expect(state.resultsWritten).toBe(2);
+    expect(await readFile(join(artifacts, 'recheck-first', 'manifest.jsonl'), 'utf8')).toBe(
+      '{"name":"s1"}\n'
+    );
+    expect(await exists(captures)).toBe(true);
+  });
+
+  it('moves aside to a sibling directory when scenes.dir is {artifacts}, and validates a red retry', async () => {
+    const artifacts = join(dir(), 'lane-a');
+    await ensureDir(artifacts);
+    await writeFile(join(artifacts, 'manifest.jsonl'), '{"name":"s1"}\n');
+    state.reasons = [undefined, 'test-failures'];
+    state.scenes = [{ differing: 1, counts: counts(1) }];
+    const judged = await runScene(makeSceneProject('{artifacts}', true), artifacts);
+    expect(judged).toMatchObject({
+      pass: false,
+      detail: '1 test file(s), reason=test-failures; its validator exited 3',
+    });
+    expect(state.events).toEqual(['tests', 'tests', `node judge.mjs ${artifacts} OUT=`]);
+    expect(state.resultsWritten).toBe(2);
+    expect(await readFile(join(dir(), 'lane-a-recheck-first', 'manifest.jsonl'), 'utf8')).toBe(
+      '{"name":"s1"}\n'
+    );
   });
 });

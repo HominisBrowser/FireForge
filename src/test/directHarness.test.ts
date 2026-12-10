@@ -74,7 +74,11 @@ describe('resolveDirectHarness', () => {
       workspace,
       plan,
       { suite: 'xpcshell', paths: [xpcPath], restart: false },
-      { rawLog: '/tmp/xpc.log', marionetteArgs: [] }
+      {
+        rawLog: '/tmp/xpc.log',
+        marionetteArgs: [],
+        xpcshellAppArgs: ['--app-path=/tmp/app/browser'],
+      }
     );
     expect(xpc).toBeDefined();
     expect(xpc?.args[0]).toBe(join(workspace.engineDir, 'testing/xpcshell/runxpcshelltests.py'));
@@ -83,7 +87,8 @@ describe('resolveDirectHarness', () => {
     expect(xpc?.args).toContain(
       `--manifest=${join(workspace.objDir, '_tests/xpcshell/xpcshell.toml')}`
     );
-    expect(xpc?.args).toContain(`--mozinfo=${join(workspace.objDir, 'mozinfo.json')}`);
+    expect(xpc?.args).toContain(`--build-info-json=${join(workspace.objDir, 'mozinfo.json')}`);
+    expect(xpc?.args).toContain('--app-path=/tmp/app/browser');
     expect(xpc?.args).toContain(
       `--testing-modules-dir=${join(workspace.objDir, '_tests/modules')}`
     );

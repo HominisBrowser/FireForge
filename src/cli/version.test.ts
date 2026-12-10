@@ -5,7 +5,13 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { escapeRegExp } from '../kernel/text.js';
-import { cliVersion, formatVersion, packageRoot, packageVersion } from './version.js';
+import {
+  cliVersion,
+  formatVersion,
+  isCompatibleProofTool,
+  packageRoot,
+  packageVersion,
+} from './version.js';
 
 describe('version', () => {
   it.each([
@@ -33,5 +39,18 @@ describe('version', () => {
         `^${escapeRegExp(manifest.version)}(\\+g[0-9a-f]{12}(\\.dirty(\\.[0-9a-f]{8})?)?)?$`
       )
     );
+  });
+
+  it('accepts clean 0.64.x proof tool tags under semantics version 1 and rejects dirty or others', () => {
+    expect(isCompatibleProofTool('1', '1')).toBe(true);
+    expect(isCompatibleProofTool('0.64.0', '1')).toBe(true);
+    expect(isCompatibleProofTool('0.64.0+g6572fd861327', '1')).toBe(true);
+    expect(isCompatibleProofTool('0.64.3+gabcdef012345', '1')).toBe(true);
+    expect(isCompatibleProofTool('0.64.0+g6572fd861327.dirty', '1')).toBe(false);
+    expect(isCompatibleProofTool('0.64.0+g6572fd861327.dirty.12345678', '1')).toBe(false);
+    expect(isCompatibleProofTool('0.63.0', '1')).toBe(false);
+    expect(isCompatibleProofTool('0.64.0', '2')).toBe(false);
+    expect(isCompatibleProofTool('0.64.0', '1+gabcdef012345.dirty.12345678')).toBe(false);
+    expect(isCompatibleProofTool(undefined, '1')).toBe(false);
   });
 });

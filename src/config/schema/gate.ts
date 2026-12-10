@@ -557,6 +557,18 @@ const gateObject = s.object({
       'The most overlay negative controls one workspace of a gate runs side by side, independent of gate.browsers (defaults to gate.browsers)'
     )
     .optional(),
+  controlComponentReach: s
+    .enum(['transitive', 'direct'])
+    .describe(
+      'How component inputs of a control are tracked: "transitive" (default: follows other component names mentioned across component files) or "direct" (only the component directories patched by the diff and their shared fragments)'
+    )
+    .optional(),
+  deepControlsOnChange: s
+    .boolean()
+    .describe(
+      'When true, a landing gate also runs deep controls whose diff, declaration or inputs changed since their last proof (untouched deep controls stay in gate --deep)'
+    )
+    .optional(),
   budgetMinutes: s
     .number({ min: 0 })
     .refine((minutes) => (minutes > 0 ? undefined : 'must be above 0'))

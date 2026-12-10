@@ -10,7 +10,7 @@ import { cleanCheckout, readControlRuns, recordControlRun } from '../test/contro
 import { makeEngineProject } from '../testing/engine.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { lightChange, owedControls } from './controls.js';
+import { judgeControls, lightChange, owedControls } from './controls.js';
 
 const dir = useTempDir();
 
@@ -349,5 +349,47 @@ describe('owedControls', () => {
     expect(await readControlRuns(await f.project())).toEqual([]);
     await ran(f, CONTROL_A, 'caught');
     expect(await readControlRuns(await f.project())).toHaveLength(1);
+  });
+});
+
+describe('judgeControls support-files label resolution', () => {
+  it('resolves assertion labels written in a cross-directory head installed via support-files', async () => {
+    const f = await fixture();
+    await f.declare({
+      controls: [
+        {
+          id: 'cross-head',
+          diff: 'controls/a.diff',
+          test: 'browser/area/browser_case.js',
+          assertions: ['shared head invariant holds'],
+        },
+      ],
+    });
+    const files = new Map<string, Uint8Array>([
+      ['browser/a.txt', Buffer.from('original\n')],
+      [
+        'browser/area/browser.toml',
+        Buffer.from(
+          '[DEFAULT]\nsupport-files = ["../shared/head_shared.js"]\n["browser_case.js"]\n'
+        ),
+      ],
+      [
+        'browser/area/browser_case.js',
+        Buffer.from(
+          'Services.scriptloader.loadSubScript(getRootDirectory(gTestPath) + "head_shared.js", this);\nadd_task(async function test_case() { checkShared(); });\n'
+        ),
+      ],
+      [
+        'browser/shared/head_shared.js',
+        Buffer.from('function checkShared() { ok(true, "shared head invariant holds"); }\n'),
+      ],
+    ]);
+    const engine = {
+      read: (path: string) => Promise.resolve(files.get(path)),
+      exists: (path: string) => Promise.resolve(files.has(path)),
+    };
+    const judgement = await judgeControls(await f.project(), engine);
+    expect(judgement.judged).toBe(1);
+    expect(judgement.findings).toEqual([]);
   });
 });

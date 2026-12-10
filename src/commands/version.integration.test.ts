@@ -14,7 +14,7 @@ describe('fireforge', () => {
   it('prints its version and exits 0', async () => {
     const result = await spawnCli(['--version'], { cwd: dir() });
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toMatch(/^\d+\.\d+\.\d+(\+g[0-9a-f]{12}(\.dirty)?)?\n$/);
+    expect(result.stdout).toMatch(/^\d+\.\d+\.\d+(\+g[0-9a-f]{12}(\.dirty(\.[0-9a-f]{8})?)?)?\n$/);
     expect(result.stderr).toBe('');
   }, 30_000);
 

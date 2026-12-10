@@ -302,8 +302,8 @@ export const gate = defineCommand({
     'does not descend from it starts no further entry and ends gate-ref-moved; a gate that moves ' +
     'the verified ref names the gates of other worktrees still running or waiting. ' +
     '--detach starts the gate as a process of a session of its own that outlives the shell and ' +
-    'the session that started it, with its output appended to .fireforge/gate/detached.log, and ' +
-    'returns at once; "gate status --wait" follows it.',
+    'the session that started it, writing its output to .fireforge/gate/detached.log (rotating an ' +
+    'idle previous log to detached.prev.log), and returns at once; "gate status --wait" follows it.',
   group: 'Daily',
   options: {
     lane: opt.list(

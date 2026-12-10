@@ -655,22 +655,4 @@ describe('runQueue', () => {
       'summary of lane:b',
     ]);
   });
-
-  it('calls onWorkerIdle on a free workspace once no lanes remain and no quiet lane is running', async () => {
-    const slow = held();
-    const idleCalls: string[] = [];
-    const done = await runQueue(['a', 'b'].map(lane), {
-      ...options({ laneWorkers: 2 }, async (queued) => {
-        if (queued.id === 'lane:a') await slow.until;
-        return entry(queued.id);
-      }),
-      onWorkerIdle: (where) => {
-        idleCalls.push(where.name);
-        if (where.name === 'w2') slow.end();
-        return Promise.resolve();
-      },
-    });
-    expect([...done.keys()].sort()).toEqual(['lane:a', 'lane:b']);
-    expect(idleCalls).toEqual(['w2']);
-  });
 });

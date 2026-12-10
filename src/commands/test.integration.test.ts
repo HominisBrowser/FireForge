@@ -476,4 +476,91 @@ describe('fireforge test --gtest', () => {
     );
     expect(await readMachLog(ws.engineDir)).toHaveLength(calls);
   });
+
+  it('supports --control --check-only without leasing a workspace or calling mach', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const calls = (await readMachLog(ws.engineDir)).length;
+    const diff = join(dir(), 'check-only.diff');
+    await writeScriptMutation(
+      ws.engineDir,
+      'mochitest',
+      harnessScript([A], { [A]: 'the guard holds' }),
+      diff
+    );
+    const ok = await inProject(ws, 'test', '--control', diff, '--check-only');
+    expect(ok.exitCode).toBe(0);
+    expect(verdictLine(ok.stdout)).toBe('FIREFORGE-VERDICT: PASS note=check-only');
+    const okJson = await inProject(ws, 'test', '--control', diff, '--check-only', '--json');
+    expect(okJson.exitCode).toBe(0);
+    expect(JSON.parse(okJson.stdout)).toMatchObject({
+      schemaVersion: 1,
+      verdict: 'pass',
+      pass: true,
+      checkOnly: true,
+    });
+    expect(await readMachLog(ws.engineDir)).toHaveLength(calls);
+
+    // A broken diff is refused before any workspace or mach run.
+    const broken = join(dir(), 'broken.diff');
+    await writeFile(
+      broken,
+      'diff --git a/no/such/file.js b/no/such/file.js\n--- a/no/such/file.js\n+++ b/no/such/file.js\n@@ -1 +1 @@\n-old\n+new\n'
+    );
+    const bad = await inProject(ws, 'test', '--control', broken, '--check-only');
+    expect(bad.exitCode).not.toBe(0);
+    expect(verdictLine(bad.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=negative-control'
+    );
+
+    // Combining --check-only with execution-only flags is rejected as invalid usage.
+    const repeated = await inProject(
+      ws,
+      'test',
+      '--control',
+      diff,
+      '--check-only',
+      '--repeat',
+      '2'
+    );
+    expect(repeated.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    const withGtest = await inProject(
+      ws,
+      'test',
+      '--control',
+      diff,
+      '--check-only',
+      '--gtest',
+      'A.*'
+    );
+    expect(withGtest.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    const withMach = await inProject(
+      ws,
+      'test',
+      '--control',
+      diff,
+      '--check-only',
+      '--mach-arg',
+      '--timeout=30'
+    );
+    expect(withMach.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(await readMachLog(ws.engineDir)).toHaveLength(calls);
+  });
+
+  it('refuses --control --check-only when the checkout engine cannot be read', async () => {
+    const project = await makeEngineProject(dir(), {}, 'no-engine');
+    const diff = join(project.root, 'c.diff');
+    await writeFile(
+      diff,
+      'diff --git a/x.js b/x.js\n--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n-a\n+b\n'
+    );
+    const res = await runCli(['test', '--control', diff, '--check-only'], {
+      cwd: project.root,
+      env: { FIREFORGE_HOME: join(dir(), 'home') },
+    });
+    expect(res.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(verdictLine(res.stdout)).toBe(
+      'FIREFORGE-VERDICT: FAIL reason=preflight note=negative-control'
+    );
+  });
 });

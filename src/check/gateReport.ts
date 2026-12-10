@@ -93,8 +93,11 @@ export function renderOwed(owed: readonly OwedControl[]): string[] {
  * @param owed - From the report or the status
  */
 export function owedJson(owed: readonly OwedControl[]): JsonObject[] {
-  return owed.map(({ inputs, ...entry }) => ({
-    ...entry,
+  return owed.map(({ id, reason, detail, inputCount, inputs }) => ({
+    id,
+    reason,
+    detail,
+    ...(inputCount === undefined ? {} : { inputCount }),
     ...(inputs === undefined ? {} : { inputs: inputs.map((input) => ({ ...input })) }),
   }));
 }

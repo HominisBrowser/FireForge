@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.66.0
+
+Major negative-control throughput fixes, seamless 0.64 proof migration, narrower component proof reach, and `recheckChanged` / xpcshell / log-rotation fixes.
+
+### Gate & Negative Control Speed
+
+- **Removed serial early-overlay control drain**: Removed idle-worker early overlay draining from the lane queue, which previously ran controls 1-at-a-time per worker without `controlBrowsers`, file grouping, or lane baselines while leaving the last lane worker idle. All controls now run together in the control phase so `gate.controlOverlay: "on"` uses full `gate.controlWorkers × gate.controlBrowsers` concurrency.
+- **Cross-workspace lane baseline adoption**: Within a gate invocation where workspaces share the verified clean engine tree, lane baselines are now adopted across workspaces (preferring same-workspace locality first, and excluding lanes reused from resumed runs or invalid builds), eliminating redundant unmutated baseline test runs during full gates.
+- **Eliminated per-control post-run `captureWorktree` scans on overlay runs**: Read-only overlay control runs inside a `ControlSession` now skip per-control post-run engine-drift scans and verify the workspace engine tree once at the end of each worker's overlay wave (marking the wave's overlay controls inconclusive and withholding their proofs if the engine moved), cache build identity per session, and pass `knownEngineTree`/`skipLeftovers` on session baselines.
+- **Fixed direct xpcshell harness (`--build-info-json=`)**: Direct xpcshell execution now passes `--build-info-json=` (instead of `--mozinfo=`) and forwards `--app-path=` to `runxpcshelltests.py`, stopping direct xpcshell runs from falling back to `./mach`. Also fixed `docs/configuration.md` and `docs/testing.md` to document `test.directHarness` as `auto | off`.
+- **Seamless `0.64.x` proof carry**: Clean `0.64.x` control proofs and standing passes (excluding dirty development builds) are accepted under `PROOF_SEMANTICS_VERSION = '1'` when all recorded inputs, diffs, declarations, and pins match, avoiding full control re-proofs on upgrades from 0.64.
+- **Direct component proof reach (`gate.controlComponentReach`)**: Added `gate.controlComponentReach: "direct"` (default `"transitive"`) so component controls track only the component directories patched by the diff and the shared fragments they include instead of crawling transitively across unrelated widgets mentioned in shared stylesheets.
+- **Selective deep controls on landing (`gate.deepControlsOnChange`)**: Added `gate.deepControlsOnChange` (default `false`) so landing gates automatically run `deep` controls whose own diff, declaration, or inputs changed since their last proof while leaving untouched deep controls to `gate --deep`.
+
+### Reliability & Ergonomics
+
+- **Fixed `scenes.recheckChanged` rerun handling**: Scene rechecks now move the first capture directory aside (`recheck-first/`, or `<dir>-recheck-first` if `scenes.dir` equals the lane directory) before re-running the lane so appending JSONL writers do not duplicate rows, and update chunk logs, red validation, and `results.json` from the retry.
+- **Rotated `detached.log`**: Starting a detached gate now acquires a checkout lock and rotates an idle `.fireforge/gate/detached.log` to `detached.prev.log` once no other detached gate is running or starting, preventing unbounded multi-hundred-MB log growth.
+- **Cross-directory `support-files` label resolution in `check` (`controls` step)**: Control preflight now resolves relative `support-files` scripts installed from other directories in the test directory's manifests when collecting readable assertion labels.
+- **Dry-run control diff check (`fireforge test --control <diff> --check-only`)**: Verifies that a control diff applies cleanly to the checkout's engine (and validates any named test paths and labels) without leasing a workspace or running tests, refusing if the engine cannot be read.
+
 ## 0.65.0
 
 Landing gates, negative controls, and affected-test runs are dramatically faster, and FireForge itself is leaner and easier to maintain. Overlay negative controls reuse pooled copy-on-write application clones, start immediately on idle lane workers, bypass `./mach` via the object directory's Python harness when possible, and skip redundant tree snapshots and manifest re-reads. Standing lane passes carry across exact trees and cross-lane test-file edits, and proof/pass validity is decoupled from routine CLI patch bumps. Patch mode is simplified to public-repo export and apply-for-build (`download`, `import`, `build`, `run`, `package`, `status`), the obsolete pre-0.64 `migrate` upgrader is removed, and Windows CI is dropped.

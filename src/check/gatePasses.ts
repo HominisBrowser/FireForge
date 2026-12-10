@@ -37,7 +37,7 @@
  */
 import { join } from 'node:path';
 
-import { proofSemanticsVersion } from '../cli/version.js';
+import { isCompatibleProofTool, proofSemanticsVersion } from '../cli/version.js';
 import { readBlobs, writeBlobs } from '../git/objects.js';
 import { updateRef } from '../git/refs.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
@@ -355,7 +355,7 @@ export async function standingPasses(
       .filter(
         (pass) =>
           pass.commit !== head.commit &&
-          pass.tool === tool &&
+          isCompatibleProofTool(pass.tool, tool) &&
           pass.pin === pin &&
           pass.platform === process.platform &&
           pass.arch === process.arch &&

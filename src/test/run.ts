@@ -245,6 +245,8 @@ export interface RunOptions {
   knownEngineTree?: string;
   /** Skip pre-run leftover sweep and overlay pruning between pooled runs in an active session. */
   skipLeftovers?: boolean;
+  /** Skip post-run full-tree `captureWorktree` drift scan (verified once at session end instead). */
+  skipPostTreeCheck?: boolean;
 }
 
 /** The workspace's last green run: what it tested and how, on which engine tree and build. */
@@ -626,6 +628,8 @@ async function attemptDispatch(
     app: context.app,
     marionetteArgs: context.ports?.marionetteArgs() ?? [],
     testListFile: context.temp === undefined ? undefined : testListName(context),
+    xpcshellAppArgs:
+      dispatch.suite === 'xpcshell' ? args.filter((a) => a.startsWith('--app-path=')) : undefined,
   });
   const invoke = async (
     env: Record<string, string>,
@@ -1268,12 +1272,13 @@ export async function runTests(
     const outcomes = await runParts(shared, parts);
     ended();
     const dispatches = outcomes
-      .flatMap((outcome) => outcome.dispatches)
+      .flatMap((o) => o.dispatches)
       .sort((a, b) => a.run - b.run || a.index - b.index);
-    const engineMoved = await detectEngineMove(workspace, tree);
+    const engineMoved =
+      options.skipPostTreeCheck === true ? undefined : await detectEngineMove(workspace, tree);
     let reason = engineMoved === undefined ? runReason(dispatches) : 'inconclusive';
     const startup = outcomes
-      .map((outcome) => harnessStartupOf(outcome.dispatches, outcome.marionette))
+      .map((o) => harnessStartupOf(o.dispatches, o.marionette))
       .find((entry) => entry !== undefined);
     const validating: InTurn = options.validating ?? ((body) => body());
     const { chunks, validateExit } =
@@ -1289,9 +1294,7 @@ export async function runTests(
         dispatches
       );
     }
-    const marionette = outcomes
-      .map((outcome) => outcome.marionette)
-      .findLast((port) => port !== undefined);
+    const marionette = outcomes.map((o) => o.marionette).findLast((p) => p !== undefined);
     return {
       pass: reason === undefined,
       ...(reason === undefined ? {} : { reason }),

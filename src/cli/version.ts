@@ -159,6 +159,19 @@ export async function proofSemanticsVersion(): Promise<string> {
   return formatVersion(PROOF_SEMANTICS_VERSION, identity);
 }
 
+/**
+ * Whether a recorded proof or standing-pass tool tag matches the current
+ * proof semantics version. Clean 0.64.x CLI version tags are accepted under
+ * semantics version "1".
+ */
+export function isCompatibleProofTool(recorded: string | undefined, current: string): boolean {
+  if (recorded === undefined) return false;
+  return (
+    recorded === current ||
+    (current === PROOF_SEMANTICS_VERSION && /^0\.64\.\d+(?:\+g[0-9a-f]{7,40})?$/.test(recorded))
+  );
+}
+
 /** The string `fireforge --version` prints. Never throws: it degrades to the plain version. */
 export async function cliVersion(): Promise<string> {
   const version = await packageVersion();

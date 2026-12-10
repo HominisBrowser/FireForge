@@ -27,12 +27,13 @@ import { captureWorktree } from '../git/capture.js';
 import { ExitCode, FireForgeError, invariant, toError } from '../kernel/errors.js';
 import { ensureDir, move, remove } from '../kernel/fs.js';
 import { COMMAND_WAIT_MS, tallyingWaits } from '../kernel/lock.js';
-import { info, logWhole, step, warn } from '../kernel/log.js';
+import { info, logWhole, step } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import { inTurns } from '../kernel/turns.js';
 import { deployComponents } from '../mode/workspace.js';
 import type { HostPaths, Project } from '../project/project.js';
-import { type ControlSession, controlSession, settleControls } from '../test/control.js';
+import type { ControlSession } from '../test/control.js';
+import { writeResults } from '../test/verdict.js';
 import { type CheckReport, renderCheck, runCheck } from './check.js';
 import { diskLow } from './disk.js';
 import { readGreens } from './gateBaselines.js';
@@ -307,71 +308,6 @@ function buildEntry(
   );
 }
 
-/** Creates an idle-worker callback that drains immediately following overlay controls while lanes wind down. */
-function makeEarlyOverlayDrainer(
-  project: Project,
-  entries: readonly Declared[],
-  startIndex: number,
-  options: {
-    reuse: ReadonlyMap<string, GateEntry> | undefined;
-    afterCheck: ((what: string) => Promise<void>) | undefined;
-    waitMs: number | undefined;
-    earlyControls: Map<string, GateEntry>;
-    runEntry: (
-      entry: Declared,
-      session: ControlSession | undefined,
-      where?: Workspace
-    ) => Promise<GateEntry>;
-  }
-): ((idleWorkspace: Workspace) => Promise<void>) | undefined {
-  if (project.config.gate?.controlOverlay !== 'on') return undefined;
-  let blockEnd = startIndex;
-  while (isQueued(entries[blockEnd])) blockEnd += 1;
-  let ctrlEnd = blockEnd;
-  while (isControl(entries[ctrlEnd])) ctrlEnd += 1;
-  // Only drain controls eligible for overlay (skipping gtest/artifact-bound controls without a static plan).
-  const pending = entries
-    .slice(blockEnd, ctrlEnd)
-    .filter((c) => options.reuse?.has(c.id) !== true && c.plan !== undefined);
-  if (pending.length === 0) return undefined;
-  return async (idleWorkspace: Workspace): Promise<void> => {
-    await options.afterCheck?.('the controls');
-    const session = controlSession(idleWorkspace);
-    session.engineTurn = inTurns();
-    let failed: unknown;
-    try {
-      while (pending.length > 0 && !isShuttingDown()) {
-        const nextCtrl = pending.shift();
-        if (nextCtrl === undefined) break;
-        const ran = await logWhole(() => options.runEntry(nextCtrl, session, idleWorkspace));
-        options.earlyControls.set(nextCtrl.id, ran);
-      }
-    } catch (error: unknown) {
-      failed = error;
-    } finally {
-      // Restore the workspace build if any control fell back to mutating the engine.
-      try {
-        const settled = await settleControls(
-          idleWorkspace,
-          session,
-          options.waitMs === undefined ? {} : { waitMs: options.waitMs }
-        );
-        if (settled === 'failed') {
-          warn(
-            `Gate: restoring the build of "${idleWorkspace.name}" after early controls failed; ` +
-              'the next command in that workspace will rebuild.'
-          );
-        }
-      } catch (error: unknown) {
-        if (failed === undefined) failed = error;
-      } finally {
-        await session.overlayPool?.close();
-      }
-    }
-    if (failed !== undefined) throw toError(failed);
-  };
-}
-
 /** Runs one declared entry in a workspace with its own artifacts directory and disturbance handling. */
 function makeEntryRunner(
   project: Project,
@@ -454,18 +390,10 @@ export async function buildAndRun(
     }
     return end - 1;
   };
-  const earlyControls = new Map<string, GateEntry>();
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
     if (entry === undefined) continue;
     if (built.status === 'pass' && isQueued(entry)) {
-      const onWorkerIdle = makeEarlyOverlayDrainer(project, entries, index, {
-        reuse,
-        afterCheck: context.afterCheck,
-        waitMs: context.waitMs,
-        earlyControls,
-        runEntry,
-      });
       index = await runBlock(index, isQueued, async (owed) =>
         runQueue(owed, {
           ...spares,
@@ -473,24 +401,36 @@ export async function buildAndRun(
           durations: await recordedDurations(project).catch(() => undefined),
           run: (queued, where) => runEntry(queued, undefined, where),
           keptAt: (queued) => join(dir, `${queued.id.replace(':', '-')}.${PRINTED_FILE}`),
-          ...(onWorkerIdle === undefined ? {} : { onWorkerIdle }),
         })
       );
       continue;
     }
     if (built.status === 'pass' && isControl(entry)) {
       await context.afterCheck?.('the controls');
-      index = await runBlock(index, isControl, async (owed) => {
-        const remaining = owed.filter((c) => !earlyControls.has(c.id));
-        const ran = await runControls(remaining, {
+      const reused = reuse === undefined ? undefined : new Set(reuse.keys());
+      index = await runBlock(index, isControl, async (owed) =>
+        runControls(owed, {
           ...spares,
           workspace,
-          greens: context.source === 'gate' ? await readGreens(dir, results) : [],
+          greens:
+            context.source === 'gate'
+              ? await readGreens(dir, results, reused === undefined ? {} : { reused })
+              : [],
           run: (control, where, session) => runEntry(control, session, where),
-        });
-        for (const [id, result] of earlyControls) ran.set(id, result);
-        return ran;
-      });
+          amend: async (amended) => {
+            if (amended.artifacts !== undefined) {
+              await writeResults(join(dir, amended.artifacts, 'results.json'), {
+                schemaVersion: 1,
+                verdict: 'fail',
+                pass: false,
+                control: 'inconclusive',
+                why: amended.detail,
+              }).catch(() => undefined);
+            }
+            await context.recorder?.complete(amended);
+          },
+        })
+      );
       continue;
     }
     const reused = reuse?.get(entry.id);

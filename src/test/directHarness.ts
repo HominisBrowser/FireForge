@@ -111,6 +111,7 @@ interface DirectContext {
   app?: RunApp | undefined;
   marionetteArgs: readonly string[];
   testListFile?: string | undefined;
+  xpcshellAppArgs?: readonly string[] | undefined;
 }
 
 async function resolveMochitest(
@@ -202,7 +203,10 @@ async function resolveXpcshell(
       runner,
       `--xpcshell=${xpcshellBin}`,
       `--manifest=${manifest}`,
-      ...((await exists(mozinfo)) ? [`--mozinfo=${mozinfo}`] : []),
+      ...((await exists(mozinfo)) ? [`--build-info-json=${mozinfo}`] : []),
+      ...((plan.machArgs ?? []).some((arg) => arg.startsWith('--app-path='))
+        ? []
+        : (context.xpcshellAppArgs ?? [])),
       ...((await exists(testingModulesDir)) ? [`--testing-modules-dir=${testingModulesDir}`] : []),
       ...((await exists(utilityPath)) ? [`--utility-path=${utilityPath}`] : []),
       '--no-logfiles',

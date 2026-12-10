@@ -193,6 +193,8 @@ export interface ControlSession {
   engineTree?: string | undefined;
   /** Engine tree hash for which the build is known fresh; cleared on any engine mutation. */
   buildFreshFor?: string | undefined;
+  /** Cached build identity for `buildFreshFor`; cleared on any engine mutation. */
+  buildIdentity?: string | undefined;
   /** Reusable CoW application clone pool for overlay controls in this session. */
   overlayPool?: OverlayPool | undefined;
   /**
@@ -619,7 +621,9 @@ async function runOverlaid(
     }
     if (session !== undefined) session.buildFreshFor = engine;
   }
-  const overlay = await planOverlay(workspace, plan, targets, await buildIdentity(workspace));
+  const build = session?.buildIdentity ?? (await buildIdentity(workspace));
+  if (session !== undefined) session.buildIdentity = build;
+  const overlay = await planOverlay(workspace, plan, targets, build);
   if ('refused' in overlay) return overlay;
   const ran = await withOverlay(
     workspace,
@@ -634,7 +638,9 @@ async function runOverlaid(
         build: false,
         beside: true,
         app,
-        ...(session === undefined ? {} : { knownEngineTree: engine, skipLeftovers: true }),
+        ...(session === undefined
+          ? {}
+          : { knownEngineTree: engine, skipLeftovers: true, skipPostTreeCheck: true }),
       });
     },
     { clone: request.clone, pool: session?.overlayPool }
@@ -668,6 +674,7 @@ async function runMutated(
     session.restoreOwed = true;
     session.engineTree = undefined;
     session.buildFreshFor = undefined;
+    session.buildIdentity = undefined;
   }
   let mutated: TestRunResult | undefined;
   let restoreBuild: ControlResult['restoreBuild'];
@@ -751,7 +758,22 @@ async function unmutatedRun(
   info('Running the tests without the mutation first: a control needs them green.');
   // A mutated build an earlier control left is rebuilt by this run, which needs the restored engine.
   const owed = session?.restoreOwed === true;
-  const baseline = await runTests(workspace, plan, owed ? { ...options, build: true } : options);
+  const baseline = await runTests(
+    workspace,
+    plan,
+    owed
+      ? { ...options, build: true }
+      : {
+          ...options,
+          ...(session === undefined
+            ? {}
+            : {
+                knownEngineTree: engine,
+                ...(session.engineTurn === undefined ? {} : { skipLeftovers: true }),
+                ...(session.buildFreshFor === engine ? { build: false } : {}),
+              }),
+        }
+  );
   if (session !== undefined && baseline.built !== undefined) session.restoreOwed = false;
   return { result: baseline, from: 'run' };
 }
@@ -823,9 +845,10 @@ export async function proveBaselines(
   session: ControlSession,
   options: RunOptions = {}
 ): Promise<void> {
-  const engine = await captureWorktree(workspace.engineDir);
+  const engine = session.engineTree ?? (await captureWorktree(workspace.engineDir));
   // The tree above still stands for the engine until a run of tests has been made.
   let ran = false;
+  let moved = false;
   for (const plan of plans) {
     const key = planKey(plan);
     if (session.green.get(key)?.engine === engine) continue;
@@ -836,10 +859,18 @@ export async function proveBaselines(
     info('Running the tests of a control without its mutation first.');
     ran = true;
     const result = await runTests(workspace, plan, options);
+    if (result.engineMoved !== undefined) {
+      moved = true;
+      session.engineTree = undefined;
+      session.buildFreshFor = undefined;
+      session.buildIdentity = undefined;
+      break;
+    }
     // A red is not kept: the control runs these tests itself, where its caller can see how the run went.
     if (!result.pass) continue;
     session.green.set(key, { engine, from: 'run', result });
   }
+  if (!moved) session.engineTree = engine;
 }
 
 /** A passed run of a gate entry, as far as it can stand in for the unmutated run of a control. */
@@ -854,6 +885,8 @@ export interface GreenRun {
   headed: boolean;
   /** The build it tested, as {@link buildIdentity} gives it. */
   build: string;
+  /** Whether this green was produced in the current gate invocation on a valid build (eligible for cross-workspace adoption). */
+  currentRun?: boolean;
   /** Its invocations that passed with nothing unexpected. */
   dispatches: PlannedDispatch[];
 }
@@ -992,39 +1025,59 @@ export function greenFor(
 /**
  * Takes the passed runs of gate entries as the unmutated runs of the
  * controls about to run in this workspace, where they are exactly that: the
- * entry ran in this engine directory, on the engine tree and the build the
- * workspace holds now and with the same window, every invocation the
- * control's plan makes passed in it, and the workspace's build still matches
- * the engine. A control that follows finds
- * its green in the session and names the entry as its baseline. Call it
- * while holding the workspace, before any control mutates it.
- *
- * @param workspace - The workspace the controls run in
- * @param session - The session they run through
- * @param plans - The plans of the controls about to run
- * @param runs - What the entries of the same gate passed
- * @returns The plans that found their baseline
- * @throws `build-stale` when the build does not match the engine; nothing is adopted then
+ * entry ran on the engine tree and the build the workspace holds now and with
+ * the same window, every invocation the control's plan makes passed in it, and
+ * the workspace's build still matches the engine. When `crossWorkspace` is
+ * true, a lane that passed on the exact same engine tree in another workspace
+ * of the same gate also stands once this workspace's build is verified fresh
+ * (a same-workspace lane still requires matching `build` so a rebuilt resumed
+ * gate never reuses an earlier build's green).
  */
 export async function adoptBaselines(
   workspace: Workspace,
   session: ControlSession,
   plans: readonly TestPlan[],
-  runs: readonly GreenRun[]
+  runs: readonly GreenRun[],
+  options: { crossWorkspace?: boolean } = {}
 ): Promise<TestPlan[]> {
-  const here = runs.filter((run) => run.engineDir === workspace.engineDir);
+  const same = runs.filter((run) => run.engineDir === workspace.engineDir);
+  const other =
+    options.crossWorkspace === true
+      ? runs.filter(
+          (run) =>
+            run.engineDir !== workspace.engineDir &&
+            run.currentRun === true &&
+            run.build !== 'interrupted' &&
+            run.build !== 'unbuilt'
+        )
+      : [];
   const rule = workspace.project.config.gate?.controlBaseline ?? 'invocation';
-  if (here.length === 0 || plans.length === 0 || rule === 'run') return [];
-  await ensureBuilt(workspace);
+  if ((same.length === 0 && other.length === 0) || plans.length === 0 || rule === 'run') return [];
   const engine = session.engineTree ?? (await captureWorktree(workspace.engineDir));
+  if (session.buildFreshFor !== engine) {
+    await ensureBuilt(workspace);
+    session.buildIdentity = undefined;
+  }
   session.engineTree = engine;
   session.buildFreshFor = engine;
-  const build = await buildIdentity(workspace);
+  const build = session.buildIdentity ?? (await buildIdentity(workspace));
+  session.buildIdentity = build;
   const adopted: TestPlan[] = [];
   for (const plan of plans) {
     const key = planKey(plan);
     if (session.green.get(key)?.engine === engine) continue;
-    const run = greenFor(plan, here, engine, build, rule);
+    const run =
+      greenFor(plan, same, engine, build, rule) ??
+      other.find(
+        (candidate) =>
+          plan.repeat === 1 &&
+          runsPlain(plan) &&
+          candidate.tree === engine &&
+          candidate.headed === plan.headed &&
+          plan.dispatches.every((dispatch) =>
+            candidate.dispatches.some((green) => coveredBy(green, dispatch, rule))
+          )
+      );
     if (run === undefined) continue;
     session.green.set(key, { engine, from: run.from });
     adopted.push(plan);

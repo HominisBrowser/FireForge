@@ -30,10 +30,19 @@ const passed: GateEntry = {
 };
 
 describe('what a lane keeps for the controls', () => {
-  it('keeps the window and the build the lane tested, and reads them back', async () => {
+  it('keeps the window and the build the lane tested, and reads them back with currentRun', async () => {
     await ensureDir(join(dir(), 'lane-a'));
     await recordGreen(join(dir(), 'lane-a'), green);
-    expect(await readGreens(dir(), [passed])).toEqual([green]);
+    expect(await readGreens(dir(), [passed])).toEqual([{ ...green, currentRun: true }]);
+    // A reused entry from an earlier gate run is marked currentRun: false.
+    expect(await readGreens(dir(), [passed], { reused: new Set(['lane:a']) })).toEqual([
+      { ...green, currentRun: false },
+    ]);
+    // An interrupted or unbuilt build identity is also not eligible as currentRun.
+    for (const build of ['interrupted', 'unbuilt']) {
+      await recordGreen(join(dir(), 'lane-a'), { ...green, build });
+      expect(await readGreens(dir(), [passed])).toEqual([{ ...green, build, currentRun: false }]);
+    }
   });
 
   it('takes no record that does not say which build it tested or whether it had a window', async () => {

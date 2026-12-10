@@ -15,7 +15,8 @@ import { join } from 'node:path';
 import { isAncestor, resolveRevision } from '../git/repo.js';
 import { git } from '../git/run.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { COMMAND_WAIT_MS, PROGRESS_EVERY_MS } from '../kernel/lock.js';
+import { ensureDir, exists, move, readTextIfExists, remove, writeFile } from '../kernel/fs.js';
+import { COMMAND_WAIT_MS, PROGRESS_EVERY_MS, withLock } from '../kernel/lock.js';
 import { info } from '../kernel/log.js';
 import { startDetached } from '../kernel/process/detach.js';
 import { isProcessAlive } from '../kernel/process/identity.js';
@@ -122,8 +123,12 @@ export interface SceneStatus {
 /** How often a waiting status looks whether the gate still runs. */
 const WAIT_POLL_MS = 500;
 
-/** The file under the checkout's gate state that a detached gate appends its output to. */
+/** The file under the checkout's gate state that a detached gate writes its output to. */
 const DETACHED_OUTPUT = 'detached.log';
+/** The previous detached gate log kept beside {@link DETACHED_OUTPUT} on rotation. */
+const DETACHED_PREV_OUTPUT = 'detached.prev.log';
+/** The PID of the most recently launched detached gate (guards rotation during its startup window). */
+const DETACHED_PID_FILE = 'detached.pid';
 /** How long the start of a detached gate is watched for the gate taking its run slot. */
 const DETACHED_SETTLE_MS = 15_000;
 
@@ -157,8 +162,34 @@ export async function detachGate(
   cwd: string
 ): Promise<DetachedGate> {
   const [program = '', ...args] = command;
-  const output = join(project.paths.stateDir, 'gate', DETACHED_OUTPUT);
-  const pid = await startDetached(program, args, { cwd, output });
+  const gateStateDir = join(project.paths.stateDir, 'gate');
+  const output = join(gateStateDir, DETACHED_OUTPUT);
+  await ensureDir(gateStateDir);
+  const pid = await withLock(
+    join(gateStateDir, 'detached.lock'),
+    {
+      label: 'detached gate log',
+      waitMs: 5_000,
+      info: { command: 'gate', checkout: project.root },
+    },
+    async () => {
+      // Rotate an earlier run's detached.log only once no gate is running or starting in this checkout.
+      const active = await readRunningGates(project).catch(() => []);
+      const lastPidText = await readTextIfExists(join(gateStateDir, DETACHED_PID_FILE)).catch(
+        () => undefined
+      );
+      const lastPid = lastPidText === undefined ? Number.NaN : Number(lastPidText.trim());
+      const lastAlive = Number.isInteger(lastPid) && lastPid > 0 && isProcessAlive(lastPid);
+      if (active.length === 0 && !lastAlive && (await exists(output))) {
+        const previous = join(gateStateDir, DETACHED_PREV_OUTPUT);
+        await remove(previous).catch(() => undefined);
+        await move(output, previous).catch(() => undefined);
+      }
+      const started = await startDetached(program, args, { cwd, output });
+      await writeFile(join(gateStateDir, DETACHED_PID_FILE), `${started}\n`).catch(() => undefined);
+      return started;
+    }
+  );
   const until = Date.now() + DETACHED_SETTLE_MS;
   for (;;) {
     const running = await readRunningGates(project).catch(() => []);

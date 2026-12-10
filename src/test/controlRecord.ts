@@ -414,6 +414,43 @@ export async function recordControlRun(
   }
 }
 
+/**
+ * Marks locally recorded `caught` runs for `ids` at or after `since` as
+ * `inconclusive` when an end-of-wave workspace tree check shows the engine
+ * moved during an overlay wave. Never throws.
+ */
+export async function invalidateControlRuns(
+  project: Pick<Project, 'paths'>,
+  ids: ReadonlySet<string>,
+  since: string
+): Promise<void> {
+  if (ids.size === 0) return;
+  try {
+    const path = controlRecordPath(project);
+    await withLock(
+      join(project.paths.stateDir, 'gate', '.lock-controls'),
+      { label: 'control record', waitMs: 10_000 },
+      async () => {
+        const runs = await readControlRuns(project);
+        const next = runs.map((run) =>
+          run.id !== undefined && ids.has(run.id) && run.outcome === 'caught' && run.at >= since
+            ? {
+                ...run,
+                outcome: 'inconclusive' as const,
+                why: 'the engine changed while overlay controls ran',
+              }
+            : run
+        );
+        if (next.some((run, index) => run !== runs[index])) {
+          await writeJson(path, { version: RECORD_VERSION, runs: next });
+        }
+      }
+    );
+  } catch (error: unknown) {
+    warn(`The control record could not be invalidated: ${toError(error).message}`);
+  }
+}
+
 /** What a run belongs to: the declared ID, else the diff. */
 const keyOf = (run: ControlRun): string => run.id ?? `diff:${run.diff.path}`;
 

@@ -779,7 +779,7 @@ describe('fireforge gate, lanes in several workspaces and what follows them', ()
     await noHolders();
   }, 400_000);
 
-  it('gives a control the baseline of the lane that ran in the workspace the control runs in, and of no lane that ran in another', async () => {
+  it('gives a control the baseline of a lane from its own workspace or another workspace of the same gate on the same tree', async () => {
     const project = await withControls({ laneWorkers: 2, lanes: [LANE_A, LANE_B] });
     const full = await cli(project, 'gate', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
@@ -794,7 +794,7 @@ describe('fireforge gate, lanes in several workspaces and what follows them', ()
     expect(await tests('w1')).toEqual([A, A]);
     expect(await tests('w2')).toEqual([B, B]);
 
-    // With the controls in the gate's own workspace alone, the lane that ran in the spare gives none.
+    // With the controls in the gate's own workspace alone, the lane that ran in the spare on the same tree still gives its baseline.
     await setGate(project, { controlWorkers: 1 });
     await commitAll(project.root, 'controls in one workspace');
     const one = await cli(project, 'gate', '--all-controls', '--json');
@@ -802,16 +802,10 @@ describe('fireforge gate, lanes in several workspaces and what follows them', ()
     // The lanes are handed out longest first by the times the first gate recorded, so either may have run in the gate's own workspace.
     const [own] = (await tests('w1')).slice(2);
     const spare = own === A ? B : A;
-    expect(entry(one, 'control:one')).toMatchObject({
-      control: 'caught',
-      baseline: own === A ? 'lane:a' : 'run',
-    });
-    expect(entry(one, 'control:two')).toMatchObject({
-      control: 'caught',
-      baseline: own === B ? 'lane:b' : 'run',
-    });
-    // The lane, the unmutated run of the other file, and the two mutated runs; the spare ran its lane.
-    expect((await tests('w1')).slice(2)).toEqual([own, spare, A, B]);
+    expect(entry(one, 'control:one')).toMatchObject({ control: 'caught', baseline: 'lane:a' });
+    expect(entry(one, 'control:two')).toMatchObject({ control: 'caught', baseline: 'lane:b' });
+    // The lane and the two mutated runs (no redundant unmutated run of the spare lane's file); the spare ran its lane.
+    expect((await tests('w1')).slice(2)).toEqual([own, A, B]);
     expect((await tests('w2')).slice(2)).toEqual([spare]);
     await noHolders();
   }, 400_000);

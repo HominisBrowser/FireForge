@@ -57,7 +57,12 @@ import { mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
 import { controlDiffPaths } from '../test/controlDiff.js';
 import { type ControlProof, readControlProofs } from '../test/controlProofs.js';
-import { controlPin, type ControlRun, readControlRuns } from '../test/controlRecord.js';
+import {
+  controlPin,
+  type ControlRun,
+  normalizeControlTarget,
+  readControlRuns,
+} from '../test/controlRecord.js';
 import {
   add,
   type CausedChange,
@@ -159,9 +164,12 @@ export function controlWay(gate: GateConfig | undefined, control: Control): Cont
 /** Whether a recorded run is of the control as declared: same diff file, tests and labels, required and allowed. */
 const sameDeclaration = (run: ControlRun, control: Control): boolean =>
   run.diff.path === posix(control.diff) &&
-  sameSet(run.tests, [controlTarget(control)]) &&
-  sameSet(run.expect, control.assertions) &&
-  sameSet(run.allow ?? [], control.allowed ?? []);
+  sameSet(run.tests.map(normalizeControlTarget), [
+    normalizeControlTarget(controlTarget(control)),
+  ]) &&
+  sameSet(run.expect, control.assertions ?? []) &&
+  sameSet(run.allow ?? [], control.allowed ?? []) &&
+  (run.expectCrash === true) === (control.expectCrash === true);
 
 /**
  * The runs that count for a declared control: its ID's, or an ad hoc run of
@@ -346,8 +354,9 @@ function fromShared(proof: ControlProof, control: Control, way: ControlWay): Can
     diff: proof.diff,
     declared:
       proof.test === controlTarget(control) &&
-      sameSet(proof.assertions, control.assertions) &&
+      sameSet(proof.assertions, control.assertions ?? []) &&
       sameSet(proof.allowed ?? [], control.allowed ?? []) &&
+      (proof.expectCrash === true) === (control.expectCrash === true) &&
       proof.headed === way.headed &&
       proof.lane === way.key,
     tool: proof.tool,
@@ -581,6 +590,30 @@ function failed(run: ControlRun): Omit<OwedControl, 'id'> {
   return { reason: 'not-caught', detail: `the last run ended ${run.outcome}` };
 }
 
+/**
+ * Upgrades an input-less non-ancestor refusal (`first`) with an older
+ * ancestor proof's input diff or diff/declaration change so rebased branches
+ * keep meaningful `inputs` / `cause` for `gate.deepControlsOnChange`.
+ */
+async function informativeRefusal(
+  context: Context,
+  candidate: Candidate,
+  first: Omit<OwedControl, 'id'>,
+  why: Omit<OwedControl, 'id'>
+): Promise<Omit<OwedControl, 'id'> | undefined> {
+  if (first.reason !== 'tree-changed' || (first.inputs?.length ?? 0) > 0) return undefined;
+  const hasInputs = (why.inputs?.length ?? 0) > 0;
+  const isAncestorChange =
+    why.reason === 'changed' &&
+    (why.cause === 'diff' || why.cause === 'declaration') &&
+    (await madeHere(context, candidate));
+  if (!hasInputs && !isAncestorChange) return undefined;
+  return {
+    ...why,
+    detail: `caught on a commit outside this history; since the last caught ancestor proof, ${why.detail}`,
+  };
+}
+
 async function standingOf(
   context: Context,
   control: Control,
@@ -616,6 +649,7 @@ async function standingOf(
     .filter((candidate) => failing === undefined || candidate.at > failing.at)
     .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
   let first: Omit<OwedControl, 'id'> | undefined;
+  let informative: Omit<OwedControl, 'id'> | undefined;
   for (const candidate of candidates) {
     const why = await refusal(context, candidate, identity, bytes, control);
     if (why === undefined) {
@@ -630,8 +664,10 @@ async function standingOf(
       };
     }
     first ??= why;
+    informative ??= await informativeRefusal(context, candidate, first, why);
   }
   if (failing !== undefined) return owed(failed(failing));
+  if (informative !== undefined) return owed(informative);
   if (first !== undefined) return owed(first);
   // Only runs that were not caught, of the control as it was declared before.
   const what =

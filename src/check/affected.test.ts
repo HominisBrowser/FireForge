@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
-import { affectedTests, describeReason, renderAffected } from './affected.js';
+import { affectedTests, describeReason, renderAffected, topAffectedReasons } from './affected.js';
 import { VERIFIED_REF } from './record.js';
 
 const dir = useTempDir();
@@ -351,5 +351,37 @@ describe('affectedTests', () => {
     expect(found.tests).toEqual([]);
     expect(found.notes.join('\n')).toContain('control guard: its diff cannot be read');
     expect(found.notes.join('\n')).toContain('selects no test the project holds');
+  });
+
+  it('ranks widest fan-out reasons excluding self-changed tests', () => {
+    const top = topAffectedReasons(
+      {
+        since: 'HEAD~1',
+        changed: 2,
+        notes: [],
+        tests: [
+          {
+            path: 'a.js',
+            reasons: [{ kind: 'changed' }, { kind: 'loads', path: 'head.js' }],
+          },
+          {
+            path: 'b.js',
+            reasons: [
+              { kind: 'loads', path: 'head.js' },
+              { kind: 'mapped', glob: 'prefs/**' },
+            ],
+          },
+          {
+            path: 'c.js',
+            reasons: [{ kind: 'loads', path: 'head.js' }],
+          },
+        ],
+      },
+      2
+    );
+    expect(top).toEqual([
+      { reason: 'loads head.js', count: 3 },
+      { reason: 'mapped prefs/**', count: 1 },
+    ]);
   });
 });

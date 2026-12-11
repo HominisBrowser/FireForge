@@ -73,6 +73,10 @@ const loadSchema = s.object({
   start: s.number({ min: 0 }).optional(),
   /** One-minute load average when it ended. */
   end: s.number({ min: 0 }).optional(),
+  /** Highest one-minute load average sampled mid-entry, when it exceeded start and end. */
+  peak: s.number({ min: 0 }).optional(),
+  /** Seconds into the entry when `peak` was sampled. */
+  peakAt: s.int({ min: 0 }).optional(),
   /** The busiest process outside the command's own tree, sampled when the load was above the CPU count. */
   busiest: s
     .object({ pid: s.int({ min: 1 }), name: s.string(), cpu: s.number({ min: 0 }) })

@@ -91,6 +91,7 @@ vi.mock('./load.js', () => ({
   attributeLoad: () => Promise.resolve(undefined),
   hostLoad: () => ({}),
   renderLoad: () => '',
+  watchPeakLoad: () => ({ stop: () => undefined }),
 }));
 vi.mock('./hostWatch.js', async (original) => ({
   ...(await original<typeof import('./hostWatch.js')>()),

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.67.0
+
+Eliminates quiet/non-quiet gate phase thrashing, fixes `deepControlsOnChange` on rebased branches, adds xpcshell headless mode and `TestManifestBackend` staleness detection, bounds `scenes.recheckChanged`, and adds `--expect-crash`, mid-entry peak load sampling, clean `test --control` crediting, and `--affected --max`.
+
+### Gate Scheduling & Correctness
+
+- **Two-wave lane scheduling**: Queued gate entries now run non-quiet entries in a first wave (overlapping with `check`) and quiet entries in a second wave (sharing the gate's quiet lock once non-quiet entries finish), eliminating cross-wave `browserSlots` contention between quiet and non-quiet lanes.
+- **Ancestor-aware control proof refusal**: When a rebased branch carries a newer non-ancestor proof alongside an older ancestor proof whose inputs or declaration changed, control standings now preserve the ancestor proof's diff/input refusal rather than returning an input-less non-ancestor refusal — fixing `gate.deepControlsOnChange: true` skipping modified deep controls after rebases.
+- **Headless xpcshell default**: Non-headed xpcshell and generic test runs (direct and `./mach`) now set `MOZ_HEADLESS=1` (matching mochitest's headless default and preventing `-11` segfaults on `Services.appShell.createWindowlessBrowser`), while still honoring explicit `--env MOZ_HEADLESS=...` overrides.
+- **`TestManifestBackend` staleness check**: Test preparation now regenerates `mach build-backend --backend TestManifest` not only for unknown test files, but also when a manifest listing a planned test is newer than `backend.TestManifestBackend` or lists an existing concrete `support-files` file missing from `_build_manifests/install/_test_files`.
+
+### Negative Controls, Captures & Ergonomics
+
+- **Bounded `scenes.recheckChanged` (`gate.lanes[].scenes.recheckChangedMax`)**: Added optional `recheckChangedMax` (default `15`; `0` = unlimited) so large pixel diffs no longer silently double-run the entire capture lane.
+- **Parked engine-control wait accounting**: Controls parked behind the exclusive engine turn now credit both their parked duration and any lock waits inside the turn to `waitedMs` instead of inflating `durationMs`.
+- **Crash-expecting negative controls (`--expect-crash` / `gate.controls[].expectCrash`)**: Negative controls can now expect a process crash (signal death, crash status, or crash markers) instead of named assertion labels, while rejecting timeouts, unstarted files, and plain JS exceptions as `wrong-red`.
+- **Crediting clean `fireforge test --control` passes to declared controls**: Both browser (including single-file `one-browser`) and plain `gtest` (`repeat: 1`, default timeout, no `--env`) `test --control` runs on a clean committed tree now record and share proofs for all matching declared controls, printing which control IDs were credited or why a dirty working tree was skipped.
+- **Mid-entry host-load sampling**: Gate entries now sample 1-minute host load every 15 seconds and record `peak` / `peakAt` on failed, blocked, or interrupted entries whenever a mid-entry spike exceeded both start and end load.
+- **`--affected --max <n>` & fan-out summary**: Added `--max <n>` (mutually exclusive with `--list`) to refuse runaway `--affected` runs with the widest fan-out reasons (`affected-limit`, exit 1), and printed top fan-out reasons when `--affected` selects 25 or more files.
+- **`fireforge lint` `check.extraSteps` note**: When `fireforge lint` passes on a project configuring `check.extraSteps`, it prints a one-line reminder that those steps run only in `fireforge check` and the gate.
+
 ## 0.66.0
 
 Major negative-control throughput fixes, seamless 0.64 proof migration, narrower component proof reach, and `recheckChanged` / xpcshell / log-rotation fixes.

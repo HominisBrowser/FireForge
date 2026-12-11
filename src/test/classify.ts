@@ -332,7 +332,7 @@ const RECOGNIZED_EXIT_NOISE = [...STARTUP_TRACEBACK, ...NOISE_LINES];
 /** A traceback mach caught and printed while submitting telemetry never aborts a run. */
 const BENIGN_TRACEBACK_CONTEXT = /telemetry|glean/i;
 const TRACEBACK = /Traceback \(most recent call last\)/;
-const NO_OUTPUT_TIMEOUT = /timed out after \d+(?:\.\d+)? seconds with no output/i;
+export const NO_OUTPUT_TIMEOUT = /timed out after \d+(?:\.\d+)? seconds with no output/i;
 const FOCUS_STALL = /must wait for focus/i;
 /**
  * The harness giving up on a browser that stopped answering: its own line,
@@ -691,7 +691,7 @@ export function detectCrashSignature(
 }
 
 /** Exit values meaning the harness was killed: `128 + n`, a negated signal, a relayed SIGKILL or SIGTERM. */
-const isSignalExit = (exitCode: number): boolean =>
+export const isSignalExit = (exitCode: number): boolean =>
   exitCode < 0 || exitCode > 128 || exitCode === 9 || exitCode === 15;
 
 /** Caps an evidence line so a one-line note stays one line. */

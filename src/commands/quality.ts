@@ -9,7 +9,7 @@ import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '..
 import { resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readBytes } from '../kernel/fs.js';
-import { isVerbose } from '../kernel/log.js';
+import { info, isVerbose } from '../kernel/log.js';
 import { lintReportJson, lintVerdict, renderLintReport } from '../lint/report.js';
 import { runLint } from '../lint/run.js';
 import { checkoutEngine, lintSubject, mutationRoots, typeCacheDir } from '../mode/changes.js';
@@ -116,6 +116,11 @@ export const lint = defineCommand({
       });
       const verdict = lintVerdict(report, maxWarnings);
       for (const line of renderLintReport(report, verdict, isVerbose())) ctx.out.line(line);
+      const extraSteps = project.config.check.extraSteps ?? [];
+      if (verdict.pass && extraSteps.length > 0) {
+        const names = extraSteps.map((entry) => entry.name).join(', ');
+        info(`Note: check.extraSteps (${names}) run only in "fireforge check" and the gate.`);
+      }
       ctx.out.json(lintReportJson(report, verdict));
       if (!verdict.pass) {
         throw new FireForgeError('lint-failed', `Lint failed: ${verdict.reason ?? ''}.`, {

@@ -169,4 +169,21 @@ describe('fireforge test --affected', () => {
     expect(listed.stdout).toContain(`${Y}  (explicit)`);
     expect(await pool()).toEqual([]);
   }, 60_000);
+
+  it('refuses --affected when selected files exceed --max and rejects --max with --list', async () => {
+    const made = await project();
+    await writeFile(
+      join(made.root, 'src', DIR, 'browser.toml'),
+      '[DEFAULT]\nprefs = ["x=1"]\n\n["browser_z.js"]\n\n["browser_y.js"]\n'
+    );
+
+    const capped = await cli(made, 'test', '--affected', '--max', '1');
+    expect(capped.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(capped.stderr).toContain('affected-limit');
+    expect(capped.stderr).toContain(`Widest fan-out: loads src/${DIR}/browser.toml (2)`);
+    expect(await pool()).toEqual([]);
+
+    const conflict = await cli(made, 'test', '--affected', '--max', '1', '--list');
+    expect(conflict.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+  }, 60_000);
 });

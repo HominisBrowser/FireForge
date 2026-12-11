@@ -15,8 +15,9 @@
  * Every answer errs toward "packaged": an entry whose install base is
  * unknown, or a symlink that does not resolve to the source, counts as a copy.
  */
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 
+import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
   listDir,
   pathInfo,
@@ -24,8 +25,13 @@ import {
   readTextIfExists,
   realPath,
   toPosixPath,
+  touchFile,
 } from '../kernel/fs.js';
 import { globToRegExp } from '../kernel/glob.js';
+import { info } from '../kernel/log.js';
+import { listTests, supportEntries } from '../mozbuild/testManifest.js';
+import { runMach } from './mach.js';
+import type { Workspace } from './workspace.js';
 
 /** How a source file reaches the built browser. */
 export type Delivery =
@@ -239,6 +245,37 @@ export async function deliveryOf(
   return 'live';
 }
 
+/** Reads and caches the `_test_files` install index for an object directory. */
+async function readTestManifestIndex(
+  engineDir: string,
+  objDir: string
+): Promise<{ index: InstallIndex; mtimeMs: number } | undefined> {
+  const manifestPath = join(objDir, '_build_manifests', 'install', TEST_MANIFEST);
+  const info = await pathInfo(manifestPath);
+  if (info === undefined) return undefined;
+  const sig = `${info.mtimeMs}:${info.size}`;
+  const key = `${engineDir}\0${objDir}`;
+  let index =
+    testManifestCache.get(key)?.sig === sig ? testManifestCache.get(key)?.index : undefined;
+  if (index === undefined) {
+    const content = await readTextIfExists(manifestPath);
+    if (content === undefined) return undefined;
+    const roots = [...new Set([toPosixPath(engineDir), toPosixPath(await realPath(engineDir))])];
+    index = { files: new Map(), patterns: [] };
+    parse(index, content, roots, { base: join(objDir, '_tests'), atTest: true });
+    testManifestCache.set(key, { sig, index });
+  }
+  return { index, mtimeMs: info.mtimeMs };
+}
+
+/** Whether `resolved` installs `path` either directly or through a pattern. */
+const indexHas = (resolved: InstallIndex, path: string): boolean =>
+  resolved.files.has(path) ||
+  resolved.patterns.some(
+    (entry) =>
+      path.startsWith(`${entry.base}/`) && entry.pattern.test(path.slice(entry.base.length + 1))
+  );
+
 /**
  * The planned test files the object directory does not install under
  * `_tests`: the manifest `mach test` installs from names every test file one
@@ -256,28 +293,145 @@ export async function testsUnknownToBuild(
   tests: readonly string[]
 ): Promise<string[]> {
   if (tests.length === 0) return [];
-  const manifestPath = join(objDir, '_build_manifests', 'install', TEST_MANIFEST);
-  const info = await pathInfo(manifestPath);
-  if (info === undefined) return [];
-  const sig = `${info.mtimeMs}:${info.size}`;
-  const key = `${engineDir}\0${objDir}`;
-  let index =
-    testManifestCache.get(key)?.sig === sig ? testManifestCache.get(key)?.index : undefined;
-  if (index === undefined) {
-    const content = await readTextIfExists(manifestPath);
-    if (content === undefined) return [];
-    const roots = [...new Set([toPosixPath(engineDir), toPosixPath(await realPath(engineDir))])];
-    index = { files: new Map(), patterns: [] };
-    parse(index, content, roots, { base: join(objDir, '_tests'), atTest: true });
-    testManifestCache.set(key, { sig, index });
+  const loaded = await readTestManifestIndex(engineDir, objDir);
+  if (loaded === undefined) return [];
+  return tests.filter((test) => !indexHas(loaded.index, test));
+}
+
+/** Test manifest file names that `TestManifestBackend` reads in a test directory. */
+const isTestManifestName = (name: string): boolean =>
+  (name.endsWith('.toml') || name.endsWith('.ini')) &&
+  name !== 'Cargo.toml' &&
+  name !== 'pyproject.toml';
+
+/** Per-process record of manifests already regenerated at a given `(mtimeMs, size)` signature so structural mismatches never loop. */
+const regeneratedManifests = new Map<string, string>();
+
+/** Records that `manifests` in `engineDir` were just regenerated for `objDir` so unchanged manifests are not retried in a loop. */
+export async function markTestManifestsRegenerated(
+  engineDir: string,
+  objDir: string,
+  manifests: readonly string[]
+): Promise<void> {
+  for (const relManifest of manifests) {
+    const info = await pathInfo(join(engineDir, relManifest));
+    if (info !== undefined) {
+      regeneratedManifests.set(`${objDir}\0${relManifest}`, `${info.mtimeMs}:${info.size}`);
+    }
   }
-  const resolved = index;
-  return tests.filter(
-    (test) =>
-      !resolved.files.has(test) &&
-      !resolved.patterns.some(
-        (entry) =>
-          test.startsWith(`${entry.base}/`) && entry.pattern.test(test.slice(entry.base.length + 1))
-      )
-  );
+}
+
+/** Whether a manifest lists a concrete `support-files` file present in `engineDir` but absent from `_test_files`. */
+async function hasMissingSupportFile(
+  engineDir: string,
+  dir: string,
+  relManifest: string,
+  text: string,
+  index: InstallIndex
+): Promise<boolean> {
+  for (const item of supportEntries(relManifest, text)) {
+    if (item.key !== 'support-files') continue;
+    const written = item.entry;
+    if (written.startsWith('!') || /[*?@[\]{}]/.test(written) || written.endsWith('/')) continue;
+    const rooted = written.startsWith('/');
+    const bare = rooted ? written.replace(/^\/+/, '') : written;
+    const resolved = posix.normalize(rooted ? bare : posix.join(dir, bare));
+    if (resolved === '' || resolved === '.' || resolved === '..' || resolved.startsWith('../')) {
+      continue;
+    }
+    if (!indexHas(index, resolved)) {
+      const targetInfo = await pathInfo(join(engineDir, resolved));
+      if (targetInfo?.kind === 'file') return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Test manifests of planned test directories that list at least one planned
+ * test and have changed since the `TestManifest` backend was last generated,
+ * or that list a concrete `support-files` file (excluding `!` deferred
+ * installs and directories) present in `engineDir` yet missing from
+ * `_build_manifests/install/_test_files`.
+ */
+export async function staleTestManifests(
+  engineDir: string,
+  objDir: string,
+  tests: readonly string[]
+): Promise<string[]> {
+  if (tests.length === 0) return [];
+  const loaded = await readTestManifestIndex(engineDir, objDir);
+  if (loaded === undefined) return [];
+  const backendStamp = await pathInfo(join(objDir, 'backend.TestManifestBackend'));
+  if (backendStamp === undefined) return [];
+  const backendMtimeMs = Math.max(loaded.mtimeMs, backendStamp.mtimeMs);
+  const byDir = new Map<string, Set<string>>();
+  for (const test of tests) {
+    const dir = posix.dirname(test);
+    if (dir === '.' || dir === '') continue;
+    const set = byDir.get(dir) ?? new Set<string>();
+    set.add(test);
+    byDir.set(dir, set);
+  }
+  const stale: string[] = [];
+  for (const [dir, planned] of byDir) {
+    const absDir = join(engineDir, dir);
+    for (const entry of await listDir(absDir)) {
+      if (entry.kind !== 'file' || !isTestManifestName(entry.name)) continue;
+      const relManifest = `${dir}/${entry.name}`;
+      const absManifest = join(absDir, entry.name);
+      const text = await readTextIfExists(absManifest);
+      if (text === undefined) continue;
+      if (!listTests(relManifest, text).some((listed) => planned.has(listed))) continue;
+      const stat = await pathInfo(absManifest);
+      const sig = stat === undefined ? undefined : `${stat.mtimeMs}:${stat.size}`;
+      if (sig !== undefined && regeneratedManifests.get(`${objDir}\0${relManifest}`) === sig) {
+        continue;
+      }
+      if (
+        (stat !== undefined && stat.mtimeMs > backendMtimeMs) ||
+        (await hasMissingSupportFile(engineDir, dir, relManifest, text, loaded.index))
+      ) {
+        stale.push(relManifest);
+      }
+    }
+  }
+  return stale;
+}
+
+/**
+ * Generates the test backend when planned tests are unknown to the build or
+ * when a manifest listing a planned test is stale, awaiting `idle` first.
+ */
+export async function ensureTestManifests(
+  workspace: Workspace,
+  paths: readonly string[],
+  idle: () => Promise<void>
+): Promise<void> {
+  const unknown = await testsUnknownToBuild(workspace.engineDir, workspace.objDir, paths);
+  const stale =
+    unknown.length === 0
+      ? await staleTestManifests(workspace.engineDir, workspace.objDir, paths)
+      : [];
+  if (unknown.length === 0 && stale.length === 0) return;
+  await idle();
+  const items = unknown.length > 0 ? unknown : stale;
+  const shown = `${items.slice(0, 3).join(', ')}${items.length > 3 ? ', ...' : ''}`;
+  const label =
+    unknown.length > 0
+      ? `${unknown.length} planned test file(s) unknown to the build`
+      : `${stale.length} changed test manifest(s)`;
+  info(`Generating the test backend for ${label} (${shown}) so the harness installs them.`);
+  const result = await runMach(workspace, ['build-backend', '--backend', 'TestManifest']);
+  if (result.exitCode !== 0) {
+    throw new FireForgeError(
+      'test-install-failed',
+      `mach build-backend --backend TestManifest exited ${result.exitCode}, so the updated test files cannot be installed: ${items.join(', ')}`,
+      { exitCode: ExitCode.GENERAL_ERROR, hint: 'Run "fireforge build" and then the tests again.' }
+    );
+  }
+  if (stale.length > 0) {
+    await markTestManifestsRegenerated(workspace.engineDir, workspace.objDir, stale);
+    await touchFile(join(workspace.objDir, 'backend.TestManifestBackend')).catch(() => undefined);
+  }
 }

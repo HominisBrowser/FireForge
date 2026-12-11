@@ -336,7 +336,11 @@ describe('scenes.recheckChanged', () => {
     volatile: 0,
   });
 
-  const makeSceneProject = (scenesDir: string, withValidate = false): Project =>
+  const makeSceneProject = (
+    scenesDir: string,
+    withValidate = false,
+    recheckChangedMax?: number
+  ): Project =>
     ({
       ...project,
       config: {
@@ -346,7 +350,11 @@ describe('scenes.recheckChanged', () => {
               id: 'a',
               files: ['a.js'],
               deep: false,
-              scenes: { dir: scenesDir, recheckChanged: true },
+              scenes: {
+                dir: scenesDir,
+                recheckChanged: true,
+                ...(recheckChangedMax === undefined ? {} : { recheckChangedMax }),
+              },
               ...(withValidate
                 ? { validate: { command: ['node', 'judge.mjs', '{artifacts}'] } }
                 : {}),
@@ -403,5 +411,30 @@ describe('scenes.recheckChanged', () => {
     expect(await readFile(join(dir(), 'lane-a-recheck-first', 'manifest.jsonl'), 'utf8')).toBe(
       '{"name":"s1"}\n'
     );
+  });
+
+  it('skips recheck when changed scenes exceed the default cap of 15 and reruns when recheckChangedMax is 0', async () => {
+    const many = { ...counts(16), before: 20, after: 20, same: 4 };
+    const artifacts = join(dir(), 'lane-capped');
+    await ensureDir(join(artifacts, 'captures'));
+    state.scenes = [{ differing: 16, counts: many }];
+    const skipped = await runScene(makeSceneProject('{artifacts}/captures'), artifacts);
+    expect(skipped).toMatchObject({ pass: true, scenes: { differing: 16 } });
+    expect(state.events).toEqual(['tests']);
+
+    // recheckChangedMax: 0 means unlimited, so even 16 changed scenes trigger a recheck.
+    state.events = [];
+    const unlimitedArtifacts = join(dir(), 'lane-unlimited');
+    await ensureDir(join(unlimitedArtifacts, 'captures'));
+    state.scenes = [
+      { differing: 16, counts: many },
+      { differing: 0, counts: counts(0) },
+    ];
+    const rerun = await runScene(
+      makeSceneProject('{artifacts}/captures', false, 0),
+      unlimitedArtifacts
+    );
+    expect(rerun).toMatchObject({ pass: true, scenes: { differing: 0 } });
+    expect(state.events).toEqual(['tests', 'tests']);
   });
 });

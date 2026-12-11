@@ -11,6 +11,7 @@ import {
   greenFor,
   type GreenRun,
   judgeLabels,
+  judgeMutated,
   labelRefusal,
   matchesLabel,
   unaccounted,
@@ -19,6 +20,7 @@ import { labelOverlap } from './controlDiff.js';
 import type { TestPlan } from './plan.js';
 import type { AssertionFailure } from './rawLog.js';
 import type { TestRunResult } from './run.js';
+import { controlReport } from './verdict.js';
 
 const xpcshell: AssertionFailure = {
   assertion: 'test_wire_three_streams',
@@ -639,5 +641,353 @@ describe('adoptBaselines', () => {
         { crossWorkspace: true }
       )
     ).toEqual([]);
+  });
+});
+
+describe('judgeMutated with expectCrash', () => {
+  const base = { targets: ['a.js'], engine: 'tree', diff: 'hash', red: [], unexpected: [] };
+  const mutated = (partial: Record<string, unknown>): TestRunResult =>
+    ({
+      pass: false,
+      reason: 'crash',
+      plan: { repeat: 1 },
+      dispatches: [
+        {
+          run: 1,
+          exitCode: 1,
+          verdict: { kind: 'crash', failureLine: 'PROCESS-CRASH | t.js | application crashed' },
+          silentSegfault: false,
+          files: [],
+        },
+      ],
+      ...partial,
+    }) as unknown as TestRunResult;
+
+  it('catches positive crash evidence: crash markers, signal exits, CRASH status, silent segfaults, and crash-message failure lines', () => {
+    expect(
+      judgeMutated({ expect: [], allow: [], expectCrash: true }, mutated({}), base)
+    ).toMatchObject({ outcome: 'caught', expectCrash: true });
+
+    expect(
+      judgeMutated(
+        { expect: [], allow: [], expectCrash: true },
+        mutated({
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 139,
+              verdict: { kind: 'crash' },
+              silentSegfault: false,
+              files: [],
+            },
+          ],
+        }),
+        base
+      )
+    ).toMatchObject({ outcome: 'caught', expectCrash: true });
+
+    expect(
+      judgeMutated(
+        { expect: [], allow: [], expectCrash: true },
+        mutated({
+          reason: 'test-failures',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 1,
+              verdict: { kind: 'test-failures' },
+              silentSegfault: false,
+              files: [
+                {
+                  test: 't.js',
+                  started: true,
+                  finished: true,
+                  unexpected: true,
+                  status: 'CRASH',
+                  failures: [],
+                },
+              ],
+            },
+          ],
+        }),
+        base
+      )
+    ).toMatchObject({ outcome: 'caught', expectCrash: true });
+
+    expect(
+      judgeMutated(
+        { expect: [], allow: [], expectCrash: true },
+        mutated({
+          reason: 'test-failures',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 1,
+              verdict: { kind: 'test-failures' },
+              silentSegfault: false,
+              files: [
+                {
+                  test: 't.js',
+                  started: true,
+                  finished: true,
+                  unexpected: true,
+                  status: 'FAIL',
+                  message: 'xpcshell return code: -11',
+                  failures: [
+                    {
+                      assertion: 't.js',
+                      status: 'FAIL',
+                      expected: 'PASS',
+                      message: 'PROCESS-CRASH | t.js | SIGSEGV',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        base
+      )
+    ).toMatchObject({ outcome: 'caught', expectCrash: true });
+
+    expect(
+      judgeMutated(
+        { expect: [], allow: [], expectCrash: true },
+        mutated({
+          reason: 'test-failures',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 0,
+              verdict: { kind: 'test-failures' },
+              silentSegfault: true,
+              files: [],
+            },
+          ],
+        }),
+        base
+      )
+    ).toMatchObject({ outcome: 'caught', expectCrash: true });
+  });
+
+  it('rejects passes, timeouts, harness glitches without crash evidence, unstarted files, and plain JS exceptions', () => {
+    expect(
+      judgeMutated({ expect: [], allow: [], expectCrash: true }, mutated({ pass: true }), base)
+    ).toMatchObject({ outcome: 'missed' });
+
+    for (const [label, partial, expectedWhy] of [
+      [
+        'bare reason=crash without crash evidence',
+        {
+          reason: 'crash',
+          dispatches: [
+            { run: 1, exitCode: 1, verdict: { kind: 'crash' }, silentSegfault: false, files: [] },
+          ],
+        },
+        'without crash evidence',
+      ],
+      [
+        'no-output timeout signature before any test started',
+        {
+          reason: 'crash',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 1,
+              verdict: {
+                kind: 'crash',
+                signature: {
+                  reason: 'no-output timeout before any test started',
+                  line: 'application timed out after 370 seconds with no output',
+                },
+              },
+              silentSegfault: false,
+              files: [],
+            },
+          ],
+        },
+        'timed out instead of crashing',
+      ],
+      [
+        'exit 0 without completed suite summary signature',
+        {
+          reason: 'crash',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 0,
+              verdict: {
+                kind: 'crash',
+                signature: {
+                  reason: 'the harness exited 0 without a completed suite summary',
+                  line: 'exit 0',
+                },
+              },
+              silentSegfault: false,
+              files: [],
+            },
+          ],
+        },
+        'without crash evidence',
+      ],
+      [
+        'assertion failure',
+        {
+          reason: 'test-failures',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 1,
+              verdict: { kind: 'test-failures' },
+              silentSegfault: false,
+              files: [
+                {
+                  test: 't.js',
+                  started: true,
+                  finished: true,
+                  unexpected: true,
+                  failures: [mochitest],
+                },
+              ],
+            },
+          ],
+        },
+        'failed assertions instead of crashing',
+      ],
+      [
+        'timedOut file',
+        {
+          reason: 'crash',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 15,
+              verdict: { kind: 'crash' },
+              silentSegfault: false,
+              files: [
+                {
+                  test: 't.js',
+                  started: true,
+                  finished: false,
+                  timedOut: true,
+                  unexpected: true,
+                  status: 'TIMEOUT',
+                  failures: [],
+                },
+              ],
+            },
+          ],
+        },
+        'timed out instead of crashing',
+      ],
+      [
+        'TIMEOUT status',
+        {
+          reason: 'test-failures',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 1,
+              verdict: { kind: 'test-failures' },
+              silentSegfault: false,
+              files: [
+                {
+                  test: 't.js',
+                  started: true,
+                  finished: true,
+                  unexpected: true,
+                  status: 'TIMEOUT',
+                  failures: [],
+                },
+              ],
+            },
+          ],
+        },
+        'timed out instead of crashing',
+      ],
+      [
+        'plain JS exception without crash marker',
+        {
+          reason: 'test-failures',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 1,
+              verdict: { kind: 'test-failures' },
+              silentSegfault: false,
+              files: [
+                {
+                  test: 't.js',
+                  started: true,
+                  finished: true,
+                  unexpected: true,
+                  status: 'FAIL',
+                  message: 'ReferenceError: x is not defined',
+                  failures: [],
+                },
+              ],
+            },
+          ],
+        },
+        'without crash evidence',
+      ],
+      [
+        'never-started file',
+        {
+          reason: 'test-failures',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 1,
+              verdict: { kind: 'test-failures' },
+              silentSegfault: false,
+              files: [
+                {
+                  test: 't.js',
+                  started: false,
+                  finished: false,
+                  unexpected: true,
+                  failures: [],
+                },
+              ],
+            },
+          ],
+        },
+        'did not start or finish',
+      ],
+    ] as const) {
+      const judged = judgeMutated(
+        { expect: [], allow: [], expectCrash: true },
+        mutated(partial),
+        base
+      );
+      expect(judged, label).toMatchObject({
+        outcome: 'wrong-red',
+        expectCrash: true,
+        why: expect.stringContaining(expectedWhy) as string,
+      });
+    }
+  });
+
+  it('uses crash-specific wording in controlReport when expectCrash is set', () => {
+    const caught = controlReport({
+      outcome: 'caught',
+      expectCrash: true,
+      targets: ['a.js'],
+    });
+    expect(caught.lines.at(-1)).toBe(
+      'Negative control caught: the mutated run crashed as expected.'
+    );
+    const wrongRed = controlReport({
+      outcome: 'wrong-red',
+      expectCrash: true,
+      targets: ['a.js'],
+      why: 'the mutated run timed out instead of crashing',
+    });
+    expect(wrongRed.lines.at(-1)).toContain('did not crash as expected');
+    expect(wrongRed.failure?.message).toContain(
+      'The negative control went red without crashing as expected'
+    );
+    expect(wrongRed.failure?.hint).toContain('--expect-crash');
   });
 });

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Workspace } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
+import { countWait, tallyingWaits } from '../kernel/lock.js';
 import type { Project } from '../project/project.js';
 import type { ControlSession, GreenRun } from '../test/control.js';
 import type { TestPlan } from '../test/plan.js';
@@ -696,5 +697,32 @@ describe('runControls with controls laid over clones of the application', () => 
       { id: 'control:c1', status: 'fail', blocked: 'inconclusive', control: 'inconclusive' },
     ]);
     expect(state.invalidated).toEqual(['c1']);
+  });
+
+  it('credits parked engineTurn wait time and inner lock waits to tallyingWaits so durationMs excludes both', async () => {
+    state.spare = false;
+    const waited: Record<string, number> = {};
+    await runControls([control('c1', 'X'), control('c2', 'Y')], {
+      project: overlaid(2),
+      workspace: workspace('w1'),
+      waitMs: undefined,
+      greens: [],
+      run: async (entry, _ws, session) => {
+        const { value, waitedMs } = await tallyingWaits(async () => {
+          await session.engineTurn?.(async () => {
+            if (entry.id === 'control:c2') countWait(Date.now() - 500);
+            await new Promise((resolve) => setTimeout(resolve, 40));
+          });
+          return passed(entry.id);
+        });
+        waited[entry.id] = waitedMs;
+        return value;
+      },
+      hasRoom: () => Promise.resolve(true),
+      reference: 'tree',
+      engineTree: () => Promise.resolve('tree'),
+    });
+    // Control c2 parked behind c1 (~40ms) AND incurred a 500ms lock wait inside body(): both credit waitedMs.
+    expect(waited['control:c2']).toBeGreaterThanOrEqual(520);
   });
 });

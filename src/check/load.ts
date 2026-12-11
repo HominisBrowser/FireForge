@@ -7,7 +7,13 @@
 import { readHostConfig, readHostLocks } from '../engine/hostLocks.js';
 import { listWorkspaces } from '../engine/pool.js';
 import type { HostPaths } from '../project/project.js';
-import { type Busiest, busiestOutsider, type LoadSample, sampleLoad } from './hostLoad.js';
+import {
+  type Busiest,
+  busiestOutsider,
+  type LoadSample,
+  type PeakLoad,
+  sampleLoad,
+} from './hostLoad.js';
 import { readCallMs } from './hostSpeed.js';
 import type { GateLoad } from './record.js';
 
@@ -95,20 +101,81 @@ export function hostLoad(host: HostPaths): LoadSources {
 
 const rounded = (value: number): number => Math.round(value * 100) / 100;
 
+/** Default interval for mid-entry host-load sampling (15s). */
+const PEAK_SAMPLE_MS = 15_000;
+
 /**
- * The host load over an entry, from the sample taken when it started and one
- * taken now. The busiest process outside this command is named only when the
- * load was above the CPU count at either end; the other FireForge commands
- * at work and the speed reading are taken whatever the load, and where the
- * platform has no load average they stand alone.
+ * Periodically samples the host's one-minute load average while an entry runs,
+ * returning the highest mid-entry reading on `stop()`. The timer is unref'd so
+ * it never keeps the process alive.
+ */
+export function watchPeakLoad(
+  startedAt: number,
+  options: { intervalMs?: number; sample?: () => LoadSample | undefined; now?: () => number } = {}
+): { stop: () => PeakLoad | undefined } {
+  const read = options.sample ?? sampleLoad;
+  const now = options.now ?? Date.now;
+  let peak: PeakLoad | undefined;
+  const tick = (): void => {
+    try {
+      const current = read();
+      if (current === undefined) return;
+      if (peak === undefined || current.load > peak.load) {
+        peak = { load: current.load, at: Math.max(0, Math.round((now() - startedAt) / 1000)) };
+      }
+    } catch {
+      // A sample failure never disturbs the entry.
+    }
+  };
+  const timer = setInterval(tick, options.intervalMs ?? PEAK_SAMPLE_MS);
+  timer.unref();
+  return {
+    stop: () => {
+      clearInterval(timer);
+      return peak;
+    },
+  };
+}
+
+/** Computes rounded load fields and high-load flag from start, end, and optional mid-entry peak. */
+function loadMetrics(
+  start: LoadSample | undefined,
+  end: LoadSample | undefined,
+  peak: PeakLoad | undefined
+): { fields: Partial<GateLoad>; high: boolean } {
+  if (start === undefined || end === undefined) return { fields: {}, high: false };
+  const startRounded = rounded(start.load);
+  const endRounded = rounded(end.load);
+  const peakRounded = peak === undefined ? undefined : rounded(peak.load);
+  const showPeak = peakRounded !== undefined && peakRounded > Math.max(startRounded, endRounded);
+  const high = Math.max(start.load, end.load, peak?.load ?? 0) > end.cpus;
+  return {
+    high,
+    fields: {
+      cpus: end.cpus,
+      start: startRounded,
+      end: endRounded,
+      ...(showPeak && peak !== undefined ? { peak: peakRounded, peakAt: peak.at } : {}),
+    },
+  };
+}
+
+/**
+ * The host load over an entry, from the sample taken when it started, any
+ * mid-entry peak, and one taken now. The busiest process outside this command
+ * is named only when the load was above the CPU count; the other FireForge
+ * commands at work and the speed reading are taken whatever the load, and
+ * where the platform has no load average they stand alone.
  *
  * @param start - The sample from when the entry started
  * @param sources - Where samples come from
+ * @param peak - Optional mid-entry peak sample
  * @returns Undefined when nothing could be read
  */
 export async function attributeLoad(
   start: LoadSample | undefined,
-  sources: LoadSources
+  sources: LoadSources,
+  peak?: PeakLoad
 ): Promise<GateLoad | undefined> {
   const end = (() => {
     try {
@@ -117,15 +184,12 @@ export async function attributeLoad(
       return undefined;
     }
   })();
-  const load = start === undefined || end === undefined ? undefined : { start, end };
-  const high = load !== undefined && Math.max(load.start.load, load.end.load) > load.end.cpus;
+  const { fields, high } = loadMetrics(start, end, peak);
   const busiest = high ? await sources.busiest().catch(() => undefined) : undefined;
   const others = (await sources.others?.().catch(() => undefined)) ?? [];
   const speed = await sources.speed?.().catch(() => undefined);
   const note: GateLoad = {
-    ...(load === undefined
-      ? {}
-      : { cpus: load.end.cpus, start: rounded(load.start.load), end: rounded(load.end.load) }),
+    ...fields,
     ...(busiest === undefined ? {} : { busiest }),
     ...(others.length === 0 ? {} : { others }),
     ...(speed === undefined ? {} : speed),
@@ -144,9 +208,13 @@ export async function attributeLoad(
 export function renderLoad(load: GateLoad): string {
   const parts: string[] = [];
   if (load.cpus !== undefined && load.start !== undefined && load.end !== undefined) {
-    const high = Math.max(load.start, load.end) > load.cpus;
+    const high = Math.max(load.start, load.end, load.peak ?? 0) > load.cpus;
+    const peakText =
+      load.peak === undefined
+        ? ''
+        : `, peak ${load.peak}${load.peakAt === undefined ? '' : ` at ${load.peakAt}s`}`;
     parts.push(
-      `host load ${load.start} at the start, ${load.end} at the end, on ${load.cpus} CPUs${high ? ' (above the CPU count)' : ''}`
+      `host load ${load.start} at the start${peakText}, ${load.end} at the end, on ${load.cpus} CPUs${high ? ' (above the CPU count)' : ''}`
     );
   }
   if (load.busiest !== undefined) {

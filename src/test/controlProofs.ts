@@ -41,6 +41,8 @@ const proofSchema = s.object({
   assertions: s.array(s.string()),
   /** The labels of reds it allowed without requiring them; absent reads as none. */
   allowed: s.array(s.string()).optional(),
+  /** Whether the control expected a process crash rather than named assertions. */
+  expectCrash: s.boolean().optional(),
   /** Whether the test ran with a window. */
   headed: s.boolean(),
   /** What the run took from the lane its control names; absent for a control that names none. */
@@ -105,6 +107,7 @@ const identity = (proof: ControlProof): string =>
     proof.test,
     [...proof.assertions].sort(),
     [...(proof.allowed ?? [])].sort(),
+    proof.expectCrash === true,
     proof.headed,
     proof.tree,
     proof.tool,

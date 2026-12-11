@@ -34,13 +34,13 @@ import { isInside, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
-import { warn } from '../kernel/log.js';
+import { info, warn } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { Project } from '../project/project.js';
 import type { ControlResult } from './control.js';
 import { type ControlProof, shareControlProofs } from './controlProofs.js';
-import type { GtestControlResult } from './gtest.js';
-import type { TestPlan } from './plan.js';
+import { DEFAULT_GTEST_TIMEOUT_MS, type GtestControlResult, type GtestPlan } from './gtest.js';
+import { normalizeRequest, type TestPlan } from './plan.js';
 
 /** Runs of one control that stay in the record. */
 const KEPT_PER_CONTROL = 3;
@@ -65,6 +65,8 @@ const runSchema = s.object({
   expect: s.array(s.string()),
   /** Labels of reds the control allowed without requiring them; absent reads as none. */
   allow: s.array(s.string()).optional(),
+  /** Whether the control expected a process crash rather than named assertions. */
+  expectCrash: s.boolean().optional(),
   against: s.object({
     /** The checked-out commit and its tree, when the working tree was clean. */
     commit: s.string().optional(),
@@ -153,8 +155,11 @@ async function diffIdentity(
  * tests, with or without a window, and nothing that changes how they run.
  */
 function isPlainPlan(plan: TestPlan): boolean {
+  const dispatch = plan.dispatch ?? 'shards';
+  const plainDispatch =
+    dispatch === 'shards' || (dispatch === 'one-browser' && plan.tests.length === 1);
   return (
-    (plan.dispatch ?? 'shards') === 'shards' &&
+    plainDispatch &&
     plan.chunks === undefined &&
     plan.repeat === 1 &&
     plan.shuffle === undefined &&
@@ -202,52 +207,79 @@ export function controlPin(project: Pick<Project, 'config'>): string {
 const sameLabels = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && [...a].sort().every((value, index) => value === [...b].sort()[index]);
 
-/**
- * The declared control a caught run proves: the one it ran as, or for a run
- * without an ID the one whose diff, test and labels it repeats.
- */
-function provenControl(project: Project, run: ControlRun): string | undefined {
-  const [test] = run.tests;
-  if (test === undefined || run.tests.length !== 1) return undefined;
-  const declared = project.config.gate?.controls ?? [];
-  // A run under another plan (an environment, a pref, a repetition) proves something else.
-  if (run.plain !== true) return undefined;
-  return declared.find((control) =>
-    run.id === undefined
-      ? toPosixPath(control.diff).replace(/^\.\//, '') === run.diff.path &&
-        controlTarget(control) === test &&
-        sameLabels(control.assertions, run.expect) &&
-        sameLabels(control.allowed ?? [], run.allow ?? [])
-      : control.id === run.id
-  )?.id;
-}
+/** Canonicalizes a control target string (`<test>` or `gtest:<filter>`) for matching. */
+export const normalizeControlTarget = (target: string): string => {
+  if (target.startsWith('gtest:')) return target;
+  try {
+    return normalizeRequest(target);
+  } catch {
+    return toPosixPath(target).replace(/^\.\//, '');
+  }
+};
 
-function proofEntry(
+/** Whether a gtest plan matches the default gate control plan (no extra env, timeout, or repeats). */
+const isPlainGtestPlan = (plan: GtestPlan): boolean =>
+  plan.repeat === 1 &&
+  plan.timeoutMs === DEFAULT_GTEST_TIMEOUT_MS &&
+  Object.keys(plan.env).length === 0;
+
+/**
+ * The declared controls a caught run proves: the one it ran as, or for a run
+ * without an ID every declared control whose diff, test, labels, crash mode,
+ * window and lane it repeats.
+ */
+function provenControls(
   project: Project,
   run: ControlRun
-): { id: string; proof: ControlProof } | undefined {
+): NonNullable<NonNullable<Project['config']['gate']>['controls']> {
+  const [rawTest] = run.tests;
+  if (rawTest === undefined || run.tests.length !== 1) return [];
+  const declared = project.config.gate?.controls ?? [];
+  // A run under another plan (an environment, a pref, a repetition) proves something else.
+  if (run.plain !== true) return [];
+  if (run.id !== undefined) {
+    const own = declared.find((control) => control.id === run.id);
+    return own === undefined ? [] : [own];
+  }
+  const test = normalizeControlTarget(rawTest);
+  return declared.filter(
+    (control) =>
+      toPosixPath(control.diff).replace(/^\.\//, '') === run.diff.path &&
+      normalizeControlTarget(controlTarget(control)) === test &&
+      sameLabels(control.assertions ?? [], run.expect) &&
+      sameLabels(control.allowed ?? [], run.allow ?? []) &&
+      (control.expectCrash === true) === (run.expectCrash === true) &&
+      control.headed === (run.headed === true) &&
+      run.lane === undefined &&
+      control.lane === undefined
+  );
+}
+
+function proofEntries(project: Project, run: ControlRun): { id: string; proof: ControlProof }[] {
   const { tree, commit } = run.against;
   const [test] = run.tests;
-  if (run.outcome !== 'caught' || tree === undefined) return undefined;
-  if (test === undefined || run.diff.hash === '' || run.tool === undefined) return undefined;
-  const id = provenControl(project, run);
-  if (id === undefined) return undefined;
-  return {
-    id,
+  const { tool } = run;
+  if (run.outcome !== 'caught' || tree === undefined) return [];
+  if (test === undefined || run.diff.hash === '' || tool === undefined) return [];
+  const matched = provenControls(project, run);
+  if (matched.length === 0) return [];
+  return matched.map((control) => ({
+    id: control.id,
     proof: {
       diff: run.diff.hash,
-      test,
+      test: controlTarget(control),
       assertions: run.expect,
       ...((run.allow ?? []).length === 0 ? {} : { allowed: run.allow }),
+      ...(run.expectCrash === true ? { expectCrash: true } : {}),
       headed: run.headed === true,
       ...(run.lane === undefined ? {} : { lane: run.lane }),
       tree,
       ...(commit === undefined ? {} : { commit }),
-      tool: run.tool,
+      tool,
       pin: run.pin ?? controlPin(project),
       at: run.at,
     },
-  };
+  }));
 }
 
 /** Shares a batch of caught control runs in one ref update instead of one CAS write per control. */
@@ -260,11 +292,11 @@ export async function shareControlRuns(
     if (repository === undefined || runs.length === 0) return;
     const grouped: Record<string, ControlProof[]> = {};
     for (const run of runs) {
-      const built = proofEntry(project, run);
-      if (built === undefined) continue;
-      const list = grouped[built.id] ?? [];
-      list.push(built.proof);
-      grouped[built.id] = list;
+      for (const built of proofEntries(project, run)) {
+        const list = grouped[built.id] ?? [];
+        list.push(built.proof);
+        grouped[built.id] = list;
+      }
     }
     const count = Object.keys(grouped).length;
     if (count === 0) return;
@@ -284,10 +316,30 @@ export async function shareControlRuns(
 async function shareControlRun(project: Project, run: ControlRun): Promise<void> {
   try {
     const repository = project.checkout.worktree;
-    const built = repository === undefined ? undefined : proofEntry(project, run);
-    if (repository === undefined || built === undefined) return;
-    if (!(await shareControlProofs(repository, { [built.id]: [built.proof] }))) {
-      warn(`The proof of control ${built.id} was not shared with the other worktrees.`);
+    if (repository === undefined) return;
+    const entries = proofEntries(project, run);
+    if (entries.length === 0) {
+      if (run.source === 'test' && run.outcome === 'caught' && run.against.tree === undefined) {
+        const matching = provenControls(project, run).map((control) => control.id);
+        if (matching.length > 0) {
+          info(
+            `Control proof was not shared for declared control(s) (${matching.join(', ')}): commit or stash uncommitted changes first.`
+          );
+        }
+      }
+      return;
+    }
+    const grouped: Record<string, ControlProof[]> = {};
+    for (const entry of entries) {
+      const list = grouped[entry.id] ?? [];
+      list.push(entry.proof);
+      grouped[entry.id] = list;
+    }
+    const ids = Object.keys(grouped);
+    if (!(await shareControlProofs(repository, grouped))) {
+      warn(`The proof of control ${ids.join(', ')} was not shared with the other worktrees.`);
+    } else if (run.source === 'test' && run.id === undefined) {
+      info(`Recorded shared proof for declared control(s): ${ids.join(', ')}.`);
     }
   } catch (error: unknown) {
     warn(`The proof of a control was not shared: ${toError(error).message}`);
@@ -306,6 +358,8 @@ export interface ControlRunInput {
   expect: readonly string[];
   /** Labels of reds the control allowed without requiring them. */
   allow?: readonly string[] | undefined;
+  /** Whether the control expected a process crash rather than named assertions. */
+  expectCrash?: boolean | undefined;
   /** What a declared control's run took from the lane it names; its plan is then the gate's own. */
   lane?: string | undefined;
   result: ControlResult | GtestControlResult;
@@ -350,7 +404,7 @@ function resultExtras(
       extras.plain = lane !== undefined || isPlainPlan(result.mutated.plan);
     } else {
       extras.headed = false;
-      extras.plain = result.mutated.plan.repeat === 1;
+      extras.plain = isPlainGtestPlan(result.mutated.plan);
     }
   }
   return extras;
@@ -385,6 +439,7 @@ export async function recordControlRun(
       tests: [...input.tests],
       expect: [...input.expect],
       ...((input.allow ?? []).length === 0 ? {} : { allow: [...(input.allow ?? [])] }),
+      ...(input.expectCrash === true ? { expectCrash: true } : {}),
       against: {
         ...(checkout === undefined ? {} : { commit: checkout.commit, tree: checkout.tree }),
         ...(input.result.engine === undefined ? {} : { engine: input.result.engine }),

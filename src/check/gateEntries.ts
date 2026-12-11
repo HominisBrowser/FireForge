@@ -10,6 +10,7 @@ import { usageError } from '../cli/command.js';
 import {
   ARTIFACTS_PLACEHOLDER,
   controlTarget,
+  DEFAULT_RECHECK_CHANGED_MAX,
   type GateConfig,
   type GateLane,
   LANE_PLACEHOLDER,
@@ -404,6 +405,13 @@ async function judgeLaneScenes(
     scenes.counts.added === 0 &&
     scenes.counts.removed === 0
   ) {
+    const max = sceneLane.scenes.recheckChangedMax ?? DEFAULT_RECHECK_CHANGED_MAX;
+    if (max > 0 && scenes.counts.changed > max) {
+      info(
+        `scenes: ${id} had ${scenes.counts.changed} changed scene(s), above recheckChangedMax (${max}); skipping re-capture.`
+      );
+      return { scenes };
+    }
     info(
       `scenes: ${id} had ${scenes.counts.changed} changed scene(s) with recheckChanged enabled; re-running capture once to verify.`
     );
@@ -580,7 +588,7 @@ function gtestControl(project: Project, declared: Control): Declared['run'] {
           { filters: [filter] },
           {
             diff,
-            expect: declared.assertions,
+            expect: declared.assertions ?? [],
             ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
             roots: await mutationRoots(project),
           },
@@ -609,7 +617,7 @@ function gtestControl(project: Project, declared: Control): Declared['run'] {
       id: declared.id,
       diff,
       tests: [controlTarget(declared)],
-      expect: declared.assertions,
+      expect: declared.assertions ?? [],
       allow: declared.allowed,
       result,
       against: head,
@@ -636,8 +644,9 @@ function control(project: Project, declared: Control, way: ControlWay): Declared
       plan,
       {
         diff,
-        expect: declared.assertions,
+        expect: declared.assertions ?? [],
         ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
+        ...(declared.expectCrash === true ? { expectCrash: true } : {}),
         roots: await mutationRoots(project),
         overlay: project.config.gate?.controlOverlay ?? 'off',
       },
@@ -657,8 +666,9 @@ function control(project: Project, declared: Control, way: ControlWay): Declared
       id: declared.id,
       diff,
       tests: [controlTarget(declared)],
-      expect: declared.assertions,
+      expect: declared.assertions ?? [],
       allow: declared.allowed,
+      ...(declared.expectCrash === true ? { expectCrash: true } : {}),
       lane: way.key,
       result,
       against: head,
@@ -768,8 +778,9 @@ export function declaredEntries(project: Project): Declared[] {
           });
           await preflightControl(project, {
             diff: entry.diff,
-            expect: entry.assertions,
+            expect: entry.assertions ?? [],
             allow: entry.allowed,
+            expectCrash: entry.expectCrash === true,
             tests: entry.test === undefined ? [] : [entry.test],
             roots: await roots,
             engine: await engine,

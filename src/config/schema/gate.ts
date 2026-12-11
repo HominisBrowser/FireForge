@@ -245,6 +245,9 @@ function renamesProblem(renames: Readonly<Record<string, string>> | undefined): 
     : `renames ${chained[0]} to ${chained[1]}, which it renames again: name the final scene`;
 }
 
+/** Default cap on changed scenes that trigger `scenes.recheckChanged`. */
+export const DEFAULT_RECHECK_CHANGED_MAX = 15;
+
 const scenesSchema = s.object({
   dir: s
     .string({ pattern: /\S/, format: `a path starting ${ARTIFACTS_PLACEHOLDER}` })
@@ -314,6 +317,12 @@ const scenesSchema = s.object({
       'When true and a passing lane has only changed scenes (no added, removed or resized), re-run the capture once to clear transient paint flakes'
     )
     .default(false),
+  recheckChangedMax: s
+    .int({ min: 0 })
+    .describe(
+      'Most changed scenes recheckChanged will re-run the capture for (0 means no limit, default 15); above this, skip the re-run and report the first pass'
+    )
+    .optional(),
 });
 
 /** What a lane declares neutral that it does not set: a name not in its env, or an upload directory it has none of. */
@@ -394,13 +403,20 @@ const controlObject = s.object({
     .describe('googletest filter that must catch it (alternative to test)')
     .optional(),
   assertions: s
-    .array(text, { min: 1 })
-    .describe('Labels of the reds it must produce, every one, and no other but those in allowed'),
+    .array(text)
+    .describe(
+      'Labels of the reds it must produce, every one, and no other but those in allowed (required unless expectCrash is true)'
+    )
+    .optional(),
   allowed: s
     .array(text, { min: 1 })
     .describe(
       'Labels of reds it may also produce and need not: a red they name is not held against it'
     )
+    .optional(),
+  expectCrash: s
+    .boolean()
+    .describe('The mutation must crash the test process rather than fail named assertions')
     .optional(),
   headed: s
     .boolean()
@@ -415,17 +431,29 @@ const controlObject = s.object({
 });
 
 const controlSchema = controlObject
-  .refine(({ test, gtest, headed, lane }) => {
+  .refine(({ test, gtest, headed, lane, expectCrash, assertions, allowed }) => {
     if ((test === undefined) === (gtest === undefined)) {
       return 'must set either test or gtest, not both';
     }
     if (gtest !== undefined && (headed || lane !== undefined)) {
       return 'a gtest control cannot set headed or lane';
     }
+    const labels = assertions ?? [];
+    if (expectCrash === true) {
+      if (gtest !== undefined) return 'a gtest control cannot set expectCrash';
+      if (labels.length > 0 || (allowed?.length ?? 0) > 0) {
+        return 'expectCrash cannot be combined with assertions or allowed';
+      }
+      return undefined;
+    }
+    if (labels.length === 0) {
+      return 'must name at least one assertion unless expectCrash is true';
+    }
     return undefined;
   })
   .refine(({ assertions, allowed }) => {
-    const both = (allowed ?? []).find((label) => assertions.includes(label));
+    const labels = assertions ?? [];
+    const both = (allowed ?? []).find((label) => labels.includes(label));
     return both === undefined
       ? undefined
       : `names ${JSON.stringify(both)} in both assertions and allowed; a label is either required or allowed`;

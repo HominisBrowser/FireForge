@@ -16,6 +16,13 @@ export interface LoadSample {
   cpus: number;
 }
 
+/** The highest mid-entry one-minute load average and when it was sampled. */
+export interface PeakLoad {
+  load: number;
+  /** Seconds into the entry when this peak was sampled. */
+  at: number;
+}
+
 /** A process using the CPU. */
 export interface Busiest {
   pid: number;

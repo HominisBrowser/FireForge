@@ -4,16 +4,22 @@
  * workspace the gate holds and in further built workspaces of the pool that
  * are free.
  *
- * The entries stand in one queue. A workspace has `gate.browsers` browsers
- * to give, one by default. It takes the first entry of the queue that fits
- * the browsers it has free, so nothing is dealt in advance and a slow entry
- * holds back no other: a lane or a stress run takes as many as it may spread
- * its files over, and an entry that runs alone (a headed or quiet one, a
- * native test entry) takes them all. A workspace that passes over such an
- * entry because it is not idle starts nothing further and runs it once its
- * entries at work have ended, unless another workspace was idle first, so
- * the entries that fit beside others never keep it waiting to the end. Where one entry runs at a time in one
- * workspace the queue is in the order declared; otherwise the entries that
+ * The entries run in up to two waves: non-quiet entries first (so they
+ * overlap with `check` and never contend with `withQuiet()`'s exclusive hold
+ * on host browser slots), followed by quiet entries once the non-quiet wave
+ * finishes. Because the wave barrier waits for every non-quiet entry before
+ * starting quiet entries, an idle workspace waits out the tail of the
+ * non-quiet wave rather than starting a quiet entry early. Within each wave,
+ * a workspace has `gate.browsers` browsers to give, one by default. It takes
+ * the first entry of the wave that fits the browsers it has free, so nothing
+ * is dealt in advance and a slow entry holds back no other: a lane or a
+ * stress run takes as many as it may spread its files over, and an entry that
+ * runs alone (a headed or quiet one, a native test entry) takes them all. A
+ * workspace that passes over such an entry because it is not idle starts
+ * nothing further and runs it once its entries at work have ended, unless
+ * another workspace was idle first, so the entries that fit beside others
+ * never keep it waiting to the end. Where one entry runs at a time in one
+ * workspace each wave keeps the order declared; otherwise the entries that
  * took longest when they last ran come first, so the longest does not start
  * last and run alone at the end. A spare workspace takes
  * entries only once it is prepared from the gate's commit as the spare of
@@ -146,9 +152,13 @@ export async function runQueue(
         `Gate: ${entries.length} entries run ${where}${many}, each taking the next when it is free; the output of each is printed whole when it ends.`
       );
     }
-    const queue = together ? longestFirst(entries, options.durations) : [...entries];
-    /** Entries a workspace is emptying for; another workspace that is idle first still takes them. */
-    const kept = new Set<Declared>();
+    const order = (batch: readonly Declared[]): Declared[] =>
+      together ? longestFirst(batch, options.durations) : [...batch];
+    const nonQuiet = entries.filter((entry) => entry.quiet !== true);
+    const quiet = entries.filter((entry) => entry.quiet === true);
+    // Non-quiet entries run in a first wave so they overlap with `check` and never
+    // ping-pong against `withQuiet()`'s exclusive hold on host browser slots.
+    const waves = [nonQuiet, quiet].filter((wave) => wave.length > 0).map(order);
     let stopped = false;
     const one = (entry: Declared, workspace: Workspace): Promise<GateEntry> => {
       if (!together) return options.run(entry, workspace);
@@ -161,71 +171,79 @@ export async function runQueue(
           (kept === undefined ? 'they could not be written to a file.' : `they are in ${kept}.`),
       });
     };
-    const work = async (workspace: Workspace): Promise<void> => {
-      let free = browsers;
-      let waiting: Declared | undefined;
-      let failure: unknown;
-      const atWork = new Set<Promise<void>>();
-      const start = (entry: Declared): void => {
-        const takes = cost(entry);
-        free -= takes;
-        const running: Promise<void> = one(entry, workspace)
-          .then(
-            (result) => {
-              done.set(entry.id, result);
-            },
-            (error: unknown) => {
-              stopped = true;
-              failure ??= error;
-            }
-          )
-          .finally(() => {
-            free += takes;
-            atWork.delete(running);
-          });
-        atWork.add(running);
+    const runWave = async (queue: Declared[]): Promise<void> => {
+      /** Entries a workspace is emptying for; another workspace that is idle first still takes them. */
+      const kept = new Set<Declared>();
+      const work = async (workspace: Workspace): Promise<void> => {
+        let free = browsers;
+        let waiting: Declared | undefined;
+        let failure: unknown;
+        const atWork = new Set<Promise<void>>();
+        const start = (entry: Declared): void => {
+          const takes = cost(entry);
+          free -= takes;
+          const running: Promise<void> = one(entry, workspace)
+            .then(
+              (result) => {
+                done.set(entry.id, result);
+              },
+              (error: unknown) => {
+                stopped = true;
+                failure ??= error;
+              }
+            )
+            .finally(() => {
+              free += takes;
+              atWork.delete(running);
+            });
+          atWork.add(running);
+        };
+        /** The next entry this workspace starts now, taken from the queue. */
+        const next = (): Declared | undefined => {
+          // Another workspace that was idle first has taken it.
+          if (waiting !== undefined && !queue.includes(waiting)) waiting = undefined;
+          if (waiting !== undefined && free < browsers) return undefined;
+          const index =
+            waiting === undefined
+              ? queue.findIndex((entry) => cost(entry) <= free)
+              : queue.indexOf(waiting);
+          const [entry] = index < 0 ? [] : queue.splice(index, 1);
+          if (entry !== undefined) {
+            kept.delete(entry);
+            waiting = undefined;
+            return entry;
+          }
+          // The first entry that needs a whole workspace and has none emptying for it gets this one.
+          waiting = queue.find((entry) => cost(entry) === browsers && !kept.has(entry));
+          if (waiting !== undefined) kept.add(waiting);
+          return undefined;
+        };
+        while (!stopped) {
+          // An interrupt can arrive while the entry before was being saved, before any sibling has recorded it.
+          if (isShuttingDown()) {
+            stopped = true;
+            failure ??= interrupted();
+            break;
+          }
+          const entry = next();
+          if (entry !== undefined) {
+            start(entry);
+            continue;
+          }
+          if (atWork.size === 0) break;
+          await Promise.race(atWork);
+        }
+        await Promise.all(atWork);
+        if (failure !== undefined) throw toError(failure);
       };
-      /** The next entry this workspace starts now, taken from the queue. */
-      const next = (): Declared | undefined => {
-        // Another workspace that was idle first has taken it.
-        if (waiting !== undefined && !queue.includes(waiting)) waiting = undefined;
-        if (waiting !== undefined && free < browsers) return undefined;
-        const index =
-          waiting === undefined
-            ? queue.findIndex((entry) => cost(entry) <= free)
-            : queue.indexOf(waiting);
-        const [entry] = index < 0 ? [] : queue.splice(index, 1);
-        if (entry !== undefined) {
-          kept.delete(entry);
-          waiting = undefined;
-          return entry;
-        }
-        // The first entry that needs a whole workspace and has none emptying for it gets this one.
-        waiting = queue.find((entry) => cost(entry) === browsers && !kept.has(entry));
-        if (waiting !== undefined) kept.add(waiting);
-        return undefined;
-      };
-      while (!stopped) {
-        // An interrupt can arrive while the entry before was being saved, before any sibling has recorded it.
-        if (isShuttingDown()) {
-          stopped = true;
-          failure ??= interrupted();
-          break;
-        }
-        const entry = next();
-        if (entry !== undefined) {
-          start(entry);
-          continue;
-        }
-        if (atWork.size === 0) break;
-        await Promise.race(atWork);
-      }
-      await Promise.all(atWork);
-      if (failure !== undefined) throw toError(failure);
+      const ended = await Promise.allSettled(workspaces.map(work));
+      const failed = ended.find((result) => result.status === 'rejected');
+      if (failed !== undefined) throw toError(failed.reason);
     };
-    const ended = await Promise.allSettled(workspaces.map(work));
-    const failed = ended.find((result) => result.status === 'rejected');
-    if (failed !== undefined) throw toError(failed.reason);
+    for (const wave of waves) {
+      if (isShuttingDown()) throw interrupted();
+      await runWave(wave);
+    }
   });
   return done;
 }

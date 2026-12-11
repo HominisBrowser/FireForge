@@ -563,6 +563,25 @@ export function countWait(since: number): void {
 }
 
 /**
+ * Captures the current wait tally so a parked turn invoked later from outside
+ * this async context can both credit its parked duration (`record`) and run
+ * its body inside the caller's {@link tallyingWaits} bucket (`enter`).
+ */
+export function captureWait(since: number = Date.now()): {
+  record: () => void;
+  enter: <T>(body: () => Promise<T>) => Promise<T>;
+} {
+  const tally = waits.getStore();
+  return {
+    record: () => {
+      if (tally !== undefined) tally.ms += Date.now() - since;
+    },
+    enter: <T>(body: () => Promise<T>): Promise<T> =>
+      tally === undefined ? body() : waits.run(tally, body),
+  };
+}
+
+/**
  * Runs `body` and tells how long it waited for locks that were not free when
  * it asked: the time it stood in their lines, which is none of its work.
  *

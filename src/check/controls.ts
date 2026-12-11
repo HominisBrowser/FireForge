@@ -390,12 +390,14 @@ export async function judgeControls(
   const roots = await mutationRoots(project);
   // A judgement mostly waits for git to read a file, so several are at work at once; the findings keep the declared order.
   const found = await mapLimit(declared, CONTROLS_AT_ONCE, async (control) => {
+    const assertions = control.assertions ?? [];
     try {
       if (control.gtest !== undefined) planGtest({ filters: [control.gtest] });
       await preflightControl(project, {
         diff: control.diff,
-        expect: control.assertions,
+        expect: assertions,
         allow: control.allowed,
+        expectCrash: control.expectCrash === true,
         tests: control.test === undefined ? [] : [control.test],
         roots,
         engine,
@@ -403,8 +405,8 @@ export async function judgeControls(
     } catch (error: unknown) {
       return [{ id: control.id, message: toError(error).message }];
     }
-    if (engine === undefined || control.test === undefined) return [];
-    const labels = await unknownLabels(engine, control.test, control.assertions);
+    if (engine === undefined || control.test === undefined || assertions.length === 0) return [];
+    const labels = await unknownLabels(engine, control.test, assertions);
     return labels.map((label) => ({
       id: control.id,
       message: `The label ${JSON.stringify(label)} is neither a function ${control.test} declares nor a message it or a script it loads writes, so no red can match it.`,

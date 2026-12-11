@@ -30,7 +30,7 @@ import { join, resolve } from 'node:path';
 
 import { ensureBuilt } from '../engine/build.js';
 import { holdBrowserSlot, withDisplay } from '../engine/hostLocks.js';
-import { testsUnknownToBuild } from '../engine/installManifests.js';
+import { ensureTestManifests } from '../engine/installManifests.js';
 import { runMach } from '../engine/mach.js';
 import {
   type BuildKind,
@@ -72,7 +72,6 @@ import { appArguments, type RunApp } from './overlay.js';
 import {
   type PlannedChunk,
   type PlannedDispatch,
-  refusal,
   shuffled,
   type Suite,
   type TestPlan,
@@ -596,9 +595,9 @@ function harnessEnvironment(
 ): Record<string, string> {
   const { plan, part, workspace } = context;
   return {
+    ...(dispatch.suite !== 'mochitest' && !plan.headed ? { MOZ_HEADLESS: '1' } : {}),
     ...part.env,
     ...(part.uploadDir === undefined ? {} : { MOZ_UPLOAD_DIR: part.uploadDir }),
-    ...(dispatch.suite === 'generic' && !plan.headed ? { MOZ_HEADLESS: '1' } : {}),
     ...(context.temp === undefined ? {} : tempEnvironment(context.temp)),
     [RUN_MARKER]: context.id,
     [ENGINE_MARKER]: workspace.engineDir,
@@ -859,39 +858,6 @@ export function describeInconclusive(result: TestRunResult): string {
 }
 
 /**
- * Installs planned tests the object directory does not know yet. The test
- * backend lists every test file it installs under `_tests`; a file a commit
- * added is in none of its lists until the backend is generated again, and a
- * harness handed it finds a manifest naming a file that is not there. A
- * test file never makes a build stale, so no build does this. The backend
- * rewrites what a running harness reads, so `idle` is awaited before it is
- * generated.
- */
-async function installNewTests(
-  workspace: Workspace,
-  plan: TestPlan,
-  idle: () => Promise<void>
-): Promise<void> {
-  const paths = plan.dispatches
-    .filter((entry) => entry.suite !== 'generic')
-    .flatMap((entry) => entry.paths);
-  const unknown = await testsUnknownToBuild(workspace.engineDir, workspace.objDir, paths);
-  if (unknown.length === 0) return;
-  await idle();
-  info(
-    `The build does not know ${unknown.length} planned test file(s) yet (${unknown.slice(0, 3).join(', ')}${unknown.length > 3 ? ', ...' : ''}); generating the test backend so the harness installs them.`
-  );
-  const result = await runMach(workspace, ['build-backend', '--backend', 'TestManifest']);
-  if (result.exitCode !== 0) {
-    throw refusal(
-      'test-install-failed',
-      `mach build-backend --backend TestManifest exited ${result.exitCode}, so the new test file(s) cannot be installed: ${unknown.join(', ')}`,
-      'Run "fireforge build" and then the tests again.'
-    );
-  }
-}
-
-/**
  * What the runs of this process do in one engine. A gate runs several beside
  * each other in one workspace: they prepare one at a time, and a preparation
  * that changes the object directory (a build, a new test backend) first waits
@@ -931,7 +897,10 @@ async function prepareEngine(
       await idle('a build');
     }
     const built = (await ensureBuilt(workspace, options))?.kind;
-    await installNewTests(workspace, plan, () => idle('a new test backend'));
+    const paths = plan.dispatches
+      .filter((entry) => entry.suite !== 'generic')
+      .flatMap((entry) => entry.paths);
+    await ensureTestManifests(workspace, paths, () => idle('a new test backend'));
     let ended: () => void = () => undefined;
     const harnesses = new Promise<void>((settle) => {
       ended = settle;

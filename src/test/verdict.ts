@@ -582,6 +582,29 @@ const CONTROL_OUTCOMES: Readonly<
   },
 };
 
+/** What a control outcome tells a person, adjusted for crash-expecting controls. */
+function controlOutcomeInfo(control: ControlResult): {
+  line: (why: string) => string;
+  exitCode?: ExitCode;
+  message?: string;
+  hint?: string;
+} {
+  if (control.expectCrash === true) {
+    if (control.outcome === 'caught') {
+      return { line: () => 'Negative control caught: the mutated run crashed as expected.' };
+    }
+    if (control.outcome === 'wrong-red') {
+      return {
+        line: (why) => `Negative control FAILED, did not crash as expected: ${why}`,
+        exitCode: ExitCode.BUILD_ERROR,
+        message: 'The negative control went red without crashing as expected',
+        hint: 'Ensure the mutation triggers a process crash (not a timeout or assertion failure), or switch from --expect-crash to --expect <label>.',
+      };
+    }
+  }
+  return CONTROL_OUTCOMES[control.outcome];
+}
+
 /**
  * The lines a person reads about a negative control.
  *
@@ -604,7 +627,7 @@ function renderControl(control: ControlResult): string[] {
       ? []
       : [`The control ran in the engine: ${control.overlay}.`]),
   ];
-  return [...runs, CONTROL_OUTCOMES[control.outcome].line(control.why ?? '')];
+  return [...runs, controlOutcomeInfo(control).line(control.why ?? '')];
 }
 
 /** Everything a command reports about a finished run or control. */
@@ -673,7 +696,7 @@ export function runReport(result: TestRunResult, extra: VerdictFields = {}): Tes
  */
 export function controlReport(control: ControlResult, extra: VerdictFields = {}): TestReport {
   const { pass, fields } = controlVerdictFields(control, extra);
-  const { exitCode, message, hint } = CONTROL_OUTCOMES[control.outcome];
+  const { exitCode, message, hint } = controlOutcomeInfo(control);
   const detail = control.outcome === 'missed' ? '' : `: ${control.why ?? ''}`;
   const failure =
     exitCode === undefined

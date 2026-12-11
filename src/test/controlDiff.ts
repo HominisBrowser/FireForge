@@ -479,6 +479,8 @@ export interface ControlPreflight {
   expect: readonly string[];
   /** The tests must stay green under the diff instead, so it names no label. */
   green?: boolean | undefined;
+  /** The mutation must crash the test process instead of failing named assertions. */
+  expectCrash?: boolean | undefined;
   /** Labels of reds the mutation may also produce. */
   allow?: readonly string[] | undefined;
   /** The tests as requested: engine-relative files, directories, manifests or globs. */
@@ -570,7 +572,7 @@ export async function preflightControl(
   project: Pick<Project, 'root' | 'host'>,
   request: ControlPreflight
 ): Promise<string[]> {
-  if (request.expect.length === 0 && request.green !== true) {
+  if (request.expect.length === 0 && request.green !== true && request.expectCrash !== true) {
     throw refusal('negative-control', 'A control names at least one expected assertion.');
   }
   const both = labelOverlap(request.expect, request.allow ?? []);

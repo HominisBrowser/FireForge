@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { packageVersion, proofSemanticsVersion } from '../cli/version.js';
 import { writeBlobs } from '../git/objects.js';
 import { hash } from '../kernel/hash.js';
+import { writeJson } from '../kernel/json.js';
 import { loadProject, type Project } from '../project/project.js';
 import type { ControlOutcome, ControlResult } from '../test/control.js';
 import { CONTROLS_REF, readControlProofs } from '../test/controlProofs.js';
@@ -1443,5 +1444,243 @@ describe('controlStandings and the directory of the test', () => {
     expect(await owedIds(made)).toEqual(['manifest:changed', 'beside:changed']);
     await writeRecords(tool);
     expect(await owedIds(made)).toEqual(['manifest:tree-changed', 'beside:tree-changed']);
+  });
+
+  it('prefers an ancestor proof input diff over a newer non-ancestor proof so rebased branches preserve inputs for deepControlsOnChange', async () => {
+    const made = await createSourceFixture(dir(), {
+      config: { gate: { documents: ['docs/**'], controls: [CONTROL] } },
+    });
+    await made.write({ ...DIFFS, 'src/browser/manifest.txt': 'first\nsecond\n', ...FILES });
+    await made.commit('base with control');
+    const ancestor = await head(made.root);
+    const tool = await proofSemanticsVersion();
+    const pin = controlPin(await made.load());
+    const diffHash = hash(Buffer.from(DIFFS['controls/manifest.diff']));
+
+    // Create a sibling branch (simulating pre-rebase tip) that will not be an ancestor of HEAD.
+    await git(made.root, ['checkout', '-b', 'pre-rebase']);
+    await made.write({ 'src/browser/manifest.txt': 'first\npre-rebase\n' });
+    await made.commit('pre-rebase');
+    const preRebase = await head(made.root);
+
+    // Advance main touching the patched file (simulating rebase onto main).
+    await git(made.root, ['checkout', 'main']);
+    await made.write({ 'src/browser/manifest.txt': 'first\nrebased\n' });
+    await made.commit('rebased onto main');
+
+    const baseProof = {
+      diff: diffHash,
+      test: CONTROL.test,
+      assertions: CONTROL.assertions,
+      headed: false,
+      tool,
+      pin,
+    };
+    const [blob = ''] = await writeBlobs(made.root, [
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          proofs: {
+            [CONTROL.id]: [
+              {
+                ...baseProof,
+                tree: preRebase.tree,
+                commit: preRebase.commit,
+                at: '2026-01-02T00:00:00.000Z',
+              },
+              {
+                ...baseProof,
+                tree: ancestor.tree,
+                commit: ancestor.commit,
+                at: '2026-01-01T00:00:00.000Z',
+              },
+            ],
+          },
+        })
+      ),
+    ]);
+    await git(made.root, ['update-ref', CONTROLS_REF, blob]);
+
+    const owed = await owedControls(await made.load(), await head(made.root));
+    expect(owed).toMatchObject([
+      {
+        id: CONTROL.id,
+        reason: 'tree-changed',
+        detail: expect.stringContaining(
+          'caught on a commit outside this history; since the last caught ancestor proof'
+        ) as string,
+        inputs: [{ path: 'src/browser/manifest.txt' }],
+      },
+    ]);
+
+    // An older proof on a *non-ancestor* commit with a different diff must NOT override the newer non-ancestor refusal.
+    const [nonAncBlob = ''] = await writeBlobs(made.root, [
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          proofs: {
+            [CONTROL.id]: [
+              {
+                ...baseProof,
+                tree: preRebase.tree,
+                commit: preRebase.commit,
+                at: '2026-01-03T00:00:00.000Z',
+              },
+              {
+                ...baseProof,
+                diff: '0'.repeat(64),
+                tree: preRebase.tree,
+                commit: preRebase.commit,
+                at: '2026-01-02T00:00:00.000Z',
+              },
+            ],
+          },
+        })
+      ),
+    ]);
+    await git(made.root, ['update-ref', CONTROLS_REF, nonAncBlob]);
+    const nonAncOwed = await owedControls(await made.load(), await head(made.root));
+    expect(nonAncOwed).toMatchObject([
+      {
+        id: CONTROL.id,
+        reason: 'tree-changed',
+        detail: expect.stringContaining('not in the history of this one') as string,
+      },
+    ]);
+    expect(nonAncOwed[0]?.inputs).toBeUndefined();
+
+    // An older *ancestor* proof with a different diff DOES supply an informative `changed` refusal.
+    const [ancDiffBlob = ''] = await writeBlobs(made.root, [
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          proofs: {
+            [CONTROL.id]: [
+              {
+                ...baseProof,
+                tree: preRebase.tree,
+                commit: preRebase.commit,
+                at: '2026-01-03T00:00:00.000Z',
+              },
+              {
+                ...baseProof,
+                diff: '0'.repeat(64),
+                tree: ancestor.tree,
+                commit: ancestor.commit,
+                at: '2026-01-01T00:00:00.000Z',
+              },
+            ],
+          },
+        })
+      ),
+    ]);
+    await git(made.root, ['update-ref', CONTROLS_REF, ancDiffBlob]);
+    expect(await owedControls(await made.load(), await head(made.root))).toMatchObject([
+      {
+        id: CONTROL.id,
+        reason: 'changed',
+        cause: 'diff',
+        detail: expect.stringContaining('since the last caught ancestor proof') as string,
+      },
+    ]);
+  });
+
+  it('matches expectCrash compatibility in shared proofs and normalized test paths in local runs', async () => {
+    const crashControl = {
+      id: 'crash-one',
+      diff: 'controls/manifest.diff',
+      test: `${DIR}/browser_one.js`,
+      expectCrash: true,
+    };
+    const made = await createSourceFixture(dir(), {
+      config: { gate: { documents: ['docs/**'], controls: [crashControl] } },
+    });
+    await made.write({ ...DIFFS, 'src/browser/manifest.txt': 'first\nsecond\n', ...FILES });
+    await made.commit('base');
+    const caughtOn = await head(made.root);
+    const tool = await proofSemanticsVersion();
+    const pin = controlPin(await made.load());
+    const diffHash = hash(Buffer.from(DIFFS['controls/manifest.diff']));
+
+    // Shared proof missing expectCrash must NOT stand for an expectCrash control.
+    const [wrongBlob = ''] = await writeBlobs(made.root, [
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          proofs: {
+            'crash-one': [
+              {
+                diff: diffHash,
+                test: crashControl.test,
+                assertions: [],
+                headed: false,
+                tree: caughtOn.tree,
+                commit: caughtOn.commit,
+                tool,
+                pin,
+                at: '2026-01-02T00:00:00.000Z',
+              },
+            ],
+          },
+        })
+      ),
+    ]);
+    await git(made.root, ['update-ref', CONTROLS_REF, wrongBlob]);
+    expect(await owedControls(await made.load(), caughtOn)).toMatchObject([
+      { id: 'crash-one', reason: 'changed', cause: 'declaration' },
+    ]);
+
+    // Shared proof with expectCrash: true stands.
+    const [rightBlob = ''] = await writeBlobs(made.root, [
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          proofs: {
+            'crash-one': [
+              {
+                diff: diffHash,
+                test: crashControl.test,
+                assertions: [],
+                expectCrash: true,
+                headed: false,
+                tree: caughtOn.tree,
+                commit: caughtOn.commit,
+                tool,
+                pin,
+                at: '2026-01-03T00:00:00.000Z',
+              },
+            ],
+          },
+        })
+      ),
+    ]);
+    await git(made.root, ['update-ref', CONTROLS_REF, rightBlob]);
+    expect(await owedControls(await made.load(), caughtOn)).toEqual([]);
+
+    // Local run recorded with a leading "./" test path matches the declared control via normalization.
+    await git(made.root, ['update-ref', '-d', CONTROLS_REF]);
+    await writeJson(join(made.root, '.fireforge', 'gate', 'controls.json'), {
+      version: 1,
+      runs: [
+        {
+          at: '2026-01-04T00:00:00.000Z',
+          source: 'test',
+          id: 'crash-one',
+          diff: { path: crashControl.diff, hash: diffHash },
+          tests: [`./${crashControl.test}`],
+          expect: [],
+          expectCrash: true,
+          against: { commit: caughtOn.commit, tree: caughtOn.tree },
+          outcome: 'caught',
+          red: [],
+          unexpected: [],
+          headed: false,
+          plain: true,
+          tool,
+          pin,
+        },
+      ],
+    });
+    expect(await owedControls(await made.load(), caughtOn)).toEqual([]);
   });
 });

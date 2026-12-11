@@ -94,6 +94,15 @@ describe('resolveDirectHarness', () => {
     );
     expect(xpc?.args).toContain(xpcPath);
     expect(xpc?.args).not.toContain(join(workspace.objDir, 'dist/bin/xpcshell'));
+    expect(xpc?.env['MOZ_HEADLESS']).toBe('1');
+
+    const xpcHeaded = await resolveDirectHarness(
+      workspace,
+      { ...plan, headed: true },
+      { suite: 'xpcshell', paths: [xpcPath], restart: false },
+      { rawLog: '/tmp/xpc.log', marionetteArgs: [] }
+    );
+    expect(xpcHeaded?.env['MOZ_HEADLESS']).toBeUndefined();
 
     // Respects test.directHarness = 'off'.
     const offProject = await makeEngineProject(join(dir(), 'off'), {

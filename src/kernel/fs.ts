@@ -461,6 +461,11 @@ export async function duplicate(source: string, target: string): Promise<void> {
   await utimes(target, mtime, mtime);
 }
 
+/** Updates an existing file's access and modification timestamps to `at` (default now). */
+export async function touchFile(path: string, at: Date = new Date()): Promise<void> {
+  await utimes(path, at, at);
+}
+
 /**
  * The target of a symlink, exactly as stored (it may be relative).
  *

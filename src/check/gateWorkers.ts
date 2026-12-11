@@ -42,6 +42,7 @@
 import type { Workspace } from '../engine/workspace.js';
 import { captureWorktree } from '../git/capture.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { captureWait } from '../kernel/lock.js';
 import { info, logWhole, verbose, warn } from '../kernel/log.js';
 import type { InTurn } from '../kernel/turns.js';
 import {
@@ -408,7 +409,14 @@ async function runBeside(worker: Worker, shared: Shared): Promise<void> {
     });
   worker.session.engineTurn = <T>(body: () => Promise<T>): Promise<T> =>
     new Promise<T>((resolve, reject) => {
-      parked.push({ run: () => body().then(resolve, reject), cancel: reject });
+      const parkedWait = captureWait();
+      parked.push({
+        run: () => {
+          parkedWait.record();
+          return parkedWait.enter(body).then(resolve, reject);
+        },
+        cancel: reject,
+      });
       atWork -= 1;
       changed();
     });

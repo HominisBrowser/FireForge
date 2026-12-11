@@ -746,6 +746,72 @@ describe('gate', () => {
     [{ deep: { days: -1 } }, 'gate.deep.days: must be'],
     [{ deep: { grace: '7' } }, 'gate.deep.grace: must be'],
     [{ deep: { every: 'week' } }, 'gate.deep.every: is not a known key.'],
+    [
+      {
+        controls: [
+          {
+            id: 'crash-with-assertions',
+            diff: 'controls/a.diff',
+            test: 'browser/a/browser_a.js',
+            expectCrash: true,
+            assertions: ['holds'],
+          },
+        ],
+      },
+      'expectCrash cannot be combined with assertions or allowed',
+    ],
+    [
+      {
+        controls: [
+          {
+            id: 'crash-with-allowed',
+            diff: 'controls/a.diff',
+            test: 'browser/a/browser_a.js',
+            expectCrash: true,
+            allowed: ['extra'],
+          },
+        ],
+      },
+      'expectCrash cannot be combined with assertions or allowed',
+    ],
+    [
+      {
+        controls: [
+          {
+            id: 'crash-gtest',
+            diff: 'controls/a.diff',
+            gtest: 'Suite.*',
+            expectCrash: true,
+          },
+        ],
+      },
+      'a gtest control cannot set expectCrash',
+    ],
+    [
+      {
+        controls: [
+          {
+            id: 'missing-assertions',
+            diff: 'controls/a.diff',
+            test: 'browser/a/browser_a.js',
+          },
+        ],
+      },
+      'must name at least one assertion unless expectCrash is true',
+    ],
+    [
+      {
+        controls: [
+          {
+            id: 'empty-assertions',
+            diff: 'controls/a.diff',
+            test: 'browser/a/browser_a.js',
+            assertions: [],
+          },
+        ],
+      },
+      'must name at least one assertion unless expectCrash is true',
+    ],
   ])('refuses %j', (fields, expected) => {
     expect(gate(fields)).toEqual([expect.stringContaining(expected) as string]);
   });
@@ -778,6 +844,35 @@ describe('gate', () => {
     expect(parsed?.controls?.[0]?.deep).toBe(true);
     expect(parsed?.lanes?.[0]).toMatchObject({ deep: false, paths: ['browser/tiles/**', '*.css'] });
     expect(gate({ deep: {} })).toEqual([]);
+    // Crash-expecting controls omit assertions and keep expectCrash optional on ordinary controls.
+    expect(
+      gate({
+        controls: [
+          {
+            id: 'crash-guard',
+            diff: 'tools/crash.diff',
+            test: 'browser/a/browser_a.js',
+            expectCrash: true,
+          },
+        ],
+      })
+    ).toEqual([]);
+    const parsedCrash = configSchema.parse({
+      ...MINIMAL,
+      gate: {
+        controls: [
+          {
+            id: 'crash-guard',
+            diff: 'tools/crash.diff',
+            test: 'browser/a/browser_a.js',
+            expectCrash: true,
+          },
+        ],
+      },
+    }).gate?.controls?.[0];
+    expect(parsedCrash?.expectCrash).toBe(true);
+    expect(parsedCrash?.assertions).toBeUndefined();
+    expect(parsed?.controls?.[0]?.expectCrash).toBeUndefined();
   });
 });
 
@@ -801,6 +896,12 @@ describe('gate.lanes[].scenes', () => {
       dir: '{artifacts}',
       recheckChanged: false,
       tolerance: { channel: 0, ratio: 0.0005 },
+    });
+    expect(
+      scenesOf({ dir: '{artifacts}/captures', recheckChanged: true, recheckChangedMax: 0 })
+    ).toMatchObject({
+      recheckChanged: true,
+      recheckChangedMax: 0,
     });
     expect(scenesOf({ dir: '{artifacts}/a/b', tolerance: { ratio: 1 } })).toMatchObject({
       tolerance: { channel: 24, ratio: 1 },
@@ -887,6 +988,14 @@ describe('gate.lanes[].scenes', () => {
     [
       { dir: '{artifacts}', renames: { 'a/b': 'c' } },
       `${scenes}.renames["a/b"]: must be a scene name`,
+    ],
+    [
+      { dir: '{artifacts}', recheckChangedMax: -1 },
+      `${scenes}.recheckChangedMax: must be an integer of at least 0`,
+    ],
+    [
+      { dir: '{artifacts}', recheckChangedMax: 1.5 },
+      `${scenes}.recheckChangedMax: must be an integer`,
     ],
   ])('refuses %j', (fields, expected) => {
     expect(issues(withScenes(fields))).toEqual([expect.stringContaining(expected) as string]);

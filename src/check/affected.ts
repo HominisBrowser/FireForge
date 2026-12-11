@@ -385,6 +385,28 @@ export function renderAffected(result: Affected): string[] {
 /** Reasons a line names before it counts the rest. */
 const SHOWN_REASONS = 3;
 
+/** Counts how many affected tests each non-self reason pulled in, widest first. */
+export function topAffectedReasons(
+  result: Affected,
+  limit = 5
+): { reason: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const test of result.tests) {
+    const seen = new Set<string>();
+    for (const reason of test.reasons) {
+      if (reason.kind === 'changed') continue;
+      const label = describeReason(reason);
+      if (seen.has(label)) continue;
+      seen.add(label);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, limit)
+    .map(([reason, count]) => ({ reason, count }));
+}
+
 /**
  * What a change affects, as a document.
  *

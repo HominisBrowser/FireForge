@@ -655,4 +655,71 @@ describe('runQueue', () => {
       'summary of lane:b',
     ]);
   });
+
+  it('runs non-quiet entries in a first wave before quiet entries even when quiet entries took longer', async () => {
+    const quietLong = { id: 'lane:quiet-long', quiet: true } as unknown as Declared;
+    const fastNonQuiet = { id: 'lane:non-quiet' } as unknown as Declared;
+    const quietShort = { id: 'lane:quiet-short', quiet: true } as unknown as Declared;
+    const events: string[] = [];
+    const gate = held();
+    const running = runQueue(
+      [quietLong, fastNonQuiet, quietShort],
+      options(
+        { laneWorkers: 2 },
+        async (queued) => {
+          events.push(`start:${queued.id}`);
+          if (queued.id === 'lane:non-quiet') await gate.until;
+          events.push(`end:${queued.id}`);
+          return entry(queued.id);
+        },
+        {
+          durations: new Map([
+            ['lane:quiet-long', 60_000],
+            ['lane:non-quiet', 5_000],
+            ['lane:quiet-short', 30_000],
+          ]),
+        }
+      )
+    );
+    await vi.waitFor(() => {
+      expect(events).toEqual(['start:lane:non-quiet']);
+    });
+    gate.end();
+    await running;
+    expect(events.slice(0, 2)).toEqual(['start:lane:non-quiet', 'end:lane:non-quiet']);
+    expect(events.indexOf('start:lane:quiet-long')).toBeGreaterThan(
+      events.indexOf('end:lane:non-quiet')
+    );
+    expect(events.indexOf('start:lane:quiet-short')).toBeGreaterThan(
+      events.indexOf('end:lane:non-quiet')
+    );
+  });
+
+  it('orders non-quiet entries before quiet entries in a single workspace and skips wave 2 on interrupt', async () => {
+    const quietFirst = { id: 'lane:quiet', quiet: true } as unknown as Declared;
+    const nonQuiet = { id: 'lane:regular' } as unknown as Declared;
+    const order: string[] = [];
+    state.free = [];
+    await runQueue(
+      [quietFirst, nonQuiet],
+      options({}, (queued) => {
+        order.push(queued.id);
+        return Promise.resolve(entry(queued.id));
+      })
+    );
+    expect(order).toEqual(['lane:regular', 'lane:quiet']);
+
+    // Interrupt during Wave 1 must stop before Wave 2 starts.
+    const started: string[] = [];
+    await expect(
+      runQueue(
+        [quietFirst, nonQuiet],
+        options({}, (queued) => {
+          started.push(queued.id);
+          return Promise.reject(interrupt());
+        })
+      )
+    ).rejects.toMatchObject({ exitCode: ExitCode.TERMINATED });
+    expect(started).toEqual(['lane:regular']);
+  });
 });

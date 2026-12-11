@@ -157,9 +157,18 @@ describe('runTests', () => {
     expect(call?.env['TMPDIR']).toContain('fireforge-xpcshell-');
     expect(call?.env['TEMP']).toBe(call?.env['TMPDIR']);
     expect(call?.env['TMP']).toBe(call?.env['TMPDIR']);
+    expect(call?.env['MOZ_HEADLESS']).toBe('1');
     expect(call?.env['SUITE_SETTING']).toBe('on');
     // The directory belongs to the run: it is gone when the run is.
     expect(await exists(call?.env['TMPDIR'] ?? '')).toBe(false);
+
+    // Explicit --env MOZ_HEADLESS overrides the default.
+    const overridden = await runRequest(ws, {
+      paths: [TEST_PATHS.xpcshellDir],
+      env: { MOZ_HEADLESS: '0' },
+    });
+    expect(overridden.pass).toBe(true);
+    expect((await readMachLog(ws.engineDir)).at(-1)?.env['MOZ_HEADLESS']).toBe('0');
   });
 
   it('gives two xpcshell runs at once temporary directories of their own, so the harness profiles do not meet', async () => {

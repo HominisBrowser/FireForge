@@ -215,7 +215,10 @@ async function resolveXpcshell(
       ...(plan.machArgs ?? []),
       ...dispatch.paths,
     ],
-    env: { PYTHONPATH: pythonPath },
+    env: {
+      PYTHONPATH: pythonPath,
+      ...(plan.headed ? {} : { MOZ_HEADLESS: '1' }),
+    },
   };
 }
 

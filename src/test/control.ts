@@ -37,6 +37,7 @@ import { temporaryTransaction } from '../kernel/journal.js';
 import { info, warn } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import type { InTurn } from '../kernel/turns.js';
+import { isSignalExit, NO_OUTPUT_TIMEOUT } from './classify.js';
 import {
   labelOverlap,
   mutated as mutatedBytes,
@@ -57,6 +58,7 @@ import {
   buildIdentity,
   describeInconclusive,
   type DispatchResult,
+  type FileResult,
   isRecordedGreen,
   planKey,
   type RunOptions,
@@ -94,6 +96,8 @@ export interface ControlRequest {
    * later test function of an xpcshell file, which ends at its first failure.
    */
   allow?: readonly string[];
+  /** When true, the mutation must crash the test process rather than fail named assertions. */
+  expectCrash?: boolean;
   /**
    * Directories of the checkout whose files the engine holds, so a diff
    * taken from the checkout (`git diff`) names engine files.
@@ -126,6 +130,8 @@ export interface SeenRed {
 /** What a control did. */
 export interface ControlResult {
   outcome: ControlOutcome;
+  /** Whether this control expected a process crash rather than named assertions. */
+  expectCrash?: boolean;
   /** Why it is not `caught`. */
   why?: string;
   /** The unmutated run; absent when a green run of the same tests on the same engine stood in. */
@@ -497,6 +503,26 @@ export async function lacksRoom(workspace: Workspace): Promise<string | undefine
   );
 }
 
+/** Validates a control request's expect/allow/expectCrash invariants before mutating anything. */
+function validateControlRequest(request: ControlRequest): readonly string[] {
+  const allow = request.allow ?? [];
+  if (request.expectCrash === true) {
+    if (request.expect.length > 0 || allow.length > 0) {
+      throw refusal(
+        'negative-control',
+        'expectCrash cannot be combined with expect or allow labels.'
+      );
+    }
+    return allow;
+  }
+  if (request.expect.length === 0) {
+    throw refusal('negative-control', 'A control names at least one expected assertion.');
+  }
+  const both = labelOverlap(request.expect, allow);
+  if (both !== undefined) throw refusal('negative-control', both);
+  return allow;
+}
+
 /**
  * Runs a negative control: the tests green without the mutation, then red
  * exactly at the expected assertions with it. Call it while holding the
@@ -522,11 +548,7 @@ export async function runControl(
   options: RunOptions = {},
   session?: ControlSession
 ): Promise<ControlResult> {
-  if (request.expect.length === 0)
-    throw refusal('negative-control', 'A control names at least one expected assertion.');
-  const allow = request.allow ?? [];
-  const both = labelOverlap(request.expect, allow);
-  if (both !== undefined) throw refusal('negative-control', both);
+  const allow = validateControlRequest(request);
   const { targets, hash: diff } = await mutationTargets(
     workspace,
     request.diff,
@@ -563,10 +585,15 @@ export async function runControl(
           judgeLabels(request.expect, failures, allow).unrelated.map((entry) => entry.assertion)
         ),
       ],
+      ...(request.expectCrash === true ? { expectCrash: true } : {}),
       ...(request.overlay === 'on' ? { via } : {}),
       ...(run.restoreBuild === undefined ? {} : { restoreBuild: run.restoreBuild }),
     };
-    return judgeMutated({ expect: request.expect, allow }, run.mutated, base);
+    return judgeMutated(
+      { expect: request.expect, allow, expectCrash: request.expectCrash === true },
+      run.mutated,
+      base
+    );
   };
   let overlay: string | undefined;
   if (request.overlay === 'on') {
@@ -798,13 +825,90 @@ function baselineRefusal(
   };
 }
 
-/** The outcome of a control from its mutated run. */
-function judgeMutated(
-  labels: { expect: readonly string[]; allow: readonly string[] },
+/** Harness or process crash markers in a test file's end message or failure output. */
+const CRASH_MESSAGE =
+  /xpcshell return code:\s*-\d+|PROCESS-CRASH|MOZ_CRASH|Main app process:\s*killed by SIG\w+|Crash dump filename|Thread \d+ \(crashed\)|Segmentation fault|\bSIG(?:SEGV|ABRT|BUS|ILL|FPE|TRAP)\b|minidump/i;
+
+/** Whether a mutated run timed out (file-level timeout or harness no-output timeout signature). */
+function hasTimeoutEvidence(mutated: TestRunResult, files: readonly FileResult[]): boolean {
+  if (files.some((file) => file.timedOut === true || file.status === 'TIMEOUT')) return true;
+  return mutated.dispatches.some(
+    (dispatch) =>
+      /timeout/i.test(dispatch.verdict.signature?.reason ?? '') ||
+      NO_OUTPUT_TIMEOUT.test(dispatch.verdict.failureLine ?? '') ||
+      (dispatch.verdict.failureBlocks ?? []).some((block) => NO_OUTPUT_TIMEOUT.test(block))
+  );
+}
+
+/** Whether a mutated run contains positive evidence of a process crash (not merely an opaque `crash` verdict). */
+function hasCrashEvidence(mutated: TestRunResult, files: readonly FileResult[]): boolean {
+  const dispatchCrash = mutated.dispatches.some(
+    (dispatch) =>
+      dispatch.silentSegfault ||
+      (typeof dispatch.exitCode === 'number' && isSignalExit(dispatch.exitCode)) ||
+      CRASH_MESSAGE.test(dispatch.verdict.failureLine ?? '') ||
+      CRASH_MESSAGE.test(dispatch.verdict.signature?.line ?? '') ||
+      (dispatch.verdict.failureBlocks ?? []).some((block) => CRASH_MESSAGE.test(block))
+  );
+  if (dispatchCrash) return true;
+  return files.some(
+    (file) =>
+      file.unexpected &&
+      file.started &&
+      (file.status === 'CRASH' || CRASH_MESSAGE.test(file.message ?? ''))
+  );
+}
+
+/** Judges a mutated run for a control that expects a process crash rather than named assertions. */
+function judgeCrashMutated(
   mutated: TestRunResult,
   base: Omit<ControlResult, 'outcome' | 'why'>
 ): ControlResult {
-  const { expect, allow } = labels;
+  const resultBase = { ...base, expectCrash: true };
+  const files = mutated.dispatches.flatMap((dispatch) => dispatch.files);
+  // Application and no-output timeouts report reason='crash', so reject timeouts first.
+  if (hasTimeoutEvidence(mutated, files)) {
+    return {
+      ...resultBase,
+      outcome: 'wrong-red',
+      why: 'expected a process crash; the run timed out instead of crashing',
+    };
+  }
+  const nonCrashAssertions = assertionFailures(mutated).filter(
+    (failure) => failure.status !== 'CRASH' && !CRASH_MESSAGE.test(failure.message ?? '')
+  );
+  if (nonCrashAssertions.length > 0) {
+    return {
+      ...resultBase,
+      outcome: 'wrong-red',
+      why: 'expected a process crash; the run failed assertions instead of crashing',
+    };
+  }
+  if (hasCrashEvidence(mutated, files)) {
+    return { ...resultBase, outcome: 'caught' };
+  }
+  const incomplete = files.find((file) => !file.started || !file.finished);
+  if (incomplete !== undefined) {
+    return {
+      ...resultBase,
+      outcome: 'wrong-red',
+      why: `expected a process crash; ${incomplete.test} did not start or finish cleanly without a crash signal`,
+    };
+  }
+  return {
+    ...resultBase,
+    outcome: 'wrong-red',
+    why: `expected a process crash; the run failed without crash evidence (reason=${mutated.reason ?? 'unknown'})`,
+  };
+}
+
+/** The outcome of a control from its mutated run. */
+export function judgeMutated(
+  labels: { expect: readonly string[]; allow: readonly string[]; expectCrash?: boolean },
+  mutated: TestRunResult,
+  base: Omit<ControlResult, 'outcome' | 'why'>
+): ControlResult {
+  const { expect, allow, expectCrash } = labels;
   if (mutated.pass) {
     return { ...base, outcome: 'missed', why: 'the tests stayed green with the mutation applied' };
   }
@@ -812,6 +916,7 @@ function judgeMutated(
     const why = `${describeInconclusive(mutated)} with the mutation`;
     return { ...base, outcome: 'inconclusive', why };
   }
+  if (expectCrash === true) return judgeCrashMutated(mutated, base);
   if (mutated.reason !== 'test-failures') {
     const wanted = expect.map((label) => JSON.stringify(label)).join(', ');
     return {

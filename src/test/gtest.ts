@@ -54,7 +54,7 @@ import { logSink, openRunDirectory } from './runDirectory.js';
 import type { TestReport, VerdictFields } from './verdict.js';
 
 /** How long one gtest process may run before it is ended, unless the caller says otherwise. */
-const DEFAULT_TIMEOUT_MS = 20 * 60_000;
+export const DEFAULT_GTEST_TIMEOUT_MS = 20 * 60_000;
 /** Most failed checks one test lists in the results document and the lines a person reads. */
 const MAX_FAILURES_PER_TEST = 10;
 /** Longest message kept in either, in characters. */
@@ -120,7 +120,7 @@ export function planGtest(request: GtestRequest): GtestPlan {
     );
   }
   const joined = request.filters.join(':');
-  let timeoutMs = DEFAULT_TIMEOUT_MS;
+  let timeoutMs = DEFAULT_GTEST_TIMEOUT_MS;
   for (const arg of request.machArgs ?? []) {
     const seconds = /^--timeout=(\d+)$/.exec(arg)?.[1];
     if (seconds === undefined || Number(seconds) < 1) {

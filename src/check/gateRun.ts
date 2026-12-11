@@ -42,9 +42,9 @@ import { requireConsumed, requireUnmoved } from './gateHead.js';
 import { runQueue } from './gateQueue.js';
 import { isInterrupt, type SpareRun } from './gateSpares.js';
 import { runControls } from './gateWorkers.js';
-import { type LoadSample, sampleLoad } from './hostLoad.js';
+import { type LoadSample, type PeakLoad, sampleLoad } from './hostLoad.js';
 import { decide, type Decided, HEADED_READERS, hostNotes, interrupted } from './hostWatch.js';
-import { attributeLoad, hostLoad, renderLoad } from './load.js';
+import { attributeLoad, hostLoad, renderLoad, watchPeakLoad } from './load.js';
 import {
   type Blocked,
   type GateEntry,
@@ -82,9 +82,10 @@ async function noteInterrupt(
   id: string,
   host: HostPaths,
   startLoad: LoadSample | undefined,
-  recorder: RunRecorder | undefined
+  recorder: RunRecorder | undefined,
+  peak?: PeakLoad
 ): Promise<void> {
-  const load = await attributeLoad(startLoad, hostLoad(host));
+  const load = await attributeLoad(startLoad, hostLoad(host), peak);
   const note = load === undefined ? '' : renderLoad(load);
   if (note !== '') info(`Gate: ${id} was interrupted; ${note}.`);
   await recorder?.interrupted(id, load);
@@ -192,6 +193,8 @@ async function timed(id: string, body: () => Promise<Judged>, timing: Timing): P
   let kept: string | undefined;
   let decided: Decided<{ outcome: Judged; hint: string | undefined }>;
   let waitedMs: number;
+  let peakLoad: PeakLoad | undefined;
+  const loadWatch = watchPeakLoad(startedAt);
   try {
     ({ value: decided, waitedMs } = await tallyingWaits(() =>
       decide(
@@ -206,11 +209,16 @@ async function timed(id: string, body: () => Promise<Judged>, timing: Timing): P
       )
     ));
   } catch (error: unknown) {
-    if (isInterrupt(error)) await noteInterrupt(id, project.host, startLoad, recorder);
+    peakLoad = loadWatch.stop();
+    if (isInterrupt(error)) await noteInterrupt(id, project.host, startLoad, recorder, peakLoad);
     throw error;
+  } finally {
+    peakLoad ??= loadWatch.stop();
   }
   const { outcome, hint } = decided.result;
-  const sampled = outcome.pass ? undefined : await attributeLoad(startLoad, hostLoad(project.host));
+  const sampled = outcome.pass
+    ? undefined
+    : await attributeLoad(startLoad, hostLoad(project.host), peakLoad);
   const load =
     outcome.pass || decided.idle === undefined ? sampled : { ...sampled, idle: decided.idle };
   const entry = {

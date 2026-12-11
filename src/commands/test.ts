@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { type Affected, affectedJson, affectedTests, renderAffected } from '../check/affected.js';
+import {
+  type Affected,
+  affectedJson,
+  affectedTests,
+  renderAffected,
+  topAffectedReasons,
+} from '../check/affected.js';
 import { arg, defineCommand, lockWaitMs, opt, usageError } from '../cli/command.js';
 import type { Out, VerdictFields } from '../cli/output.js';
 import { withHostAwake } from '../engine/hostLocks.js';
@@ -128,6 +134,29 @@ function requestOf(
   };
 }
 
+/** Affected-test count above which `--affected` prints a fan-out summary. */
+const FAN_OUT_THRESHOLD = 25;
+/** Most fan-out reasons shown in `--affected` summaries and `--max` refusals. */
+const FAN_OUT_LIMIT = 5;
+
+/** Throws `affected-limit` when `--affected` exceeds `--max`, listing widest fan-out reasons. */
+function enforceAffectedLimit(found: Affected, max: number | undefined, listing: boolean): void {
+  if (listing || max === undefined || found.tests.length <= max) return;
+  const top = topAffectedReasons(found, FAN_OUT_LIMIT);
+  const summary =
+    top.length === 0
+      ? ''
+      : ` Widest fan-out: ${top.map(({ reason, count }) => `${reason} (${count})`).join(', ')}.`;
+  throw new FireForgeError(
+    'affected-limit',
+    `--affected selected ${found.tests.length} test file(s), above --max ${max}.${summary}`,
+    {
+      exitCode: ExitCode.GENERAL_ERROR,
+      hint: 'Inspect with --affected --list, raise --max, or run targeted test paths directly.',
+    }
+  );
+}
+
 /** Finds what the change affects and tells the person: the notes and the count on stderr, the files on stdout. */
 async function announceAffected(
   out: Out,
@@ -145,6 +174,14 @@ async function announceAffected(
     const affectedSet = new Set(affectedPaths(found));
     for (const extraPath of explicit) {
       if (!affectedSet.has(extraPath)) out.line(`${extraPath}  (explicit)`);
+    }
+  }
+  if (found.tests.length >= FAN_OUT_THRESHOLD) {
+    const top = topAffectedReasons(found, FAN_OUT_LIMIT);
+    if (top.length > 0) {
+      info(
+        `Top fan-out reasons: ${top.map(({ reason, count }) => `${reason} (${count})`).join(', ')}.`
+      );
     }
   }
   return found;
@@ -225,6 +262,7 @@ async function executeInWorkspace(
       expect: readonly string[];
       allow: readonly string[];
       expectGreen: boolean;
+      expectCrash: boolean;
       overlay: 'off' | 'on' | undefined;
     };
     run: { build: boolean; waitMs: number; keepLog?: string };
@@ -255,21 +293,30 @@ async function executeInWorkspace(
       return gtestReport(await runGtest(workspace, gtest, run), extra);
     }
     const roots = await mutationRoots(project);
-    return gtestControlReport(
-      await runGtestControl(
-        workspace,
-        gtest,
-        {
-          diff: opts.control,
-          expect: opts.expect,
-          allow: opts.allow,
-          roots,
-          expectGreen: opts.expectGreen,
-        },
-        run
-      ),
-      extra
+    const gtestResult = await runGtestControl(
+      workspace,
+      gtest,
+      {
+        diff: opts.control,
+        expect: opts.expect,
+        allow: opts.allow,
+        roots,
+        expectGreen: opts.expectGreen,
+      },
+      run
     );
+    if (!opts.expectGreen) {
+      await recordControlRun(project, {
+        source: 'test',
+        diff: opts.control,
+        tests: gtest.filters.map((filter) => `gtest:${filter}`),
+        expect: opts.expect,
+        allow: opts.allow,
+        result: gtestResult,
+        against,
+      });
+    }
+    return gtestControlReport(gtestResult, extra);
   }
   const plan = await planFor();
   if (opts.control === undefined) return runReport(await runTests(workspace, plan, run), extra);
@@ -284,6 +331,7 @@ async function executeInWorkspace(
       diff: opts.control,
       expect: opts.expect,
       allow: opts.allow,
+      ...(opts.expectCrash ? { expectCrash: true } : {}),
       roots,
       overlay: opts.overlay ?? project.config.gate?.controlOverlay ?? 'off',
     },
@@ -295,6 +343,7 @@ async function executeInWorkspace(
     tests: paths,
     expect: opts.expect,
     allow: opts.allow,
+    ...(opts.expectCrash ? { expectCrash: true } : {}),
     result,
     against,
   });
@@ -323,6 +372,7 @@ function validateTestArgs(
     control: string | undefined;
     checkOnly: boolean;
     expectGreen: boolean;
+    expectCrash: boolean;
     expect: readonly string[];
     gtest: readonly string[];
     affected: boolean;
@@ -336,9 +386,10 @@ function validateTestArgs(
     opts.control !== undefined &&
     !opts.checkOnly &&
     !opts.expectGreen &&
+    !opts.expectCrash &&
     opts.expect.length === 0
   ) {
-    throw usageError('--control requires --expect or --expect-green');
+    throw usageError('--control requires --expect, --expect-crash or --expect-green');
   }
   if (paths.length === 0 && opts.gtest.length === 0 && !opts.affected && !opts.checkOnly) {
     throw usageError('One of <paths>, --affected, --gtest is required');
@@ -354,6 +405,7 @@ async function preflightControlOption(
     expect: readonly string[];
     allow: readonly string[];
     expectGreen: boolean;
+    expectCrash: boolean;
     checkOnly: boolean;
   }
 ): Promise<{ targets: string[]; skipped: string[] }> {
@@ -369,7 +421,8 @@ async function preflightControlOption(
   const targets = await preflightControl(project, {
     diff: opts.control,
     expect: opts.expect,
-    green: opts.expectGreen || (opts.checkOnly && opts.expect.length === 0),
+    green: opts.expectGreen || (opts.checkOnly && !opts.expectCrash && opts.expect.length === 0),
+    expectCrash: opts.expectCrash,
     allow: opts.allow,
     tests: normalizedPaths,
     roots: await mutationRoots(project),
@@ -477,6 +530,10 @@ export const test = defineCommand({
     list: opt.flag(
       'With --affected: print the affected test files, each with why it is in, and run nothing'
     ),
+    max: opt.integer(
+      'With --affected: refuse to run when more than this many test files are affected, printing the widest fan-out reasons',
+      { valueName: 'n', min: 1 }
+    ),
     gtest: opt.list(
       'Run the native googletest cases this filter selects (Suite.Name, * and ?); repeat for more',
       { valueName: 'filter' }
@@ -496,6 +553,9 @@ export const test = defineCommand({
     expectGreen: opt.flag(
       'With --control: the tests must stay green with the diff applied, the fixed half of a race proof'
     ),
+    expectCrash: opt.flag(
+      'With --control: the mutation must crash the test process rather than fail named assertions'
+    ),
     overlay: opt.enum(
       ['off', 'on'],
       'With --control: "on" lays the mutation over a copy-on-write clone of the built application where the build allows it, instead of mutating the engine (default: gate.controlOverlay, else off)',
@@ -514,6 +574,11 @@ export const test = defineCommand({
       ['shard', 'standalone'],
       ['expectGreen', 'expect'],
       ['expectGreen', 'allow'],
+      ['expectCrash', 'expect'],
+      ['expectCrash', 'allow'],
+      ['expectCrash', 'expectGreen'],
+      ['expectCrash', 'gtest'],
+      ['max', 'list'],
       ['gtest', 'paths'],
       ['control', 'affected'],
       ['expectGreen', 'overlay'],
@@ -554,8 +619,10 @@ export const test = defineCommand({
       expect: ['control'],
       allow: ['control'],
       expectGreen: ['control'],
+      expectCrash: ['control'],
       since: ['affected'],
       list: ['affected'],
+      max: ['affected'],
       overlay: ['control'],
       checkOnly: ['control'],
     },
@@ -586,6 +653,7 @@ export const test = defineCommand({
           opts.since,
           opts.list ? normalizedPaths : []
         );
+        enforceAffectedLimit(found, opts.max, opts.list);
       }
       const requested = [...normalizedPaths, ...affectedPaths(found)];
       const gtest =
@@ -610,6 +678,7 @@ export const test = defineCommand({
               expect: opts.expect,
               allow: opts.allow,
               expectGreen: opts.expectGreen,
+              expectCrash: opts.expectCrash,
               checkOnly: opts.checkOnly,
             });
       // A path the checkout's engine does not hold is refused before the wait for a workspace.

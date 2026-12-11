@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { busiestOutsider, parseBusiest, sampleLoad } from './hostLoad.js';
-import { attributeLoad, type LoadSources, renderLoad } from './load.js';
+import { attributeLoad, type LoadSources, renderLoad, watchPeakLoad } from './load.js';
 
 const row = (
   pid: number,
@@ -155,6 +155,63 @@ describe('attributeLoad', () => {
       'host load 45 at the start, 3 at the end, on 10 CPUs (above the CPU count); ' +
         'busiest process outside this command: clang (PID 4242, 310% CPU)'
     );
+    expect(renderLoad({ cpus: 10, start: 2, peak: 14.5, peakAt: 90, end: 3 })).toBe(
+      'host load 2 at the start, peak 14.5 at 90s, 3 at the end, on 10 CPUs (above the CPU count)'
+    );
+  });
+
+  it('captures a mid-entry peak above start and end and triggers busiest lookup', async () => {
+    let busiestCalled = false;
+    const note = await attributeLoad(
+      { load: 2, cpus: 8 },
+      {
+        sample: () => ({ load: 3, cpus: 8 }),
+        busiest: () => {
+          busiestCalled = true;
+          return Promise.resolve({ pid: 99, name: 'vitest', cpu: 250 });
+        },
+      },
+      { load: 12.4, at: 45 }
+    );
+    expect(busiestCalled).toBe(true);
+    expect(note).toEqual({
+      cpus: 8,
+      start: 2,
+      end: 3,
+      peak: 12.4,
+      peakAt: 45,
+      busiest: { pid: 99, name: 'vitest', cpu: 250 },
+    });
+  });
+});
+
+describe('watchPeakLoad', () => {
+  it('samples peak mid-entry load, survives throwing samplers, and stops cleanly', async () => {
+    const startedAt = 1_000;
+    const readings: Array<{ load: number; cpus: number } | 'throw' | undefined> = [
+      { load: 4.5, cpus: 8 },
+      'throw',
+      { load: 14.2, cpus: 8 },
+      { load: 6.1, cpus: 8 },
+    ];
+    let index = 0;
+    const times = [16_000, 31_000, 46_000, 61_000];
+    const watcher = watchPeakLoad(startedAt, {
+      intervalMs: 10,
+      sample: () => {
+        const next = readings[index];
+        index += 1;
+        if (next === 'throw') throw new Error('sampler failed');
+        return next;
+      },
+      now: () => times[Math.min(index - 1, times.length - 1)] ?? startedAt,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const peak = watcher.stop();
+    const afterStop = index;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(index).toBe(afterStop);
+    expect(peak).toEqual({ load: 14.2, at: 45 });
   });
 });
 

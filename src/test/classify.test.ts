@@ -1439,3 +1439,98 @@ describe('failure-shaped console output of a passing test', () => {
     expect(judgeDispatch(0, harness(), [A], { raw: red }).kind).toBe('test-failures');
   });
 });
+
+describe('multi-manifest server-startup, ssltunnel refusals, and skipped-file counts', () => {
+  const A = 'browser/x/test/browser_a.js';
+  const B = 'browser/y/test/browser_b.js';
+  const C = 'browser/y/test/browser_c.js';
+
+  it('classifies a trailing SERVER_STARTUP_FAILURE after an earlier passing manifest as server-startup', () => {
+    const output = [
+      ' 0:05.00 INFO SUITE_START',
+      ` 0:05.10 INFO TEST-START | ${A}`,
+      ` 0:06.00 INFO TEST-OK | ${A}`,
+      ' 0:06.10 INFO Passed: 1',
+      ' 0:06.10 INFO Failed: 0',
+      ' 0:06.10 INFO Unexpected results: 0',
+      ' 0:06.10 INFO SUITE_END',
+      ' 0:07.00 ERROR runtests.py | Timed out while waiting for server startup.',
+    ].join('\n');
+    const verdict = judgeDispatch(1, output, [A, B]);
+    expect(verdict.kind).toBe('crash');
+    expect(verdict.signature?.verdictReason).toBe('server-startup');
+  });
+
+  it('classifies ssltunnel connection-refused alongside timeouts as server-startup', () => {
+    const output = [
+      ' 0:05.00 INFO SUITE_START',
+      ` 0:05.10 INFO TEST-START | ${A}`,
+      ' 0:05.50 INFO ssltunnel | could not open connection to the real server',
+      ` 0:50.00 INFO TEST-UNEXPECTED-FAIL | ${A} | Test timed out`,
+      ' 0:50.10 INFO Failed: 1',
+      ' 0:50.10 INFO Unexpected results: 1',
+      ' 0:50.10 INFO SUITE_END',
+    ].join('\n');
+    const verdict = judgeDispatch(1, output, [A]);
+    expect(verdict.kind).toBe('crash');
+    expect(verdict.signature?.verdictReason).toBe('server-startup');
+  });
+
+  it('does not treat ssltunnel refusals in another file, after the timeout, or on waitForCondition as server-startup', () => {
+    // Refusal in file A, timeout in file B: unrelated.
+    const otherFile = [
+      ' 0:05.00 INFO SUITE_START',
+      ` 0:05.10 INFO TEST-START | ${A}`,
+      ' 0:05.50 INFO ssltunnel | could not open connection to the real server',
+      ` 0:06.00 INFO TEST-OK | ${A}`,
+      ` 0:06.10 INFO TEST-START | ${B}`,
+      ` 0:50.00 INFO TEST-UNEXPECTED-FAIL | ${B} | Test timed out`,
+      ' 0:50.10 INFO Unexpected results: 1',
+      ' 0:50.10 INFO SUITE_END',
+    ].join('\n');
+    expect(judgeDispatch(1, otherFile, [A, B]).kind).toBe('test-failures');
+
+    // Refusal logged after the timeout (e.g. during teardown): unrelated.
+    const afterTimeout = [
+      ' 0:05.00 INFO SUITE_START',
+      ` 0:05.10 INFO TEST-START | ${A}`,
+      ` 0:50.00 INFO TEST-UNEXPECTED-FAIL | ${A} | Test timed out`,
+      ' 0:50.05 INFO ssltunnel | could not open connection to the real server',
+      ' 0:50.10 INFO Unexpected results: 1',
+      ' 0:50.10 INFO SUITE_END',
+    ].join('\n');
+    expect(judgeDispatch(1, afterTimeout, [A]).kind).toBe('test-failures');
+
+    // Product waitForCondition failure: not a harness-level timeout.
+    const waitCondition = [
+      ' 0:05.00 INFO SUITE_START',
+      ` 0:05.10 INFO TEST-START | ${A}`,
+      ' 0:05.50 INFO ssltunnel | could not open connection to the real server',
+      ` 0:20.00 INFO TEST-UNEXPECTED-FAIL | ${A} | Uncaught exception - waitForCondition timed out after 50 tries.`,
+      ' 0:20.10 INFO Unexpected results: 1',
+      ' 0:20.10 INFO SUITE_END',
+    ].join('\n');
+    expect(judgeDispatch(1, waitCondition, [A]).kind).toBe('test-failures');
+  });
+
+  it('does not count manifest-skipped files as started and lists every unstarted planned file', () => {
+    const raw = parseRawTestLog(
+      [
+        { action: 'suite_start', tests: {} },
+        { action: 'test_start', test: A },
+        { action: 'test_end', test: A, status: 'SKIP' },
+        { action: 'suite_end' },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')
+    );
+    const verdict = judgeDispatch(1, 'SUITE_START\nSUITE_END', [A, B, C], { raw });
+    expect(verdict.incomplete).toMatchObject({
+      started: 0,
+      skipped: 1,
+      requested: 3,
+      firstUnstarted: B,
+      unstarted: [B, C],
+    });
+  });
+});

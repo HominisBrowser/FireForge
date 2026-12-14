@@ -24,6 +24,7 @@ import {
   harnessFallsBack,
   isHarnessCommand,
   leaseMarionettePort,
+  leaseServerPorts,
   openRunPorts,
   parseLsofPids,
   portIsFree,
@@ -594,5 +595,41 @@ describe('openRunPorts', () => {
       expect(await holdersOf(locks, 'harness-start')).toBe(0);
     });
     await ports.release();
+  });
+
+  it('leases distinct dedicated server ports and renews them cleanly', async () => {
+    const locks = join(dir(), 'locks');
+    const first = await leaseServerPorts(locks, { holder: { command: 'test' } });
+    const second = await leaseServerPorts(locks, { holder: { command: 'test' } });
+    try {
+      const firstSet = new Set([first.ports.http, first.ports.ssl, first.ports.ws]);
+      const secondSet = new Set([second.ports.http, second.ports.ssl, second.ports.ws]);
+      expect(firstSet.size).toBe(3);
+      expect(secondSet.size).toBe(3);
+      for (const port of firstSet) expect(secondSet.has(port)).toBe(false);
+    } finally {
+      await first.release();
+      await second.release();
+    }
+
+    const ports = await openRunPorts(workspace(), {
+      locks,
+      ports: 'auto',
+      fallback: moving,
+      waitMs: 5_000,
+      mochitest: true,
+      generic: false,
+    });
+    try {
+      expect(ports.serverPorts).toBeDefined();
+      const initial = ports.serverPorts;
+      await ports.renewServerPorts();
+      const renewed = ports.serverPorts;
+      expect(renewed).toBeDefined();
+      expect(renewed).not.toEqual(initial);
+      expect(new Set([renewed?.http, renewed?.ssl, renewed?.ws]).size).toBe(3);
+    } finally {
+      await ports.release();
+    }
   });
 });

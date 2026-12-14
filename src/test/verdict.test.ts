@@ -225,7 +225,7 @@ describe('runReport', () => {
         kind: 'crash',
         signature: { reason: 'server', line: 'port 8888 in use', verdictReason: 'server-startup' },
       })
-    ).toMatch(/^FAIL server-startup {2}2 mochitest files\nA mochitest server could not start/);
+    ).toMatch(/^FAIL server-startup {2}2 mochitest files\nA mochitest server failed/);
     expect(lines({ kind: 'no-tests', checks: 0 }, { exitCode: 0 })).toContain(
       'The harness exited 0, but a summary without a single test start is not a result. The summary counted zero checks'
     );
@@ -477,5 +477,49 @@ describe('what a red run shows of its failures', () => {
       result([dispatch([A], { kind: 'test-failures', failureBlocks: blocks })])
     );
     expect(report.document['dispatches']).toMatchObject([{ verdict: { failureBlocks: blocks } }]);
+  });
+
+  it('exits INCONCLUSIVE on server-startup and prints the --unstarted hint when unstartedFile is present', () => {
+    const startup = runReport(
+      result(
+        [
+          dispatch([A], {
+            kind: 'crash',
+            signature: {
+              reason: 'mochitest server did not start',
+              line: 'SERVER_STARTUP_FAILURE',
+              verdictReason: 'server-startup',
+            },
+          }),
+        ],
+        { reason: 'server-startup', unstartedFile: '/runs/unstarted.txt' }
+      )
+    );
+    expect(startup.failure).toMatchObject({
+      code: 'test-inconclusive',
+      exitCode: ExitCode.INCONCLUSIVE,
+    });
+    expect(startup.document['unstartedFile']).toBe('/runs/unstarted.txt');
+    expect(startup.lines.join('\n')).toContain('fireforge test --unstarted /runs/unstarted.txt');
+
+    // heldReport also treats server-startup as inconclusive rather than not-held.
+    const held = heldReport({
+      mutated: result(
+        [
+          dispatch([A], {
+            kind: 'crash',
+            signature: {
+              reason: 'mochitest server did not start',
+              line: 'Timed out while waiting for server startup',
+              verdictReason: 'server-startup',
+            },
+          }),
+        ],
+        { reason: 'server-startup' }
+      ),
+      restoreBuild: 'done',
+    });
+    expect(held.fields['control']).toBe('inconclusive');
+    expect(held.failure?.exitCode).toBe(ExitCode.INCONCLUSIVE);
   });
 });

@@ -811,7 +811,7 @@ function baselineRefusal(
   targets: string[],
   engine: string
 ): ControlResult | undefined {
-  if (baseline.reason === 'inconclusive') {
+  if (baseline.reason === 'inconclusive' || baseline.reason === 'server-startup') {
     const why = `${describeInconclusive(baseline)} without the mutation`;
     return { outcome: 'inconclusive', why, baseline, targets, engine };
   }
@@ -912,7 +912,7 @@ export function judgeMutated(
   if (mutated.pass) {
     return { ...base, outcome: 'missed', why: 'the tests stayed green with the mutation applied' };
   }
-  if (mutated.reason === 'inconclusive') {
+  if (mutated.reason === 'inconclusive' || mutated.reason === 'server-startup') {
     const why = `${describeInconclusive(mutated)} with the mutation`;
     return { ...base, outcome: 'inconclusive', why };
   }

@@ -112,7 +112,7 @@ const PEAK_SAMPLE_MS = 15_000;
 export function watchPeakLoad(
   startedAt: number,
   options: { intervalMs?: number; sample?: () => LoadSample | undefined; now?: () => number } = {}
-): { stop: () => PeakLoad | undefined } {
+): { current: () => PeakLoad | undefined; stop: () => PeakLoad | undefined } {
   const read = options.sample ?? sampleLoad;
   const now = options.now ?? Date.now;
   let peak: PeakLoad | undefined;
@@ -130,6 +130,10 @@ export function watchPeakLoad(
   const timer = setInterval(tick, options.intervalMs ?? PEAK_SAMPLE_MS);
   timer.unref();
   return {
+    current: () => {
+      tick();
+      return peak;
+    },
     stop: () => {
       clearInterval(timer);
       return peak;

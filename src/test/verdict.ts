@@ -302,6 +302,7 @@ function resultsDocument(result: TestRunResult): JsonObject {
       : { harnessStartup: { ...result.harnessStartup } }),
     ...(result.marionettePort === undefined ? {} : { marionettePort: result.marionettePort }),
     ...(result.validateExit === undefined ? {} : { validateExit: result.validateExit }),
+    ...(result.unstartedFile === undefined ? {} : { unstartedFile: result.unstartedFile }),
   };
 }
 
@@ -367,7 +368,7 @@ function incompleteRunMessage(evidence: IncompleteRun): string {
       ? []
       : [
           evidence.requested > 0 && evidence.started < evidence.requested
-            ? `  - only ${evidence.started} of ${evidence.requested} requested test files started; the first that never started is ${evidence.firstUnstarted}`
+            ? `  - only ${evidence.started} of ${evidence.requested} requested test files started${evidence.skipped === undefined ? '' : ` (${evidence.skipped} skipped)`}; the first that never started is ${evidence.firstUnstarted}`
             : `  - the raw log has no test under the requested ${evidence.firstUnstarted}`,
         ]),
     ...(evidence.unfinished === undefined
@@ -397,9 +398,13 @@ function crashMessage(verdict: HarnessVerdict, attempts: number): string {
     );
   }
   if (signature?.verdictReason === 'server-startup') {
+    const prefix =
+      attempts > 1
+        ? `A mochitest server could not start on all ${attempts} attempt(s): ${signature.line}`
+        : `A mochitest server failed (${signature.reason}): ${signature.line}`;
     return (
-      `A mochitest server could not start on all ${attempts} attempt(s), so no test ran: ${signature.line}\n` +
-      'Another harness most likely held its port; "lsof -nP -iTCP:8888" names the holder.'
+      `${prefix}\n` +
+      'Another process or harness likely held or disturbed the test server port; run again.'
     );
   }
   const context =
@@ -543,6 +548,17 @@ function renderRun(result: TestRunResult): string[] {
   if (result.validateExit !== undefined && result.validateExit !== 0 && !byChunk) {
     lines.push(`The validator rejected what the harness produced (exit ${result.validateExit}).`);
   }
+  if (result.unstartedFile !== undefined) {
+    const unstarted = [
+      ...new Set(
+        result.dispatches.flatMap((dispatch) => dispatch.verdict.incomplete?.unstarted ?? [])
+      ),
+    ];
+    lines.push(
+      `${unstarted.length} planned test file(s) never started (listed in ${result.unstartedFile}). ` +
+        `Run them with: fireforge test --unstarted ${result.unstartedFile}`
+    );
+  }
   return lines;
 }
 
@@ -654,28 +670,41 @@ export function runReport(result: TestRunResult, extra: VerdictFields = {}): Tes
   const failure =
     result.reason === undefined
       ? undefined
-      : result.reason === 'inconclusive'
-        ? startupDecides(result)
-          ? new FireForgeError(
-              'test-inconclusive',
-              `The browser could not start for the harness (${result.harnessStartup?.line ?? ''}); no test ran, so nothing was judged.`,
-              {
-                exitCode: ExitCode.INCONCLUSIVE,
-                hint: 'Run the tests again; "fireforge workspace list" shows what else runs on this host.',
-              }
-            )
+      : result.reason === 'server-startup'
+        ? new FireForgeError(
+            'test-inconclusive',
+            'A mochitest test server could not start or answer; the run is inconclusive.',
+            {
+              exitCode: ExitCode.INCONCLUSIVE,
+              hint: `Run the tests again; the complete output is ${result.log}.`,
+            }
+          )
+        : result.reason === 'inconclusive'
+          ? startupDecides(result)
+            ? new FireForgeError(
+                'test-inconclusive',
+                `The browser could not start for the harness (${result.harnessStartup?.line ?? ''}); no test ran, so nothing was judged.`,
+                {
+                  exitCode: ExitCode.INCONCLUSIVE,
+                  hint: 'Run the tests again; "fireforge workspace list" shows what else runs on this host.',
+                }
+              )
+            : new FireForgeError(
+                'test-inconclusive',
+                `The engine changed while the harness ran (${(result.engineMoved ?? []).slice(0, 5).join(', ')}); the result was discarded.`,
+                {
+                  exitCode: ExitCode.INCONCLUSIVE,
+                  hint: 'Run the tests again once the engine is quiet.',
+                }
+              )
           : new FireForgeError(
-              'test-inconclusive',
-              `The engine changed while the harness ran (${(result.engineMoved ?? []).slice(0, 5).join(', ')}); the result was discarded.`,
+              'test-failure',
+              `The tests did not pass (reason=${result.reason}).`,
               {
-                exitCode: ExitCode.INCONCLUSIVE,
-                hint: 'Run the tests again once the engine is quiet.',
+                exitCode: ExitCode.BUILD_ERROR,
+                hint: `The lines above say what failed; the complete output is ${result.log}.`,
               }
-            )
-        : new FireForgeError('test-failure', `The tests did not pass (reason=${result.reason}).`, {
-            exitCode: ExitCode.BUILD_ERROR,
-            hint: `The lines above say what failed; the complete output is ${result.log}.`,
-          });
+            );
   return {
     lines: renderRun(result),
     document: resultsDocument(result),
@@ -726,7 +755,11 @@ export function controlReport(control: ControlResult, extra: VerdictFields = {})
 export function heldReport(held: MutatedRun, extra: VerdictFields = {}): TestReport {
   const { mutated: run, restoreBuild } = held;
   const report = runReport(run, extra);
-  const control = run.pass ? 'held' : run.reason === 'inconclusive' ? 'inconclusive' : 'not-held';
+  const control = run.pass
+    ? 'held'
+    : run.reason === 'inconclusive' || run.reason === 'server-startup'
+      ? 'inconclusive'
+      : 'not-held';
   const fields = { ...report.fields, control, 'control-restore-build': restoreBuild };
   const document = { ...report.document, control };
   if (control !== 'not-held') {

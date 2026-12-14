@@ -418,11 +418,13 @@ describe('fireforge gate in patch mode', () => {
     const help = (await runCli(['gate', '--help'], { cwd: dir() })).stdout.replace(/\s+/g, ' ');
     expect(help).toContain(
       '--lane is feedback only: it runs the named entries plus the build on the working tree as it is, ' +
-        `committed or not, runs no check, records nothing and never moves ${REF}.`
+        `committed or not, runs no check, records no gate verdict and never moves ${REF} ` +
+        '(passing control proofs on a clean committed tree are still shared).'
     );
     expect(help).toContain(
-      '--lane <id> Feedback only: run this declared entry (an ID, or kind:id) and the build on the ' +
-        'working tree as it is, with no check, no record and no move of the verified ref'
+      '--lane <id> Feedback only: run this declared entry (an ID, kind:id, or control:owed) and the build on ' +
+        'the working tree as it is, with no check, no gate verdict and no move of the verified ref ' +
+        '(passing control proofs on a clean commit are still shared)'
     );
   });
 

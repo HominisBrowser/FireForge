@@ -195,6 +195,8 @@ const entrySchema = s.object({
     .optional(),
   /** What the host did during the run a `blocked: host` entry reports. */
   disturbed: s.array(disturbanceSchema).optional(),
+  /** Untouched test files that failed under high host load (> 2x CPUs) and passed on a single isolated rerun. */
+  flaky: s.array(s.string()).optional(),
   /**
    * Set on a red entry that was not run again though the host was disturbed:
    * which test files failed, when the last of them ended, and what the host

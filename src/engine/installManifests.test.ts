@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { utimes } from 'node:fs/promises';
+import { readFile, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
 import { useTempDir, writeTree } from '../testing/temp.js';
 import {
+  installTestSymlinks,
   markTestManifestsRegenerated,
   staleTestManifests,
   testsUnknownToBuild,
@@ -159,5 +160,93 @@ describe('staleTestManifests', () => {
     const future = new Date(Date.now() + 60_000);
     await utimes(join(engineDir, suite, 'rustfmt.toml'), future, future);
     expect(await staleTestManifests(engineDir, objDir, [`${suite}/browser_one.js`])).toEqual([]);
+  });
+});
+
+describe('installTestSymlinks', () => {
+  it('installs missing symlink entries for planned test directories and returns false on missing non-symlink files', async () => {
+    const engineDir = join(dir(), 'engine-sym');
+    const objDir = join(engineDir, 'obj-fireforge');
+    const suite = 'browser/base/content/test/focus';
+    await writeTree(engineDir, {
+      [`${suite}/browser_a.js`]: '// test\n',
+      [`${suite}/head_overlays.js`]: '// overlay helper\n',
+    });
+    await writeTree(objDir, {
+      '_build_manifests/install/_test_files': [
+        '5',
+        [
+          '1',
+          `testing/mochitest/browser/${suite}/browser_a.js`,
+          join(engineDir, suite, 'browser_a.js'),
+        ].join(SEPARATOR),
+        [
+          '1',
+          `testing/mochitest/browser/${suite}/head_overlays.js`,
+          join(engineDir, suite, 'head_overlays.js'),
+        ].join(SEPARATOR),
+        '',
+      ].join('\n'),
+    });
+
+    expect(await installTestSymlinks(engineDir, objDir, [`${suite}/browser_a.js`])).toBe(true);
+    expect(
+      await readFile(
+        join(objDir, '_tests', 'testing/mochitest/browser', suite, 'head_overlays.js'),
+        'utf8'
+      )
+    ).toBe('// overlay helper\n');
+
+    // A non-symlink entry (type 2 = copy) whose target does not exist returns false so caller can fall back to mach.
+    await writeTree(objDir, {
+      '_build_manifests/install/_test_files': [
+        '5',
+        [
+          '2',
+          `testing/mochitest/browser/${suite}/preprocessed.html`,
+          join(engineDir, suite, 'preprocessed.html'),
+        ].join(SEPARATOR),
+        '',
+      ].join('\n'),
+    });
+    expect(await installTestSymlinks(engineDir, objDir, [`${suite}/browser_a.js`])).toBe(false);
+    // Suite-scoped call ignores a missing xpcshell non-symlink file when running mochitest.
+    await writeTree(objDir, {
+      '_build_manifests/install/_test_files': [
+        '5',
+        ['2', `xpcshell/${suite}/unit_data.txt`, join(engineDir, suite, 'unit_data.txt')].join(
+          SEPARATOR
+        ),
+        '',
+      ].join('\n'),
+    });
+    expect(
+      await installTestSymlinks(engineDir, objDir, [`${suite}/browser_a.js`], 'mochitest')
+    ).toBe(true);
+
+    // Pattern symlink entry (type 5) links matching files under the planned folder.
+    await writeTree(engineDir, { [`${suite}/data/fixture.html`]: '<p>ok</p>\n' });
+    await writeTree(objDir, {
+      '_build_manifests/install/_test_files': [
+        '5',
+        [
+          '5',
+          `testing/mochitest/browser/${suite}/data`,
+          join(engineDir, suite, 'data'),
+          '*.html',
+          `testing/mochitest/browser/${suite}/data`,
+        ].join(SEPARATOR),
+        '',
+      ].join('\n'),
+    });
+    expect(
+      await installTestSymlinks(engineDir, objDir, [`${suite}/browser_a.js`], 'mochitest')
+    ).toBe(true);
+    expect(
+      await readFile(
+        join(objDir, '_tests', 'testing/mochitest/browser', suite, 'data', 'fixture.html'),
+        'utf8'
+      )
+    ).toBe('<p>ok</p>\n');
   });
 });

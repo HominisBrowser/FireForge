@@ -106,6 +106,8 @@ export interface OwedControl {
   inputs?: InputChange[];
   /** How many inputs changed in all. */
   inputCount?: number;
+  /** Whether the control is declared `deep: true` (settled by `fireforge gate --deep`). */
+  deep?: boolean;
 }
 
 /** A proof that stands for the tree it was asked about. */
@@ -822,7 +824,12 @@ export async function controlStandings(
   const standings: ControlStanding[] = [];
   for (const control of declared) {
     const shared = Object.hasOwn(proofs, control.id) ? proofs[control.id] : undefined;
-    standings.push(await standingOf(context, control, runs, shared ?? []));
+    const standing = await standingOf(context, control, runs, shared ?? []);
+    standings.push(
+      control.deep && standing.owed !== undefined
+        ? { ...standing, owed: { ...standing.owed, deep: true } }
+        : standing
+    );
   }
   return standings;
 }

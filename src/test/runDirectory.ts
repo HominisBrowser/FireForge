@@ -104,3 +104,28 @@ export function logSink(path: string): LogSink {
     },
   };
 }
+
+/** Writes `unstarted.txt` when any planned test files never started, returning its path. */
+export async function writeUnstartedList(
+  dir: string,
+  unstarted: readonly string[]
+): Promise<string | undefined> {
+  const unique = [...new Set(unstarted)];
+  if (unique.length === 0) return undefined;
+  const file = join(dir, 'unstarted.txt');
+  return writeFile(file, `${unique.join('\n')}\n`).then(
+    () => file,
+    () => undefined
+  );
+}
+
+/** Strips `undefined` keys from a shallow object so optional fields stay absent. */
+export function compactFields<T extends Record<string, unknown>>(
+  obj: T
+): { [K in keyof T]?: Exclude<T[K], undefined> } {
+  const out: { [K in keyof T]?: Exclude<T[K], undefined> } = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) out[key as keyof T] = value as Exclude<T[keyof T], undefined>;
+  }
+  return out;
+}

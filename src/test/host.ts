@@ -261,6 +261,13 @@ const SERVER_PORTS = [8888, 4443, 9988] as const;
  */
 const MARIONETTE_RANGE = { first: 28_300, last: 28_699 } as const;
 /**
+ * The server ports (HTTP, SSL, WebSocket) FireForge leases for mochitest
+ * dispatches when `test.mochitestPorts` is `"auto"`. Disjoint from
+ * {@link MARIONETTE_RANGE} and below kernel ephemeral ports so concurrent and
+ * multi-manifest runs never race on 8888 / 4443 / 9988.
+ */
+const SERVER_PORT_RANGE = { first: 28_700, last: 29_899 } as const;
+/**
  * How a harness start waits for its turn. `floorMs` is the least it waits,
  * whatever the run's own wait is, so that the lanes one gate runs side by
  * side queue for the turn and do not refuse each other: a turn is held for
@@ -450,6 +457,19 @@ export interface PortLease {
   release(): Promise<void>;
 }
 
+/** Dedicated mochitest server ports leased for one run: HTTP, ssltunnel, WebSocket. */
+export interface ServerPorts {
+  readonly http: number;
+  readonly ssl: number;
+  readonly ws: number;
+}
+
+/** Leased mochitest server ports held until {@link ServerPortLease.release}. */
+export interface ServerPortLease {
+  readonly ports: ServerPorts;
+  release(): Promise<void>;
+}
+
 /** How {@link leaseMarionettePort} looks for a port. */
 export interface LeaseOptions {
   /** Start after this port, so a renewed lease is another port. */
@@ -458,6 +478,8 @@ export interface LeaseOptions {
   range?: { first: number; last: number };
   /** Describes the holder to whoever reads the lock. */
   holder?: Readonly<Record<string, string>>;
+  /** Human label for error text (defaults to `"Marionette"`). */
+  kind?: string;
 }
 
 /**
@@ -491,9 +513,52 @@ export async function leaseMarionettePort(
   }
   throw refusal(
     'port-busy',
-    `No Marionette port between ${first} and ${last} is free: each is leased by another FireForge run or bound by another process.`,
+    `No ${options.kind ?? 'Marionette'} port between ${first} and ${last} is free: each is leased by another FireForge run or bound by another process.`,
     'Wait for other test runs on this host to end; "fireforge workspace list" names them.'
   );
+}
+
+/**
+ * Leases three distinct server ports (HTTP, ssltunnel, WebSocket) for a
+ * mochitest run so concurrent runs and multi-manifest server restarts never
+ * collide on the harness's default 8888 / 4443 / 9988 ports.
+ *
+ * @param locks - The host's lock directory
+ * @param options - See {@link LeaseOptions}
+ * @throws `port-busy` when fewer than three ports in the range are free
+ */
+export async function leaseServerPorts(
+  locks: string,
+  options: LeaseOptions = {}
+): Promise<ServerPortLease> {
+  const range = options.range ?? SERVER_PORT_RANGE;
+  const leased: PortLease[] = [];
+  let after = options.after;
+  try {
+    for (let index = 0; index < 3; index += 1) {
+      const next = await leaseMarionettePort(locks, {
+        ...options,
+        kind: 'server',
+        range,
+        ...(after === undefined ? {} : { after }),
+      });
+      leased.push(next);
+      after = next.port;
+    }
+  } catch (error: unknown) {
+    for (const held of leased.reverse()) await held.release().catch(() => undefined);
+    throw error;
+  }
+  const [http, ssl, ws] = leased;
+  if (http === undefined || ssl === undefined || ws === undefined) {
+    throw refusal('port-busy', 'Could not lease three distinct server ports.');
+  }
+  return {
+    ports: { http: http.port, ssl: ssl.port, ws: ws.port },
+    async release() {
+      for (const held of [ws, ssl, http]) await held.release();
+    },
+  };
 }
 
 /** What a run tells {@link openRunPorts}. */
@@ -514,10 +579,14 @@ export interface RunPortOptions extends Omit<PortOptions, 'checkPorts'> {
 export interface RunPorts {
   /** The Marionette port the run's mochitest dispatches use, when it has any. */
   readonly marionette: number | undefined;
+  /** Dedicated mochitest server ports leased under `auto` mode, when the run has mochitest dispatches. */
+  readonly serverPorts: ServerPorts | undefined;
   /** The mach arguments that put a mochitest dispatch on that port. */
   marionetteArgs(): string[];
   /** Leases another Marionette port, for a browser that could not start on this one. */
   renewMarionette(): Promise<void>;
+  /** Leases fresh mochitest server ports, for a server that could not start on the previous ones. */
+  renewServerPorts(): Promise<void>;
   /**
    * Takes this run's turn to start a browser harness, and under it checks
    * once more that no process outside FireForge holds a port the harness
@@ -560,9 +629,12 @@ export async function openRunPorts(
   const leasing = options.holder === undefined ? {} : { holder: options.holder };
   const held: HeldLock[] = [];
   let lease: PortLease | undefined;
+  let serverLease: ServerPortLease | undefined;
   const release = async (): Promise<void> => {
     await lease?.release();
     lease = undefined;
+    await serverLease?.release();
+    serverLease = undefined;
     for (const lock of held.splice(0).reverse()) await lock.release();
   };
   const usual = options.harnessPorts ?? { marionette: MARIONETTE_PORT, servers: SERVER_PORTS };
@@ -591,7 +663,10 @@ export async function openRunPorts(
       await preparePorts(workspace, { ...options, ports: 'fixed', checkPorts: [usual.marionette] });
     }
     await preparePorts(workspace, { ...options, checkPorts: usual.servers });
-    if (options.mochitest) lease = await leaseMarionettePort(options.locks, leasing);
+    if (options.mochitest) {
+      lease = await leaseMarionettePort(options.locks, leasing);
+      if (moves) serverLease = await leaseServerPorts(options.locks, leasing);
+    }
   } catch (error: unknown) {
     await release();
     throw error;
@@ -599,6 +674,9 @@ export async function openRunPorts(
   return {
     get marionette() {
       return lease?.port;
+    },
+    get serverPorts() {
+      return serverLease?.ports;
     },
     marionetteArgs: () =>
       lease === undefined
@@ -610,6 +688,16 @@ export async function openRunPorts(
       lease = await leaseMarionettePort(options.locks, { ...leasing, after: previous.port });
       await previous.release();
       info(`This run moves from Marionette port ${previous.port} to ${lease.port}.`);
+    },
+    async renewServerPorts() {
+      if (serverLease === undefined) return;
+      const previous = serverLease;
+      serverLease = await leaseServerPorts(options.locks, { ...leasing, after: previous.ports.ws });
+      await previous.release();
+      info(
+        `This run moves mochitest server ports from ${previous.ports.http}/${previous.ports.ssl}/${previous.ports.ws} ` +
+          `to ${serverLease.ports.http}/${serverLease.ports.ssl}/${serverLease.ports.ws}.`
+      );
     },
     guardStart: (suite) =>
       guardStart(workspace, options, [

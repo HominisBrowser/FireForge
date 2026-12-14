@@ -30,6 +30,12 @@ const state = vi.hoisted(() => ({
   scenes: [] as (GateEntry['scenes'] | undefined)[],
   /** Count of writeResults calls. */
   resultsWritten: 0,
+  /** Dispatches returned by runTests when non-empty. */
+  dispatches: [] as unknown[],
+  /** Sampled host load override for high-load flake rerun tests. */
+  load: undefined as { load: number; cpus: number } | undefined,
+  /** Affected test paths returned by affectedTests. */
+  affected: [] as string[],
 }));
 
 vi.mock('../kernel/process/spawn.js', async (original) => ({
@@ -68,9 +74,19 @@ vi.mock('../test/run.js', async (original) => ({
       pass: reason === undefined,
       ...(reason === undefined ? {} : { reason }),
       tree: 'engine-tree',
-      dispatches: [],
+      dispatches: state.dispatches,
     });
   },
+}));
+
+vi.mock('./hostLoad.js', async (original) => ({
+  ...(await original<typeof import('./hostLoad.js')>()),
+  sampleLoad: () => state.load,
+}));
+
+vi.mock('./affected.js', async (original) => ({
+  ...(await original<typeof import('./affected.js')>()),
+  affectedTests: () => Promise.resolve({ tests: state.affected.map((path) => ({ path })) }),
 }));
 
 vi.mock('../test/gtest.js', async (original) => ({
@@ -122,7 +138,7 @@ const dir = useTempDir();
 const project = {
   root: '/project',
   host: { locks: '/locks' },
-  config: { gate: { lanes: [{ id: 'a', files: ['a.js'], deep: false }] } },
+  config: { test: {}, gate: { lanes: [{ id: 'a', files: ['a.js'], deep: false }] } },
 } as unknown as Project;
 
 const turns = { validator: inTurns(), ports: inTurns() };
@@ -218,6 +234,7 @@ describe('a declared lane', () => {
     const validated = {
       ...project,
       config: {
+        test: {},
         gate: {
           lanes: [
             {
@@ -344,6 +361,7 @@ describe('scenes.recheckChanged', () => {
     ({
       ...project,
       config: {
+        test: {},
         gate: {
           lanes: [
             {
@@ -436,5 +454,130 @@ describe('scenes.recheckChanged', () => {
     );
     expect(rerun).toMatchObject({ pass: true, scenes: { differing: 0 } });
     expect(state.events).toEqual(['tests', 'tests']);
+  });
+});
+
+describe('high-load isolated flake recovery', () => {
+  beforeEach(() => {
+    state.events = [];
+    state.reasons = [];
+    state.reason = undefined;
+    state.dispatches = [];
+    state.load = undefined;
+    state.affected = [];
+  });
+
+  const makeLaneProject = (hostRoot: string, flakeRerunOnLoad?: boolean): Project =>
+    ({
+      root: '/project',
+      host: { root: hostRoot, locks: '/locks' },
+      config: {
+        test: {},
+        gate: {
+          ...(flakeRerunOnLoad === undefined ? {} : { flakeRerunOnLoad }),
+          lanes: [{ id: 'a', files: ['a.js'], deep: false }],
+        },
+      },
+    }) as unknown as Project;
+
+  const failedDispatch = (test: string): unknown => ({
+    verdict: { kind: 'test-failures' },
+    files: [{ test, planned: true, unexpected: true, failures: [] }],
+  });
+
+  const runFullLane = (from: Project, artifacts: string): Promise<unknown> => {
+    const [entry] = declaredEntries(from);
+    const context = {
+      workspace: { engineDir: '/engine', project: from } as unknown as Workspace,
+      waitMs: undefined,
+      session: undefined,
+      source: 'gate',
+      head: { commit: 'c'.repeat(40), tree: 't'.repeat(40) },
+      turns,
+      peakLoad: () => (state.load === undefined ? undefined : { load: state.load.load, at: 10 }),
+    } satisfies RunContext;
+    return entry?.run(context, artifacts) ?? Promise.resolve();
+  };
+
+  it('recovers an untouched failing file that passes in isolation when host load exceeds 2x CPUs and logs flakes.jsonl', async () => {
+    const hostRoot = join(dir(), 'host');
+    const artifacts = join(dir(), 'lane-flake');
+    await ensureDir(hostRoot);
+    await ensureDir(artifacts);
+    state.load = { load: 24, cpus: 8 };
+    state.affected = ['browser/other.js'];
+    state.dispatches = [failedDispatch('browser/untouched_flake.js')];
+    state.reasons = ['test-failures', undefined];
+
+    const judged = await runFullLane(makeLaneProject(hostRoot), artifacts);
+    expect(judged).toMatchObject({
+      pass: true,
+      flaky: ['browser/untouched_flake.js'],
+    });
+    expect(state.events).toEqual(['tests', 'tests']);
+    const log = await readFile(join(hostRoot, 'flakes.jsonl'), 'utf8');
+    expect(JSON.parse(log.trim())).toMatchObject({
+      lane: 'lane:a',
+      test: 'browser/untouched_flake.js',
+      cpus: 8,
+    });
+  });
+
+  it('does not rerun when the failing file is affected, load is normal, or flakeRerunOnLoad is false', async () => {
+    const hostRoot = join(dir(), 'host-no');
+    const artifacts = join(dir(), 'lane-no');
+    await ensureDir(hostRoot);
+    await ensureDir(artifacts);
+    state.dispatches = [failedDispatch('browser/touched.js')];
+
+    // Affected file: never rerun even at high load.
+    state.load = { load: 24, cpus: 8 };
+    state.affected = ['browser/touched.js'];
+    state.reasons = ['test-failures'];
+    expect(await runFullLane(makeLaneProject(hostRoot), artifacts)).toMatchObject({ pass: false });
+    expect(state.events).toEqual(['tests']);
+
+    // Low load: never rerun.
+    state.events = [];
+    state.affected = [];
+    state.load = { load: 8, cpus: 8 };
+    state.reasons = ['test-failures'];
+    expect(await runFullLane(makeLaneProject(hostRoot), artifacts)).toMatchObject({ pass: false });
+    expect(state.events).toEqual(['tests']);
+
+    // Opted out via gate.flakeRerunOnLoad: false.
+    state.events = [];
+    state.load = { load: 24, cpus: 8 };
+    state.reasons = ['test-failures'];
+    expect(await runFullLane(makeLaneProject(hostRoot, false), artifacts)).toMatchObject({
+      pass: false,
+    });
+    expect(state.events).toEqual(['tests']);
+
+    // Unplanned unexpected failure (e.g. automation.py) or unattributed unexpected count (e.g. leak): never rerun.
+    state.events = [];
+    state.load = { load: 24, cpus: 8 };
+    state.dispatches = [
+      {
+        verdict: { kind: 'test-failures', unexpected: 2 },
+        files: [
+          {
+            test: 'browser/untouched.js',
+            planned: true,
+            unexpected: true,
+            failures: [{ assertion: 'x' }],
+          },
+          {
+            test: 'automation.py',
+            planned: false,
+            unexpected: true,
+            failures: [{ assertion: 'leak' }],
+          },
+        ],
+      },
+    ];
+    state.reasons = ['test-failures', undefined];
+    expect(await runFullLane(makeLaneProject(hostRoot), artifacts)).toMatchObject({ pass: false });
+    expect(state.events).toEqual(['tests']);
   });
 });

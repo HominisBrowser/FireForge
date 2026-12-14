@@ -116,6 +116,81 @@ describe('resolveDirectHarness', () => {
       })
     ).toBeUndefined();
   });
+
+  it('uses the dedicated server-port bootstrap when serverPorts are provided and auto-installs missing test symlinks', async () => {
+    const project = await makeEngineProject(join(dir(), 'ports-proj'));
+    const workspace = await makeProjectEngine(project);
+    const suiteDir = 'browser/base/content/test/focus';
+    const testPath = `${suiteDir}/browser_focus.js`;
+    const supportPath = `${suiteDir}/head_overlays.js`;
+    const dispatch = { suite: 'mochitest' as const, paths: [testPath], restart: false };
+    const plan: TestPlan = {
+      paths: [testPath],
+      tests: [{ path: testPath, suite: 'mochitest' }],
+      dispatches: [dispatch],
+      repeat: 1,
+      headed: false,
+    };
+    const SEP = '\x1f';
+    await writeTree(workspace.engineDir, {
+      'build/pgo/certs/cert9.db': '',
+      'testing/mozbase/mozlog/__init__.py': '',
+      [testPath]: '// test\n',
+      [supportPath]: '// support\n',
+    });
+    await writeTree(workspace.objDir, {
+      '_virtualenvs/common/bin/python3': '#!/bin/sh\n',
+      '_tests/testing/mochitest/runtests.py': '# runner\n',
+      'mozinfo.json': '{}',
+      'dist/bin/testbrowser': '#!/bin/sh\n',
+      '_build_manifests/install/_test_files': [
+        '5',
+        ['1', `testing/mochitest/browser/${testPath}`, join(workspace.engineDir, testPath)].join(
+          SEP
+        ),
+        [
+          '1',
+          `testing/mochitest/browser/${supportPath}`,
+          join(workspace.engineDir, supportPath),
+        ].join(SEP),
+        '',
+      ].join('\n'),
+    });
+
+    const mochi = await resolveDirectHarness(workspace, plan, dispatch, {
+      rawLog: '/tmp/raw.log',
+      marionetteArgs: ['--marionette-port=2829'],
+      serverPorts: { http: 28710, ssl: 28711, ws: 28712 },
+    });
+    expect(mochi).toBeDefined();
+    expect(mochi?.args[0]).toBe('-c');
+    expect(mochi?.args[2]).toBe(join(workspace.objDir, '_tests/testing/mochitest/runtests.py'));
+    expect(mochi?.env['FIREFORGE_HTTP_PORT']).toBe('28710');
+    expect(mochi?.env['FIREFORGE_SSL_PORT']).toBe('28711');
+    expect(mochi?.env['FIREFORGE_WS_PORT']).toBe('28712');
+
+    // A missing non-symlink entry (type 2 = copy) falls back to mach.
+    await writeTree(workspace.objDir, {
+      '_build_manifests/install/_test_files': [
+        '5',
+        ['1', `testing/mochitest/browser/${testPath}`, join(workspace.engineDir, testPath)].join(
+          SEP
+        ),
+        [
+          '2',
+          `testing/mochitest/browser/${suiteDir}/generated.html`,
+          join(workspace.engineDir, suiteDir, 'generated.html'),
+        ].join(SEP),
+        '',
+      ].join('\n'),
+    });
+    expect(
+      await resolveDirectHarness(workspace, plan, dispatch, {
+        rawLog: '/tmp/raw.log',
+        marionetteArgs: [],
+      })
+    ).toBeUndefined();
+  });
 });
 
 describe('duration-weighted chunking', () => {

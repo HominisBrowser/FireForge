@@ -597,6 +597,12 @@ const gateObject = s.object({
       'When true, a landing gate also runs deep controls whose diff, declaration or inputs changed since their last proof (untouched deep controls stay in gate --deep)'
     )
     .optional(),
+  flakeRerunOnLoad: s
+    .boolean()
+    .describe(
+      'When true (default), a full gate lane without scenes that fails only in untouched test files while host load peaked above 2x CPUs reruns each failing file once in isolation and records flaky passes instead of aborting the gate'
+    )
+    .optional(),
   budgetMinutes: s
     .number({ min: 0 })
     .refine((minutes) => (minutes > 0 ? undefined : 'must be above 0'))

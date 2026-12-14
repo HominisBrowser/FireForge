@@ -59,6 +59,7 @@ import { updateRef } from '../git/refs.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { matchesGlob } from '../kernel/glob.js';
+import { withLockPriority } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import { withWorkspace } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
@@ -1262,12 +1263,27 @@ async function runsDeep(project: Project, head: Head, options: GateOptions): Pro
   );
 }
 
-/** What `--lane` values name: a glob over the declared `kind:id`s stands for those it matches, anything else for itself. */
-const named = (declared: readonly Declared[], names: readonly string[]): string[] =>
-  names.flatMap((name) => {
-    const ids = declared.map((entry) => entry.id).filter((id) => matchesGlob(id, name));
-    return ids.length === 0 ? [name] : ids;
-  });
+/** What `--lane` values name: `control:owed` selects owed controls, a glob over `kind:id` stands for those it matches, anything else for itself. */
+async function resolveLaneNames(
+  project: Project,
+  declared: readonly Declared[],
+  names: readonly string[]
+): Promise<{ ids: string[]; hadOwed: boolean }> {
+  const ids: string[] = [];
+  let hadOwed = false;
+  let owedIds: string[] | undefined;
+  for (const name of names) {
+    if (name === 'control:owed' && !declared.some((entry) => entry.id === 'control:owed')) {
+      hadOwed = true;
+      owedIds ??= (await owedFor(project)).map((entry) => `control:${entry.id}`);
+      ids.push(...owedIds);
+      continue;
+    }
+    const matched = declared.map((entry) => entry.id).filter((id) => matchesGlob(id, name));
+    ids.push(...(matched.length === 0 ? [name] : matched));
+  }
+  return { ids, hadOwed };
+}
 
 /**
  * Runs the gate on the checked-out commit and moves the verified ref when it
@@ -1294,41 +1310,59 @@ export async function runGate(project: Project, options: GateOptions = {}): Prom
   // Held from the start, so every wait (another gate of the commit, the outputs, a workspace) is covered.
   return withHostAwake(project.host, async () => {
     if (options.only !== undefined && options.only.length > 0) {
-      return feedback(project, selectEntries(declared, named(declared, options.only)), options);
+      const { ids, hadOwed } = await resolveLaneNames(project, declared, options.only);
+      if (ids.length === 0 && hadOwed) {
+        info('No declared controls are owed a run.');
+        return {
+          outcome: 'feedback',
+          basis: 'feedback',
+          pass: true,
+          entries: [],
+          pending: [],
+          notOwed: [],
+          durationMs: 0,
+          owed: [],
+          notRun: [],
+          deep: { ran: false },
+        };
+      }
+      return feedback(project, selectEntries(declared, ids), options);
     }
     const head = await cleanHead(project);
     const turn = { waitMs: options.waitMs, concurrent: options.allowConcurrent, env: options.env };
-    return withGateRun(project, head.commit, options.waitMs, async () => {
-      const verified = await resolveRevision(head.repository, VERIFIED_REF, 'commit');
-      // A gate of the verified commit that runs no deep entry moves nothing and waits for no turn.
-      if (verified === head.commit && options.deep !== true) {
-        return alreadyVerified(
-          project,
-          head,
-          await resolveRevision(head.repository, DEEP_REF, 'commit')
-        );
-      }
-      const judged = async (turns: Turns): Promise<GateReport> => {
-        const report = await judge(project, head, declared, options, { askedAt, turns });
-        if (report.outcome !== 'verified' || report.basis === 'already-verified') return report;
-        if (turns.deepOnly) return report;
-        const reached = await reachedGates(project, head, options.env);
-        return reached.length === 0 ? report : { ...report, runningElsewhere: reached };
-      };
-      // The refs are read once the turns are held, so a move by a gate waited for is judged.
-      if (options.deep === true && verified === head.commit) {
-        return withGateTurn(project, head, [DEEP_REF], turn, () =>
-          judged({ deepOnly: true, deepTurn: true })
-        );
-      }
-      return withGateTurn(project, head, [VERIFIED_REF], turn, async () => {
-        if (!(await runsDeep(project, head, options))) {
-          return judged({ deepOnly: false, deepTurn: false });
+    return withLockPriority('high', () =>
+      withGateRun(project, head.commit, options.waitMs, async () => {
+        const verified = await resolveRevision(head.repository, VERIFIED_REF, 'commit');
+        // A gate of the verified commit that runs no deep entry moves nothing and waits for no turn.
+        if (verified === head.commit && options.deep !== true) {
+          return alreadyVerified(
+            project,
+            head,
+            await resolveRevision(head.repository, DEEP_REF, 'commit')
+          );
         }
-        return withGateTurn(project, head, [DEEP_REF], turn, () =>
-          judged({ deepOnly: false, deepTurn: true })
-        );
-      });
-    });
+        const judged = async (turns: Turns): Promise<GateReport> => {
+          const report = await judge(project, head, declared, options, { askedAt, turns });
+          if (report.outcome !== 'verified' || report.basis === 'already-verified') return report;
+          if (turns.deepOnly) return report;
+          const reached = await reachedGates(project, head, options.env);
+          return reached.length === 0 ? report : { ...report, runningElsewhere: reached };
+        };
+        // The refs are read once the turns are held, so a move by a gate waited for is judged.
+        if (options.deep === true && verified === head.commit) {
+          return withGateTurn(project, head, [DEEP_REF], turn, () =>
+            judged({ deepOnly: true, deepTurn: true })
+          );
+        }
+        return withGateTurn(project, head, [VERIFIED_REF], turn, async () => {
+          if (!(await runsDeep(project, head, options))) {
+            return judged({ deepOnly: false, deepTurn: false });
+          }
+          return withGateTurn(project, head, [DEEP_REF], turn, () =>
+            judged({ deepOnly: false, deepTurn: true })
+          );
+        });
+      })
+    );
   });
 }

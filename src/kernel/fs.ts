@@ -400,6 +400,12 @@ export async function appendText(path: string, text: string): Promise<void> {
   await appendFile(path, text, 'utf8');
 }
 
+/** Creates a symbolic link at `path` pointing to `target`, ensuring parent directories exist. */
+export async function createSymlink(target: string, path: string): Promise<void> {
+  await ensureDir(dirname(path));
+  await symlink(target, path);
+}
+
 /**
  * Sets a path's permission bits.
  *

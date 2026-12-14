@@ -65,6 +65,22 @@ function turnPath(project: Project, ref: GateRef): string {
   return join(common, 'fireforge', ref === VERIFIED_REF ? 'gate-turn' : 'gate-turn-deep');
 }
 
+/** Whether another process currently holds the repository's landing or deep gate turn. */
+export async function hasActiveFullGate(project: Project): Promise<boolean> {
+  if (project.checkout.commonDir === undefined) return false;
+  for (const ref of [VERIFIED_REF, DEEP_REF] as const) {
+    try {
+      const status = await readLockStatus(turnPath(project, ref));
+      if (status.unidentified > 0 || status.holders.some((holder) => holder.pid !== process.pid)) {
+        return true;
+      }
+    } catch {
+      // Unreadable turn state never blocks a feedback run.
+    }
+  }
+  return false;
+}
+
 /** How the gate holding the turn reads in a line: where it runs from, its commit, its process and what it is at. */
 async function describeHolder(
   project: Project,

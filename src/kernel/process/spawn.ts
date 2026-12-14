@@ -11,7 +11,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import { constants as osConstants } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
 import { errnoCode, ExitCode, FireForgeError, toError } from '../errors.js';
@@ -19,6 +19,7 @@ import { verbose, warn } from '../log.js';
 import { onForceExit, onShutdown } from '../signals.js';
 import { lineSplitter, tailLines } from '../text.js';
 import { settlesWithin } from '../time.js';
+import { listProcesses } from './identity.js';
 import {
   ownProcessTree,
   type ProcessOwnership,
@@ -543,10 +544,29 @@ export async function runBytes(
       afterExit: undefined,
     });
     if (exit.abandoned) {
+      let detail = '';
+      if (child.pid !== undefined) {
+        const rows = await listProcesses(['pid', 'ppid', 'pgid', 'command']).catch(() => []);
+        const descendants = rows.filter((row) => row.ppid === child.pid || row.pgid === child.pid);
+        if (descendants.length > 0) {
+          const named = descendants
+            .slice(0, 5)
+            .map(
+              (row) =>
+                `PID ${row.pid} (${basename(row.command.trim().split(/\s+/)[0] ?? 'unknown')})`
+            )
+            .join(', ');
+          detail = ` Leftover descendant(s) of ${command} (PID ${child.pid}): ${named}.`;
+        } else {
+          detail = ` No direct descendant of ${command} (PID ${child.pid}) was found; a detached child or another process may hold the pipe.`;
+        }
+      }
       throw new FireForgeError(
         'command-output-incomplete',
-        `${command} exited, but a process it left behind still holds its output; the output is incomplete.`,
-        { hint: 'Find and stop the leftover process, then retry.' }
+        `${command} exited, but a process it left behind still holds its output; the output is incomplete.${detail}`,
+        {
+          hint: 'Check whether the leftover process belongs to this command before stopping it, then retry.',
+        }
       );
     }
     return {

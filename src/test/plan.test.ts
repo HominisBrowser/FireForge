@@ -258,6 +258,22 @@ describe('planDispatches', () => {
     ]);
     expect(planDispatches(tests, 'standalone')).toHaveLength(3);
   });
+
+  it('splits runAlone mochitest files into dedicated single-file dispatches even under one-browser', () => {
+    const withIsolated = [
+      { path: 'a/browser_1.js', suite: 'mochitest' as const },
+      { path: 'a/browser_perf.js', suite: 'mochitest' as const },
+      { path: 'a/browser_2.js', suite: 'mochitest' as const },
+    ];
+    expect(planDispatches(withIsolated, 'one-browser', ['a/browser_perf.js'])).toEqual([
+      { suite: 'mochitest', paths: ['a/browser_1.js', 'a/browser_2.js'], restart: false },
+      { suite: 'mochitest', paths: ['a/browser_perf.js'], restart: false },
+    ]);
+    expect(planDispatches(withIsolated, 'one-browser', ['**/*_perf.js'])).toEqual([
+      { suite: 'mochitest', paths: ['a/browser_1.js', 'a/browser_2.js'], restart: false },
+      { suite: 'mochitest', paths: ['a/browser_perf.js'], restart: false },
+    ]);
+  });
 });
 
 describe('cutChunks', () => {

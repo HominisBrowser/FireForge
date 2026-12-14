@@ -142,6 +142,18 @@ describe('renderGate', () => {
     expect(lines).toContain('lane:a: Wait longer.');
     expect(lines.some((line) => line.startsWith('Gate could not judge '))).toBe(true);
     expect(lines).toContain('  control:guard  missed: the last run stayed green');
+    expect(lines).toContain('Run them with: fireforge gate --lane control:owed');
+  });
+
+  it('points to fireforge gate --deep when every owed control is deep-only', () => {
+    const lines = renderGate({
+      ...report(entry('check')),
+      outcome: 'verified',
+      owed: [{ id: 'deep-guard', reason: 'never-run', detail: 'no run on record', deep: true }],
+    });
+    expect(lines).toContain(
+      'Run them with: fireforge gate --deep (or fireforge gate --lane control:owed for feedback)'
+    );
   });
 });
 

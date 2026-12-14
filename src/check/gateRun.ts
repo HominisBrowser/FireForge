@@ -41,6 +41,7 @@ import type { Declared, Judged, RunContext } from './gateEntries.js';
 import { requireConsumed, requireUnmoved } from './gateHead.js';
 import { runQueue } from './gateQueue.js';
 import { isInterrupt, type SpareRun } from './gateSpares.js';
+import { hasActiveFullGate } from './gateTurn.js';
 import { runControls } from './gateWorkers.js';
 import { type LoadSample, type PeakLoad, sampleLoad } from './hostLoad.js';
 import { decide, type Decided, HEADED_READERS, hostNotes, interrupted } from './hostWatch.js';
@@ -131,6 +132,9 @@ function finish(
     ...(outcome.baseline === undefined ? {} : { baseline: outcome.baseline }),
     ...(outcome.via === undefined ? {} : { via: outcome.via }),
     ...(outcome.scenes === undefined ? {} : { scenes: outcome.scenes }),
+    ...(outcome.flaky === undefined || outcome.flaky.length === 0
+      ? {}
+      : { flaky: [...outcome.flaky] }),
     ...(load === undefined ? {} : { load }),
   };
 }
@@ -153,7 +157,11 @@ interface Timing {
  * entry is not started on a volume with too little free space, nor once the
  * recorder says the run halted.
  */
-async function timed(id: string, body: () => Promise<Judged>, timing: Timing): Promise<GateEntry> {
+async function timed(
+  id: string,
+  body: (peakLoad: () => PeakLoad | undefined) => Promise<Judged>,
+  timing: Timing
+): Promise<GateEntry> {
   const { project, workspace, artifacts, recorder, setAside, headed } = timing;
   // An entry the run may no longer start ends as skipped, recorded like any other.
   const halted = await recorder?.halted?.();
@@ -171,13 +179,18 @@ async function timed(id: string, body: () => Promise<Judged>, timing: Timing): P
   const startLoad = sampleLoad();
   step(`Gate: ${id}`);
   await recorder?.begin(id, workspace.name);
+  let kept: string | undefined;
+  let decided: Decided<{ outcome: Judged; hint: string | undefined }>;
+  let waitedMs: number;
+  let peakLoad: PeakLoad | undefined;
+  const loadWatch = watchPeakLoad(startedAt);
   const work = async (): Promise<{ outcome: Judged; hint: string | undefined }> => {
     try {
       const low = await lowDisk(project, workspace);
       if (low !== undefined) throw low;
       // A signal that arrived while the entry was being set up starts no work.
       if (isShuttingDown()) throw interrupted();
-      return { outcome: await body(), hint: undefined };
+      return { outcome: await body(() => loadWatch.current()), hint: undefined };
     } catch (error: unknown) {
       if (isInterrupt(error)) throw error;
       return {
@@ -190,11 +203,6 @@ async function timed(id: string, body: () => Promise<Judged>, timing: Timing): P
       };
     }
   };
-  let kept: string | undefined;
-  let decided: Decided<{ outcome: Judged; hint: string | undefined }>;
-  let waitedMs: number;
-  let peakLoad: PeakLoad | undefined;
-  const loadWatch = watchPeakLoad(startedAt);
   try {
     ({ value: decided, waitedMs } = await tallyingWaits(() =>
       decide(
@@ -281,14 +289,25 @@ const DISTURBED_DIR = 'disturbed';
 function sparesFor(
   project: Project,
   context: Pick<RunContext, 'workspace' | 'waitMs' | 'waitWorkers' | 'source' | 'head'>,
-  reference: string
+  reference: string,
+  fullGateActive: boolean
 ): SpareRun {
   const { waitMs } = context;
+  // Feedback runs yield spare workspaces while a full gate is active, and take at most 1 spare otherwise unless --wait-workers is set.
+  const maxSpares =
+    context.source === 'feedback'
+      ? fullGateActive
+        ? 0
+        : context.waitWorkers === true
+          ? undefined
+          : 1
+      : undefined;
   return {
     project,
     ownWorkspace: context.workspace.name,
     waitMs,
     ...(context.waitWorkers === true ? { spareWaitMs: waitMs ?? COMMAND_WAIT_MS } : {}),
+    ...(maxSpares === undefined ? {} : { maxSpares }),
     // A full gate judges one commit: a workspace prepared while the checkout moved is no workspace for it.
     ...(context.source === 'gate' && context.head !== undefined
       ? { guard: spareGuard(project, context.head.commit) }
@@ -333,7 +352,7 @@ function makeEntryRunner(
     if (entry.quiet === true) await context.afterCheck?.(entry.id);
     return timed(
       entry.id,
-      async () => {
+      async (peakLoad) => {
         if (!cleared) await remove(join(dir, DISTURBED_DIR, artifacts));
         if (!cleared) await remove(join(dir, `${artifacts}.${PRINTED_FILE}`));
         cleared = true;
@@ -341,7 +360,7 @@ function makeEntryRunner(
         await ensureDir(output);
         const spare = where === workspace ? {} : { reference };
         const judged = await entry.run(
-          { ...context, workspace: where, session, turns, ...spare },
+          { ...context, workspace: where, session, turns, peakLoad, ...spare },
           output
         );
         return judgedIn(entry, judged, { own: workspace, where, reference });
@@ -382,7 +401,8 @@ export async function buildAndRun(
   const results = [built];
   const reference = built.status === 'pass' ? await captureWorktree(workspace.engineDir) : '';
   const runEntry = makeEntryRunner(project, context, dir, reference);
-  const spares = sparesFor(project, context, reference);
+  const fullGateActive = context.source === 'feedback' && (await hasActiveFullGate(project));
+  const spares = sparesFor(project, context, reference, fullGateActive);
   const runBlock = async (
     index: number,
     kind: (entry: Declared | undefined) => boolean,

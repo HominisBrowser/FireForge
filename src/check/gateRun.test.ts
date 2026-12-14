@@ -91,7 +91,7 @@ vi.mock('./load.js', () => ({
   attributeLoad: () => Promise.resolve(undefined),
   hostLoad: () => ({}),
   renderLoad: () => '',
-  watchPeakLoad: () => ({ stop: () => undefined }),
+  watchPeakLoad: () => ({ current: () => undefined, stop: () => undefined }),
 }));
 vi.mock('./hostWatch.js', async (original) => ({
   ...(await original<typeof import('./hostWatch.js')>()),
@@ -121,6 +121,7 @@ const dir = useTempDir();
 const project = {
   mode: 'source',
   root: '/project',
+  checkout: { commonDir: undefined },
   host: { root: '/host', locks: '/host/locks' },
   config: { gate: { laneWorkers: 2 } },
 } as unknown as Project;

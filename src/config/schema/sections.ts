@@ -446,6 +446,12 @@ export const testSection = s
         'Regular expressions of output lines meaning the browser failed before any test ran; such a run reads crash, not no-tests'
       )
       .optional(),
+    runAlone: s
+      .array(enginePath, { min: 1 })
+      .describe(
+        'Engine-relative mochitest files or globs that must always run in a browser of their own, even under --no-shard / --affected'
+      )
+      .optional(),
   })
   .describe('Test command settings');
 

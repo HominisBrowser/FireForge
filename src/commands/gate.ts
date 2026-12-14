@@ -281,8 +281,9 @@ export const gate = defineCommand({
     'reuses the recorded pass. A commit changing only gate.documents paths needs check alone; ' +
     'one that also changes control diffs or gate.controls needs check, the build and the changed ' +
     'controls. --lane is feedback only: it runs the named entries plus the build on the working ' +
-    'tree as it is, committed or not, runs no check, records nothing and never moves ' +
-    `${VERIFIED_REF}. Several controls give one verdict each. --resume takes ` +
+    'tree as it is, committed or not, runs no check, records no gate verdict and never moves ' +
+    `${VERIFIED_REF} (passing control proofs on a clean committed tree are still shared). ` +
+    'Use --lane control:owed to run only the controls currently owed a run. Several controls give one verdict each. --resume takes ' +
     'the passes of the last full run of this commit, tree, FireForge version and gate ' +
     'declaration instead of running those entries again. A run that was killed, or that ended ' +
     'with nothing red but blocked entries, is continued that way without --resume; --fresh ' +
@@ -307,8 +308,8 @@ export const gate = defineCommand({
   group: 'Daily',
   options: {
     lane: opt.list(
-      'Feedback only: run this declared entry (an ID, or kind:id) and the build on the working ' +
-        'tree as it is, with no check, no record and no move of the verified ref; repeat for ' +
+      'Feedback only: run this declared entry (an ID, kind:id, or control:owed) and the build on the working ' +
+        'tree as it is, with no check, no gate verdict and no move of the verified ref (passing control proofs on a clean commit are still shared); repeat for ' +
         "several, or give a glob over kind:id with * and ? (control:*, 'lane:tiles-*')",
       { valueName: 'id' }
     ),

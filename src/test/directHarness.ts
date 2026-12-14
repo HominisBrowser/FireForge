@@ -10,9 +10,11 @@
 import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 
+import { installTestSymlinks } from '../engine/installManifests.js';
 import type { Workspace } from '../engine/workspace.js';
 import { exists, listDir, realPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
+import type { ServerPorts } from './host.js';
 import type { RunApp } from './overlay.js';
 import type { PlannedDispatch, TestPlan } from './plan.js';
 
@@ -110,9 +112,28 @@ interface DirectContext {
   rawLog: string;
   app?: RunApp | undefined;
   marionetteArgs: readonly string[];
+  serverPorts?: ServerPorts | undefined;
   testListFile?: string | undefined;
   xpcshellAppArgs?: readonly string[] | undefined;
 }
+
+/**
+ * Inline Python bootstrap that injects FireForge-leased server ports into
+ * `mozprofile.DEFAULT_PORTS` and `mochitest_options` before executing
+ * `runtests.py`, so desktop mochitest (whose CLI parser has no `--http-port`
+ * flag) uses dedicated ports across every manifest restart in the dispatch.
+ */
+const MOCHITEST_PORT_BOOTSTRAP = [
+  'import os, runpy, sys',
+  'try:',
+  '  import mozprofile',
+  '  mozprofile.DEFAULT_PORTS.update({"http": os.environ["FIREFORGE_HTTP_PORT"], "https": os.environ["FIREFORGE_SSL_PORT"], "ws": os.environ["FIREFORGE_WS_PORT"], "wss": os.environ["FIREFORGE_SSL_PORT"]})',
+  'except (ImportError, AttributeError) as err:',
+  '  sys.stderr.write(f"FireForge: could not override mozprofile.DEFAULT_PORTS: {err}\\n")',
+  'sys.argv = sys.argv[1:]',
+  'sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0])))',
+  'runpy.run_path(sys.argv[0], run_name="__main__")',
+].join('\n');
 
 async function resolveMochitest(
   workspace: Workspace,
@@ -133,6 +154,11 @@ async function resolveMochitest(
   ) {
     return undefined;
   }
+  if (
+    !(await installTestSymlinks(workspace.engineDir, workspace.objDir, dispatch.paths, 'mochitest'))
+  ) {
+    return undefined;
+  }
   const browserRoot = join(workspace.objDir, '_tests', 'testing', 'mochitest', 'browser');
   for (const path of dispatch.paths) {
     if (!(await exists(join(browserRoot, path)))) return undefined;
@@ -140,30 +166,41 @@ async function resolveMochitest(
   const testingModulesDir = join(workspace.objDir, '_tests', 'modules');
   const hasTestingModules = await exists(testingModulesDir);
   const pythonPath = await harnessPythonPath(workspace.engineDir, workspace.objDir);
+  const runnerArgs = [
+    runner,
+    `--appname=${binary}`,
+    `--utility-path=${utilityPath}`,
+    `--certificate-path=${certPath}`,
+    ...(hasTestingModules ? [`--testing-modules-dir=${testingModulesDir}`] : []),
+    '--flavor=browser',
+    '--keep-open=false',
+    ...(plan.headed ? [] : ['--headless']),
+    `--log-raw=${context.rawLog}`,
+    '--log-mach=-',
+    ...(dispatch.restart ? ['--restart-between-tests'] : []),
+    ...(plan.shuffle === undefined ? [] : ['--shuffle']),
+    ...context.marionetteArgs,
+    ...(context.testListFile === undefined
+      ? []
+      : [`--testrun-manifest-file=${context.testListFile}`]),
+    ...(plan.profileFiles ?? []).map((file) => `--extra-profile-file=${file}`),
+    ...(plan.machArgs ?? []),
+    ...dispatch.paths,
+  ];
+  const { serverPorts } = context;
   return {
     python,
-    args: [
-      runner,
-      `--appname=${binary}`,
-      `--utility-path=${utilityPath}`,
-      `--certificate-path=${certPath}`,
-      ...(hasTestingModules ? [`--testing-modules-dir=${testingModulesDir}`] : []),
-      '--flavor=browser',
-      '--keep-open=false',
-      ...(plan.headed ? [] : ['--headless']),
-      `--log-raw=${context.rawLog}`,
-      '--log-mach=-',
-      ...(dispatch.restart ? ['--restart-between-tests'] : []),
-      ...(plan.shuffle === undefined ? [] : ['--shuffle']),
-      ...context.marionetteArgs,
-      ...(context.testListFile === undefined
-        ? []
-        : [`--testrun-manifest-file=${context.testListFile}`]),
-      ...(plan.profileFiles ?? []).map((file) => `--extra-profile-file=${file}`),
-      ...(plan.machArgs ?? []),
-      ...dispatch.paths,
-    ],
-    env: { PYTHONPATH: pythonPath },
+    args: serverPorts === undefined ? runnerArgs : ['-c', MOCHITEST_PORT_BOOTSTRAP, ...runnerArgs],
+    env: {
+      PYTHONPATH: pythonPath,
+      ...(serverPorts === undefined
+        ? {}
+        : {
+            FIREFORGE_HTTP_PORT: String(serverPorts.http),
+            FIREFORGE_SSL_PORT: String(serverPorts.ssl),
+            FIREFORGE_WS_PORT: String(serverPorts.ws),
+          }),
+    },
   };
 }
 
@@ -187,6 +224,11 @@ async function resolveXpcshell(
       ? join(workspace.objDir, 'dist', 'bin', 'xpcshell')
       : join(context.app.dir, 'Contents', 'MacOS', 'xpcshell');
   if (runner === undefined || !(await exists(manifest)) || !(await exists(xpcshellBin))) {
+    return undefined;
+  }
+  if (
+    !(await installTestSymlinks(workspace.engineDir, workspace.objDir, dispatch.paths, 'xpcshell'))
+  ) {
     return undefined;
   }
   const xpcshellRoot = join(workspace.objDir, '_tests', 'xpcshell');

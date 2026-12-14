@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { join, resolve } from 'node:path';
+
 import {
   type Affected,
   affectedJson,
@@ -12,7 +14,7 @@ import { withHostAwake } from '../engine/hostLocks.js';
 import { buildStaleness } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { toPosixPath } from '../kernel/fs.js';
+import { pathInfo, readTextIfExists, toPosixPath } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import { checkoutEngine, checkoutLacks, mutationRoots } from '../mode/changes.js';
 import {
@@ -101,12 +103,37 @@ interface PlanOptions {
   throttle: boolean;
 }
 
+/** Reads non-empty test paths from a previous run's `unstarted.txt` file or run directory. */
+async function readUnstartedPaths(cwd: string, target: string): Promise<string[]> {
+  const resolved = resolve(cwd, target);
+  const stat = await pathInfo(resolved);
+  const file = stat?.kind === 'directory' ? join(resolved, 'unstarted.txt') : resolved;
+  const text = await readTextIfExists(file);
+  if (text === undefined) {
+    throw new FireForgeError('invalid-argument', `No unstarted test list found at ${file}.`, {
+      exitCode: ExitCode.INVALID_ARGUMENT,
+      hint: 'Pass the unstarted.txt path or run directory printed by a previous incomplete run.',
+    });
+  }
+  const paths = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  if (paths.length === 0) {
+    throw new FireForgeError('invalid-argument', `${file} lists no unstarted test files.`, {
+      exitCode: ExitCode.INVALID_ARGUMENT,
+    });
+  }
+  return paths;
+}
+
 /** What `planTests` is asked for. */
 function requestOf(
   opts: PlanOptions,
   paths: readonly string[],
   profileFiles: readonly string[],
-  configuredBrowsers: number
+  configuredBrowsers: number,
+  runAlone?: readonly string[]
 ): TestRequest {
   // Large --affected runs use one-browser by default so 100s of affected files
   // do not spawn 100s of separate mach + Firefox cold startups; explicit --shard opts back in.
@@ -119,6 +146,7 @@ function requestOf(
         : 'shards';
   return {
     paths,
+    ...(runAlone === undefined ? {} : { runAlone }),
     dispatch,
     headed: opts.headed,
     // The project's number is for runs that can be split: a window or a coverage run is one browser.
@@ -275,7 +303,13 @@ async function executeInWorkspace(
   const planFor = async (): Promise<TestPlan> => {
     const plan = await planTests(
       workspace.engineDir,
-      requestOf(opts, requested, profileFiles, workspace.project.config.test.browsers)
+      requestOf(
+        opts,
+        requested,
+        profileFiles,
+        workspace.project.config.test.browsers,
+        workspace.project.config.test.runAlone
+      )
     );
     const lost = await lostPrefs(workspace.engineDir, plan.tests, opts.machArg);
     for (const pref of lost) warn(describeLostPref(pref));
@@ -376,6 +410,7 @@ function validateTestArgs(
     expect: readonly string[];
     gtest: readonly string[];
     affected: boolean;
+    unstarted: string | undefined;
     repeat: number;
   }
 ): void {
@@ -391,8 +426,14 @@ function validateTestArgs(
   ) {
     throw usageError('--control requires --expect, --expect-crash or --expect-green');
   }
-  if (paths.length === 0 && opts.gtest.length === 0 && !opts.affected && !opts.checkOnly) {
-    throw usageError('One of <paths>, --affected, --gtest is required');
+  if (
+    paths.length === 0 &&
+    opts.gtest.length === 0 &&
+    !opts.affected &&
+    opts.unstarted === undefined &&
+    !opts.checkOnly
+  ) {
+    throw usageError('One of <paths>, --affected, --unstarted, --gtest is required');
   }
 }
 
@@ -534,6 +575,9 @@ export const test = defineCommand({
       'With --affected: refuse to run when more than this many test files are affected, printing the widest fan-out reasons',
       { valueName: 'n', min: 1 }
     ),
+    unstarted: opt.path(
+      'Run the test files listed in an earlier incomplete run’s unstarted.txt (pass the file or its run directory)'
+    ),
     gtest: opt.list(
       'Run the native googletest cases this filter selects (Suite.Name, * and ?); repeat for more',
       { valueName: 'filter' }
@@ -581,6 +625,10 @@ export const test = defineCommand({
       ['max', 'list'],
       ['gtest', 'paths'],
       ['control', 'affected'],
+      ['control', 'unstarted'],
+      ['affected', 'unstarted'],
+      ['gtest', 'unstarted'],
+      ['checkOnly', 'unstarted'],
       ['expectGreen', 'overlay'],
       ['overlayBuild', 'control'],
       ['checkOnly', 'affected'],
@@ -655,7 +703,9 @@ export const test = defineCommand({
         );
         enforceAffectedLimit(found, opts.max, opts.list);
       }
-      const requested = [...normalizedPaths, ...affectedPaths(found)];
+      const unstartedPaths =
+        opts.unstarted === undefined ? [] : await readUnstartedPaths(ctx.cwd, opts.unstarted);
+      const requested = [...normalizedPaths, ...affectedPaths(found), ...unstartedPaths];
       const gtest =
         opts.gtest.length === 0
           ? undefined

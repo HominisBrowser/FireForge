@@ -62,12 +62,16 @@ export interface GreenSummaryRejection {
 
 /** Why a run that would have passed was failed by the completeness veto. */
 export interface IncompleteRun {
-  /** Requested files that produced a start or skip marker. */
+  /** Requested files that produced a start marker (excluding manifest-skipped files). */
   started: number;
+  /** Requested files that the harness skipped under manifest conditions (when > 0). */
+  skipped?: number;
   /** Requested files the run could account for. */
   requested: number;
   /** First requested file, in dispatch order, that never started. */
   firstUnstarted?: string;
+  /** All requested files, in dispatch order, that never started or got skipped. */
+  unstarted?: string[];
   /** Where the start count came from: the raw log, the full stream, or the captured text. */
   startedSource?: 'raw' | 'stream' | 'capture';
   /** The harness's "shut down in the middle of a test" line. */
@@ -447,6 +451,66 @@ const SERVER_STARTUP_FAILURE = [
   /Timed out while waiting for server startup/,
 ];
 
+/** ssltunnel refused to connect to the run's own httpd server mid-suite. */
+const SSLTUNNEL_REFUSED = [/could not open connection to the real server/i];
+
+/** Harness-level test timeout line (never an in-test waitForCondition/tries assertion). */
+const HARNESS_TIMEOUT_FAILURE = /\bTEST-UNEXPECTED-TIMEOUT\b|\|\s*Test timed out\b/i;
+
+/**
+ * Whether every concrete failure in the dispatch is a harness-level timeout
+ * preceded by an ssltunnel connection refusal inside the same test's window
+ * (between its `TEST-START` and its timeout). Returns the refusal line, or
+ * undefined if any failure is unrelated or occurred without a preceding refusal.
+ */
+function ssltunnelRefusalDuringTimeout(output: string): string | undefined {
+  let refusalInTest: string | undefined;
+  let matchedRefusal: string | undefined;
+  let sawFailure = false;
+  for (const line of lines(output)) {
+    if (parseStartMarker(line) !== undefined) {
+      refusalInTest = undefined;
+      continue;
+    }
+    if (SSLTUNNEL_REFUSED.some((pattern) => pattern.test(line))) {
+      refusalInTest = line.trim();
+      continue;
+    }
+    const isFailure =
+      !SHUTDOWN_REENTRY.test(line) &&
+      (UNEXPECTED_MARKER.test(line) ||
+        /\bTEST-(?!KNOWN-FAIL\b)[A-Z-]*FAIL\b/.test(line) ||
+        /(?:Assertion failure:|MOZ_ASSERT\(|###!!! ASSERTION)/.test(line));
+    if (!isFailure) continue;
+    sawFailure = true;
+    const isHarnessTimeout =
+      HARNESS_TIMEOUT_FAILURE.test(line) && !/waitForCondition|after \d+ tries/i.test(line);
+    if (!isHarnessTimeout || refusalInTest === undefined) return undefined;
+    matchedRefusal ??= refusalInTest;
+  }
+  return sawFailure ? matchedRefusal : undefined;
+}
+
+/** Harness-owned pseudo-test failure lines (never a product test assertion). */
+const HARNESS_OWN_FAILURE = /\|\s*(?:runtests\.py|automation\.py)\s*\|/;
+
+/** Whether a server startup error occurred after the last test started (e.g. manifest #2 in a multi-manifest run). */
+function trailingServerStartup(output: string): string | undefined {
+  let lastStart = -1;
+  let serverLine: string | undefined;
+  let serverIndex = -1;
+  const all = lines(output);
+  for (let i = 0; i < all.length; i += 1) {
+    const line = all[i] ?? '';
+    if (parseStartMarker(line) !== undefined) lastStart = i;
+    if (SERVER_STARTUP_FAILURE.some((pattern) => pattern.test(line))) {
+      serverLine = line.trim();
+      serverIndex = i;
+    }
+  }
+  return serverIndex > lastStart ? serverLine : undefined;
+}
+
 /**
  * A browser that could not start for the harness: its control port was
  * taken, or the harness's add-on could not be read by the browser the
@@ -483,6 +547,9 @@ export function testsStarted(output: string, evidence: DispatchEvidence): boolea
 
 /** The reason of the signature a browser that could not start leaves. */
 const BROWSER_STARTUP_REASON = 'the browser could not start for the harness (harness-startup)';
+/** The reason of the signature a mochitest server startup or ssltunnel refusal leaves. */
+const SERVER_STARTUP_REASON = 'mochitest server failed to start (server-startup)';
+const SSLTUNNEL_REASON = 'ssltunnel could not connect to the test server (server-startup)';
 
 /**
  * The first crash-marker line, or undefined when the run shows no crash.
@@ -632,6 +699,25 @@ const SIGNATURE_RULES: readonly SignatureRule[] = [
     line: (e) => findLine(e.output, BROWSER_STARTUP_FAILURE),
   },
   {
+    // Multi-manifest server restart failure: earlier manifests ran cleanly, then the next manifest's httpd failed to bind.
+    reason: SERVER_STARTUP_REASON,
+    applies: (e) => {
+      const concrete = e.realFailures.filter((failure) => !NONZERO_UNEXPECTED.test(failure));
+      return (
+        e.ranTests &&
+        concrete.every((failure) => HARNESS_OWN_FAILURE.test(failure)) &&
+        trailingServerStartup(e.output) !== undefined
+      );
+    },
+    line: (e) => trailingServerStartup(e.output),
+  },
+  {
+    // ssltunnel refused to connect to the run's httpd inside the failing test's window before a harness-level timeout.
+    reason: SSLTUNNEL_REASON,
+    applies: (e) => e.ranTests && ssltunnelRefusalDuringTimeout(e.output) !== undefined,
+    line: (e) => ssltunnelRefusalDuringTimeout(e.output),
+  },
+  {
     // A trailing `Passed: 0` summary is part of this shape.
     reason: 'no-output timeout before any test started',
     applies: (e) => !e.ranTests,
@@ -678,6 +764,9 @@ export function detectCrashSignature(
     if (line === undefined) continue;
     const signature: CrashSignature = { reason: rule.reason, line };
     if (rule.reason === BROWSER_STARTUP_REASON) signature.verdictReason = 'harness-startup';
+    if (rule.reason === SERVER_STARTUP_REASON || rule.reason === SSLTUNNEL_REASON) {
+      signature.verdictReason = 'server-startup';
+    }
     if (rule.reason.startsWith('no-output timeout')) {
       const context = lines(evidence.stripped)
         .filter((candidate) => STARTUP_CONTEXT.test(candidate))
@@ -1054,7 +1143,15 @@ function countStartedFiles(
   requested: readonly string[],
   authoritative = false,
   roster: readonly string[] = []
-): { started: number; requested: number; firstUnstarted?: string } | undefined {
+):
+  | {
+      started: number;
+      skipped?: number;
+      requested: number;
+      firstUnstarted?: string;
+      unstarted?: string[];
+    }
+  | undefined {
   const named = requested.filter((path) => !namesNoTestFile(path)).map(normalized);
   const all = requested.some(namesNoTestFile)
     ? [
@@ -1071,13 +1168,15 @@ function countStartedFiles(
   const startedIndexes = namedIndexes(markers.started, forms);
   if (!authoritative && startedIndexes.size === 0) return undefined;
   const skippedIndexes = namedIndexes(markers.skipped, forms);
+  const actualStarted = [...startedIndexes].filter((index) => !skippedIndexes.has(index)).length;
   const unstarted = all.filter(
     (_path, index) => !startedIndexes.has(index) && !skippedIndexes.has(index)
   );
   return {
-    started: all.length - unstarted.length,
+    started: actualStarted,
+    ...(skippedIndexes.size > 0 ? { skipped: skippedIndexes.size } : {}),
     requested: all.length,
-    ...(unstarted[0] === undefined ? {} : { firstUnstarted: unstarted[0] }),
+    ...(unstarted[0] === undefined ? {} : { firstUnstarted: unstarted[0], unstarted }),
   };
 }
 
@@ -1154,8 +1253,10 @@ function gatherCompleteness(
   );
   return {
     started: counted?.started ?? 0,
+    ...(counted?.skipped === undefined ? {} : { skipped: counted.skipped }),
     requested: counted?.requested ?? 0,
     ...(firstUnstarted === undefined ? {} : { firstUnstarted, startedSource: source }),
+    ...(counted?.unstarted === undefined ? {} : { unstarted: counted.unstarted }),
     ...(shutdownLine === undefined ? {} : { shutdownLine }),
     ...(unexpected > 0 ? { unexpected } : {}),
     ...(raw !== undefined && raw.unfinished.length > 0 ? { unfinished: raw.unfinished } : {}),

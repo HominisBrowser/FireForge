@@ -57,6 +57,8 @@ export interface TestRequest {
   paths: readonly string[];
   /** Engine-relative paths or globs left out of what `paths` selects. */
   exclude?: readonly string[];
+  /** Engine-relative mochitest files or globs that always run in their own browser, even under `one-browser`. */
+  runAlone?: readonly string[];
   /** Default `shards`. */
   dispatch?: DispatchMode;
   /** Run with a visible window, holding the host's display lock. Default headless. */
@@ -432,18 +434,30 @@ export async function resolveTests(
   return tests;
 }
 
+/** Compiles `runAlone` path/glob patterns into matchers. */
+function runAloneMatchers(patterns: readonly string[] | undefined): RegExp[] {
+  return (patterns ?? [])
+    .map(normalizeRequest)
+    .map((entry) =>
+      GLOB.test(entry) ? globToRegExp(entry) : new RegExp(`^${escapeRegExp(entry)}(?:/|$)`)
+    );
+}
+
 /**
  * Cuts resolved tests into the invocations of one repetition: xpcshell files
  * in one, generic manifests in one, and mochitest files as the mode asks: all
- * in one invocation, or an invocation each, which for `standalone` also tells
- * the harness that it runs each file on its own.
+ * in one invocation (except any `runAlone` files, each given a browser of its
+ * own), or an invocation each, which for `standalone` also tells the harness
+ * that it runs each file on its own.
  *
  * @param tests - Resolved tests, sorted
  * @param mode - The dispatch mode
+ * @param runAlone - Mochitest files or globs that must never share a browser
  */
 export function planDispatches(
   tests: readonly { path: string; suite: Suite }[],
-  mode: DispatchMode
+  mode: DispatchMode,
+  runAlone?: readonly string[]
 ): PlannedDispatch[] {
   const of = (suite: Suite): string[] =>
     tests.filter((test) => test.suite === suite).map((test) => test.path);
@@ -456,7 +470,17 @@ export function planDispatches(
       dispatches.push({ suite: 'mochitest', paths: [path], restart: mode === 'standalone' });
     }
   } else if (mochitest.length > 0) {
-    dispatches.push({ suite: 'mochitest', paths: mochitest, restart: false });
+    const alonePatterns = runAloneMatchers(runAlone);
+    const shared: string[] = [];
+    const isolated: string[] = [];
+    for (const path of mochitest) {
+      if (alonePatterns.some((pattern) => pattern.test(path))) isolated.push(path);
+      else shared.push(path);
+    }
+    if (shared.length > 0) dispatches.push({ suite: 'mochitest', paths: shared, restart: false });
+    for (const path of isolated) {
+      dispatches.push({ suite: 'mochitest', paths: [path], restart: false });
+    }
   }
   for (const suite of ['xpcshell', 'generic'] as const) {
     const paths = of(suite);
@@ -698,9 +722,10 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
       : cut.map((part, index) => ({
           index: index + 1,
           tests: part,
-          dispatches: planDispatches(part, mode),
+          dispatches: planDispatches(part, mode, request.runAlone),
         }));
-  const dispatches = chunks?.flatMap((chunk) => chunk.dispatches) ?? planDispatches(tests, mode);
+  const dispatches =
+    chunks?.flatMap((chunk) => chunk.dispatches) ?? planDispatches(tests, mode, request.runAlone);
   if (request.shuffle !== undefined && !dispatches.some((entry) => entry.suite === 'mochitest')) {
     throw usageError('--shuffle permutes mochitest files; the request selects none');
   }

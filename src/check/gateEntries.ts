@@ -18,7 +18,7 @@ import {
 import { withQuiet } from '../engine/hostLocks.js';
 import { runBrowser } from '../engine/run.js';
 import type { Workspace } from '../engine/workspace.js';
-import { copyFile, ensureDir, exists, move, remove } from '../kernel/fs.js';
+import { appendText, copyFile, ensureDir, exists, move, remove } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import { run } from '../kernel/process/spawn.js';
 import type { InTurn } from '../kernel/turns.js';
@@ -48,8 +48,10 @@ import {
   validatorEnvironment,
 } from '../test/run.js';
 import { controlReport, runReport, writeResults } from '../test/verdict.js';
+import { affectedTests } from './affected.js';
 import { recordGreen } from './gateBaselines.js';
 import { compareLaneScenes, compareRedLaneScenes, scenesDir, sceneSuffix } from './gateScenes.js';
+import { type PeakLoad, sampleLoad } from './hostLoad.js';
 import type { Failed } from './hostWatch.js';
 import { type ControlWay, controlWay } from './proofs.js';
 import type { Blocked, GateEntry, RunRecorder } from './record.js';
@@ -104,6 +106,8 @@ export interface RunContext {
    * workspace holds after its build, which a control must have run against.
    */
   reference?: string | undefined;
+  /** Reads the highest mid-entry host load observed so far during this entry. */
+  peakLoad?: (() => PeakLoad | undefined) | undefined;
 }
 
 /** How one declared entry came out. */
@@ -120,6 +124,8 @@ export interface Judged {
   via?: GateEntry['via'];
   /** What a lane's scenes came to. */
   scenes?: GateEntry['scenes'];
+  /** Untouched test files that failed under high host load (> 2x CPUs) and passed in isolation. */
+  flaky?: readonly string[] | undefined;
   /** The engine tree the run tested, which a run in a further workspace is judged against. */
   tree?: string | undefined;
   /** On a red whose run says so: the test files that failed and when the last of them ended. */
@@ -214,11 +220,13 @@ const laneCut = async (
     browsers >= 2
       ? await readTestDurations(workspace.project.host, workspace.project.checkout.key)
       : undefined;
+  const runAlone = workspace.project.config.test.runAlone;
   return planTests(workspace.engineDir, {
     paths: declared.files,
     headed: declared.headed,
     browsers,
     dispatch: declared.dispatch,
+    ...(runAlone === undefined ? {} : { runAlone }),
     ...(weights === undefined || weights.size === 0 ? {} : { weights }),
     ...(shuffle === undefined ? {} : { shuffle }),
     ...(declared.machArgs === undefined ? {} : { machArgs: declared.machArgs }),
@@ -245,12 +253,14 @@ async function lanePlan(
   shuffle?: number
 ): Promise<TestPlan> {
   const browsers = laneBrowsers(project.config.gate, declared) ?? 1;
+  const runAlone = project.config.test.runAlone;
   const whole = (): Promise<TestPlan> =>
     dispatchOf(declared, artifacts).then((dispatch) =>
       planTests(workspace.engineDir, {
         paths: declared.files,
         headed: declared.headed,
         ...dispatch,
+        ...(runAlone === undefined ? {} : { runAlone }),
         ...(shuffle === undefined ? {} : { shuffle }),
         ...(declared.exclude === undefined ? {} : { exclude: declared.exclude }),
         ...(declared.repeat === undefined ? {} : { repeat: declared.repeat }),
@@ -437,8 +447,236 @@ async function judgeLaneScenes(
   return { scenes };
 }
 
+/** Maximum untouched failing files eligible for a high-load isolated single-file rerun. */
+const MAX_FLAKE_RERUN_FILES = 5;
+/** Host load multiplier above logical CPU count required before high-load flake reruns engage. */
+const FLAKE_RERUN_LOAD_FACTOR = 2;
+
+/**
+ * Returns the unique planned failing test files eligible for isolated flake
+ * rerun, or undefined if the run had incomplete dispatches, unplanned
+ * unexpected entries, or unattributed unexpected counts (e.g. leak checks).
+ */
+function isolatedFlakeCandidates(result: TestRunResult): string[] | undefined {
+  if (
+    result.dispatches.some((dispatch) => dispatch.verdict.incomplete?.firstUnstarted !== undefined)
+  ) {
+    return undefined;
+  }
+  const failed = new Set<string>();
+  for (const dispatch of result.dispatches) {
+    if (dispatch.files.some((file) => !file.planned && file.unexpected)) return undefined;
+    const plannedUnexpected = dispatch.files.filter((file) => file.planned && file.unexpected);
+    if (dispatch.verdict.kind !== 'pass' && plannedUnexpected.length === 0) return undefined;
+    const attributedCount = plannedUnexpected.reduce(
+      (sum, file) => sum + Math.max(1, file.failures.length),
+      0
+    );
+    if (
+      dispatch.verdict.unexpected !== undefined &&
+      dispatch.verdict.unexpected > attributedCount
+    ) {
+      return undefined;
+    }
+    for (const file of plannedUnexpected) failed.add(file.test);
+  }
+  return failed.size > 0 && failed.size <= MAX_FLAKE_RERUN_FILES ? [...failed] : undefined;
+}
+
+/**
+ * When a non-scene full-gate lane fails only in a small set of untouched test
+ * files while host load peaked above 2x CPUs, reruns each failing file once in
+ * isolation. Returns recovered flaky file paths only if every rerun passes.
+ */
+async function tryHighLoadFlakeRerun(
+  project: Project,
+  id: string,
+  declared: GateLane,
+  result: TestRunResult,
+  context: {
+    workspace: Workspace;
+    artifacts: string;
+    head: { commit: string; tree: string } | undefined;
+    peakLoad: (() => PeakLoad | undefined) | undefined;
+    runOptions: { build: false; beside: boolean; waitMs?: number };
+    turns: Turns;
+  }
+): Promise<{ recovered?: string[]; failedRerun?: string }> {
+  if (declared.scenes !== undefined || project.config.gate?.flakeRerunOnLoad === false) return {};
+  if (result.reason !== 'test-failures') return {};
+  if (result.validateExit !== undefined && result.validateExit !== 0) return {};
+  const failedFiles = isolatedFlakeCandidates(result);
+  if (failedFiles === undefined) return {};
+  const sample = sampleLoad();
+  if (sample === undefined) return {};
+  const peakValue = Math.max(sample.load, context.peakLoad?.()?.load ?? 0);
+  if (peakValue <= FLAKE_RERUN_LOAD_FACTOR * sample.cpus) return {};
+  // Only rerun files provably outside the commit's affected test set.
+  let affectedSet: Set<string>;
+  try {
+    const affected = await affectedTests(project);
+    affectedSet = new Set(affected.tests.map((test) => test.path));
+  } catch {
+    return {};
+  }
+  if (failedFiles.some((file) => affectedSet.has(file))) return {};
+  const recovered: string[] = [];
+  for (let i = 0; i < failedFiles.length; i += 1) {
+    const file = failedFiles[i] ?? '';
+    warn(
+      `Gate: ${id} failed untouched ${file} under high host load (peak ${peakValue.toFixed(1)} on ${sample.cpus} CPUs); rerunning once in isolation.`
+    );
+    const isoDir = join(context.artifacts, `flake-rerun-${i + 1}`);
+    await ensureDir(isoDir);
+    const laneDispatch = await dispatchOf(declared, isoDir);
+    const isoPlan = await planTests(context.workspace.engineDir, {
+      ...laneDispatch,
+      paths: [file],
+      dispatch: declared.dispatch === 'standalone' ? 'standalone' : 'shards',
+      headed: declared.headed,
+    });
+    const rerun = async (): Promise<TestRunResult> =>
+      declared.quiet
+        ? withQuiet(
+            project.host,
+            {
+              mode: 'exclusive',
+              waitMs: context.runOptions.waitMs,
+              info: { command: 'gate', entry: `${id}:flake-rerun`, checkout: project.root },
+            },
+            () =>
+              runTests(context.workspace, isoPlan, {
+                ...context.runOptions,
+                keepLog: join(isoDir, 'output.log'),
+              })
+          )
+        : runTests(context.workspace, isoPlan, {
+            ...context.runOptions,
+            keepLog: join(isoDir, 'output.log'),
+          });
+    const isolated = (await holdsPortsExclusively(context.workspace, isoPlan))
+      ? await context.turns.ports(rerun)
+      : await rerun();
+    if (!isolated.pass) return { failedRerun: file };
+    recovered.push(file);
+  }
+  // Persist host-level flake telemetry so repeat offenders stay visible across rounds.
+  try {
+    const lines = recovered
+      .map((test) =>
+        JSON.stringify({
+          at: new Date().toISOString(),
+          checkout: project.root,
+          ...(context.head === undefined ? {} : { commit: context.head.commit }),
+          lane: id,
+          test,
+          peak: Math.round(peakValue * 100) / 100,
+          cpus: sample.cpus,
+        })
+      )
+      .join('\n');
+    await appendText(join(project.host.root, 'flakes.jsonl'), `${lines}\n`);
+  } catch {
+    // Telemetry write failure never blocks a recovered pass.
+  }
+  return { recovered };
+}
+
+/** Summarizes a finished lane run into a {@link Judged} gate outcome. */
+function judgeLaneResult(params: {
+  result: TestRunResult;
+  plan: TestPlan;
+  declared: GateLane;
+  shuffleSeed: number | undefined;
+  pinned: string;
+  redChunks: string;
+  scenes: GateEntry['scenes'];
+  flaky: string[] | undefined;
+  flakeNote: string;
+}): Judged {
+  const { result, plan, declared, shuffleSeed, pinned, redChunks, scenes, flaky, flakeNote } =
+    params;
+  const passed = result.pass || flaky !== undefined;
+  const spread = result.chunks === undefined ? '' : ` in ${result.chunks.length} browsers`;
+  const shuffled = shuffleSeed === undefined ? '' : `, shuffle=${shuffleSeed}`;
+  const files = `${plan.tests.length} test file(s)${plan.repeat > 1 ? ` x ${plan.repeat}` : ''}${spread}${shuffled}${pinned}`;
+  const alsoJudged =
+    result.reason !== 'test-failures' || result.validateExit === undefined
+      ? ''
+      : `; its validator ${result.validateExit === 0 ? 'passed' : `exited ${result.validateExit}`}`;
+  const inconclusive = result.reason === 'inconclusive' || result.reason === 'server-startup';
+  const why = inconclusive
+    ? `inconclusive: ${describeInconclusive(result)}`
+    : `reason=${result.reason ?? 'unknown'}${alsoJudged}`;
+  const compared = declared.scenes === undefined ? '' : sceneSuffix(scenes);
+  return {
+    pass: passed,
+    detail: passed ? `${files}${compared}${flakeNote}` : `${files}, ${why}${redChunks}${flakeNote}`,
+    ...(inconclusive ? { blocked: 'inconclusive' as const } : {}),
+    ...(flaky === undefined ? {} : { flaky }),
+    ...(scenes === undefined ? {} : { scenes }),
+    tree: result.tree,
+    failed: passed ? undefined : lastFailure(result),
+  };
+}
+
+/** Wraps high-load flake recovery for a failing non-scene full-gate lane. */
+async function recoverFlakyLane(params: {
+  project: Project;
+  id: string;
+  declared: GateLane;
+  result: TestRunResult;
+  source: RunContext['source'];
+  workspace: Workspace;
+  artifacts: string;
+  head: RunContext['head'];
+  peakLoad: RunContext['peakLoad'];
+  beside: boolean;
+  waitMs: number | undefined;
+  turns: Turns;
+}): Promise<{ flaky?: string[]; flakeNote: string }> {
+  const {
+    project,
+    id,
+    declared,
+    result,
+    source,
+    workspace,
+    artifacts,
+    head,
+    peakLoad,
+    beside,
+    waitMs,
+    turns,
+  } = params;
+  if (source !== 'gate' || result.pass || declared.scenes !== undefined) return { flakeNote: '' };
+  const recovery = await tryHighLoadFlakeRerun(project, id, declared, result, {
+    workspace,
+    artifacts,
+    head,
+    peakLoad,
+    runOptions: { build: false, beside, ...(waitMs === undefined ? {} : { waitMs }) },
+    turns,
+  });
+  if (recovery.recovered !== undefined && recovery.recovered.length > 0) {
+    const sample = sampleLoad();
+    const peak = Math.max(sample?.load ?? 0, peakLoad?.()?.load ?? 0);
+    const cpus = sample?.cpus ?? 1;
+    return {
+      flaky: recovery.recovered,
+      flakeNote: `, flaky=${recovery.recovered.length} (${recovery.recovered.join(', ')} passed in isolation after peak load ${peak.toFixed(1)}/${cpus})`,
+    };
+  }
+  return {
+    flakeNote:
+      recovery.failedRerun === undefined
+        ? ''
+        : `; isolated rerun also failed (${recovery.failedRerun})`,
+  };
+}
+
 function lane(project: Project, id: string, declared: GateLane): Declared['run'] {
-  return async ({ workspace, waitMs, source, head, turns }, artifacts) => {
+  return async ({ workspace, waitMs, source, head, turns, peakLoad }, artifacts) => {
     const shuffleSeed = declared.shuffle ? Math.floor(Math.random() * 0x7ffffffe) + 1 : undefined;
     const plan = await lanePlan(project, workspace, declared, artifacts, shuffleSeed);
     const pinned = await pinnedPrefs(workspace, id, declared, plan);
@@ -500,37 +738,47 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
         await writeResults(join(artifacts, 'results.json'), runReport(result).document);
       }
     }
+    const { flaky, flakeNote } = await recoverFlakyLane({
+      project,
+      id,
+      declared,
+      result,
+      source,
+      workspace,
+      artifacts,
+      head,
+      peakLoad,
+      beside: options.beside,
+      waitMs,
+      turns,
+    });
     // What a full gate's lane passed stands as the unmutated run of the controls that follow.
+    // Exclude flake-recovered files so controls always prove their own clean baseline for them.
     if (source === 'gate') {
+      const flakySet = new Set(flaky ?? []);
+      const baselineDispatches = greenDispatches(result, declared.neutral).filter(
+        (dispatch) => !dispatch.paths.some((path) => flakySet.has(path))
+      );
       await recordGreen(artifacts, {
         from: id,
         engineDir: workspace.engineDir,
         tree: result.tree,
         headed: plan.headed,
         build,
-        dispatches: greenDispatches(result, declared.neutral),
+        dispatches: baselineDispatches,
       });
     }
-    const spread = result.chunks === undefined ? '' : ` in ${result.chunks.length} browsers`;
-    const shuffled = shuffleSeed === undefined ? '' : `, shuffle=${shuffleSeed}`;
-    const files = `${plan.tests.length} test file(s)${plan.repeat > 1 ? ` x ${plan.repeat}` : ''}${spread}${shuffled}${pinned}`;
-    const alsoJudged =
-      result.reason !== 'test-failures' || result.validateExit === undefined
-        ? ''
-        : `; its validator ${result.validateExit === 0 ? 'passed' : `exited ${result.validateExit}`}`;
-    const why =
-      result.reason === 'inconclusive'
-        ? `inconclusive: ${describeInconclusive(result)}`
-        : `reason=${result.reason ?? 'unknown'}${alsoJudged}`;
-    const compared = declared.scenes === undefined ? '' : sceneSuffix(scenes);
-    return {
-      pass: result.pass,
-      detail: result.pass ? `${files}${compared}` : `${files}, ${why}${redChunks}`,
-      ...(result.reason === 'inconclusive' ? { blocked: 'inconclusive' as const } : {}),
-      ...(scenes === undefined ? {} : { scenes }),
-      tree: result.tree,
-      failed: lastFailure(result),
-    };
+    return judgeLaneResult({
+      result,
+      plan,
+      declared,
+      shuffleSeed,
+      pinned,
+      redChunks,
+      scenes,
+      flaky,
+      flakeNote,
+    });
   };
 }
 

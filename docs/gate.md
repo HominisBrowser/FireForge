@@ -229,6 +229,12 @@ How the mutation of a control reaches the browser: `off` (the default) applies i
 
 The most workspaces the lanes, stress runs and native test entries of one gate run in at once, an integer from 1 (default 1, which runs them in turn in the gate's own workspace). See [Lanes in several workspaces](#lanes-in-several-workspaces).
 
+### `flakeRerunOnLoad`
+
+Boolean (default `true`). When a non-scene lane of a full gate fails only in up to 5 untouched test files (outside the commit's affected set) with a passing validator and no unplanned or unattributed failures while host load peaked above `2 × CPUs`, FireForge reruns each failing file once in isolation under the lane's environment. If every isolated rerun passes, the lane passes with `flaky` recorded in `result.json` (and appended to `~/.fireforge/flakes.jsonl`) while excluding those files from control baseline reuse; if any isolated rerun fails, the lane remains red.
+
+Full landing and deep gates also queue ahead of normal feedback and `fireforge test` waiters on shared host locks (browser slots, build slots, display, and workspaces) so concurrent sessions do not starve a landing gate; under back-to-back full gates, normal waiters may wait longer or hit `lock-timeout` (exit 15).
+
 ### `browsers`
 
 The most browsers one workspace of a gate has at work at once, an integer from 1 (default 1: one harness at a time in a workspace, as without the key). See [Several browsers in a workspace](#several-browsers-in-a-workspace).
@@ -633,7 +639,9 @@ npx fireforge gate --lane sidebar --lane run:startup
 
 A feedback run replaces only the output directories of the entries it runs, so `gate --lane tiles` leaves the scenes page of a preceding `gate --lane captures` in place. Every other entry's directory is what the last run of that entry wrote, on the working tree as it was then; the run's own output names the entries it ran.
 
-A value with `*` or `?` is a glob over the declared entries, each named `kind:id`: `'control:sidebar-*'` selects every control whose ID starts with `sidebar-`, and `kind:*` every declared entry of a kind (`lane:*`, `stress:*`, `gtest:*`, `control:*`, `run:*`). A pattern that matches no declared entry is refused as an unknown ID is (`invalid-argument`, exit 8).
+A value with `*` or `?` is a glob over the declared entries, each named `kind:id`: `'control:sidebar-*'` selects every control whose ID starts with `sidebar-`, and `kind:*` every declared entry of a kind (`lane:*`, `stress:*`, `gtest:*`, `control:*`, `run:*`). Use `control:owed` to run only the declared controls currently owed a run (exiting cleanly without starting a workspace when none are owed). A pattern that matches no declared entry is refused as an unknown ID is (`invalid-argument`, exit 8).
+
+Feedback `--lane` runs yield spare workspaces while a full gate holds a gate turn (using one workspace only) and take at most one spare workspace otherwise unless `--wait-workers` is passed; full landing and deep gates also queue ahead of feedback runs on host locks.
 
 ```sh
 npx fireforge gate --lane 'control:*'
@@ -860,7 +868,7 @@ A run that caught a declared control on a clean committed tree is also shared wi
 
 A `tree-changed` detail names the first three inputs that changed and counts the rest. An input is named by its path. In JSON the same is `inputs` ([machine-output.md](machine-output.md#gate)).
 
-The list informs: it never changes an exit code or keeps the ref from moving. `fireforge gate --lane 'control:*'` runs every declared control as feedback.
+The list informs: it never changes an exit code or keeps the ref from moving. `fireforge gate --lane control:owed` runs only the owed controls as feedback (sharing passing proofs on a clean committed tree), and `fireforge gate --deep` settles deep controls.
 
 ## Where results live
 

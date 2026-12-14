@@ -21,6 +21,7 @@ import {
   tallyingWaits,
   tryAcquireLock,
   withLock,
+  withLockPriority,
 } from './lock.js';
 import * as log from './log.js';
 import { processIdentity } from './process/identity.js';
@@ -520,6 +521,27 @@ describe('waiting', () => {
       ) as string,
     });
     await ahead;
+  }, 10_000);
+
+  it('grants a high-priority waiter ahead of normal waiters already in line', async () => {
+    const holder = await take({ info: { command: 'build' } });
+    const order: string[] = [];
+    const normal = acquireLock(lockPath(), { waitMs: 5_000 }).then(async (lock) => {
+      order.push('normal');
+      await lock.release();
+    });
+    await until(() => waiting(1));
+    await sleep(20);
+    const high = withLockPriority('high', () =>
+      acquireLock(lockPath(), { waitMs: 5_000 }).then(async (lock) => {
+        order.push('high');
+        await lock.release();
+      })
+    );
+    await until(() => waiting(2));
+    await holder.release();
+    await Promise.all([normal, high]);
+    expect(order).toEqual(['high', 'normal']);
   }, 10_000);
 });
 

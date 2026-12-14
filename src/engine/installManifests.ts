@@ -19,6 +19,8 @@ import { join, posix } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
+  createSymlink,
+  exists,
   listDir,
   pathInfo,
   readText,
@@ -26,6 +28,7 @@ import {
   realPath,
   toPosixPath,
   touchFile,
+  walkFiles,
 } from '../kernel/fs.js';
 import { globToRegExp } from '../kernel/glob.js';
 import { info } from '../kernel/log.js';
@@ -413,7 +416,10 @@ export async function ensureTestManifests(
     unknown.length === 0
       ? await staleTestManifests(workspace.engineDir, workspace.objDir, paths)
       : [];
-  if (unknown.length === 0 && stale.length === 0) return;
+  if (unknown.length === 0 && stale.length === 0) {
+    await installTestSymlinks(workspace.engineDir, workspace.objDir, paths);
+    return;
+  }
   await idle();
   const items = unknown.length > 0 ? unknown : stale;
   const shown = `${items.slice(0, 3).join(', ')}${items.length > 3 ? ', ...' : ''}`;
@@ -434,4 +440,86 @@ export async function ensureTestManifests(
     await markTestManifestsRegenerated(workspace.engineDir, workspace.objDir, stale);
     await touchFile(join(workspace.objDir, 'backend.TestManifestBackend')).catch(() => undefined);
   }
+  await installTestSymlinks(workspace.engineDir, workspace.objDir, paths);
+}
+
+/** Ensures one pattern entry (type 5 symlink or type 6 copy) is installed on disk. */
+async function ensurePatternInstalled(
+  engineDir: string,
+  pattern: PatternInstall
+): Promise<boolean> {
+  if (pattern.destination === undefined) return true;
+  if (!pattern.symlink) return exists(pattern.destination);
+  const baseAbs = join(engineDir, pattern.base);
+  if (!(await exists(baseAbs))) return true;
+  let ready = true;
+  for (const rel of await walkFiles(baseAbs)) {
+    if (!pattern.pattern.test(rel)) continue;
+    const dest = join(pattern.destination, rel);
+    if (await exists(dest)) continue;
+    try {
+      await createSymlink(join(baseAbs, rel), dest);
+    } catch {
+      if (!(await exists(dest))) ready = false;
+    }
+  }
+  return ready;
+}
+
+/**
+ * Ensures every symlink entry in `_build_manifests/install/_test_files` whose
+ * destination lies inside the planned tests' installed directories exists on
+ * disk. Direct Python harness runs bypass `mach test`'s `install_tests` step,
+ * so a newly added `support-files` entry (or a spare workspace that never ran
+ * `mach test` for that folder) would otherwise be missing at runtime.
+ *
+ * Returns `false` when a non-symlink (copied/preprocessed) destination is
+ * missing so callers can fall back to `mach`.
+ */
+export async function installTestSymlinks(
+  engineDir: string,
+  objDir: string,
+  paths: readonly string[],
+  suite?: 'mochitest' | 'xpcshell'
+): Promise<boolean> {
+  if (paths.length === 0) return true;
+  const loaded = await readTestManifestIndex(engineDir, objDir);
+  if (loaded === undefined) return true;
+  const dirs = new Set<string>();
+  for (const path of paths) {
+    const dir = posix.dirname(path);
+    if (dir !== '.' && dir !== '') dirs.add(dir);
+  }
+  if (dirs.size === 0) return true;
+  const prefixes = [...dirs].flatMap((dir) => [
+    ...(suite === 'xpcshell'
+      ? []
+      : [`${toPosixPath(join(objDir, '_tests', 'testing', 'mochitest', 'browser', dir))}/`]),
+    ...(suite === 'mochitest' ? [] : [`${toPosixPath(join(objDir, '_tests', 'xpcshell', dir))}/`]),
+  ]);
+  const inScope = (destPosix: string): boolean =>
+    prefixes.some((prefix) => destPosix.startsWith(prefix) || `${destPosix}/` === prefix);
+  let allReady = true;
+  for (const [sourceRel, installs] of loaded.index.files) {
+    for (const install of installs) {
+      if (install.destination === undefined || !inScope(toPosixPath(install.destination))) continue;
+      if (await exists(install.destination)) continue;
+      if (!install.symlink) {
+        allReady = false;
+        continue;
+      }
+      const sourceAbs = join(engineDir, sourceRel);
+      if (!(await exists(sourceAbs))) continue;
+      try {
+        await createSymlink(sourceAbs, install.destination);
+      } catch {
+        if (!(await exists(install.destination))) allReady = false;
+      }
+    }
+  }
+  for (const pattern of loaded.index.patterns) {
+    if (pattern.destination === undefined || !inScope(toPosixPath(pattern.destination))) continue;
+    if (!(await ensurePatternInstalled(engineDir, pattern))) allReady = false;
+  }
+  return allReady;
 }

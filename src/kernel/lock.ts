@@ -56,6 +56,9 @@ import { formatDuration, sleep } from './time.js';
 /** How a lock is held. */
 export type LockMode = 'exclusive' | 'shared';
 
+/** Priority for lock queue ordering: `high` (full landing/deep gates) waits ahead of `normal`. */
+export type LockPriority = 'high' | 'normal';
+
 /** How a lock is taken. */
 export interface LockOptions {
   /** `exclusive` (default) or `shared`. */
@@ -68,6 +71,8 @@ export interface LockOptions {
   label?: string;
   /** Describes this holder to whoever waits on it, such as `{ command: 'build' }`. */
   info?: Readonly<Record<string, string>>;
+  /** Queue priority (`high` waits ahead of `normal`; inherits from {@link withLockPriority} when omitted). */
+  priority?: LockPriority;
 }
 
 /** A process holding a lock. */
@@ -147,9 +152,13 @@ const RELEASED_MTIME_MS = 1_000;
 
 const gatePath = (dir: string, generation: number): string => join(dir, `gate.${generation}`);
 
-/** A queued waiter's ticket: who is waiting. */
+/** A queued waiter's ticket: who is waiting and at what priority. */
 const TicketRecord = s.object(
-  { pid: s.int(), start: s.string().optional() },
+  {
+    pid: s.int(),
+    start: s.string().optional(),
+    priority: s.enum(['high', 'normal']).optional(),
+  },
   { unknownKeys: 'keep' }
 );
 
@@ -313,15 +322,20 @@ interface Ticket {
   name: string;
   startedAt: number;
   pid: number;
+  priority: LockPriority;
 }
 
-function parseTicket(name: string): Ticket | undefined {
+function parseTicket(name: string, priority: LockPriority = 'normal'): Ticket | undefined {
   const match = /^(\d+)-(\d+)-/.exec(name);
-  return match === null ? undefined : { name, startedAt: Number(match[1]), pid: Number(match[2]) };
+  return match === null
+    ? undefined
+    : { name, startedAt: Number(match[1]), pid: Number(match[2]), priority };
 }
 
-/** Arrival order: wait start first, then the name, so every reader agrees. */
+/** Arrival order: high-priority waiters first, then wait start, then name, so every reader agrees. */
 function arrivedBefore(a: Ticket, b: Ticket): boolean {
+  const rank = (priority: LockPriority): number => (priority === 'high' ? 0 : 1);
+  if (rank(a.priority) !== rank(b.priority)) return rank(a.priority) < rank(b.priority);
   return a.startedAt !== b.startedAt ? a.startedAt < b.startedAt : a.name < b.name;
 }
 
@@ -339,22 +353,26 @@ async function readQueue(
   const now = Date.now();
   const live: Ticket[] = [];
   for (const name of await names(waiters).catch(() => [])) {
-    const ticket = parseTicket(name);
-    if (ticket === undefined) continue;
     if (name === self?.name) {
-      live.push(ticket);
+      live.push(self);
       continue;
     }
+    const baseTicket = parseTicket(name);
+    if (baseTicket === undefined) continue;
     const path = join(waiters, name);
     try {
       const text = await readTextIfExists(path);
       const recorded = text === undefined ? undefined : TicketRecord.validate(parseJson(text));
       const start = recorded?.ok === true ? recorded.value.start : undefined;
+      const priority: LockPriority =
+        recorded?.ok === true && recorded.value.priority === 'high' ? 'high' : 'normal';
       const modified = (await pathInfo(path))?.mtimeMs;
       if (text === undefined || modified === undefined) continue;
-      if (!isIdentityAlive({ pid: ticket.pid, start })) {
+      if (!isIdentityAlive({ pid: baseTicket.pid, start })) {
         if (reap) await remove(path);
-      } else if (now - modified <= TICKET_STALE_MS) live.push(ticket);
+      } else if (now - modified <= TICKET_STALE_MS) {
+        live.push({ ...baseTicket, priority });
+      }
     } catch {
       // Left the queue between the listing and this read.
     }
@@ -375,11 +393,16 @@ async function readQueue(
 async function joinQueue(
   dir: string,
   startedAt: number,
-  start: string | undefined
+  start: string | undefined,
+  priority: LockPriority
 ): Promise<{ ticket: Ticket | undefined; heartbeat(): Promise<void>; leave(): Promise<void> }> {
   const name = `${startedAt}-${process.pid}-${randomId()}`;
   const path = join(dir, 'waiters', name);
-  const content = JSON.stringify({ pid: process.pid, start });
+  const content = JSON.stringify({
+    pid: process.pid,
+    start,
+    ...(priority === 'high' ? { priority } : {}),
+  });
   const write = (): Promise<void> => writeFile(path, content, { durable: false });
   try {
     await write();
@@ -390,7 +413,7 @@ async function joinQueue(
   }
   let lastBeat = Date.now();
   return {
-    ticket: { name, startedAt, pid: process.pid },
+    ticket: { name, startedAt, pid: process.pid, priority },
     async heartbeat() {
       if (Date.now() - lastBeat < TICKET_HEARTBEAT_MS) return;
       lastBeat = Date.now();
@@ -549,6 +572,14 @@ function timeoutError(
 
 type Waiter = Awaited<ReturnType<typeof joinQueue>>;
 
+/** Ambient lock priority for nested acquisitions inside `withLockPriority`. */
+const lockPriority = new AsyncLocalStorage<LockPriority>();
+
+/** Runs `body` with default lock queue priority set to `priority`. */
+export function withLockPriority<T>(priority: LockPriority, body: () => Promise<T>): Promise<T> {
+  return lockPriority.run(priority, body);
+}
+
 /** The time the work of {@link tallyingWaits} stood in the line of a lock, in milliseconds. */
 const waits = new AsyncLocalStorage<{ ms: number }>();
 
@@ -599,10 +630,10 @@ export async function tallyingWaits<T>(
 /** Polls until the lock is held or the wait is over. Returns the queue ticket to give back. */
 async function waitUntilHeld(
   attempt: Attempt,
-  wait: { startedAt: number; waitMs: number; label: string }
+  wait: { startedAt: number; waitMs: number; label: string; priority: LockPriority }
 ): Promise<Waiter | undefined> {
   const { dir, record } = attempt;
-  const { startedAt, waitMs, label } = wait;
+  const { startedAt, waitMs, label, priority } = wait;
   let waiter: Waiter | undefined;
   let pollMs = POLL_MIN_MS;
   let lastThorough = Number.NEGATIVE_INFINITY;
@@ -610,7 +641,9 @@ async function waitUntilHeld(
   try {
     // A newcomer that finds others queued lines up behind them instead of
     // racing them for the next free moment.
-    if ((await readQueue(dir)).depth > 0) waiter = await joinQueue(dir, startedAt, record.start);
+    if ((await readQueue(dir)).depth > 0) {
+      waiter = await joinQueue(dir, startedAt, record.start, priority);
+    }
     for (;;) {
       const thorough = Date.now() - lastThorough >= THOROUGH_PROBE_MS;
       if (thorough) lastThorough = Date.now();
@@ -632,7 +665,7 @@ async function waitUntilHeld(
       if (Date.now() - startedAt >= waitMs) {
         throw timeoutError(label, waitMs, await inTheWay(), queue);
       }
-      waiter ??= await joinQueue(dir, startedAt, record.start);
+      waiter ??= await joinQueue(dir, startedAt, record.start, priority);
       await waiter.heartbeat();
       if (
         Date.now() - lastProgress >=
@@ -691,6 +724,7 @@ export async function acquireLock(path: string, options: LockOptions = {}): Prom
       startedAt: Date.now(),
       waitMs: options.waitMs ?? 30_000,
       label: options.label ?? path,
+      priority: options.priority ?? lockPriority.getStore() ?? 'normal',
     });
     acquired = true;
     await waiter?.leave();

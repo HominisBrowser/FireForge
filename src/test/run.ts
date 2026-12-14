@@ -79,11 +79,13 @@ import {
 } from './plan.js';
 import { type AssertionFailure, type RawTestLog, readRawTestLog, type TaskTime } from './rawLog.js';
 import {
+  compactFields,
   detectEngineMove,
   type LogSink,
   logSink,
   openRunDirectory,
   prepareHostAndTree,
+  writeUnstartedList,
 } from './runDirectory.js';
 import { type SideBySide, sideBySide, under } from './sideBySide.js';
 import { appPathArguments, repairStaleInstallLink, withRunTempDir } from './xpcshell.js';
@@ -210,6 +212,8 @@ export interface TestRunResult {
   marionettePort?: number;
   /** The validator's exit status, when one ran; of several, the first that is not 0. */
   validateExit?: number;
+  /** Path to `unstarted.txt` when any planned test files never started. */
+  unstartedFile?: string;
 }
 
 /** What a run may do besides what its plan says. */
@@ -626,6 +630,7 @@ async function attemptDispatch(
     rawLog,
     app: context.app,
     marionetteArgs: context.ports?.marionetteArgs() ?? [],
+    serverPorts: context.ports?.serverPorts,
     testListFile: context.temp === undefined ? undefined : testListName(context),
     xpcshellAppArgs:
       dispatch.suite === 'xpcshell' ? args.filter((a) => a.startsWith('--app-path=')) : undefined,
@@ -763,6 +768,9 @@ async function runDispatch(
     if (verdict.signature?.verdictReason === 'harness-startup' && dispatch.suite === 'mochitest') {
       await context.ports?.renewMarionette();
     }
+    if (verdict.signature?.verdictReason === 'server-startup' && dispatch.suite === 'mochitest') {
+      await context.ports?.renewServerPorts();
+    }
   }
 }
 
@@ -852,7 +860,14 @@ function harnessStartupOf(
  * @param result - An inconclusive run
  */
 export function describeInconclusive(result: TestRunResult): string {
-  return result.engineMoved === undefined && result.harnessStartup !== undefined
+  if (result.engineMoved !== undefined) return 'the engine changed while the tests ran';
+  if (result.reason === 'server-startup') {
+    const line = result.dispatches.find(
+      (entry) => entry.verdict.signature?.verdictReason === 'server-startup'
+    )?.verdict.signature?.line;
+    return `a mochitest server failed (${line ?? 'server-startup'}) when the tests ran`;
+  }
+  return result.harnessStartup !== undefined
     ? `the browser could not start for the harness (${result.harnessStartup.line}) when the tests ran`
     : 'the engine changed while the tests ran';
 }
@@ -1264,20 +1279,27 @@ export async function runTests(
       );
     }
     const marionette = outcomes.map((o) => o.marionette).findLast((p) => p !== undefined);
+    const unstartedFile = await writeUnstartedList(
+      dir,
+      dispatches.flatMap((entry) => entry.verdict.incomplete?.unstarted ?? [])
+    );
     return {
       pass: reason === undefined,
-      ...(reason === undefined ? {} : { reason }),
       plan,
       dispatches,
-      ...(plan.chunks === undefined ? {} : { chunks }),
       log,
       tree,
-      ...(built === undefined ? {} : { built }),
       reaped: reaped + outcomes.reduce((sum, outcome) => sum + outcome.reaped, 0),
-      ...(engineMoved === undefined ? {} : { engineMoved }),
-      ...(startup === undefined ? {} : { harnessStartup: startup }),
-      ...(marionette === undefined ? {} : { marionettePort: marionette }),
-      ...(validateExit === undefined ? {} : { validateExit }),
+      ...compactFields({
+        reason,
+        chunks: plan.chunks === undefined ? undefined : chunks,
+        built,
+        engineMoved,
+        harnessStartup: startup,
+        marionettePort: marionette,
+        validateExit,
+        unstartedFile,
+      }),
     };
   } finally {
     ended();

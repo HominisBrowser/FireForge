@@ -45,6 +45,8 @@ export interface SpareRun {
   waitMs: number | undefined;
   /** How long the gate waits in the line for its spares together, in milliseconds; absent when it takes only what is free. */
   spareWaitMs?: number | undefined;
+  /** Optional upper bound on spare workspaces leased (e.g. to keep feedback runs from starving a full gate). */
+  maxSpares?: number | undefined;
   /** Whether the volumes a workspace writes to have room to start work. */
   hasRoom: (workspace: Workspace) => Promise<boolean>;
   /** The engine tree of the workspace the gate holds, captured after its build. */
@@ -118,10 +120,11 @@ export function withSpares<T>(
   what: string,
   body: (spares: Workspace[]) => Promise<T>
 ): Promise<T> {
+  const capped = options.maxSpares === undefined ? wanted : Math.min(wanted, options.maxSpares);
   const until = Date.now() + (options.spareWaitMs ?? 0);
   const left: string[] = [];
   const take = async (held: readonly Workspace[], except: readonly string[]): Promise<T> => {
-    if (held.length >= wanted) return body([...held]);
+    if (held.length >= capped) return body([...held]);
     const passed = (name: string, why: string): Promise<T> => {
       info(`Gate: workspace "${name}" runs no ${what} of this gate: ${why.replace(/\.$/, '')}.`);
       left.push(`"${name}"`);

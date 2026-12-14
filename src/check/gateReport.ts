@@ -80,10 +80,14 @@ export function gateFailure(report: GateReport): FireForgeError | undefined {
  */
 export function renderOwed(owed: readonly OwedControl[]): string[] {
   if (owed.length === 0) return [];
+  const allDeep = owed.every((entry) => entry.deep === true);
+  const runHint = allDeep
+    ? 'Run them with: fireforge gate --deep (or fireforge gate --lane control:owed for feedback)'
+    : 'Run them with: fireforge gate --lane control:owed';
   return [
     `Controls owed a run (${owed.length}):`,
     ...owed.map((entry) => `  control:${entry.id}  ${entry.reason}: ${entry.detail}`),
-    'Run them with: fireforge gate --lane "control:*"',
+    runHint,
   ];
 }
 

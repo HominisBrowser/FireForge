@@ -1,24 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * The patch queue on disk: reading it, naming a patch in it, and changing it
- * as one transaction.
- *
- * Every change to `patches/` goes through {@link mutateQueue}: the caller
- * edits an in-memory draft and the draft is written under a
- * `kernel/journal` transaction, which writes changed bodies, removes the
- * files of patches that are gone or renamed, and rewrites the manifest.
- * An error, a signal or a crash leaves either the old queue or the new one.
+ * The patch queue on disk: reading and writing consumer patch queues.
  */
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 
 import { type FileDiff, parsePatch, type Patch } from '../diff/model.js';
 import { affectedPaths } from '../diff/query.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, readBytesIfExists, readTextIfExists, writeFile } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import { recoverJournal, transaction } from '../kernel/journal.js';
 import { parseJson } from '../kernel/json.js';
-import { nearest } from '../kernel/text.js';
 import { JOURNALS, type PatchProject, type Project } from '../project/project.js';
 import {
   categoryOf,
@@ -206,72 +197,12 @@ function entryOf(patch: PatchEntry): PatchEntry {
   };
 }
 
-/**
- * Finds one patch by an identifier the user typed: an order number (`12`,
- * `012`), a filename with or without `.patch`, a name (`ui-sidebar`), or a
- * name without its category (`sidebar`) when that is unique.
- *
- * @param queue - The queue
- * @param identifier - What the user typed
- * @throws `patch-not-found` or `patch-ambiguous` (exit code 8)
- */
-export function resolvePatch(queue: Queue, identifier: string): QueuePatch {
-  const id = identifier.trim();
-  const exact = queue.patches.filter((patch) =>
-    /^\d+$/.test(id)
-      ? patch.order === Number(id)
-      : patch.name === id || patch.filename === id || patch.filename === `${id}.patch`
-  );
-  const candidates =
-    exact.length > 0
-      ? exact
-      : queue.patches.filter((patch) => patch.name.slice(patch.category.length + 1) === id);
-  const [only] = candidates;
-  if (only !== undefined && candidates.length === 1) return only;
-  if (candidates.length > 1) {
-    throw new FireForgeError(
-      'patch-ambiguous',
-      `"${identifier}" matches ${candidates.length} patches: ${candidates.map((patch) => patch.filename).join(', ')}`,
-      { exitCode: ExitCode.INVALID_ARGUMENT, hint: 'Name the patch by its full name or order.' }
-    );
-  }
-  const suggestion = nearest(
-    id,
-    queue.patches.map((patch) => patch.name)
-  );
-  throw new FireForgeError('patch-not-found', `No patch matches "${identifier}".`, {
-    exitCode: ExitCode.INVALID_ARGUMENT,
-    hint:
-      suggestion === undefined
-        ? 'Name a patch by order number, filename or name.'
-        : `Did you mean "${suggestion}"?`,
-  });
-}
-
-/**
- * Resolves several identifiers ({@link resolvePatch} each) into a subset of
- * the queue, without duplicates, in apply order.
- *
- * @param queue - The queue
- * @param identifiers - What the user typed
- */
-export function selectPatches(queue: Queue, identifiers: readonly string[]): QueuePatch[] {
-  const chosen = new Set(identifiers.map((id) => resolvePatch(queue, id).index));
-  return queue.patches.filter((patch) => chosen.has(patch.index));
-}
-
-/** One patch of a {@link QueueDraft}: its manifest row and its body. */
+/** One patch of a {@link QueuePlan}: its manifest row and its body. */
 export interface DraftPatch extends PatchEntry {
   body: Uint8Array;
 }
 
-/**
- * The editable copy of a queue that {@link mutateQueue} hands its body.
- * Change it freely: add, remove, rename (change `name`), reorder (change
- * `order`), replace bodies, edit metadata. It is validated and written when
- * the body returns.
- */
-export interface QueueDraft {
+interface QueueDraft {
   patches: DraftPatch[];
   retired: RetiredSlot[];
   source: QueueSource | undefined;
@@ -300,25 +231,6 @@ function bodiesByFilename(draft: QueueDraft): Map<string, Uint8Array> {
   return new Map(draft.patches.map((patch) => [patchFilename(patch), patch.body]));
 }
 
-/** Edits a draft; receives the stored queue the draft was made from. */
-type DraftEdit<T> = (draft: QueueDraft, queue: Queue) => T | Promise<T>;
-
-/** Runs `edit` on a draft of the stored queue and validates the result. */
-async function prepareChange<T>(
-  project: PatchProject,
-  edit: DraftEdit<T>
-): Promise<{ queue: Queue; draft: QueueDraft; manifest: Manifest; result: T }> {
-  const queue = await loadQueue(project);
-  const draft: QueueDraft = {
-    patches: queue.patches.map((patch) => ({ ...entryOf(patch), body: patch.body })),
-    retired: [...queue.retired],
-    source: queue.source,
-  };
-  const result = await edit(draft, queue);
-  const manifest = manifestOf(draft);
-  return { queue, draft, manifest, result };
-}
-
 /**
  * The queue journal: one transaction at a time changes the queue, under the
  * engine lock.
@@ -338,46 +250,6 @@ export function requirePatchMode(project: Project): PatchProject {
     'A source-mode project keeps its owned files under the source root; edit them there.',
     ExitCode.INVALID_ARGUMENT
   );
-}
-
-/**
- * Changes the project's patch queue as one transaction.
- *
- * The caller holds the engine lock exclusively (see `withEngineLock`). The
- * journal lives in the project state directory. An interrupted earlier
- * transaction is undone before the queue is read, because a queue it left
- * half-written does not validate. A change that breaks the ordering half of
- * `patchPolicy` is refused (see `placement.ts`).
- *
- * @param project - A patch-mode project
- * @param label - What is being done, for messages: "the patch rename"
- * @param edit - Edits the draft, given the stored queue it was made from;
- *   its return value is passed through
- * @returns What `edit` returned, once the new queue is written
- */
-export async function mutateQueue<T>(
-  project: PatchProject,
-  label: string,
-  edit: DraftEdit<T>
-): Promise<T> {
-  const journal = queueJournal(project);
-  await recoverJournal(journal);
-  const { queue, draft, manifest, result } = await prepareChange(project, edit);
-  const bodies = bodiesByFilename(draft);
-  const before = new Map(queue.patches.map((patch) => [patch.path, patch.body]));
-  const manifestPath = join(queue.dir, MANIFEST_FILE);
-  const text = formatManifest(manifest);
-  await transaction(journal, label, async (tx) => {
-    for (const [filename, body] of bodies) {
-      const path = join(queue.dir, filename);
-      if (before.get(path)?.equals(body) !== true) await tx.write(path, body);
-    }
-    for (const path of before.keys()) {
-      if (!bodies.has(basename(path))) await tx.remove(path);
-    }
-    if ((await readTextIfExists(manifestPath)) !== text) await tx.write(manifestPath, text);
-  });
-  return result;
 }
 
 /** What {@link writeQueue} writes: a complete queue. */

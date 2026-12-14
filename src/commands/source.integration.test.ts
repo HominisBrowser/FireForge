@@ -124,58 +124,20 @@ describe('merge-driver install', () => {
   });
 });
 
-describe('the authoring helpers in a source-mode project', () => {
+describe('the quality helpers in a source-mode project', () => {
   useMachSandbox();
   const PANEL = 'browser/base/content/panel.js';
-  const JAR = 'browser/base/jar.mn';
   const TOKEN_FILE = 'browser/themes/shared/testbrowser-tokens.css';
   const cli = (root: string, ...args: string[]): ReturnType<typeof runCli> =>
     runCli(args, { cwd: root, env: { FIREFORGE_HOME: join(dir(), 'home') } });
 
-  it('register declares its first touch of an upstream manifest and writes the owned copy', async () => {
-    const project = await makeSourceProject(dir(), { files: { [`src/${PANEL}`]: '// panel\n' } });
-    const registered = await cli(project.root, 'register', `src/${PANEL}`);
-    expect(registered.exitCode).toBe(0);
-    expect(registered.stdout).toContain(`Registered ${PANEL} in ${JAR}`);
-    expect(await readFile(join(project.root, 'src', JAR), 'utf8')).toContain('(content/panel.js)');
-    const record = JSON.parse(
-      await readFile(join(project.root, 'upstream/overrides', `${JAR}.json`), 'utf8')
-    ) as Record<string, unknown>;
-    expect(record).toMatchObject({ kind: 'override', classification: 'registration' });
-    expect((await cli(project.root, 'status', '--check')).exitCode).toBe(0);
-    expect((await cli(project.root, 'register', PANEL)).stdout).toContain('Already registered');
-  });
-
-  it('keeps both additions when two registrations of one upstream manifest run together', async () => {
-    const other = 'browser/base/content/other.js';
-    const project = await makeSourceProject(dir(), {
-      files: { [`src/${PANEL}`]: '// panel\n', [`src/${other}`]: '// other\n' },
-    });
-    const results = await Promise.all([
-      cli(project.root, 'register', `src/${PANEL}`),
-      cli(project.root, 'register', `src/${other}`),
-    ]);
-    expect(results.map((result) => result.exitCode)).toEqual([0, 0]);
-    const jar = await readFile(join(project.root, 'src', JAR), 'utf8');
-    expect(jar).toContain('(content/panel.js)');
-    expect(jar).toContain('(content/other.js)');
-  });
-
-  it('token add edits the owned token file, and token lint reads the owned stylesheets', async () => {
+  it('token lint reads the owned token file and stylesheets', async () => {
     const project = await makeSourceProject(dir(), {
       files: {
         [`src/${TOKEN_FILE}`]: TOKENS_CSS.replaceAll('--acme-', '--testbrowser-'),
         'src/browser/themes/shared/panel.css': '.panel { gap: var(--testbrowser-missing); }\n',
       },
     });
-    const added = await cli(
-      project.root,
-      ...['token', 'add', '--category', 'Spacing', '--mode', 'static', 'tight', '2px']
-    );
-    expect(added.exitCode).toBe(0);
-    expect(await readFile(join(project.root, 'src', TOKEN_FILE), 'utf8')).toContain(
-      '--testbrowser-tight: 2px;'
-    );
     const linted = await cli(project.root, 'token', 'lint', '--json');
     expect(linted.exitCode).toBe(1);
     expect(JSON.parse(linted.stdout)).toMatchObject({

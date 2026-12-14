@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
 import { parsePatch } from '../diff/model.js';
 import { commitAll, git, gitBytes, initRepo } from '../testing/git.js';
-import { makeTempDir, removeTempDir, useTempDir, writeTree } from '../testing/temp.js';
-import { applyToTree, applyWithRejects, replay, sparseTree, statesIn } from './apply.js';
-import { replayQueue } from './apply.js';
+import { removeTempDir, useTempDir, writeTree } from '../testing/temp.js';
+import { applyToTree, replay, replayQueue, sparseTree, statesIn } from './apply.js';
 import { writeQueue } from './queue.js';
 
 const dir = useTempDir();
@@ -81,7 +80,7 @@ describe('applyToTree', () => {
     expect(await git(dir(), ['ls-files', '-s'])).toBe(index);
   });
 
-  it('absorbs drifted context only with fuzz, stepping down to -C0', async () => {
+  it('refuses drifted context', async () => {
     await initRepo(dir(), { [FILE]: CONTEXT });
     const patch = patchOf(
       '001-ui-title.patch',
@@ -91,28 +90,9 @@ describe('applyToTree', () => {
       [FILE]: CONTEXT.replace('line-a', 'drift-a').replace('line-f', 'drift-f'),
     });
     await commitAll(dir(), 'outer drift');
-    const outer = await headTree(dir());
-    const exact = await applyToTree(dir(), outer, patch);
+    const exact = await applyToTree(dir(), await headTree(dir()), patch);
     expect(exact.applied).toBe(false);
     if (!exact.applied) expect(exact.conflicts[0]?.path).toBe(FILE);
-    expect(await applyToTree(dir(), outer, patch, { fuzz: true })).toMatchObject({
-      applied: true,
-      fuzz: 1,
-    });
-
-    await writeTree(dir(), {
-      [FILE]: ['x-a', 'x-b', 'x-c', 'title = "baseline";', 'x-d', 'x-e', 'x-f', ''].join('\n'),
-    });
-    await commitAll(dir(), 'all context drift');
-    expect(await applyToTree(dir(), await headTree(dir()), patch, { fuzz: true })).toMatchObject({
-      applied: true,
-      fuzz: 3,
-    });
-
-    await writeTree(dir(), { [FILE]: CONTEXT.replace('baseline', 'upstream') });
-    await commitAll(dir(), 'conflict');
-    const refused = await applyToTree(dir(), await headTree(dir()), patch, { fuzz: true });
-    expect(refused.applied).toBe(false);
   });
 
   it('replaces an upstream file with a new-file section only where allowed', async () => {
@@ -173,48 +153,6 @@ describe('a body git cannot read', () => {
       patchOf('001-ui-x.patch', 'not a patch\n')
     );
     expect(outcome.applied).toBe(false);
-  });
-});
-
-describe('applyWithRejects', () => {
-  it('applies the hunks that fit and leaves the rest in .rej files', async () => {
-    const lines = Array.from({ length: 20 }, (_, index) => `line ${index}`);
-    const text = (edit: (copy: string[]) => void): string => {
-      const copy = [...lines];
-      edit(copy);
-      return `${copy.join('\n')}\n`;
-    };
-    await initRepo(dir(), { [FILE]: text(() => undefined) });
-    const patch = patchOf(
-      '001-ui-two.patch',
-      await diffOf(dir(), {
-        [FILE]: text((copy) => {
-          copy[1] = 'first patched';
-          copy[18] = 'last patched';
-        }),
-      })
-    );
-    await writeTree(dir(), { [FILE]: text((copy) => (copy[18] = 'last upstream')) });
-    const outcome = await applyWithRejects(dir(), patch);
-    expect(outcome).toMatchObject({ applied: false, rejects: [`${FILE}.rej`] });
-    expect(await readFile(join(dir(), FILE), 'utf8')).toContain('first patched');
-    expect(await readFile(join(dir(), `${FILE}.rej`), 'utf8')).toContain('last patched');
-  });
-
-  it('refuses a path through a symlink that leaves the engine', async () => {
-    const outside = await makeTempDir();
-    try {
-      await initRepo(dir(), { 'a.txt': 'a\n' });
-      await mkdir(join(dir(), 'browser'));
-      await symlink(outside, join(dir(), 'browser', 'linked'));
-      const patch = patchOf(
-        '001-ui-link.patch',
-        'diff --git a/browser/linked/x.txt b/browser/linked/x.txt\nnew file mode 100644\n--- /dev/null\n+++ b/browser/linked/x.txt\n@@ -0,0 +1 @@\n+x\n'
-      );
-      await expect(applyWithRejects(dir(), patch)).rejects.toMatchObject({ code: 'path-escape' });
-    } finally {
-      await removeTempDir(outside);
-    }
   });
 });
 

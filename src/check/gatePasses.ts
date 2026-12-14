@@ -38,15 +38,15 @@
 import { join } from 'node:path';
 
 import { isCompatibleProofTool, proofSemanticsVersion } from '../cli/version.js';
-import { readBlobs, writeBlobs } from '../git/objects.js';
-import { updateRef } from '../git/refs.js';
+import { createRefStore } from '../git/refStore.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
 import { toError } from '../kernel/errors.js';
 import { cloneTree, pathInfo, remove, walkFiles } from '../kernel/fs.js';
 import { hash, hashFile } from '../kernel/hash.js';
-import { isRecord, parseJson, stringifyJson } from '../kernel/json.js';
+import { stringifyJson } from '../kernel/json.js';
 import { info, verbose } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
 import { controlPin } from '../test/controlRecord.js';
 import type { Declared } from './gateEntries.js';
@@ -59,15 +59,10 @@ import { gateDir, type GateEntry } from './record.js';
 /** The ref holding the shared passes. */
 const PASSES_REF = 'refs/fireforge/passes';
 
-/** Passes of one entry that stay: on different commits, for branches that differ. */
-const KEPT_PER_ENTRY = 6;
-/** Entries the blob holds in all; the ones that passed longest ago go first. */
-const KEPT_ENTRIES = 1000;
-const PASSES_VERSION = 1;
-/** Attempts to move the ref before giving up. */
-const ATTEMPTS = 5;
 /** Files of an entry's output that a scene comparison writes, and that a later comparison replaces. */
 const REWRITTEN = new Set(['scenes.json', 'scenes.html']);
+/** Concurrent file hashes in {@link outputDigest}. */
+const HASH_CONCURRENCY = 16;
 
 const passSchema = s.object({
   /** The commit the gate judged, and its tree. */
@@ -99,81 +94,41 @@ const passSchema = s.object({
 /** One full run of a lane or stress run that passed in a gate. */
 export type EntryPass = Infer<typeof passSchema>;
 
-const fileSchema = s.object({ version: s.int(), passes: s.record(s.array(passSchema)) });
-
 type Passes = Record<string, EntryPass[]>;
-
-/** The blob the ref points at and what it holds; `foreign` for a blob another format wrote. */
-async function readRef(
-  repository: string
-): Promise<{ blob: string | undefined; passes: Passes; foreign: boolean }> {
-  const blob = await resolveRevision(repository, PASSES_REF);
-  if (blob === undefined) return { blob, passes: {}, foreign: false };
-  try {
-    const content = (await readBlobs(repository, [blob])).get(blob);
-    const document = parseJson(content?.toString('utf8') ?? '', { source: PASSES_REF });
-    const version = isRecord(document) ? document['version'] : undefined;
-    if (typeof version === 'number' && version > PASSES_VERSION) {
-      return { blob, passes: {}, foreign: true };
-    }
-    const file = fileSchema.parse(document, { source: PASSES_REF });
-    return { blob, passes: file.version === PASSES_VERSION ? file.passes : {}, foreign: false };
-  } catch {
-    // What cannot be read spares nothing, and the next pass replaces it.
-    return { blob, passes: {}, foreign: false };
-  }
-}
 
 const newestFirst = (a: EntryPass, b: EntryPass): number =>
   a.at < b.at ? 1 : a.at > b.at ? -1 : 0;
 
-/** What makes two passes the same pass, made at different times. */
-const identity = (pass: EntryPass): string =>
-  JSON.stringify([
-    pass.commit,
-    pass.tree,
-    pass.tool,
-    pass.pin,
-    pass.platform ?? null,
-    pass.arch ?? null,
-    pass.declaration,
-  ]);
+const passStore = createRefStore<EntryPass>({
+  ref: PASSES_REF,
+  field: 'passes',
+  version: 1,
+  itemSchema: passSchema,
+  maxPerKey: 6,
+  maxKeys: 1000,
+  identity: (pass) =>
+    JSON.stringify([
+      pass.commit,
+      pass.tree,
+      pass.tool,
+      pass.pin,
+      pass.platform ?? null,
+      pass.arch ?? null,
+      pass.declaration,
+    ]),
+});
 
-/** `held` with `added`, the newest of each pass kept, bounded per entry and in all. */
-function merged(held: Passes, added: Readonly<Record<string, readonly EntryPass[]>>): Passes {
-  const all: Passes = { ...held };
-  for (const [id, passes] of Object.entries(added)) {
-    const byIdentity = new Map<string, EntryPass>();
-    const known = Object.hasOwn(held, id) ? (held[id] ?? []) : [];
-    for (const pass of [...known, ...passes].sort(newestFirst).reverse()) {
-      byIdentity.set(identity(pass), pass);
-    }
-    all[id] = [...byIdentity.values()].sort(newestFirst).slice(0, KEPT_PER_ENTRY);
-  }
-  const latest = (id: string): string => all[id]?.[0]?.at ?? '';
-  const kept = Object.keys(all)
-    .sort((a, b) => (latest(a) < latest(b) ? 1 : latest(a) > latest(b) ? -1 : 0))
-    .slice(0, KEPT_ENTRIES)
-    .sort();
-  return Object.fromEntries(kept.map((id) => [id, all[id] ?? []]));
-}
+const readRef = async (
+  repository: string
+): Promise<{ blob: string | undefined; passes: Record<string, EntryPass[]>; foreign: boolean }> => {
+  const { blob, entries, foreign } = await passStore.read(repository);
+  return { blob, passes: entries, foreign };
+};
 
-/** Adds passes to the shared ones; false when the ref could not be moved. */
-async function sharePasses(
+const sharePasses = (
   repository: string,
   added: Readonly<Record<string, readonly EntryPass[]>>
-): Promise<boolean> {
-  for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
-    const { blob, passes, foreign } = await readRef(repository);
-    if (foreign) return false;
-    const text = stringifyJson({ version: PASSES_VERSION, passes: merged(passes, added) });
-    const [next] = await writeBlobs(repository, [Buffer.from(text)]);
-    if (next === undefined) return false;
-    if (next === blob) return true;
-    if (await updateRef(repository, PASSES_REF, next, { expect: blob ?? null })) return true;
-  }
-  return false;
-}
+): Promise<boolean> => passStore.merge(repository, added);
 
 /**
  * A hash of how an entry runs: its own declaration, and the keys of the gate
@@ -213,8 +168,11 @@ const takesPart = (entry: Pick<Declared, 'id' | 'paths' | 'deep'>): boolean =>
 async function outputDigest(dir: string): Promise<string | undefined> {
   const files = await walkFiles(dir, (path) => REWRITTEN.has(path));
   if (files.length === 0) return undefined;
-  const lines: string[] = [];
-  for (const path of files) lines.push(`${path}\0${await hashFile(join(dir, path))}`);
+  const lines = await mapLimit(
+    files,
+    HASH_CONCURRENCY,
+    async (path) => `${path}\0${await hashFile(join(dir, path))}`
+  );
   return hash(lines.join('\n'));
 }
 

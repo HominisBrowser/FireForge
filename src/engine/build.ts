@@ -274,7 +274,7 @@ async function runBuild(
   if (unpackaged.length > 0) {
     warn(
       `${unpackaged.length} changed file(s) are not packaged into the browser: ${unpackaged.join(', ')}. ` +
-        'Register each in a jar.mn or moz.build ("fireforge register <path>"), or declare it in buildAudit.unpackaged.'
+        'Register each in a jar.mn or moz.build, or declare it in buildAudit.unpackaged.'
     );
   }
   await recordBuild(workspace, kind, snapshot);

@@ -14,9 +14,7 @@ import { join, posix } from 'node:path';
 import type { FireForgeConfig } from '../config/schema/index.js';
 import { type ErrorDetails, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readTextIfExists } from '../kernel/fs.js';
-import type { Transaction } from '../kernel/journal.js';
-import { isRecord, type JsonObject, parseJson, stringifyJson } from '../kernel/json.js';
-import { editJsonText } from '../kernel/json-edit.js';
+import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { ProjectPaths } from '../project/project.js';
 import { tokenSettingsKeys } from '../tokens/model.js';
@@ -37,8 +35,6 @@ const OPT_IN_CHECKS = ['icon-button-label'] as const;
 export const CUSTOM_ELEMENTS_JS = 'toolkit/content/customElements.js';
 /** The jar manifest that packages component files. */
 export const WIDGETS_JAR = 'toolkit/content/jar.mn';
-/** Where a new custom component deploys, below which each component has its directory. */
-export const WIDGETS_DIR = 'toolkit/content/widgets';
 /** The chrome URL a component's modules and stylesheets are packaged under. */
 export const ELEMENTS_URL = 'chrome://global/content/elements/';
 const DEFAULT_FTL_DIR = 'toolkit/locales/en-US/toolkit/global';
@@ -260,7 +256,7 @@ async function readFurnaceDocument(project: FurnaceProject): Promise<FurnaceDocu
   if (!isRecord(document)) {
     throw new FireForgeError('furnace-config-invalid', `${path} must hold a JSON object`, {
       exitCode: ExitCode.CONFIG_ERROR,
-      hint: 'Restore furnace.json from version control, or delete it and add the components again with "fireforge furnace create".',
+      hint: 'Restore furnace.json from version control, or recreate its component entries.',
     });
   }
   return { config: parseFurnaceConfig(document, path), document, text };
@@ -279,49 +275,6 @@ export async function loadFurnaceConfig(project: FurnaceProject): Promise<Furnac
 /** The configuration a project starts with. */
 function emptyConfig(): FurnaceConfig {
   return parseFurnaceConfig({ version: 1, componentPrefix: 'moz-' }, 'the default furnace.json');
-}
-
-/**
- * Edits `furnace.json` inside a transaction: `edit` changes the raw document
- * (created with the defaults when the file is absent; a key set to
- * undefined is removed), the result is validated, and only the changed
- * values are rewritten.
- *
- * @param project - The project
- * @param tx - The transaction the write joins
- * @param edit - Changes the document in place
- * @returns The configuration after the edit
- */
-export async function editFurnaceConfig(
-  project: FurnaceProject,
-  tx: Transaction,
-  edit: (document: JsonObject) => void
-): Promise<FurnaceConfig> {
-  const current = await readFurnaceDocument(project);
-  const document: JsonObject = structuredClone(
-    current?.document ?? { version: 1, componentPrefix: 'moz-', custom: {} }
-  );
-  edit(document);
-  const config = parseFurnaceConfig(parseJson(stringifyJson(document)), project.paths.furnace);
-  const text =
-    (current?.text === undefined ? undefined : editJsonText(current.text, document)) ??
-    stringifyJson(document);
-  if (text !== current?.text) await tx.write(project.paths.furnace, text);
-  return config;
-}
-
-/**
- * The object at `key` of a document, created when absent.
- *
- * @param document - The raw document
- * @param key - A top-level key holding an object (`custom`, `overrides`)
- */
-export function section(document: JsonObject, key: string): JsonObject {
-  const value = document[key];
-  if (isRecord(value)) return value;
-  const created: JsonObject = {};
-  document[key] = created;
-  return created;
 }
 
 /** The directory of a component's sources in the project. */
@@ -387,14 +340,6 @@ export function tagProblem(name: string): string | undefined {
   return TAG.test(name)
     ? undefined
     : `"${name}" is not a custom element name: lowercase letters and digits in groups joined by single hyphens, at least two groups (such as "moz-my-widget").`;
-}
-
-/** The class name of a tag: `moz-sidebar-panel` is `MozSidebarPanel`. */
-export function className(tag: string): string {
-  return tag
-    .split('-')
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join('');
 }
 
 /** A component of the configuration, located. */

@@ -2,13 +2,13 @@
 
 # Furnace components
 
-Furnace manages the fork's UI components: custom elements the fork adds, and overrides of Firefox's stock widgets. Their sources live in the project under `components/`, described by `furnace.json`; Furnace deploys them into the engine a command builds in, validates them, scaffolds, renames and removes them, and generates the typing files that make them typed for the code that uses them. It works the same in both modes.
+Furnace manages the fork's UI components: custom elements the fork adds, and overrides of Firefox's stock widgets. Their sources live in the project under `components/`, described by `furnace.json`; Furnace deploys them into the engine a command builds in, validates them, reports deployment status, and generates the typing files that make them typed for the code that uses them. It works the same in both modes.
 
 ```sh
-npx fireforge furnace create moz-my-widget -d "A widget" --localized --tests browser-chrome
-npx fireforge furnace override moz-button --css-only -d "Brand colours"
+npx fireforge furnace apply
 npx fireforge furnace status
 npx fireforge furnace validate
+npx fireforge furnace types
 npx fireforge build --ui
 ```
 
@@ -24,22 +24,9 @@ components/
 
 `furnace.json` is created with `"componentPrefix": "moz-"` the first time a command writes it. Its full schema is in [configuration.md](configuration.md#furnacejson).
 
-## Creating and overriding
+## Authoring components
 
-`furnace create <tag>` writes a custom component: `<tag>.mjs` (a class extending `MozLitElement` that calls `customElements.define`), `<tag>.css`, and with `--localized` its own `<tag>.ftl`, plus its `furnace.json` entry. The tag must start with `componentPrefix`.
-
-- `-d, --description <text>`: what the component is.
-- `--localized`: give it its own Fluent file. `--shared-ftl <path>` shares an existing feature Fluent file instead.
-- `--register` (the default) marks the element for `toolkit/content/customElements.js` so it is defined lazily; `--no-register` leaves it out. `create` writes only the component's sources and its `furnace.json` entry: the `customElements.js` entry and the `jar.mn` lines are written into the engine when the component is deployed (see [Deploying](#deploying)), so the first `build` has them.
-- `--compose <tag>`: a component it renders in its template.
-- `--tests browser-chrome|mochikit|xpcshell`: scaffold a test in that harness and register it in its manifest.
-- `--dry-run`: show what would change: the same list of files the command then changes, the generated typing files included.
-
-`furnace override <name>` copies a stock component from the engine (`toolkit/content/widgets/<name>`, or `--from <dir>`) into `components/overrides/<name>/` and records the Firefox version it was taken from. `--css-only` copies and deploys only its stylesheets.
-
-`furnace rename <from> <to>` renames a component, its files, its tests and every reference to it. `furnace remove <name>` removes a component, its tests and its `furnace.json` entry; for a custom component it also takes the component's tag out of the project's tracked copy of `toolkit/content/customElements.js` and its lines out of the tracked copy of `toolkit/content/jar.mn`, so neither names a file that is gone (an engine file the project does not track, such as an upstream `jar.mn` in source mode without an owned copy, is not touched: the deployment registered it in the workspace and the next one unregisters it there). `--dry-run` lists those files with the rest. Each of these is one transaction over `components/`, `furnace.json`, the typing files, the component's tests and, for a removal, the two registration files. None of them touches a workspace; the next deployment adds and removes what changed.
-
-In source mode the engine files a component brings along (its tests and their manifests) are written under `src/`, and a first edit of an upstream manifest declares its override as a registration.
+Create, override, rename, or remove components directly under `components/` and `furnace.json`, then run `fireforge furnace types` to regenerate typing files and `fireforge furnace validate` to verify conventions (see `skills/fireforge-furnace-authoring/SKILL.md` for templates and step-by-step conventions).
 
 ## Deploying
 
@@ -66,9 +53,9 @@ Deployment copies what it registers and nothing else. From a custom component's 
 
 A deployment record in the workspace says what each component deployed, so a deployed file the component does not have, or a component `furnace.json` does not list, is taken away, and an override's file goes back to the upstream bytes. A path that any component still wants is never taken away, whichever component it moves from or to. A project without `furnace.json` is deployed too, as an empty set: in source mode, where a workspace serves any checkout, it takes away what another checkout deployed into it. Everything else is decided from the bytes on disk: an unchanged component costs a read and a hash, and a reset engine or a lost record is repaired by the next deployment.
 
-`furnace status` lists the components and whether the engine holds them as the project has them. `furnace diff [name]` shows how a custom component differs from its deployed copy, or an override from the stock files, and what the next deployment would take away: a file a component dropped, a component `furnace.json` no longer lists, an override file going back to its upstream bytes (shown as the engine's copy against what the engine will hold).
+`furnace status` lists the components and whether the engine holds them as the project has them.
 
-`furnace apply --dry-run`, `furnace status`, `furnace diff` and `furnace override` bring a source-mode workspace to the checkout's owned files but never deploy the components into it first, so they report the state the next deployment would start from. In source mode `furnace validate` deploys first, so it judges the files the project deploys. In patch mode it judges `engine/` as it stands and reports a component the engine does not hold as the project has it (`deployment-stale`); `furnace apply` deploys it.
+`furnace apply --dry-run` and `furnace status` bring a source-mode workspace to the checkout's owned files but never deploy the components into it first, so they report the state the next deployment would start from. In source mode `furnace validate` deploys first, so it judges the files the project deploys. In patch mode it judges `engine/` as it stands and reports a component the engine does not hold as the project has it (`deployment-stale`); `furnace apply` deploys it.
 
 ## Shared CSS fragments
 

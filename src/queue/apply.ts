@@ -6,9 +6,7 @@
  * directly: {@link applyToTree} runs `git apply --cached` on a private index
  * seeded from a tree and returns the resulting tree. A queue is replayed by
  * chaining that ({@link replay}); what the engine should hold is then written
- * out from the final tree by the baseline module. The working tree is
- * patched in place only to leave a failed patch's fitting hunks and `.rej`
- * files for the user ({@link applyWithRejects}).
+ * out from the final tree by the baseline module.
  *
  * Replays run on sparse trees ({@link sparseTree}): the base commit cut down
  * to the paths the queue touches. `git apply --cached` reads and writes the
@@ -17,21 +15,18 @@
  * and a path outside the queue cannot change.
  *
  * Policy:
- *  - Exact first. With `fuzz`, then reduced context: `-C2`, `-C1`, `-C0`
- *    (git has no fuzz factor; `-C<n>` matches only n lines of context).
+ *  - Exact context only (exported queues target the pinned base commit).
  *  - A section creating a file the tree already has from upstream (the
  *    caller says which paths those are) replaces that file: the path is
  *    dropped from the tree and the patch applied again. A file an earlier
  *    patch created or changed is never replaced. A `Binary files … differ`
  *    section carries no content and is refused.
- *  - A path outside the engine (absolute, `..`, inside `.git`) is refused,
- *    and the working-tree apply refuses a path through a symlink.
+ *  - A path outside the engine (absolute, `..`, inside `.git`) is refused.
  */
 import type { FileDiff, Patch } from '../diff/model.js';
 import { apply, type ApplyConflict } from '../git/apply.js';
 import { emptyTree, listTree, writeTree } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { resolveContained } from '../kernel/fs.js';
 import { pathsOf, readQueue } from './queue.js';
 
 /** What applying needs of a patch. */
@@ -69,9 +64,6 @@ export interface ApplyRefused {
 
 /** The outcome of {@link applyToTree}. */
 export type TreeApplyOutcome = TreeApplied | ApplyRefused;
-
-/** `-C` values after the exact attempt: git's default context is three lines. */
-const REDUCED_CONTEXT = [2, 1, 0] as const;
 
 /**
  * Whether engine path `path` is `root` or lies under it. The empty root
@@ -122,22 +114,13 @@ function refused(conflicts: readonly ApplyConflict[], message: string): ApplyRef
   return { applied: false, conflicts, message };
 }
 
-async function ladder(
+async function applyExact(
   repo: string,
   tree: string,
-  body: Uint8Array,
-  fuzz: boolean
+  body: Uint8Array
 ): Promise<{ tree: string; fuzz: number } | { conflicts: ApplyConflict[]; message: string }> {
   const exact = await apply(repo, body, { target: { tree } });
   if (exact.applied && exact.tree !== undefined) return { tree: exact.tree, fuzz: 0 };
-  if (fuzz) {
-    for (const [step, context] of REDUCED_CONTEXT.entries()) {
-      const reduced = await apply(repo, body, { target: { tree }, context });
-      if (reduced.applied && reduced.tree !== undefined) {
-        return { tree: reduced.tree, fuzz: step + 1 };
-      }
-    }
-  }
   return { conflicts: exact.conflicts, message: exact.stderr.trim() };
 }
 
@@ -161,15 +144,14 @@ function occupiedNewFiles(
  * @param repo - The repository holding the tree and the blobs the patch needs
  * @param tree - The tree to apply to
  * @param patch - The patch
- * @param options - `fuzz` allows reduced context after the exact attempt;
- *   `replaceable` names the paths holding upstream content that a new-file
- *   section may replace
+ * @param options - `replaceable` names the paths holding upstream content
+ *   that a new-file section may replace
  */
 export async function applyToTree(
   repo: string,
   tree: string,
   patch: ApplicablePatch,
-  options: { fuzz?: boolean; replaceable?: ReadonlySet<string> } = {}
+  options: { replaceable?: ReadonlySet<string> } = {}
 ): Promise<TreeApplyOutcome> {
   const problems = patchProblems(patch.diff);
   if (problems.length > 0) {
@@ -178,8 +160,7 @@ export async function applyToTree(
       problems.map((problem) => `${problem.path}: ${problem.reason}`).join('\n')
     );
   }
-  const fuzz = options.fuzz === true;
-  const first = await ladder(repo, tree, patch.body, fuzz);
+  const first = await applyExact(repo, tree, patch.body);
   if ('tree' in first) return { applied: true, ...first, replaced: [] };
   const occupied = occupiedNewFiles(patch.diff, first.conflicts, options.replaceable ?? new Set());
   if (occupied.length === 0) return refused(first.conflicts, first.message);
@@ -188,52 +169,9 @@ export async function applyToTree(
     occupied.map((file) => ({ path: file.path, remove: true as const })),
     tree
   );
-  const second = await ladder(repo, cleared, patch.body, fuzz);
+  const second = await applyExact(repo, cleared, patch.body);
   if (!('tree' in second)) return refused(first.conflicts, first.message);
   return { applied: true, ...second, replaced: occupied.map((file) => file.path) };
-}
-
-/** What {@link applyWithRejects} left in the working tree. */
-export interface RejectOutcome {
-  /** Every hunk applied after all. */
-  readonly applied: boolean;
-  /** `.rej` files written, engine-relative. */
-  readonly rejects: readonly string[];
-  readonly conflicts: readonly ApplyConflict[];
-  readonly message: string;
-}
-
-/**
- * Applies the hunks of a patch that fit to the working tree and leaves the
- * rest in `<file>.rej` files, for the user to finish by hand.
- *
- * @param engine - The engine checkout
- * @param patch - The patch that did not apply to a tree
- * @throws `path-escape` (exit code 8) when a path leaves the engine or passes through a symlink
- */
-export async function applyWithRejects(
-  engine: string,
-  patch: ApplicablePatch
-): Promise<RejectOutcome> {
-  const problems = patchProblems(patch.diff);
-  if (problems.length > 0) {
-    return {
-      applied: false,
-      rejects: [],
-      conflicts: problems,
-      message: problems.map((problem) => `${problem.path}: ${problem.reason}`).join('\n'),
-    };
-  }
-  for (const file of patch.diff.files) {
-    for (const path of new Set([file.oldPath, file.newPath])) await resolveContained(engine, path);
-  }
-  const result = await apply(engine, patch.body, { reject: true });
-  return {
-    applied: result.applied,
-    rejects: result.rejected.map((path) => `${path}.rej`),
-    conflicts: result.conflicts,
-    message: result.stderr.trim(),
-  };
 }
 
 /**
@@ -326,7 +264,7 @@ export async function replay(
   repo: string,
   start: string,
   patches: readonly (ApplicablePatch & { readonly files: readonly string[] })[],
-  options: { fuzz?: boolean; keepGoing?: boolean; upstream?: string } = {}
+  options: { keepGoing?: boolean; upstream?: string } = {}
 ): Promise<ReplayResult> {
   const allPaths = pathsOf(patches);
   const current = await statesIn(repo, start, allPaths);
@@ -345,10 +283,7 @@ export async function replay(
         return state !== null && now?.oid === state.oid && now.mode === state.mode;
       })
     );
-    const outcome = await applyToTree(repo, tree, patch, {
-      fuzz: options.fuzz === true,
-      replaceable,
-    });
+    const outcome = await applyToTree(repo, tree, patch, { replaceable });
     if (!outcome.applied) {
       failures.push({
         index,

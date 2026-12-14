@@ -8,21 +8,9 @@ import { describe, expect, it } from 'vitest';
 import { readText } from '../kernel/fs.js';
 import type { JarEntry } from './jar.js';
 import { insertJarEntry, parseJar, updateJarEntries } from './jar.js';
-import {
-  addToMozBuildList,
-  findMozBuildLists,
-  mozBuildSortViolations,
-  parseMozBuild,
-  removeFromMozBuildList,
-} from './mozbuild.js';
+import { findMozBuildLists, mozBuildSortViolations, parseMozBuild } from './mozbuild.js';
 import { manifestKind } from './paths.js';
-import {
-  addTest,
-  listTests,
-  parseTestManifest,
-  removeTest,
-  supportEntries,
-} from './testManifest.js';
+import { listTests, parseTestManifest, supportEntries } from './testManifest.js';
 import { joinSource, splitSource } from './text.js';
 
 /** Removes the entries `where` selects. */
@@ -145,16 +133,6 @@ describe('real manifests', () => {
     expect(mozBuildSortViolations(text)).toEqual([]);
   });
 
-  it('adds to and removes from a real moz.build without disturbing the rest', async () => {
-    const text = await load('browser-base.moz.build');
-    const value = 'content/test/homestead-new/browser.toml';
-    const placed = addToMozBuildList(text, 'BROWSER_CHROME_MANIFESTS', value);
-    const rows = placed.text.split('\n');
-    expect(rows[placed.line]).toBe(`    "${value}",`);
-    expect(rows[placed.line - 1]).toBe('    "content/test/historySwipeAnimation/browser.toml",');
-    expect(removeFromMozBuildList(placed.text, 'BROWSER_CHROME_MANIFESTS', value).text).toBe(text);
-  });
-
   it('lists the tests and support files of real test manifests', async () => {
     const general = await load('general-browser.toml');
     const support = supportEntries('browser/base/content/test/general/browser.toml', general);
@@ -170,21 +148,5 @@ describe('real manifests', () => {
     expect(
       parseTestManifest('x/xpcshell-common.toml', common).sections[1]?.keys.map((k) => k.name)
     ).toEqual(['prefs', 'requesttimeoutfactor']);
-  });
-
-  it('adds a test to a real manifest in byte order and removing it restores the file', async () => {
-    const common = await load('xpcshell-common.toml');
-    const placed = addTest('toolkit/test/xpcshell-common.toml', common, 'test_Homestead.js');
-    const rows = placed.text.split('\n');
-    expect(rows[placed.line]).toBe('["test_Homestead.js"]');
-    expect(rows[placed.line - 2]).toBe('["test_GuardSets_propagation.js"]');
-    expect(removeTest('x/xpcshell-common.toml', placed.text, 'test_Homestead.js').text).toBe(
-      common
-    );
-
-    const caps = await load('caps-browser.toml');
-    const appended = addTest('caps/browser.toml', caps, 'browser_zzz.js');
-    expect(appended.text).toBe(`${caps}\n["browser_zzz.js"]\n`);
-    expect(removeTest('caps/browser.toml', appended.text, 'browser_zzz.js').text).toBe(caps);
   });
 });

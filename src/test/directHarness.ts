@@ -130,6 +130,7 @@ const MOCHITEST_PORT_BOOTSTRAP = [
   '  mozprofile.DEFAULT_PORTS.update({"http": os.environ["FIREFORGE_HTTP_PORT"], "https": os.environ["FIREFORGE_SSL_PORT"], "ws": os.environ["FIREFORGE_WS_PORT"], "wss": os.environ["FIREFORGE_SSL_PORT"]})',
   'except (ImportError, AttributeError) as err:',
   '  sys.stderr.write(f"FireForge: could not override mozprofile.DEFAULT_PORTS: {err}\\n")',
+  '  sys.exit(1)',
   'sys.argv = sys.argv[1:]',
   'sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0])))',
   'runpy.run_path(sys.argv[0], run_name="__main__")',
@@ -161,7 +162,14 @@ async function resolveMochitest(
   }
   const browserRoot = join(workspace.objDir, '_tests', 'testing', 'mochitest', 'browser');
   for (const path of dispatch.paths) {
-    if (!(await exists(join(browserRoot, path)))) return undefined;
+    const installed = join(browserRoot, path);
+    if (!(await exists(installed))) return undefined;
+    // Reject dangling symlinks that lstat-based `exists` accepts.
+    try {
+      await realPath(installed);
+    } catch {
+      return undefined;
+    }
   }
   const testingModulesDir = join(workspace.objDir, '_tests', 'modules');
   const hasTestingModules = await exists(testingModulesDir);
@@ -233,7 +241,14 @@ async function resolveXpcshell(
   }
   const xpcshellRoot = join(workspace.objDir, '_tests', 'xpcshell');
   for (const path of dispatch.paths) {
-    if (!(await exists(join(xpcshellRoot, path)))) return undefined;
+    const installed = join(xpcshellRoot, path);
+    if (!(await exists(installed))) return undefined;
+    // Reject dangling symlinks that lstat-based `exists` accepts.
+    try {
+      await realPath(installed);
+    } catch {
+      return undefined;
+    }
   }
   const mozinfo = join(workspace.objDir, 'mozinfo.json');
   const testingModulesDir = join(workspace.objDir, '_tests', 'modules');

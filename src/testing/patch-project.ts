@@ -8,11 +8,17 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { captureWorktree } from '../git/capture.js';
-import { readTextIfExists } from '../kernel/fs.js';
+import { diffTrees } from '../git/diff.js';
+import { readTextIfExists, remove } from '../kernel/fs.js';
 import { loadProject, type PatchProject } from '../project/project.js';
-import { regeneratePatchBody } from '../queue/baseline.js';
 import type { PatchEntry } from '../queue/manifest.js';
-import { mutateQueue, type QueuePatch, readQueue, requirePatchMode } from '../queue/queue.js';
+import {
+  type DraftPatch,
+  type QueuePatch,
+  readQueue,
+  requirePatchMode,
+  writeQueue,
+} from '../queue/queue.js';
 import { MINIMAL_CONFIG } from './config.js';
 import { writeSyntheticFirefox } from './firefox.js';
 import { commitAll, git, initRepo } from './git.js';
@@ -91,21 +97,38 @@ export async function createPatchProject(
       const paths = Object.keys(changes);
       const before = await captureWorktree(engine, { paths });
       await applyChanges(engine, changes);
-      const { body } = await regeneratePatchBody(engine, { before, paths });
+      const after = await captureWorktree(engine, { base: before, paths });
+      const body =
+        paths.length === 0 ? Buffer.alloc(0) : await diffTrees(engine, before, after, { paths });
       const loaded = await project();
       const { product, version } = loaded.config.firefox;
-      await mutateQueue(loaded, `the export of ${name}`, (draft) => {
-        const order = entry.order ?? Math.max(0, ...draft.patches.map((patch) => patch.order)) + 1;
-        draft.patches.push({
-          description: '',
-          firefox: { product, version },
-          ...entry,
-          order,
-          name,
-          body,
-        });
+      const existing = await readQueue(loaded.paths.patches);
+      const patches: DraftPatch[] = existing.patches.map((patch) => ({
+        order: patch.order,
+        name: patch.name,
+        description: patch.description,
+        firefox: patch.firefox,
+        ...(patch.tier === undefined ? {} : { tier: patch.tier }),
+        ...(patch.lintIgnore === undefined ? {} : { lintIgnore: patch.lintIgnore }),
+        ...(patch.stagedDependencies === undefined
+          ? {}
+          : { stagedDependencies: patch.stagedDependencies }),
+        body: patch.body,
+      }));
+      const order = entry.order ?? Math.max(0, ...patches.map((patch) => patch.order)) + 1;
+      patches.push({
+        description: '',
+        firefox: { product, version },
+        ...entry,
+        order,
+        name,
+        body,
       });
-      const queue = await readQueue(loaded.paths.patches);
+      await remove(loaded.paths.patches);
+      const queue = await writeQueue(loaded.paths.patches, {
+        patches,
+        ...(existing.source === undefined ? {} : { source: existing.source }),
+      });
       const patch = queue.patches.find((candidate) => candidate.name === name);
       if (patch === undefined) throw new Error(`patch ${name} was not recorded`);
       return patch;

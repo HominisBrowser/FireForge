@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.70.0
+
+A major simplification, correctness, and throughput release: replaces brittle AST-rewriting authoring subcommands with shipped `skills/` agent playbooks, removes dead code and `@clack/prompts`, fixes nine gate/control/build/cache correctness bugs, unifies parallel hot-join spare workspaces across phases, eliminates redundant `captureWorktree`, `buildStaleness`, `deployComponents`, `system_profiler`, and `ps axeww` overhead, and deduplicates shared Git-blob CAS stores and validator execution.
+
+### Breaking Changes & Agent Skill Playbooks
+
+- **Removed pre-agent authoring subcommands in favor of `skills/` playbooks**: Removed `fireforge register`, `fireforge wire`, `fireforge control new`, `fireforge furnace create|override|rename|remove|diff`, `fireforge token add|list|show`, `fireforge typecheck --explain`, and the interactive `@clack/prompts` wizard in `fireforge setup` (all `setup` CLI flags remain unchanged; `@clack/prompts` dependency removed). All enforcement, deployment, validation, linting, and typing commands (`furnace apply|status|validate|types`, `token lint|coverage`, `lint`, `typecheck`, `check`, `test --control`, `override`, `restore`, `upstream`, `gate`) remain intact.
+- **Shipped agent skill playbooks (`skills/`)**: Added `skills/fireforge-register-and-wire/SKILL.md`, `skills/fireforge-furnace-authoring/SKILL.md`, `skills/fireforge-design-tokens/SKILL.md`, and `skills/fireforge-negative-controls/SKILL.md` to the npm package for direct editing of Firefox manifests, chrome wiring, Furnace components, design tokens, and negative-control diffs.
+
+### Correctness Fixes
+
+- **Atomic post-wave overlay control persistence**: Passing overlay controls no longer write to `.fireforge/controls.json` or resumable gate progress until the worker verifies its clean engine tree at the end of the overlay wave; verified waves commit in a single batched write (`recordControlRuns` + `completeMany`), while drifted or interrupted waves discard pending records completely and normalize cancelled parked controls with `control: "inconclusive"`.
+- **High-load flake rerun scoping**: Excluded `stress:` runs from high-load flake auto-recovery and resolved the affected-test base against `refs/fireforge/deep` for deep lanes (refusing auto-recovery on an empty diff when re-gating an already-verified/deep commit).
+- **`moz.build` reversion backend regeneration**: Reverting a `moz.build` change back to the last full build after a UI build now still triggers `backend: true` so the build backend stays in sync.
+- **Pre-start crash rejection under `--expect-crash`**: `judgeCrashMutated` now rejects crashes that occur before any planned test starts as `wrong-red` even when a signal/crash signature is present.
+- **Preserved plan metadata on early control refusals**: `ControlResult` now preserves `plan` on low-disk and baseline-refusal exits so recorded runs still derive `plain` and `headed` accurately.
+- **Dangling `_test_files` symlink repair & rejection**: `installTestSymlinks` now checks symlink targets (`linksTo`) and repairs dangling/stale symlinks as well as verifying per-file existence for copy patterns; `resolveMochitest` verifies `realPath` to reject dangling test symlinks before direct launch.
+- **`--all-lanes` resume hygiene**: Resuming with `--all-lanes` now rejects saved results containing prior `stood` entries.
+- **`--lane control:owed` error surfacing**: `resolveLaneNames` now surfaces errors thrown by `owedControls` instead of silently treating them as zero owed controls.
+- **Typecheck project cache pruning & error safety**: Full `typecheck` runs now prune per-workspace `cacheDir/projects/<view>` directories alongside owned caches (without wiping sibling workspaces) and skip reading/writing project caches when tsconfig parsing reported errors.
+
+### Performance, Parallelism & Deduplication
+
+- **Unified parallel hot-join spares & cross-phase pool hoisting**: Collapsed dual initial/late spare acquisition in `gateSpares.ts` into one parallel hot-join `SparePool` lifecycle (`withSparePool`), starting work immediately on the gate's own workspace while preparing multiple spares in parallel, and hoisting the spare pool across `buildAndRun` so spares leased for lanes carry directly into controls without re-leasing or re-preparing (trimming excess spares via `trimTo`).
+- **Skipped redundant per-control `buildStaleness` in verified overlay waves**: Added `buildVerified` on `RunOptions` so overlay controls and session baselines reuse the session's verified build freshness instead of running two extra `captureWorktree` scans per control.
+- **Fail-closed port bootstrap & private-port `harness-start` bypass**: `MOCHITEST_PORT_BOOTSTRAP` now exits non-zero if `mozprofile.DEFAULT_PORTS` cannot be patched (falling back cleanly to `./mach`), allowing direct mochitest launches with FireForge-leased private server ports to bypass the global `harness-start` lock.
+- **Pipelined overlay control baselines**: Overlay workers no longer block already-baselined overlay groups behind upfront `proveBaselines` of unrelated groups, deduplicating concurrent in-flight baselines per `(engine, plan)` in `ControlSession`.
+- **DAG `check` scheduling & shared `checkJs` findings**: Replaced the wave barrier in `runCheck` with dependency-completion scheduling (releasing `typecheck` as soon as `lint` finishes), reused `lint`'s `checkjs-type-error` findings directly inside `typecheck`, and skipped duplicate `deployComponents` calls in `check`, `gate` `buildEntry`, and `typecheck` in source mode.
+- **Reduced host polling & hashing overhead**: Gated macOS `display` polling (`system_profiler SPDisplaysDataType` / `ioreg`) to headed entries only, filtered `selectProcesses` to plausible harness/browser/interpreter/workspace PIDs before running `ps eww`, and parallelized `outputDigest` file hashing with bounded concurrency.
+- **Codebase deduplication & dead-code removal**: Extracted shared compare-and-swap Git-blob store (`src/git/refStore.ts`) used by both `gatePasses.ts` and `controlProofs.ts`, unified red and green validator execution (`runValidator` in `src/test/host.ts`), memoized static `controlPlan` calls per workspace, removed duplicate `overlay.ts` install-index caching, and removed dead exports across `queue/`, `mozbuild/`, `tokens/`, `furnace/`, `mode/`, and `source/`.
+
 ## 0.69.0
 
 Fixes Furnace `jar.mn` ordering drift across spare workspaces, prevents `--wait-workers` from idling the gate's own workspace, and adds checkout-scoped `fireforge gate stop`.

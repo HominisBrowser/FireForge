@@ -118,6 +118,25 @@ describe('watchHost', () => {
     expect(await watch.stop(true)).toEqual([]);
   });
 
+  it('skips display polling completely when display watching is disabled', async () => {
+    vi.useFakeTimers();
+    const host = fakeHost();
+    let displayCalls = 0;
+    const sources: WatchSources = {
+      ...host.sources,
+      display: () => {
+        displayCalls += 1;
+        return Promise.resolve(false);
+      },
+    };
+    const watch = watchHost(sources, { display: false });
+    await tick(host, 10);
+    expect(await watch.stop(true)).toEqual([]);
+    expect(displayCalls).toBe(0);
+    expect(await hostBack(0, sources, { display: false })).toBe(true);
+    expect(displayCalls).toBe(0);
+  });
+
   describe('input', () => {
     it('reads no input unless the entry has a window', async () => {
       vi.useFakeTimers();

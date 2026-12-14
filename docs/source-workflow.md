@@ -75,7 +75,7 @@ Updated the override record of gfx/wr/webrender/src/print_tree.rs.
 
 The first override in a repository also configures the merge driver (see below).
 
-The commands that edit tracked files for you (`register`, `wire`, `token add`, `furnace`) write the owned copy under `src/`. Their first edit of an upstream build manifest declares its override as a `registration` on the way.
+When editing an upstream build manifest or chrome file in source mode, declare its override first with `fireforge override <path> --classification registration` (see the shipped playbooks under `skills/`).
 
 ## Giving a file back: `restore`
 

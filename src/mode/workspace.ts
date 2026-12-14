@@ -184,6 +184,8 @@ export async function withSpareWorkspace<T>(
     prepared?: (workspace: Workspace) => Promise<void>;
     /** Called once when no spare is immediately free and the lease begins waiting. */
     onWait?: () => void;
+    /** Called once a workspace is leased and about to be brought to the checkout. */
+    onPrepare?: (name: string) => void;
     /** Stops waiting or preparing cleanly when aborted. */
     signal?: AbortSignal;
   },
@@ -216,6 +218,7 @@ export async function withSpareWorkspace<T>(
           lease.name = workspace.name;
           await options.before?.();
           checkAborted();
+          options.onPrepare?.(workspace.name);
           await bringToCheckout(workspace);
           checkAborted();
           await options.prepared?.(workspace);

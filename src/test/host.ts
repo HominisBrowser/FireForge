@@ -42,7 +42,8 @@ import {
 import { commandNamesRoot } from '../kernel/process/listing.js';
 import { run } from '../kernel/process/spawn.js';
 import { formatDuration, sleep } from '../kernel/time.js';
-import { refusal } from './plan.js';
+import type { InTurn } from '../kernel/turns.js';
+import { refusal, type Validator } from './plan.js';
 
 /** Environment variable naming the run a harness process belongs to. */
 export const RUN_MARKER = 'FIREFORGE_TEST_RUN';
@@ -116,27 +117,50 @@ function ancestors(parents: ReadonlyMap<number, number>): Set<number> {
   return chain;
 }
 
+/** System daemon prefixes that can never be a test harness, browser, or helper process. */
+const SYSTEM_DAEMON_PREFIX =
+  /^(?:\/System\/|\/usr\/libexec\/|\/sbin\/|\/usr\/sbin\/|\/Library\/Apple\/)/;
+
+/** Excludes OS system daemons before reading process environments, keeping all user/harness/helper processes. */
+function isCandidateProcess(command: string, workspace?: HostWorkspace): boolean {
+  if (workspace !== undefined && namesWorkspace(command, workspace)) return true;
+  if (isHarnessCommand(command)) return true;
+  const trimmed = command.trim();
+  return trimmed !== '' && !SYSTEM_DAEMON_PREFIX.test(trimmed);
+}
+
 /**
- * The live processes a predicate selects, with exact identities, from one
- * snapshot and two listings: command lines alone, and with the environment.
+ * The live processes a predicate selects, with exact identities, reading
+ * environments only for candidate PIDs instead of every process on the host.
  */
 async function selectProcesses(
-  select: (entry: { parent: number; command: string; environment: string }) => boolean
+  select: (entry: { parent: number; command: string; environment: string }) => boolean,
+  workspace?: HostWorkspace
 ): Promise<HostProcess[] | undefined> {
   if (process.platform === 'win32') return [];
-  const [snapshot, commandRows, envRows] = await Promise.all([
+  const [snapshot, commandRows] = await Promise.all([
     snapshotProcesses(),
     listProcesses(['pid', 'command']),
-    listProcesses(['pid', 'command'], { environment: true }),
   ]);
   if (snapshot === undefined) return undefined;
   const commands = new Map(commandRows.map((row) => [row.pid, row.command]));
-  const environments = new Map(envRows.map((row) => [row.pid, row.command]));
   const excluded = ancestors(new Map([...snapshot].map(([pid, entry]) => [pid, entry.parent])));
-  const selected: HostProcess[] = [];
-  for (const [pid, entry] of snapshot) {
+  const candidatePids: number[] = [];
+  for (const [pid] of snapshot) {
     const command = commands.get(pid);
     if (command === undefined || excluded.has(pid)) continue;
+    if (isCandidateProcess(command, workspace)) candidatePids.push(pid);
+  }
+  const envRows =
+    candidatePids.length === 0
+      ? []
+      : await listProcesses(['pid', 'command'], { pids: candidatePids, environment: true });
+  const environments = new Map(envRows.map((row) => [row.pid, row.command]));
+  const selected: HostProcess[] = [];
+  for (const pid of candidatePids) {
+    const entry = snapshot.get(pid);
+    const command = commands.get(pid);
+    if (entry === undefined || command === undefined) continue;
     if (select({ parent: entry.parent, command, environment: environments.get(pid) ?? '' })) {
       selected.push({ pid, start: entry.start, parent: entry.parent, command });
     }
@@ -199,7 +223,7 @@ function isLeftover(
  * @returns How many processes were terminated
  */
 export async function reapLeftovers(workspace: HostWorkspace): Promise<number> {
-  const leftovers = await selectProcesses((entry) => isLeftover(entry, workspace));
+  const leftovers = await selectProcesses((entry) => isLeftover(entry, workspace), workspace);
   if (leftovers === undefined) {
     verbose('The process table could not be read; leftovers of earlier runs were not looked for.');
     return 0;
@@ -230,7 +254,7 @@ export async function sweepRun(
 ): Promise<{ reaped: number; survivors: HostProcess[] }> {
   const ours = (entry: { environment: string }): boolean =>
     carriesMarker(entry.environment, RUN_MARKER, runId);
-  const matched = (await selectProcesses(ours)) ?? [];
+  const matched = (await selectProcesses(ours, workspace)) ?? [];
   const strays = matched.filter((entry) => namesWorkspace(entry.command, workspace));
   const { signalled, survivors } = await terminateByIdentity(strays, GRACE_MS);
   if (signalled.length > 0) {
@@ -241,7 +265,7 @@ export async function sweepRun(
   const left =
     strays.length === 0
       ? matched.filter((entry) => !namesWorkspace(entry.command, workspace))
-      : ((await selectProcesses(ours)) ?? []);
+      : ((await selectProcesses(ours, workspace)) ?? []);
   for (const entry of left) {
     warn(
       `A process of this test run is still alive: PID ${entry.pid} (${entry.command.slice(0, 120)}).`
@@ -767,4 +791,41 @@ async function guardStart(
     timer.unref();
     return end;
   }
+}
+
+/**
+ * Runs a validator command against a workspace's harness output, optionally
+ * serialized through `validating`, and returns its exit status.
+ *
+ * @param workspace - The workspace (project root and engine directory)
+ * @param validate - The validator command and working directory
+ * @param env - Additional environment variables for the validator
+ * @param what - Human label describing what is being validated
+ * @param validating - Optional turn lock serializing concurrent validators
+ */
+export async function runValidator(
+  workspace: { engineDir: string; project: { root: string } },
+  validate: Validator | undefined,
+  env: Readonly<Record<string, string>>,
+  what: string,
+  validating?: InTurn
+): Promise<number | undefined> {
+  if (validate === undefined) return undefined;
+  const [program, ...args] = validate.command;
+  if (program === undefined) return undefined;
+  info(`Validating ${what}: ${validate.command.join(' ')}`);
+  const execute = (): Promise<{ exitCode: number }> =>
+    run(program, args, {
+      cwd: validate.cwd,
+      env: {
+        ...env,
+        FIREFORGE_PROJECT_ROOT: workspace.project.root,
+        FIREFORGE_ENGINE: workspace.engineDir,
+      },
+      onLine: (line) => {
+        info(line);
+      },
+    });
+  const result = await (validating === undefined ? execute() : validating(execute));
+  return result.exitCode;
 }

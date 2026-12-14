@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * `token add`, `register` and `wire` run from inside a linked git worktree
- * of a source-mode project: the worktree's branch was rebased, it holds
- * uncommitted edits, and the main checkout may since have moved to another
- * commit. The commands write into the worktree's own source root and never
- * touch the main checkout's.
+ * Source-mode commands (`override`, `token lint`, `status`) run from inside a
+ * linked git worktree: the worktree's branch was rebased, it holds uncommitted
+ * edits, and the main checkout may since have moved to another commit. The
+ * commands operate strictly on the worktree's own source root and never touch
+ * the main checkout's.
  */
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -22,9 +22,7 @@ const dir = useTempDir();
 useMachSandbox();
 
 const PANEL = 'browser/base/content/panel.js';
-const FEATURE = 'browser/base/content/feature.js';
 const MAIN_JS = 'browser/base/content/browser-main.js';
-const JAR = 'browser/base/jar.mn';
 const TOKEN_FILE = 'browser/themes/shared/testbrowser-tokens.css';
 const BROWSER_MAIN =
   'var main = {\n  load() {\n    try {\n      Services.scriptloader.loadSubScript("chrome://browser/content/browser.js", this);\n    } catch (e) {\n      console.error(e);\n    }\n  },\n};\n';
@@ -37,9 +35,9 @@ interface Scenario {
 }
 
 /**
- * Builds the situation of the report: a source-mode project, a worktree on a
- * new branch with a commit of its own, a commit on the main branch, the
- * worktree's branch rebased onto it, and uncommitted edits in the worktree.
+ * Builds a source-mode project, a worktree on a new branch with a commit of
+ * its own, a commit on the main branch, the worktree's branch rebased onto it,
+ * and uncommitted edits in the worktree.
  */
 async function rebasedWorktree(): Promise<Scenario> {
   const home = join(dir(), 'home');
@@ -47,7 +45,6 @@ async function rebasedWorktree(): Promise<Scenario> {
   const project = await makeSourceProject(dir(), {
     files: {
       [`src/${PANEL}`]: '// panel\n',
-      [`src/${FEATURE}`]: '// feature\n',
       [`src/${TOKEN_FILE}`]: TOKENS_CSS.replaceAll('--acme-', '--testbrowser-'),
     },
   });
@@ -92,43 +89,30 @@ async function present(path: string): Promise<boolean> {
   );
 }
 
-/** Runs the three editing commands from the worktree and checks where they wrote. */
+/** Runs worktree-local commands and confirms nothing leaks to the main checkout. */
 async function editFromWorktree({ main, worktree, env }: Scenario): Promise<void> {
   const mainTokens = await read(main, TOKEN_FILE);
 
-  const token = await cli(
-    worktree,
-    env,
-    ...['token', 'add', '--category', 'Spacing', '--mode', 'static', 'tight', '2px']
-  );
-  expect(token.stderr).not.toContain('ls-tree');
-  expect(token.exitCode).toBe(0);
-  expect(await read(worktree, TOKEN_FILE)).toContain('--testbrowser-tight: 2px;');
+  const tokenLint = await cli(worktree, env, 'token', 'lint', '--json');
+  expect(tokenLint.stderr).not.toContain('ls-tree');
+  expect(tokenLint.exitCode).toBe(0);
 
-  const registered = await cli(worktree, env, 'register', `src/${PANEL}`);
-  expect(registered.exitCode).toBe(0);
-  expect(registered.stdout).toContain(`Registered ${PANEL} in ${JAR}`);
-  expect(await read(worktree, JAR)).toContain('(content/panel.js)');
+  const overridden = await cli(worktree, env, 'override', MAIN_JS);
+  expect(overridden.exitCode).toBe(0);
 
-  const wired = await cli(worktree, env, 'wire', 'feature', '--json');
-  expect(wired.exitCode).toBe(0);
-  expect(await read(worktree, MAIN_JS)).toContain('wire-subscript feature');
-  expect(await read(worktree, JAR)).toContain('content/browser/feature.js');
-
-  // The uncommitted edits are still there, and the first touches were declared in the worktree.
+  // The uncommitted edits are still there, and the override record was written in the worktree.
   expect(await read(worktree, PANEL)).toBe('// panel, edited in the worktree\n');
-  expect(await present(join(worktree, 'upstream/overrides', `${JAR}.json`))).toBe(true);
+  expect(await present(join(worktree, 'src', MAIN_JS))).toBe(true);
   expect(await present(join(worktree, 'upstream/overrides', `${MAIN_JS}.json`))).toBe(true);
 
   // Nothing reached the main checkout.
   expect(await read(main, TOKEN_FILE)).toBe(mainTokens);
-  expect(await present(join(main, 'src', JAR))).toBe(false);
   expect(await present(join(main, 'src', MAIN_JS))).toBe(false);
   expect(await present(join(main, 'upstream/overrides'))).toBe(false);
   expect(await git(main, ['status', '--porcelain'])).toBe('');
 }
 
-describe('the editing commands in a linked git worktree', () => {
+describe('source-mode commands in a linked git worktree', () => {
   it('write into the worktree after its branch was rebased, with uncommitted edits present', async () => {
     await editFromWorktree(await rebasedWorktree());
   });

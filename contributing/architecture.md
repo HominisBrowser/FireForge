@@ -45,7 +45,7 @@ src/
                      the version and build identity
   config/            the fireforge.json schema (single source of types, validation and key paths), load, edit
   git/               git plumbing, the pinned git environment, byte-exact diff generation, status, snapshots of a
-                     working tree, private index, the host speed probe
+                     working tree, private index, versioned CAS ref stores, the host speed probe
   diff/              unified diff model: parse, write, apply in memory
   mozbuild/          jar.mn, moz.build and test-manifest parsing and editing
   syntax/            the languages the fork's files are written in: JavaScript (acorn), CSS, fragment
@@ -56,15 +56,14 @@ src/
                      mach (mozconfig, invocation, output hints), build and staleness, run and smoke starts,
                      package, watch
   queue/             patch mode distribution: manifest, transactions, apply, baseline, import
-  source/            source mode: override records, materialize, queue export plan, adoption, merge driver, pin refresh
+  source/            source mode: override records, materialize, queue export plan, merge driver, pin refresh
   lint/              rules over owned changes, policy, checkJs, cache
   typecheck/         project typecheck
   test/              test runs: preflight, direct/mach harness invocation, crash classification, verdict, negative controls
   scenes/            screenshots a lane writes: PNG decoding, comparing two sets, the page that shows
                      them, the per-host store of the sets of verified commits
-  furnace/           component deployment, registration, validation, scaffolding, generated typing files
-  tokens/            design-token files
-  register/          build-manifest registration and chrome subscript wiring
+  furnace/           component deployment, registration, validation, generated typing files
+  tokens/            design-token linting and coverage
   mode/              the dispatch facade over both modes: each operation (owned changes, workspace
                      acquisition, tracked files, status and verify, queue export, rebase, project setup,
                      watch, the mode-dependent diagnostics) dispatches on the project's mode by itself
@@ -72,10 +71,12 @@ src/
                      listing them and clearing the landed ones
   doctor/            diagnostics
   commands/          domain-grouped CLI command modules (`project`, `engine`, `build`, `quality`,
-                     `source`, `authoring`, plus dedicated suites `gate`, `test`, `workspace`, `furnace`,
+                     `source`, plus dedicated suites `gate`, `test`, `workspace`, `furnace`,
                      `token`, and `index.ts`): declare commands and call feature modules
   testing/           fixtures shared by tests (temporary git repositories, synthetic Firefox trees, projects
                      of either mode, the stand-in mach)
+skills/              agent skill playbooks (`SKILL.md`) for manifest registration, chrome wiring,
+                     Furnace component authoring, design tokens, and negative-control diffs
 ```
 
 ### Layering
@@ -88,16 +89,16 @@ commands  →  doctor  →  check  →  mode  →  feature modules  →  project
 
 - `kernel` imports nothing from the rest of `src`.
 - Feature modules (`engine`, `queue`, `source`, `lint`, `typecheck`, `test`, `scenes`, `furnace`,
-  `tokens`, `register`) do not import `commands`, and import each other directly along the edges
+  `tokens`) do not import `commands`, and import each other directly along the edges
   `MODULE_IMPORTS` allows: most of them read `engine`, `typecheck` reads `lint`, and `furnace` reads
-  `register` and `tokens`.
+  `tokens`.
 - `queue` and `source` never import each other. What both need (the owned-change model, diff
   writing, the engine) is below them.
 - `mode` is where an operation dispatches on the project's mode. Each of its operations does so by
   itself; `TrackedFiles` is its one interface with an implementation per mode. `mode` turns either
   storage into the owned-change set (`ownedChanges`), gives a command its workspace
   (`withWorkspace`) and its writer for tracked engine files (`trackedFiles`). Feature modules that
-  judge, build or edit (`lint`, `typecheck`, `test`, `furnace`, `register`, `tokens`) take a change
+  judge, build or edit (`lint`, `typecheck`, `test`, `furnace`, `tokens`) take a change
   set, a workspace or a `TrackedFiles` as an argument and never ask where it came from. Below
   `mode` the mode appears only where the two project shapes are built (`config/schema/sections.ts`,
   `project/project.ts`) and where a mode-only command narrows its project (`requirePatchMode`,

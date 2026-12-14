@@ -53,10 +53,15 @@ import {
   proveBaselines,
   settleControls,
 } from '../test/control.js';
-import { invalidateControlRuns } from '../test/controlRecord.js';
+import {
+  type ControlRun as RecordedControlRun,
+  type ControlRunInput,
+  recordControlRuns,
+} from '../test/controlRecord.js';
+import { reapLeftovers } from '../test/host.js';
 import type { TestPlan } from '../test/plan.js';
 import { planKey } from '../test/run.js';
-import type { Declared } from './gateEntries.js';
+import type { ControlWaveBatch, Declared } from './gateEntries.js';
 import { isInterrupt, type SpareRun, withSpares } from './gateSpares.js';
 import type { GateEntry } from './record.js';
 
@@ -67,7 +72,14 @@ export interface ControlRun extends SpareRun {
   /** What the lanes of this gate passed; empty for a run that takes no baseline from them. */
   greens: readonly GreenRun[];
   /** Runs one control in a workspace and gives its entry. It throws only an interrupt. */
-  run: (entry: Declared, workspace: Workspace, session: ControlSession) => Promise<GateEntry>;
+  run: (
+    entry: Declared,
+    workspace: Workspace,
+    session: ControlSession,
+    waveBatch?: ControlWaveBatch
+  ) => Promise<GateEntry>;
+  /** Commits provisional passing entries of a verified overlay wave as one batch. */
+  commitWave?: (entries: readonly GateEntry[]) => Promise<void>;
   /** Persists a rewritten control entry when post-wave verification invalidates an earlier pass. */
   amend?: (entry: GateEntry) => Promise<void>;
 }
@@ -350,20 +362,19 @@ interface Shared {
 
 /** Engine work a control of a worker waits with: run when its turn comes, or given up on an interrupt. */
 interface Parked {
+  id: string;
   run: () => Promise<void>;
   cancel: (error: unknown) => void;
 }
 
-/** Invalidates completed passing overlay-wave entries when post-wave tree verification fails or is interrupted. */
-async function invalidateOverlayWave(
+/** Rewrites provisional overlay-wave entries as inconclusive when post-wave tree verification fails or is interrupted. */
+async function rejectOverlayWave(
   worker: Worker,
   shared: Shared,
   waveIds: readonly string[],
-  waveStartedAt: string,
   reason: string
 ): Promise<void> {
   const { options, done } = shared;
-  const invalidatedIds = new Set<string>();
   for (const id of waveIds) {
     const previous = done.get(id);
     if (previous === undefined || previous.status !== 'pass') continue;
@@ -376,29 +387,129 @@ async function invalidateOverlayWave(
     };
     done.set(id, rewritten);
     await options.amend?.(rewritten);
-    if (id.startsWith('control:')) invalidatedIds.add(id.slice('control:'.length));
   }
-  await invalidateControlRuns(options.project, invalidatedIds, waveStartedAt);
   worker.session.engineTree = undefined;
   worker.session.buildFreshFor = undefined;
   worker.session.buildIdentity = undefined;
   worker.session.green.clear();
 }
 
+interface DeferredRecord {
+  input: ControlRunInput;
+  onRecorded?: (run: RecordedControlRun) => void;
+}
+
+/** Persists queued overlay control records and provisional gate passes in one verified batch. */
+async function commitOverlayWave(
+  shared: Shared,
+  pendingRecords: readonly DeferredRecord[],
+  provisionalIds: ReadonlySet<string>
+): Promise<void> {
+  const { options, done } = shared;
+  if (pendingRecords.length > 0) {
+    const recorded = await recordControlRuns(
+      options.project,
+      pendingRecords.map((item) => item.input)
+    );
+    for (let i = 0; i < recorded.length; i += 1) {
+      const run = recorded[i];
+      if (run !== undefined) pendingRecords[i]?.onRecorded?.(run);
+    }
+  }
+  const verifiedEntries = [...provisionalIds]
+    .map((id) => done.get(id))
+    .filter((entry): entry is GateEntry => entry !== undefined);
+  if (verifiedEntries.length > 0) await options.commitWave?.(verifiedEntries);
+}
+
+/** Verifies the worker's engine tree after an overlay wave, either committing pending passes or rejecting drifted/interrupted ones. */
+async function verifyOverlayWave(
+  worker: Worker,
+  shared: Shared,
+  wave: {
+    ids: readonly string[];
+    provisionalIds: ReadonlySet<string>;
+    pendingRecords: DeferredRecord[];
+    parked: Parked[];
+    cancelParked: (error: FireForgeError) => Promise<readonly Parked[]>;
+  }
+): Promise<void> {
+  const { options, done, halt } = shared;
+  if (wave.ids.length === 0 || worker.session.engineTree === undefined) {
+    if (!halt.stopped) await commitOverlayWave(shared, wave.pendingRecords, wave.provisionalIds);
+    return;
+  }
+  const isStopped = (): boolean => halt.stopped;
+  if (isStopped()) {
+    wave.pendingRecords.length = 0;
+    await rejectOverlayWave(
+      worker,
+      shared,
+      wave.ids,
+      'the overlay wave was interrupted before the engine tree was verified'
+    );
+    return;
+  }
+  const after = await captureWorktree(worker.workspace.engineDir).catch(() => undefined);
+  if (isStopped()) {
+    wave.pendingRecords.length = 0;
+    await rejectOverlayWave(
+      worker,
+      shared,
+      wave.ids,
+      'the overlay wave was interrupted before the engine tree was verified'
+    );
+    return;
+  }
+  if (after === worker.session.engineTree) {
+    await commitOverlayWave(shared, wave.pendingRecords, wave.provisionalIds);
+    return;
+  }
+  wave.pendingRecords.length = 0;
+  const reason = 'the engine changed while overlay controls ran';
+  warn(
+    `Gate: workspace "${worker.workspace.name}" engine tree changed during overlay controls; marking those overlay controls inconclusive.`
+  );
+  await rejectOverlayWave(worker, shared, wave.ids, reason);
+  // Parked controls captured baselines against the drifted tree; cancel them as inconclusive instead of running.
+  const driftError = new FireForgeError('inconclusive', reason, {
+    exitCode: ExitCode.INCONCLUSIVE,
+  });
+  const cancelled = await wave.cancelParked(driftError);
+  // Ensure parked controls caught by `timed()` also carry `control: 'inconclusive'` consistently.
+  for (const turn of cancelled) {
+    const entry = done.get(turn.id);
+    if (entry !== undefined && entry.control === undefined) {
+      const normalized: GateEntry = { ...entry, control: 'inconclusive' };
+      done.set(turn.id, normalized);
+      await options.amend?.(normalized);
+    }
+  }
+}
+
 /**
  * Runs a worker's controls with several at work at once. Each control gets
  * the session's turn for what changes the engine: asking for it parks the
- * control and frees its place for the next. Once no control is left to
- * start, here or in a group another worker has not started, and none is at
- * work, the parked ones run in turn to their end.
+ * control and frees its place for the next. Passing overlay controls remain
+ * provisional until the worker verifies its engine tree at the end of the
+ * wave, committing their local records and resumable passes in one batch.
  *
  * @throws The interrupt that ended a control
  */
 async function runBeside(worker: Worker, shared: Shared): Promise<void> {
   const { workers, options, done, whole, browsers, halt } = shared;
   const parked: Parked[] = [];
-  const waveStartedAt = new Date().toISOString();
   const waveIds: string[] = [];
+  const provisionalIds = new Set<string>();
+  const pendingRecords: DeferredRecord[] = [];
+  const waveBatch: ControlWaveBatch = {
+    deferRecord: (input, onRecorded) => {
+      pendingRecords.push(onRecorded === undefined ? { input } : { input, onRecorded });
+    },
+    markProvisional: (id) => {
+      provisionalIds.add(id);
+    },
+  };
   let driftError: FireForgeError | undefined;
   let atWork = 0;
   let notify: () => void = () => undefined;
@@ -409,23 +520,32 @@ async function runBeside(worker: Worker, shared: Shared): Promise<void> {
     new Promise((resolve) => {
       notify = resolve;
     });
-  worker.session.engineTurn = <T>(body: () => Promise<T>): Promise<T> =>
-    new Promise<T>((resolve, reject) => {
-      const parkedWait = captureWait();
-      parked.push({
-        run: () => {
-          parkedWait.record();
-          return parkedWait.enter(body).then(resolve, reject);
-        },
-        cancel: reject,
+  const sessionFor = (id: string): ControlSession => {
+    const turn: NonNullable<ControlSession['engineTurn']> = <T>(
+      body: () => Promise<T>
+    ): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const parkedWait = captureWait();
+        parked.push({
+          id,
+          run: () => {
+            parkedWait.record();
+            return parkedWait.enter(body).then(resolve, reject);
+          },
+          cancel: reject,
+        });
+        atWork -= 1;
+        changed();
       });
-      atWork -= 1;
-      changed();
+    return new Proxy(worker.session, {
+      get: (target, prop, receiver): unknown =>
+        prop === 'engineTurn' ? turn : Reflect.get(target, prop, receiver),
     });
+  };
   const start = (entry: Declared): void => {
     atWork += 1;
     waveIds.push(entry.id);
-    void whole(() => options.run(entry, worker.workspace, worker.session))
+    void whole(() => options.run(entry, worker.workspace, sessionFor(entry.id), waveBatch))
       .then(
         (result) => {
           done.set(entry.id, result);
@@ -464,37 +584,22 @@ async function runBeside(worker: Worker, shared: Shared): Promise<void> {
     if (atWork === 0) break;
     await change();
   }
-  // Verify once per worker that the clean engine tree stayed untouched across the overlay wave.
-  // An interrupted wave could not verify its tree, so any completed passes are invalidated too.
-  if (waveIds.length > 0 && worker.session.engineTree !== undefined) {
-    if (halt.stopped) {
-      await invalidateOverlayWave(
-        worker,
-        shared,
-        waveIds,
-        waveStartedAt,
-        'the overlay wave was interrupted before the engine tree was verified'
-      );
-    } else {
-      const after = await captureWorktree(worker.workspace.engineDir).catch(() => undefined);
-      if (after === undefined || after !== worker.session.engineTree) {
-        const reason = 'the engine changed while overlay controls ran';
-        warn(
-          `Gate: workspace "${worker.workspace.name}" engine tree changed during overlay controls; marking those overlay controls inconclusive.`
-        );
-        await invalidateOverlayWave(worker, shared, waveIds, waveStartedAt, reason);
-        // Parked controls captured baselines against the drifted tree; cancel them as inconclusive instead of running.
-        driftError = new FireForgeError('inconclusive', reason, {
-          exitCode: ExitCode.INCONCLUSIVE,
-        });
-        for (const turn of parked.splice(0)) {
-          atWork += 1;
-          turn.cancel(driftError);
-        }
-        while (atWork > 0) await change();
+  await verifyOverlayWave(worker, shared, {
+    ids: waveIds,
+    provisionalIds,
+    pendingRecords,
+    parked,
+    cancelParked: async (error) => {
+      driftError = error;
+      const cancelled = parked.splice(0);
+      for (const turn of cancelled) {
+        atWork += 1;
+        turn.cancel(error);
       }
-    }
-  }
+      while (atWork > 0) await change();
+      return cancelled;
+    },
+  });
   while (!halt.stopped) {
     const turn = parked.shift();
     if (turn === undefined) break;
@@ -551,13 +656,17 @@ export async function runControls(
     const shared: Shared = { workers, options, done, whole, browsers, halt };
     const work = async (worker: Worker): Promise<void> => {
       try {
-        // The first group is the worker's own from here on: the unmutated tests below are run for it.
+        // The first group is the worker's own from here on: engine-mutating workers prove baselines upfront,
+        // while overlay workers pipeline baselines per group beside already-baselined overlay mutations.
         worker.current = worker.groups.shift() ?? [];
-        await whole(() => prove(worker, options));
         if (overlay) {
+          if (typeof worker.workspace.objDir === 'string') {
+            await reapLeftovers(worker.workspace).catch(() => undefined);
+          }
           await runBeside(worker, shared);
           return;
         }
+        await whole(() => prove(worker, options));
         while (!halt.stopped) {
           const entry = nextControl(worker, workers);
           if (entry === undefined) break;

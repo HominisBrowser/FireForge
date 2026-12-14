@@ -2,10 +2,10 @@
 import { parse } from 'acorn';
 import { describe, expect, it } from 'vitest';
 
-import { elementJarEntry } from '../register/register.js';
 import { SYNTHETIC_FIREFOX_FILES } from '../testing/firefox.js';
 import {
   elementEntries,
+  elementJarEntry,
   missingJarFiles,
   planJar,
   registerElement,

@@ -260,7 +260,7 @@ async function resolveFile(
     'not-a-test',
     `${path} is not a test: no test manifest beside it lists it.`,
     'Name a test file a manifest lists, a test directory or a test manifest; ' +
-      '"fireforge register <path>" adds a new test to its manifest.'
+      'Add the test to its manifest (e.g. browser.toml or xpcshell.toml) and ensure the manifest is listed in moz.build.'
   );
 }
 

@@ -22,7 +22,6 @@ import MagicString from 'magic-string';
 import type { FireForgeError } from '../kernel/errors.js';
 import { insertJarEntry, parseJar, updateJarEntries } from '../mozbuild/jar.js';
 import { compareBytes } from '../mozbuild/text.js';
-import type { JarFile } from '../register/register.js';
 import {
   isStringLiteral,
   lineIndent,
@@ -32,6 +31,23 @@ import {
   walkJs,
 } from '../syntax/js.js';
 import { CUSTOM_ELEMENTS_JS, ELEMENTS_URL, furnaceError } from './config.js';
+
+/** A jar.mn entry: the path in the jar and its source. */
+export interface JarFile {
+  target: string;
+  source: string;
+}
+
+/**
+ * The jar.mn entry of a custom element file, packaged by
+ * `toolkit/content/jar.mn` under `chrome://global/content/elements/`.
+ *
+ * @param sourceDir - The file's directory, relative to `toolkit/content`
+ * @param file - The file name
+ */
+export function elementJarEntry(sourceDir: string, file: string): JarFile {
+  return { target: `content/global/elements/${file}`, source: `${sourceDir}/${file}` };
+}
 
 /** Element lines sort by the file's stem, so a component's files stay together. */
 const tagKey = (target: string): string => target.split('/').pop()?.split('.')[0] ?? target;

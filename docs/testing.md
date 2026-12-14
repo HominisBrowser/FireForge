@@ -210,17 +210,9 @@ A section whose two sides carry the same one-letter prefix (`--- a/file.js` and 
 
 A mutation that leaves a JavaScript file (`.js`, `.mjs`, `.sys.mjs`, `.jsm`) unparseable is refused, naming the file, the line and the parser's message: a browser that cannot load a script starts no test, and the run would end only at the harness's timeout. A file whose unmutated text FireForge's parser does not read is not judged.
 
-### Writing the diff of an uncommitted change
+### Writing the diff of a negative control
 
-`git diff` cuts a diff against HEAD, so for a file with uncommitted work it holds that work as well as the mutation, and reversing it takes both out of the working tree. `fireforge control new` makes the mutation in memory, on the file as the working tree holds it, and writes only the difference:
-
-```sh
-npx fireforge control new src/browser/base/content/browser.js \
-  --out controls/sidebar-focus.diff \
-  --replace "focusFirstItem(items);" --with "// focusFirstItem(items);"
-```
-
-`<path>` is a file as the checkout holds it (under the source root or a component directory) or an engine path. The mutation is `--replace <text> --with <text>`, where the text must occur exactly once in the file (an empty `--with` removes it), or `--neutered <file>`, a file holding the whole neutered text. The diff carries `a/` and `b/` labels: the engine path for an owned file, the checkout path for a component source. It is read back the way `test --control` reads it before the wait for a workspace: it must apply, leave a JavaScript file parseable and leave the neutered text byte for byte. The file is never edited, so nothing needs putting back and an interrupt leaves nothing behind. `--out` is required; a file already there is replaced only with `--force`, and `--out` never names the file that is mutated. A text absent from the file, found more than once or equal to its replacement is refused (`negative-control`, exit 1), and so is a file that is not UTF-8 text.
+Generate a minimal unified diff targeting the engine-relative path (or component source path under `components/`) — for example with `git diff` or `diff -u` against a temporary neutered copy (see `skills/fireforge-negative-controls/SKILL.md`), then verify it applies cleanly without waiting for a workspace via `fireforge test --control <diff> --check-only`.
 
 ### Before the wait
 

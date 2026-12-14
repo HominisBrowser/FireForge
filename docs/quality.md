@@ -158,7 +158,6 @@ A finding is judged against the group it is attributed to and every group that c
 ```sh
 npx fireforge typecheck
 npx fireforge typecheck --project engine/browser/components/mybrowser/jsconfig.json
-npx fireforge typecheck --explain browser/base/content/mybrowser/panel.mjs
 ```
 
 `typecheck` runs two passes as one result, green only when both are:
@@ -182,7 +181,7 @@ A `paths` mapping of `patchLint.checkJsCompilerOptions` resolves a specifier bef
 
 A call is not an import: `ChromeUtils.importESModule("resource:///modules/x/X.sys.mjs")` types as `any` in every program of the owned pass, so under `checkJsStrict` each callback parameter downstream reads as an implicit `any`. A cast gives it the module's type, and its specifier resolves as an import's does: `/** @type {typeof import("resource:///modules/x/X.sys.mjs")} */ (ChromeUtils.importESModule("resource:///modules/x/X.sys.mjs"))`.
 
-`--project <path>` checks other projects instead of `typecheck.projects`; repeat it for several. `--explain <file>` checks nothing and prints how both passes see the file: which programs include it, with which options and shim, and for a test the helpers its program loads.
+`--project <path>` checks other projects instead of `typecheck.projects`; repeat it for several.
 
 The typing files Furnace generates must be current; `typecheck` refuses until `fireforge furnace types` has written them. The owned pass caches its results by the digest of every file a program read, so an unchanged program is not checked again. The cache is disposable: one that cannot be read, written or pruned is a miss, with one warning, and the check goes on.
 

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { FireForgeError } from '../kernel/errors.js';
-import type { Transaction } from '../kernel/journal.js';
 import type { TrackedFiles } from '../project/project.js';
 
 /** Tracked files held in memory. */
@@ -8,9 +7,6 @@ interface MemoryFiles extends TrackedFiles {
   /** The files by path; tests read and set them directly. */
   readonly contents: Map<string, string>;
 }
-
-/** The transaction to hand code that writes to {@link memoryFiles}, which never consults it. */
-export const noTransaction = {} as Transaction;
 
 /**
  * A file set in memory, for tests of code that reads and writes files through

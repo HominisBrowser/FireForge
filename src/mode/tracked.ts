@@ -12,23 +12,14 @@
  * classified `registration`. Without `declare` such a write is refused
  * with that command as the hint.
  */
-import { isAbsolute, join, posix, relative } from 'node:path';
+import { join } from 'node:path';
 
 import { listPristineTree, type Pristine } from '../engine/pristine.js';
-import { withEngineLock } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { exists, isInside, readTextIfExists, resolveContained, toPosixPath } from '../kernel/fs.js';
-import { type Transaction, transaction } from '../kernel/journal.js';
-import { withLock } from '../kernel/lock.js';
-import type { TrackedFiles } from '../project/project.js';
-import { JOURNALS, LOCKS, type Project, type SourceProject } from '../project/project.js';
+import { exists, readTextIfExists, resolveContained } from '../kernel/fs.js';
+import type { Project, SourceProject, TrackedFiles } from '../project/project.js';
 import { override, readSourceFile, writeSourceFile } from '../source/edit.js';
 import { pinnedPristine } from './pristine.js';
-
-/** The directory holding the project's tracked engine files: `engine/`, or the source root. */
-function trackedDir(project: Project): string {
-  return project.mode === 'patches' ? project.paths.engine : project.paths.source;
-}
 
 /** The refusal of a write over a file that changed after the edit was planned. */
 function movedSinceRead(what: string): FireForgeError {
@@ -117,61 +108,4 @@ export async function trackedFiles(
     remove: async (tx, path) => tx.remove(await resolveContained(engine, path)),
     locate: (path) => join(engine, path),
   };
-}
-
-/**
- * The engine-relative POSIX path for a path as the user typed it:
- * engine-relative, prefixed with the tracked directory (`engine/…`,
- * `src/…`), or absolute inside it.
- *
- * @param project - The project
- * @param input - The path as typed
- * @throws `invalid-argument` (exit code 8) for a path outside the engine
- */
-export function enginePathOf(project: Project, input: string): string {
-  const dir = trackedDir(project);
-  const prefix = `${toPosixPath(relative(project.root, dir))}/`;
-  const typed = input.replaceAll('\\', '/').replace(/^\.\//, '');
-  const text = isAbsolute(input)
-    ? toPosixPath(relative(dir, input))
-    : typed.startsWith(prefix)
-      ? typed.slice(prefix.length)
-      : typed;
-  const path = posix.normalize(text);
-  if (path === '.' || path === '..' || path.startsWith('../') || !isInside(dir, path)) {
-    throw new FireForgeError('invalid-argument', `Path is outside the engine: ${input}`, {
-      exitCode: ExitCode.INVALID_ARGUMENT,
-    });
-  }
-  return path;
-}
-
-/**
- * Runs an edit of tracked files as one transaction: every write lands, or
- * none. Patch mode holds the engine lock exclusively for it; source mode
- * holds the lock of tracked edits, so two edits never run their journals at
- * once. A caller reads and plans inside `body`, so what it plans over is
- * what it overwrites.
- *
- * @param project - The project
- * @param options - `label` names the edit in messages; `command` and `waitMs` are for the lock
- * @param body - Makes the edits through the transaction
- */
-export function editTracked<T>(
-  project: Project,
-  options: { label: string; command: string; waitMs?: number | undefined },
-  body: (tx: Transaction) => Promise<T>
-): Promise<T> {
-  const run = (): Promise<T> =>
-    transaction(join(project.paths.stateDir, JOURNALS.trackedEdit), options.label, body);
-  return project.mode === 'patches'
-    ? withEngineLock(project, { command: options.command, waitMs: options.waitMs }, run)
-    : withLock(
-        join(project.paths.stateDir, LOCKS.trackedEdit),
-        {
-          label: 'tracked edit',
-          ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),
-        },
-        run
-      );
 }

@@ -88,27 +88,6 @@ export function manifestError(message: string, hint?: string): FireForgeError {
   return new FireForgeError('manifest-edit', message, hint === undefined ? {} : { hint });
 }
 
-/**
- * Refuses a value that cannot be written inside a quoted literal as it is: a
- * quote character, a backslash (an escape) or a line break would produce
- * different or broken syntax.
- *
- * @param value - The text to put between quotes
- * @param what - What the value is, for the message
- * @param quote - The quote that will surround it (default `"`)
- * @returns The value, unchanged
- * @throws `manifest-edit` for a value with a quote, a backslash or a line break
- */
-export function literalText(value: string, what: string, quote: '"' | "'" = '"'): string {
-  if (/[\\\r\n]/.test(value) || value.includes(quote)) {
-    throw manifestError(
-      `${what} ${JSON.stringify(value)} contains a quote character, a backslash or a line break, which FireForge does not write into a manifest.`,
-      'Add the entry by hand.'
-    );
-  }
-  return value;
-}
-
 /** Mozbuild's list order: case-insensitive, ties broken by bytes. */
 export function compareInsensitive(a: string, b: string): number {
   const x = a.toLowerCase();

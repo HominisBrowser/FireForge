@@ -4,20 +4,8 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { transaction } from '../kernel/journal.js';
-import { makeFurnaceFixture } from '../testing/furnace.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
-import {
-  editFurnaceConfig,
-  ftlResourceDir,
-  jarSourceDir,
-  loadFurnaceConfig,
-  parseFurnaceConfig,
-  section,
-  tagProblem,
-} from './config.js';
+import { ftlResourceDir, jarSourceDir, parseFurnaceConfig, tagProblem } from './config.js';
 
-const dir = useTempDir();
 const fixturePath = join(import.meta.dirname, '__fixtures__/realistic.furnace.json');
 
 const base = { version: 1, componentPrefix: 'moz-' };
@@ -116,42 +104,6 @@ describe('the furnace.json schema', () => {
     [{ ...base, optInChecks: ['everything'] }, /icon-button-label/],
   ])('refuses %j', (document, message) => {
     expect(refusal(document)).toMatch(message);
-  });
-});
-
-describe('editFurnaceConfig', () => {
-  it('rewrites only the changed values, keeps one-line arrays and never writes defaults', async () => {
-    const f = await makeFurnaceFixture(dir());
-    const text =
-      '{\n  "version": 1,\n  "componentPrefix": "moz-",\n  "tokenAllowlist": ["--a", "--b"]\n}\n';
-    await writeTree(f.root, { 'furnace.json': text });
-    await transaction(join(dir(), 'journal'), 'edit', (tx) =>
-      editFurnaceConfig(f.project, tx, (document) => {
-        section(document, 'custom')['moz-x'] = {
-          description: 'X',
-          targetPath: 'toolkit/content/widgets/moz-x',
-          register: true,
-          localized: false,
-        };
-      })
-    );
-    const written = await readFile(f.project.paths.furnace, 'utf8');
-    expect(written).toContain('"tokenAllowlist": ["--a", "--b"]');
-    expect(written).not.toContain('"stock"');
-    expect((await loadFurnaceConfig(f.project)).custom['moz-x']?.description).toBe('X');
-  });
-
-  it('refuses an edit that leaves the document invalid, writing nothing', async () => {
-    const f = await makeFurnaceFixture(dir(), { furnace: base });
-    const before = await readFile(f.project.paths.furnace, 'utf8');
-    await expect(
-      transaction(join(dir(), 'journal'), 'edit', (tx) =>
-        editFurnaceConfig(f.project, tx, (document) => {
-          document['componentPrefix'] = 7;
-        })
-      )
-    ).rejects.toMatchObject({ code: 'furnace-config-invalid' });
-    expect(await readFile(f.project.paths.furnace, 'utf8')).toBe(before);
   });
 });
 

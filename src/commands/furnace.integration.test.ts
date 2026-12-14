@@ -14,18 +14,34 @@ const dir = useTempDir();
 useMachSandbox();
 
 describe('fireforge furnace', () => {
-  it('creates, applies, validates and keeps the typing files current', async () => {
+  it('applies, validates and keeps the typing files current', async () => {
     const f = await makeFurnaceFixture(dir(), {
-      furnace: { version: 1, componentPrefix: 'moz-', typecheckTagMap: 'types/widgets.d.ts' },
+      furnace: {
+        version: 1,
+        componentPrefix: 'moz-',
+        typecheckTagMap: 'types/widgets.d.ts',
+        custom: {
+          'moz-acme-chip': {
+            description: 'A chip',
+            targetPath: 'toolkit/content/widgets/moz-acme-chip',
+            register: true,
+            localized: false,
+          },
+        },
+      },
+      files: {
+        'components/custom/moz-acme-chip/moz-acme-chip.mjs':
+          'import { html } from "chrome://global/content/vendor/lit.all.mjs";\n' +
+          'import { MozLitElement } from "chrome://global/content/lit-utils.mjs";\n' +
+          'export class MozAcmeChip extends MozLitElement {\n' +
+          '  render() {\n    return html`<span data-l10n-id="chip"></span>`;\n  }\n}\n' +
+          'customElements.define("moz-acme-chip", MozAcmeChip);\n',
+        'components/custom/moz-acme-chip/moz-acme-chip.css': ':host { display: block; }\n',
+      },
     });
     const cwd = f.root;
 
-    const created = await runCli(
-      ['furnace', 'create', 'moz-acme-chip', '-d', 'A chip', '--tests', 'browser-chrome'],
-      { cwd }
-    );
-    expect(created.exitCode).toBe(0);
-    expect(created.stdout).toContain('changed components/custom/moz-acme-chip/moz-acme-chip.mjs');
+    expect((await runCli(['furnace', 'types'], { cwd })).exitCode).toBe(0);
 
     const dry = await runCli(['furnace', 'apply', '--dry-run', '--json'], { cwd });
     expect(JSON.parse(dry.stdout)).toMatchObject({ schemaVersion: 1, changed: true, dryRun: true });
@@ -205,63 +221,5 @@ describe('fireforge furnace', () => {
     expect(report.findings[0]?.message).toContain(`moz-test-chip.mjs names ${partUrl}`);
     expect(await deployed()).not.toContain(part('mjs'));
     expect(await deployed()).toContain(part('css'));
-  }, 120_000);
-
-  it('takes the registration of a removed component out of the owned copies of customElements.js and jar.mn, and lists them under --dry-run', async () => {
-    const entry = (name: string): unknown => ({
-      description: 'A chip',
-      targetPath: `toolkit/content/widgets/${name}`,
-      register: true,
-      localized: false,
-    });
-    const element = (name: string): string =>
-      `export default class Chip extends HTMLElement {}\ncustomElements.define("${name}", Chip);\n`;
-    const project = await makeSourceProject(dir(), {
-      files: {
-        'furnace.json': JSON.stringify({
-          version: 1,
-          componentPrefix: 'moz-',
-          custom: {
-            'moz-test-chip': entry('moz-test-chip'),
-            'moz-test-bar': entry('moz-test-bar'),
-          },
-        }),
-        'components/custom/moz-test-chip/moz-test-chip.mjs': element('moz-test-chip'),
-        'components/custom/moz-test-bar/moz-test-bar.mjs': element('moz-test-bar'),
-      },
-    });
-    const env = { FIREFORGE_HOME: project.host.root };
-    const run = (...args: string[]): ReturnType<typeof runCli> =>
-      runCli(args, { cwd: project.root, env });
-    const paths = ['toolkit/content/customElements.js', 'toolkit/content/jar.mn'];
-    const owned = (path: string): Promise<string> =>
-      readFile(join(project.root, 'src', path), 'utf8');
-
-    // The checkout owns both files, as a fork does that committed its registrations.
-    for (const path of paths) expect((await run('override', path)).exitCode).toBe(0);
-    expect((await run('furnace', 'apply')).exitCode).toBe(0);
-    for (const path of paths) {
-      await writeFile(
-        join(project.root, 'src', path),
-        await readFile(join(project.host.workspaces, 'w1/engine', path), 'utf8')
-      );
-    }
-    const registered = await Promise.all(paths.map(owned));
-    expect(registered[0]).toContain('"moz-test-chip"');
-    expect(registered[1]).toContain('(widgets/moz-test-chip/moz-test-chip.mjs)');
-
-    const dry = await run('furnace', 'remove', 'moz-test-chip', '--dry-run', '--json');
-    expect(dry.exitCode).toBe(0);
-    const listed = (JSON.parse(dry.stdout) as { paths: string[] }).paths;
-    for (const path of paths) expect(listed).toContain(`src/${path}`);
-    expect(await Promise.all(paths.map(owned))).toEqual(registered);
-
-    expect((await run('furnace', 'remove', 'moz-test-chip')).exitCode).toBe(0);
-    const [elements, jar] = await Promise.all(paths.map(owned));
-    expect(elements).not.toContain('moz-test-chip');
-    expect(jar).not.toContain('moz-test-chip');
-    expect(elements).toContain('"moz-test-bar"');
-    expect(jar).toContain('(widgets/moz-test-bar/moz-test-bar.mjs)');
-    expect((await run('verify')).exitCode).toBe(0);
   }, 120_000);
 });

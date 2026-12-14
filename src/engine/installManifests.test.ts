@@ -248,5 +248,26 @@ describe('installTestSymlinks', () => {
         'utf8'
       )
     ).toBe('<p>ok</p>\n');
+
+    // Repairs a dangling symlink in `_tests` pointing at a removed file.
+    const { symlink, rm } = await import('node:fs/promises');
+    const linkDest = join(objDir, '_tests', 'testing/mochitest/browser', suite, 'head_overlays.js');
+    await rm(linkDest, { force: true });
+    await symlink(join(dir(), 'nonexistent-target.js'), linkDest);
+    await writeTree(objDir, {
+      '_build_manifests/install/_test_files': [
+        '5',
+        [
+          '1',
+          `testing/mochitest/browser/${suite}/head_overlays.js`,
+          join(engineDir, suite, 'head_overlays.js'),
+        ].join(SEPARATOR),
+        '',
+      ].join('\n'),
+    });
+    expect(
+      await installTestSymlinks(engineDir, objDir, [`${suite}/browser_a.js`], 'mochitest')
+    ).toBe(true);
+    expect(await readFile(linkDest, 'utf8')).toBe('// overlay helper\n');
   });
 });

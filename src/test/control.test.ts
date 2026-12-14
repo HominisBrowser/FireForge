@@ -955,6 +955,39 @@ describe('judgeMutated with expectCrash', () => {
         },
         'did not start or finish',
       ],
+      [
+        'crash before any planned test starts even with crash signature',
+        {
+          reason: 'crash',
+          dispatches: [
+            {
+              run: 1,
+              exitCode: 139,
+              verdict: { kind: 'crash' },
+              silentSegfault: true,
+              files: [
+                {
+                  test: 't.js',
+                  planned: true,
+                  started: false,
+                  finished: false,
+                  unexpected: true,
+                  failures: [],
+                },
+                {
+                  test: 'unplanned.js',
+                  planned: false,
+                  started: true,
+                  finished: true,
+                  unexpected: false,
+                  failures: [],
+                },
+              ],
+            },
+          ],
+        },
+        'did not start or finish',
+      ],
     ] as const) {
       const judged = judgeMutated(
         { expect: [], allow: [], expectCrash: true },

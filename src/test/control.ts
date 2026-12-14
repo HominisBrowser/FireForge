@@ -130,6 +130,8 @@ export interface SeenRed {
 /** What a control did. */
 export interface ControlResult {
   outcome: ControlOutcome;
+  /** The test plan requested, preserved even when baseline fails or disk is low before mutation runs. */
+  plan?: TestPlan;
   /** Whether this control expected a process crash rather than named assertions. */
   expectCrash?: boolean;
   /** Why it is not `caught`. */
@@ -203,6 +205,9 @@ export interface ControlSession {
   buildIdentity?: string | undefined;
   /** Reusable CoW application clone pool for overlay controls in this session. */
   overlayPool?: OverlayPool | undefined;
+  /** Deduplicates concurrent baseline runs for the same engine tree and test plan in overlay mode. */
+  inFlightBaselines?:
+    Map<string, Promise<{ result: TestRunResult | undefined; from: string }>> | undefined;
   /**
    * Set by a caller that runs controls of this workspace beside each other:
    * runs what changes the engine or its build, one such body at a time and
@@ -217,6 +222,7 @@ export function controlSession(workspace?: Workspace): ControlSession {
   return {
     restoreOwed: false,
     green: new Map(),
+    inFlightBaselines: new Map(),
     ...(workspace === undefined ? {} : { overlayPool: createOverlayPool(workspace) }),
   };
 }
@@ -556,7 +562,7 @@ export async function runControl(
   );
   const paths = targets.map((target) => target.path);
   const full = await lacksRoom(workspace);
-  if (full !== undefined) return { outcome: 'inconclusive', why: full, targets: paths, diff };
+  if (full !== undefined) return { outcome: 'inconclusive', why: full, targets: paths, diff, plan };
   const engine = session?.engineTree ?? (await captureWorktree(workspace.engineDir));
   if (session !== undefined) session.engineTree = engine;
   const key = planKey(plan);
@@ -565,7 +571,7 @@ export async function runControl(
   const unmutated = await unmutatedRun(workspace, plan, { engine, session, options: beside });
   const baseline = unmutated.result;
   const refused = baseline === undefined ? undefined : baselineRefusal(baseline, paths, engine);
-  if (refused !== undefined) return { ...refused, diff, baselineFrom: unmutated.from };
+  if (refused !== undefined) return { ...refused, diff, baselineFrom: unmutated.from, plan };
   if (session !== undefined && session.green.get(key)?.engine !== engine) {
     session.green.set(key, { engine, from: unmutated.from });
   }
@@ -667,7 +673,12 @@ async function runOverlaid(
         app,
         ...(session === undefined
           ? {}
-          : { knownEngineTree: engine, skipLeftovers: true, skipPostTreeCheck: true }),
+          : {
+              knownEngineTree: engine,
+              buildVerified: true,
+              skipLeftovers: true,
+              skipPostTreeCheck: true,
+            }),
       });
     },
     { clone: request.clone, pool: session?.overlayPool }
@@ -766,7 +777,8 @@ async function unmutatedRun(
   context: { engine: string; session: ControlSession | undefined; options: RunOptions }
 ): Promise<{ result: TestRunResult | undefined; from: string }> {
   const { engine, session, options } = context;
-  const green = session?.green.get(planKey(plan));
+  const key = planKey(plan);
+  const green = session?.green.get(key);
   if (green?.engine === engine) {
     const { from } = green;
     if (green.result !== undefined) return { result: green.result, from };
@@ -777,32 +789,57 @@ async function unmutatedRun(
     );
     return { result: undefined, from };
   }
-  // `engine` was captured by the caller, and nothing has run since.
-  if (await isRecordedGreen(workspace, plan, engine)) {
-    info('These tests are recorded green on this engine state; the unmutated run is not repeated.');
-    return { result: undefined, from: 'recorded' };
-  }
-  info('Running the tests without the mutation first: a control needs them green.');
-  // A mutated build an earlier control left is rebuilt by this run, which needs the restored engine.
-  const owed = session?.restoreOwed === true;
-  const baseline = await runTests(
-    workspace,
-    plan,
-    owed
-      ? { ...options, build: true }
-      : {
-          ...options,
-          ...(session === undefined
-            ? {}
-            : {
-                knownEngineTree: engine,
-                ...(session.engineTurn === undefined ? {} : { skipLeftovers: true }),
-                ...(session.buildFreshFor === engine ? { build: false } : {}),
-              }),
-        }
-  );
-  if (session !== undefined && baseline.built !== undefined) session.restoreOwed = false;
-  return { result: baseline, from: 'run' };
+  const inFlightKey = `${engine}:${key}`;
+  const inFlight = session?.inFlightBaselines?.get(inFlightKey);
+  if (inFlight !== undefined) return inFlight;
+  const resolveBaseline = async (): Promise<{
+    result: TestRunResult | undefined;
+    from: string;
+  }> => {
+    // `engine` was captured by the caller, and nothing has run since.
+    if (await isRecordedGreen(workspace, plan, engine)) {
+      info(
+        'These tests are recorded green on this engine state; the unmutated run is not repeated.'
+      );
+      return { result: undefined, from: 'recorded' };
+    }
+    info('Running the tests without the mutation first: a control needs them green.');
+    // A mutated build an earlier control left is rebuilt by this run, which needs the restored engine.
+    const owed = session?.restoreOwed === true;
+    const baseline = await runTests(
+      workspace,
+      plan,
+      owed
+        ? { ...options, build: true }
+        : {
+            ...options,
+            ...(session === undefined
+              ? {}
+              : {
+                  knownEngineTree: engine,
+                  ...(session.engineTurn === undefined
+                    ? {}
+                    : { beside: true, skipLeftovers: true }),
+                  ...(session.buildFreshFor === engine
+                    ? { build: false, buildVerified: true }
+                    : {}),
+                }),
+          }
+    );
+    if (session !== undefined && baseline.built !== undefined) session.restoreOwed = false;
+    if (session !== undefined && baseline.pass && baseline.engineMoved === undefined) {
+      session.green.set(key, { engine, from: 'run', result: baseline });
+    }
+    return { result: baseline, from: 'run' };
+  };
+  if (session?.inFlightBaselines === undefined || session.restoreOwed) return resolveBaseline();
+  const pending = resolveBaseline().finally(() => {
+    if (session.inFlightBaselines?.get(inFlightKey) === pending) {
+      session.inFlightBaselines.delete(inFlightKey);
+    }
+  });
+  session.inFlightBaselines.set(inFlightKey, pending);
+  return pending;
 }
 
 /** The result of a control whose tests are not green without the mutation, or undefined when they are. */
@@ -882,6 +919,16 @@ function judgeCrashMutated(
       ...resultBase,
       outcome: 'wrong-red',
       why: 'expected a process crash; the run failed assertions instead of crashing',
+    };
+  }
+  // A crash before any planned non-skipped test starts (e.g. startup segfault) is wrong-red, not caught.
+  const planned = files.filter((file) => file.planned);
+  if (planned.length > 0 && !planned.some((file) => file.started && !file.skipped)) {
+    const unstarted = planned.find((file) => !file.started || file.skipped);
+    return {
+      ...resultBase,
+      outcome: 'wrong-red',
+      why: `expected a process crash; ${unstarted?.test ?? 'the planned test'} did not start or finish before the process crashed`,
     };
   }
   if (hasCrashEvidence(mutated, files)) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { access, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -12,7 +12,6 @@ import {
   cleanPaths,
   listFiles,
   reset,
-  restorePaths,
   status,
   userExcludesFile,
 } from './status.js';
@@ -91,27 +90,6 @@ describe('status', () => {
 });
 
 describe('putting paths back', () => {
-  it('restores tracked paths and drops additions the source lacks, leaving untracked files', async () => {
-    const repo = await changedRepo();
-    await restorePaths(repo, ['tracked.txt', 'gone.txt', 'staged.txt', 'new dir', 'nowhere.txt']);
-    expect(await readFile(join(repo, 'tracked.txt'), 'utf8')).toBe('one\n');
-    expect(await readFile(join(repo, 'gone.txt'), 'utf8')).toBe('bye\n');
-    await expect(access(join(repo, 'staged.txt'))).rejects.toThrow();
-    expect((await status(repo)).map((entry) => entry.path).sort()).toEqual([
-      'new dir/a b.txt',
-      'new dir/für.txt',
-    ]);
-  });
-
-  it('restores from another commit', async () => {
-    const repo = dir();
-    const first = await initRepo(repo, { 'a.txt': 'first\n' });
-    await writeTree(repo, { 'a.txt': 'second\n' });
-    await testGit(repo, ['commit', '-qam', 'second']);
-    await restorePaths(repo, ['a.txt'], { source: first });
-    expect(await readFile(join(repo, 'a.txt'), 'utf8')).toBe('first\n');
-  });
-
   it('cleans untracked files under paths, ignored ones only when asked', async () => {
     const repo = await changedRepo();
     await cleanPaths(repo, { paths: ['new dir'] });

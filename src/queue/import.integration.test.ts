@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -8,7 +8,7 @@ import { git } from '../testing/git.js';
 import { createPatchProject, type PatchFixture } from '../testing/patch-project.js';
 import { useTempDir } from '../testing/temp.js';
 import { importQueue } from './import.js';
-import { mutateQueue } from './queue.js';
+import { writeQueue } from './queue.js';
 import { queueStatus } from './status.js';
 
 const dir = useTempDir();
@@ -136,9 +136,8 @@ describe('importQueue', () => {
     await importQueue(project);
     expect(await fixture.read(BROWSER)).toBe('export const browserTitle = "v2";\n');
 
-    await mutateQueue(project, 'drop patches', (draft) => {
-      draft.patches = [];
-    });
+    await rm(project.paths.patches, { recursive: true, force: true });
+    await writeQueue(project.paths.patches, { patches: [] });
     await fixture.edit({ [MOZBUILD]: 'DIRS += ["mine, edited"]\n' });
     await importQueue(project);
     expect(await fixture.read(BROWSER)).toBe('export const browserTitle = "baseline";\n');

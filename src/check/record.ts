@@ -395,6 +395,8 @@ export interface RunRecorder {
   begin(id: string, workspace?: string): Promise<void>;
   /** This entry ended. */
   complete(entry: GateEntry): Promise<void>;
+  /** Several verified entries ended as one batch, written in one progress save. */
+  completeMany?(entries: readonly GateEntry[]): Promise<void>;
   /** An interrupt ended the entry it was on. */
   interrupted(id: string, load: GateLoad | undefined): Promise<void>;
   /** The run ended and its result is recorded: the record of the work in flight goes. */
@@ -486,6 +488,17 @@ export async function openRunRecord(
       const existing = record.entries.findIndex((other) => other.id === entry.id);
       if (existing === -1) record.entries.push(entry);
       else record.entries[existing] = entry;
+      await save();
+    },
+    async completeMany(entries) {
+      if (entries.length === 0) return;
+      for (const entry of entries) {
+        running.delete(entry.id);
+        const existing = record.entries.findIndex((other) => other.id === entry.id);
+        if (existing === -1) record.entries.push(entry);
+        else record.entries[existing] = entry;
+      }
+      show();
       await save();
     },
     async interrupted(id, load) {

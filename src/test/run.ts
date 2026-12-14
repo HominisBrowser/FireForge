@@ -44,7 +44,6 @@ import { toError } from '../kernel/errors.js';
 import { copyFile, ensureDir, makeTempDir, readTextIfExists, remove } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { info, warn } from '../kernel/log.js';
-import { run } from '../kernel/process/spawn.js';
 import { s } from '../kernel/schema.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
 import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
@@ -66,6 +65,7 @@ import {
   openRunPorts,
   RUN_MARKER,
   type RunPorts,
+  runValidator,
   sweepRun,
 } from './host.js';
 import { appArguments, type RunApp } from './overlay.js';
@@ -250,6 +250,8 @@ export interface RunOptions {
   skipLeftovers?: boolean;
   /** Skip post-run full-tree `captureWorktree` drift scan (verified once at session end instead). */
   skipPostTreeCheck?: boolean;
+  /** Skip `buildStaleness`/`ensureBuilt` when the caller already verified the build matches `knownEngineTree`. */
+  buildVerified?: boolean;
 }
 
 /** The workspace's last green run: what it tested and how, on which engine tree and build. */
@@ -647,8 +649,14 @@ async function attemptDispatch(
     const output: string[] = [];
     const markers = createMarkerTracker();
     let timeout: Attempt['timeout'];
+    const privatePorts =
+      launch !== undefined &&
+      dispatch.suite === 'mochitest' &&
+      context.ports?.serverPorts !== undefined;
     const started =
-      dispatch.suite === 'xpcshell' ? undefined : await context.ports?.guardStart(dispatch.suite);
+      dispatch.suite === 'xpcshell' || privatePorts
+        ? undefined
+        : await context.ports?.guardStart(dispatch.suite);
     try {
       const result = await runMach(workspace, args, {
         env,
@@ -907,11 +915,14 @@ async function prepareEngine(
     await Promise.all(use.harnesses);
   };
   return use.preparing(async () => {
-    // The check is made twice only where another run is at work.
-    if (use.harnesses.size > 0 && (await buildStaleness(workspace)).state !== 'fresh') {
-      await idle('a build');
+    let built: BuildKind | undefined;
+    if (options.buildVerified !== true) {
+      // The check is made twice only where another run is at work.
+      if (use.harnesses.size > 0 && (await buildStaleness(workspace)).state !== 'fresh') {
+        await idle('a build');
+      }
+      built = (await ensureBuilt(workspace, options))?.kind;
     }
-    const built = (await ensureBuilt(workspace, options))?.kind;
     const paths = plan.dispatches
       .filter((entry) => entry.suite !== 'generic')
       .flatMap((entry) => entry.paths);
@@ -929,39 +940,6 @@ async function prepareEngine(
       },
     };
   });
-}
-
-/**
- * What a validator is told about where it runs: the project directory and
- * the engine of the workspace the judged run used.
- *
- * @param workspace - The workspace
- */
-export function validatorEnvironment(workspace: Workspace): Record<string, string> {
-  return {
-    FIREFORGE_PROJECT_ROOT: workspace.project.root,
-    FIREFORGE_ENGINE: workspace.engineDir,
-  };
-}
-
-async function runValidator(
-  workspace: Workspace,
-  validate: Validator | undefined,
-  env: Readonly<Record<string, string>>,
-  what: string
-): Promise<number | undefined> {
-  if (validate === undefined) return undefined;
-  const [program, ...args] = validate.command;
-  if (program === undefined) return undefined;
-  info(`Validating ${what}: ${validate.command.join(' ')}`);
-  const result = await run(program, args, {
-    cwd: validate.cwd,
-    env: { ...env, ...validatorEnvironment(workspace) },
-    onLine: (line) => {
-      info(line);
-    },
-  });
-  return result.exitCode;
 }
 
 async function dispatchAll(context: RunContext): Promise<DispatchResult[]> {
@@ -1271,7 +1249,7 @@ export async function runTests(
         : { chunks: await judgeChunks(workspace, outcomes, false), validateExit: undefined };
     if (validateExit !== undefined && validateExit !== 0) reason = 'validate';
     if (reason === undefined && options.app === undefined) {
-      await recordGreen(workspace, plan, tree, dispatches);
+      if (options.skipPostTreeCheck !== true) await recordGreen(workspace, plan, tree, dispatches);
       await saveDispatchDurations(
         workspace.project.host,
         workspace.project.checkout.key,

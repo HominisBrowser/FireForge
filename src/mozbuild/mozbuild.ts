@@ -13,16 +13,9 @@ import {
 } from './paths.js';
 import {
   compareInsensitive,
-  joinSource,
   type ListItem,
-  literalText,
-  type ManifestEdit,
-  manifestError,
-  type Placement,
   scanStringList,
-  sortedInsertIndex,
   type SourceLine,
-  spliceLines,
   splitSource,
 } from './text.js';
 
@@ -149,203 +142,13 @@ export function findMozBuildLists(
   variable: string,
   selector: MozBuildListSelector = {}
 ): MozBuildList[] {
-  return selectLists(parseMozBuild(text), variable, selector);
-}
-
-/** How {@link addToMozBuildList} treats a missing list. */
-export interface MozBuildAddOptions extends MozBuildListSelector {
-  /** Append a new `variable += [...]` statement when no list exists (default: refuse). */
-  create?: boolean;
-}
-
-function selectLists(
-  file: MozBuildFile,
-  variable: string,
-  selector: MozBuildListSelector
-): MozBuildList[] {
-  return file.lists.filter(
+  return parseMozBuild(text).lists.filter(
     (list) =>
       list.variable === variable &&
       (selector.line === undefined
         ? selector.conditional === true || !list.conditional
         : list.startLine === selector.line)
   );
-}
-
-function single(
-  file: MozBuildFile,
-  variable: string,
-  selector: MozBuildListSelector
-): MozBuildList | undefined {
-  const matches = selectLists(file, variable, selector);
-  if (matches.length > 1) {
-    throw manifestError(
-      `${variable} is assigned in several places.`,
-      'Select one list with the line option.'
-    );
-  }
-  return matches[0];
-}
-
-function quoted(value: string, quote: '"' | "'"): string {
-  return `${quote}${literalText(value, 'The list entry', quote)}${quote}`;
-}
-
-/** Refuses to edit a list holding anything but quoted strings, which an edit could not preserve. */
-function requireUnderstood(list: MozBuildList): void {
-  if (list.unrecognised === undefined) return;
-  const { line, text } = list.unrecognised;
-  throw manifestError(
-    `${list.variable} at line ${line + 1} holds ${JSON.stringify(text)}, which is not a plain quoted string, so FireForge cannot edit it without risking that element.`,
-    'Edit the list by hand.'
-  );
-}
-
-/** Comment lines directly above `line` belong to the item on it. */
-function blockStart(lines: readonly SourceLine[], line: number, floor: number): number {
-  let start = line;
-  while (start - 1 > floor && (lines[start - 1]?.text ?? '').trimStart().startsWith('#')) start--;
-  return start;
-}
-
-/** Rewrites a one-line list as the multi-line shape, with its items on their own lines. */
-function expandList(file: MozBuildFile, list: MozBuildList, extra: string): Placement {
-  const text = file.lines[list.startLine]?.text ?? '';
-  const quote = list.items[0]?.quote ?? '"';
-  const open = text.slice(0, LIST_START.exec(text)?.[0].length ?? 0);
-  const close = text.slice(list.endColumn);
-  const itemIndent = `${list.indent}    `;
-  const values = list.items.map((item) => item.value);
-  const sorted = values.every(
-    (value, i) => i === 0 || compareInsensitive(values[i - 1] ?? '', value) <= 0
-  );
-  // Existing literals keep their bytes; only the new one is written.
-  const all = list.items.map((item) => text.slice(item.start, item.end));
-  const at = sorted ? sortedInsertIndex(values, extra) : values.length;
-  all.splice(at, 0, quoted(extra, quote));
-  const body = all.map((literal) => `${itemIndent}${literal},`);
-  const lines = spliceLines(file.lines, list.startLine, 1, [
-    open,
-    ...body,
-    `${list.indent}${close}`,
-  ]);
-  return { text: joinSource(lines), changed: true, line: list.startLine + 1 + at };
-}
-
-/**
- * Adds `value` to a list of `variable`, in sort order when the list is
- * sorted (case-insensitively, as mozbuild checks) and last when it is not.
- * A one-line list becomes a multi-line one. An item already present changes
- * nothing; two candidate lists, or none without `create`, are refused.
- *
- * @param text - moz.build text
- * @param variable - Assignment target
- * @param value - The string to add
- * @param options - Which list, and whether to create one
- */
-export function addToMozBuildList(
-  text: string,
-  variable: string,
-  value: string,
-  options: MozBuildAddOptions = {}
-): Placement {
-  const file = parseMozBuild(text);
-  const list = single(file, variable, options);
-  if (list === undefined) {
-    if (options.create !== true) throw manifestError(`No list assigned to ${variable} was found.`);
-    return appendList(file, variable, value);
-  }
-  const present = list.items.find((item) => item.value === value);
-  if (present !== undefined) return { text, changed: false, line: present.line };
-  requireUnderstood(list);
-  return list.startLine === list.endLine
-    ? expandList(file, list, value)
-    : insertItemLine(file, list, value);
-}
-
-/** Adds a new `variable += [...]` statement at the end of the file. */
-function appendList(file: MozBuildFile, variable: string, value: string): Placement {
-  // After the last line with content; blank lines and an unterminated last line stay as they are.
-  const end = file.lines.findLastIndex((line) => line.text.trim() !== '') + 1;
-  const block = [...(end > 0 ? [''] : []), `${variable} += [`, `    ${quoted(value, '"')},`, ']'];
-  return {
-    text: joinSource(spliceLines(file.lines, end, 0, block)),
-    changed: true,
-    line: end + (end > 0 ? 2 : 1),
-  };
-}
-
-/** Puts a new item on its own line of a multi-line list, copying a neighbour's indentation and quotes. */
-function insertItemLine(file: MozBuildFile, list: MozBuildList, value: string): Placement {
-  const shared = list.items.find((item) => !item.ownLine);
-  if (shared !== undefined) {
-    throw manifestError(
-      `${list.variable} at line ${shared.line + 1} has "${shared.value}" sharing its line with other code, so FireForge cannot place a new line beside it.`,
-      'Add the entry to the list by hand.'
-    );
-  }
-  const index = sortedInsertIndex(
-    list.items.map((item) => item.value),
-    value
-  );
-  const next = list.items[index];
-  const previous = list.items[index - 1];
-  const at =
-    next === undefined
-      ? (previous?.line ?? list.startLine) + 1
-      : blockStart(file.lines, next.line, previous?.line ?? list.startLine);
-  const neighbour = previous ?? next;
-  const indent =
-    neighbour === undefined
-      ? `${list.indent}    `
-      : (file.lines[neighbour.line]?.text.slice(0, neighbour.start) ?? '');
-  let lines = [...file.lines];
-  const before = previous === undefined ? undefined : lines[previous.line];
-  if (previous !== undefined && before !== undefined) {
-    if (!before.text.slice(previous.end).trimStart().startsWith(',')) {
-      const text = `${before.text.slice(0, previous.end)},${before.text.slice(previous.end)}`;
-      lines[previous.line] = { ...before, text };
-    }
-  }
-  lines = spliceLines(lines, at, 0, [`${indent}${quoted(value, neighbour?.quote ?? '"')},`]);
-  const result: Placement = { text: joinSource(lines), changed: true, line: at };
-  if (before !== undefined) result.previous = before.text.trim();
-  return result;
-}
-
-/**
- * Removes `value` from a list of `variable`. An item alone on its line takes
- * the line with it; one sharing a line takes only itself and a neighbouring
- * comma.
- *
- * @param text - moz.build text
- * @param variable - Assignment target
- * @param value - The string to remove
- * @param selector - Which list
- */
-export function removeFromMozBuildList(
-  text: string,
-  variable: string,
-  value: string,
-  selector: MozBuildListSelector = {}
-): ManifestEdit {
-  const file = parseMozBuild(text);
-  const list = single(file, variable, selector);
-  const item = list?.items.find((candidate) => candidate.value === value);
-  if (list === undefined || item === undefined) return { text, changed: false };
-  requireUnderstood(list);
-  if (item.ownLine && list.startLine !== item.line) {
-    return { text: joinSource(spliceLines(file.lines, item.line, 1, [])), changed: true };
-  }
-  const line = file.lines[item.line];
-  if (line === undefined) return { text, changed: false };
-  const after = /^\s*,\s*/.exec(line.text.slice(item.end));
-  const before = /,\s*$/.exec(line.text.slice(0, item.start));
-  const from = after === null && before !== null ? item.start - before[0].length : item.start;
-  const to = item.end + (after?.[0].length ?? 0);
-  const lines = [...file.lines];
-  lines[item.line] = { ...line, text: line.text.slice(0, from) + line.text.slice(to) };
-  return { text: joinSource(lines), changed: true };
 }
 
 /**

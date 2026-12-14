@@ -6,7 +6,6 @@ import { describe, expect, it } from 'vitest';
 import { engineFiles, textChangeSet, type TextStep } from '../testing/changes.js';
 import { testConfig } from '../testing/config.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { explainTypecheck } from './explain.js';
 import {
   renderTypecheckReport,
   runTypecheck,
@@ -315,37 +314,5 @@ describe('runTypecheck', () => {
       }),
     });
     expect(issues(await runTypecheck(req)).map((row) => row[1])).toEqual(['sub/a.js']);
-  });
-});
-
-describe('explainTypecheck', () => {
-  it('names the projects that see a file and how the owned pass does', async () => {
-    await writeTree(dir(), {
-      'workspace/engine/browser/jsconfig.json': JSCONFIG,
-      'workspace/engine/browser/A.sys.mjs': 'export const a = 1;\n',
-      'project/c/jsconfig.json': JSCONFIG,
-    });
-    const explanation = await explainTypecheck(
-      request(
-        {
-          patchLint: { checkJs: true },
-          typecheck: {
-            projects: ['engine/browser/jsconfig.json', 'c/jsconfig.json'],
-            litTypes: true,
-          },
-        },
-        [{ path: 'browser/A.sys.mjs', after: 'export const a = 1;\n' }]
-      ),
-      'engine/browser/A.sys.mjs'
-    );
-    expect(explanation).toMatchObject({
-      file: 'engine/browser/A.sys.mjs',
-      exists: true,
-      projects: [
-        { project: 'engine/browser/jsconfig.json', membership: 'root', litTypes: true },
-        { project: 'c/jsconfig.json', membership: 'not-root' },
-      ],
-      owned: { program: 'module', imports: [] },
-    });
   });
 });

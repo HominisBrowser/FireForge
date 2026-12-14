@@ -59,8 +59,8 @@ import {
   VERIFIED_REF,
 } from './record.js';
 
-/** The first few of an acceptance's globs, and how many more there are: a project may list dozens. */
-const namedPaths = (paths: readonly string[]): string =>
+/** The first few of an acceptance's or entry's globs, and how many more there are: a project may list dozens. */
+export const namedPaths = (paths: readonly string[]): string =>
   paths.length <= 3
     ? paths.join(', ')
     : `${paths.slice(0, 3).join(', ')} and ${paths.length - 3} more`;

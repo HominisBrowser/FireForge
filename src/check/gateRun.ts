@@ -37,12 +37,18 @@ import { writeResults } from '../test/verdict.js';
 import { type CheckReport, renderCheck, runCheck } from './check.js';
 import { diskLow } from './disk.js';
 import { readGreens } from './gateBaselines.js';
-import type { Declared, Judged, RunContext } from './gateEntries.js';
-import { requireConsumed, requireUnmoved } from './gateHead.js';
+import {
+  type ControlWaveBatch,
+  type Declared,
+  type Judged,
+  type RunContext,
+} from './gateEntries.js';
+import { cleanHead, requireConsumed, requireUnmoved } from './gateHead.js';
+import type { PassRecorder } from './gatePasses.js';
 import { runQueue } from './gateQueue.js';
-import { isInterrupt, type SpareRun } from './gateSpares.js';
+import { isInterrupt, type SparePool, type SpareRun, withSparePool } from './gateSpares.js';
 import { hasActiveFullGate } from './gateTurn.js';
-import { runControls } from './gateWorkers.js';
+import { type ControlRun, runControls } from './gateWorkers.js';
 import { type LoadSample, type PeakLoad, sampleLoad } from './hostLoad.js';
 import { decide, type Decided, HEADED_READERS, hostNotes, interrupted } from './hostWatch.js';
 import { attributeLoad, hostLoad, renderLoad, watchPeakLoad } from './load.js';
@@ -233,7 +239,7 @@ async function timed(
     ...finish(id, artifacts, startedAt, outcome, { hint, load, waitedMs }),
     ...hostNotes(decided, (ran) => ran.outcome.detail, kept),
   };
-  await recorder?.complete(entry);
+  if (outcome.provisional !== true) await recorder?.complete(entry);
   return entry;
 }
 
@@ -318,7 +324,7 @@ function sparesFor(
   };
 }
 
-/** Deploys the components and builds the held workspace, as the entry `build`. */
+/** Deploys components in patch mode (source mode already deployed on lease) and builds the held workspace. */
 function buildEntry(
   project: Project,
   context: Pick<RunContext, 'workspace' | 'waitMs' | 'recorder'>
@@ -327,7 +333,7 @@ function buildEntry(
   return timed(
     'build',
     async () => {
-      await deployComponents(workspace, { waitMs });
+      if (project.mode === 'patches') await deployComponents(workspace, { waitMs });
       const result = await build(workspace, { ui: project.config.gate?.build !== 'full', waitMs });
       return { pass: true, detail: `${result.kind} build` };
     },
@@ -341,10 +347,15 @@ function makeEntryRunner(
   context: Omit<RunContext, 'session' | 'turns'>,
   dir: string,
   reference: string
-): (entry: Declared, session: ControlSession | undefined, where?: Workspace) => Promise<GateEntry> {
+): (
+  entry: Declared,
+  session: ControlSession | undefined,
+  where?: Workspace,
+  waveBatch?: ControlWaveBatch
+) => Promise<GateEntry> {
   const { workspace, recorder } = context;
   const turns = { validator: inTurns(), ports: inTurns() };
-  return async (entry, session, where = workspace) => {
+  return async (entry, session, where = workspace, waveBatch) => {
     const artifacts = entry.id.replace(':', '-');
     const output = join(dir, artifacts);
     const aside = `${DISTURBED_DIR}/${artifacts}`;
@@ -360,7 +371,7 @@ function makeEntryRunner(
         await ensureDir(output);
         const spare = where === workspace ? {} : { reference };
         const judged = await entry.run(
-          { ...context, workspace: where, session, turns, peakLoad, ...spare },
+          { ...context, workspace: where, session, turns, peakLoad, waveBatch, ...spare },
           output
         );
         return judgedIn(entry, judged, { own: workspace, where, reference });
@@ -386,6 +397,101 @@ function makeEntryRunner(
 }
 
 /**
+ * Wraps a run record so passes are persisted and shared only when the checkout
+ * is still at `commit`, checking ref watches at every entry boundary.
+ */
+export function createGateRecorder(params: {
+  project: Project;
+  commit: string;
+  partial: boolean;
+  opened: RunRecorder;
+  passes: PassRecorder;
+  watch?: { check(): Promise<string | undefined> } | undefined;
+}): RunRecorder {
+  const { project, commit, partial, opened, passes, watch } = params;
+  const stillAtCommit = async (): Promise<boolean> =>
+    (await cleanHead(project).catch(() => undefined))?.commit === commit;
+  return {
+    begin: (id, workspace) => opened.begin(id, workspace),
+    complete: async (entry) => {
+      const stands = entry.status !== 'pass' || (await stillAtCommit());
+      await opened.complete(stands ? entry : { ...entry, status: 'skipped' });
+      if (stands && !partial) await passes.record(entry);
+      await watch?.check();
+    },
+    completeMany: async (batch) => {
+      if (batch.length === 0) return;
+      const stands = !batch.some((entry) => entry.status === 'pass') || (await stillAtCommit());
+      const next = batch.map((entry) =>
+        entry.status !== 'pass' || stands ? entry : { ...entry, status: 'skipped' as const }
+      );
+      await (opened.completeMany?.(next) ??
+        Promise.all(next.map((entry) => opened.complete(entry))));
+      if (stands && !partial) {
+        for (const entry of batch) await passes.record(entry);
+      }
+      await watch?.check();
+    },
+    interrupted: (id, load) => opened.interrupted(id, load),
+    close: () => opened.close(),
+    halted: async () => watch?.check(),
+  };
+}
+
+/** Builds the `commitWave` and `amend` callbacks shared by `runControls` inside `buildAndRun`. */
+function controlPersistence(
+  dir: string,
+  recorder: RunRecorder | undefined
+): Pick<ControlRun, 'commitWave' | 'amend'> {
+  return {
+    commitWave: async (completedEntries) => {
+      if (completedEntries.length === 0) return;
+      if (recorder?.completeMany !== undefined) {
+        await recorder.completeMany(completedEntries);
+      } else {
+        for (const completed of completedEntries) await recorder?.complete(completed);
+      }
+    },
+    amend: async (amended) => {
+      if (amended.artifacts !== undefined) {
+        await writeResults(join(dir, amended.artifacts, 'results.json'), {
+          schemaVersion: 1,
+          verdict: 'fail',
+          pass: false,
+          control: 'inconclusive',
+          why: amended.detail,
+        }).catch(() => undefined);
+      }
+      await recorder?.complete(amended);
+    },
+  };
+}
+
+/** How many spares to hoist across lanes and controls, or 0 when hoisting is not needed. */
+function hoistedSparesCount(
+  project: Project,
+  entries: readonly Declared[],
+  reuse: ReadonlyMap<string, GateEntry> | undefined,
+  buildPassed: boolean
+): number {
+  if (!buildPassed) return 0;
+  const gateConfig = project.config.gate;
+  const queuedOwed = entries.filter(
+    (entry) => isQueued(entry) && reuse?.has(entry.id) !== true
+  ).length;
+  const controlsOwed = entries.filter(
+    (entry) => isControl(entry) && reuse?.has(entry.id) !== true
+  ).length;
+  const lanesSpares =
+    queuedOwed > 0 && !(gateConfig?.build === 'full' && project.mode === 'source')
+      ? Math.max(0, Math.min(gateConfig?.laneWorkers ?? 1, queuedOwed) - 1)
+      : 0;
+  const controlsSpares =
+    controlsOwed > 0 ? Math.max(0, Math.min(gateConfig?.controlWorkers ?? 2, controlsOwed) - 1) : 0;
+  return lanesSpares > 0 && controlsSpares > 0 ? Math.max(lanesSpares, controlsSpares) : 0;
+}
+
+/**
  * Builds the workspace and runs the declared entries of a gate or feedback
  * run. Any entry in `context.reuse` is taken as it stands; after a red build
  * the rest is skipped.
@@ -403,6 +509,7 @@ export async function buildAndRun(
   const runEntry = makeEntryRunner(project, context, dir, reference);
   const fullGateActive = context.source === 'feedback' && (await hasActiveFullGate(project));
   const spares = sparesFor(project, context, reference, fullGateActive);
+  const persistence = controlPersistence(dir, context.recorder);
   const runBlock = async (
     index: number,
     kind: (entry: Declared | undefined) => boolean,
@@ -418,66 +525,67 @@ export async function buildAndRun(
     }
     return end - 1;
   };
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (entry === undefined) continue;
-    if (built.status === 'pass' && isQueued(entry)) {
-      index = await runBlock(index, isQueued, async (owed) =>
-        runQueue(owed, {
-          ...spares,
-          workspace,
-          durations: await recordedDurations(project).catch(() => undefined),
-          run: (queued, where) => runEntry(queued, undefined, where),
-          keptAt: (queued) => join(dir, `${queued.id.replace(':', '-')}.${PRINTED_FILE}`),
-        })
-      );
-      continue;
+  const runAll = async (pool?: SparePool): Promise<void> => {
+    const phaseSpares: SpareRun = pool === undefined ? spares : { ...spares, pool };
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index];
+      if (entry === undefined) continue;
+      if (built.status === 'pass' && isQueued(entry)) {
+        index = await runBlock(index, isQueued, async (owed) =>
+          runQueue(owed, {
+            ...phaseSpares,
+            workspace,
+            durations: await recordedDurations(project).catch(() => undefined),
+            run: (queued, where) => runEntry(queued, undefined, where),
+            keptAt: (queued) => join(dir, `${queued.id.replace(':', '-')}.${PRINTED_FILE}`),
+          })
+        );
+        continue;
+      }
+      if (built.status === 'pass' && isControl(entry)) {
+        await context.afterCheck?.('the controls');
+        const reused = reuse === undefined ? undefined : new Set(reuse.keys());
+        index = await runBlock(index, isControl, async (owed) => {
+          const controlSpares = Math.max(
+            0,
+            Math.min(project.config.gate?.controlWorkers ?? 2, owed.length) - 1
+          );
+          if (pool !== undefined) await pool.trimTo(controlSpares);
+          return runControls(owed, {
+            ...phaseSpares,
+            workspace,
+            greens:
+              context.source === 'gate'
+                ? await readGreens(dir, results, reused === undefined ? {} : { reused })
+                : [],
+            run: (control, where, session, waveBatch) =>
+              runEntry(control, session, where, waveBatch),
+            ...persistence,
+          });
+        });
+        continue;
+      }
+      const reused = reuse?.get(entry.id);
+      if (reused !== undefined) {
+        results.push(reused);
+        continue;
+      }
+      if (built.status !== 'pass') {
+        const detail =
+          built.status === 'skipped'
+            ? built.detail
+            : built.blocked === undefined
+              ? 'the build failed'
+              : 'the build could not run';
+        results.push({ id: entry.id, status: 'skipped', detail, durationMs: 0 });
+        continue;
+      }
+      results.push(await runEntry(entry, undefined));
     }
-    if (built.status === 'pass' && isControl(entry)) {
-      await context.afterCheck?.('the controls');
-      const reused = reuse === undefined ? undefined : new Set(reuse.keys());
-      index = await runBlock(index, isControl, async (owed) =>
-        runControls(owed, {
-          ...spares,
-          workspace,
-          greens:
-            context.source === 'gate'
-              ? await readGreens(dir, results, reused === undefined ? {} : { reused })
-              : [],
-          run: (control, where, session) => runEntry(control, session, where),
-          amend: async (amended) => {
-            if (amended.artifacts !== undefined) {
-              await writeResults(join(dir, amended.artifacts, 'results.json'), {
-                schemaVersion: 1,
-                verdict: 'fail',
-                pass: false,
-                control: 'inconclusive',
-                why: amended.detail,
-              }).catch(() => undefined);
-            }
-            await context.recorder?.complete(amended);
-          },
-        })
-      );
-      continue;
-    }
-    const reused = reuse?.get(entry.id);
-    if (reused !== undefined) {
-      results.push(reused);
-      continue;
-    }
-    if (built.status !== 'pass') {
-      const detail =
-        built.status === 'skipped'
-          ? built.detail
-          : built.blocked === undefined
-            ? 'the build failed'
-            : 'the build could not run';
-      results.push({ id: entry.id, status: 'skipped', detail, durationMs: 0 });
-      continue;
-    }
-    results.push(await runEntry(entry, undefined));
-  }
+  };
+  const hoisted = hoistedSparesCount(project, entries, reuse, built.status === 'pass');
+  if (hoisted > 0) await withSparePool(spares, hoisted, 'lanes', runAll);
+  else await runAll();
   requireResults(entries, results);
   return results;
 }

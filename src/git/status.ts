@@ -154,43 +154,6 @@ export async function checkAttributes(
 }
 
 /**
- * Puts paths (files or directories) back as they are in `source`, in the
- * index and the working tree. A tracked path that `source` lacks is removed
- * from both. Untracked files are left alone; {@link cleanPaths} removes them.
- *
- * @param cwd - The repository
- * @param paths - Repository-relative paths
- * @param options - `source` (default `HEAD`)
- */
-export async function restorePaths(
-  cwd: string,
-  paths: readonly string[],
-  options: { source?: string } = {}
-): Promise<void> {
-  if (paths.length === 0) return;
-  const source = options.source ?? 'HEAD';
-  // `restore` refuses a pathspec that matches nothing, so name what exists.
-  const known = new Set([
-    ...(await listPaths(['ls-tree', '-r', '-z', '--name-only', '--full-tree', source], paths, {
-      cwd,
-    })),
-    ...(await listPaths(['ls-files', '-z', '--cached'], paths, { cwd })),
-  ]);
-  if (known.size === 0) return;
-  await git(
-    [
-      'restore',
-      `--source=${source}`,
-      '--staged',
-      '--worktree',
-      '--pathspec-from-file=-',
-      '--pathspec-file-nul',
-    ],
-    { cwd, input: [...known].map((path) => `${path}\0`).join('') }
-  );
-}
-
-/**
  * Deletes untracked files and directories under `paths` (or everywhere).
  *
  * @param cwd - The repository

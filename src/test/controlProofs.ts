@@ -15,22 +15,11 @@
  * winner's proofs and adds its own to them, so two gates that finish
  * together both keep what they proved.
  */
-import { readBlobs, writeBlobs } from '../git/objects.js';
-import { updateRef } from '../git/refs.js';
-import { resolveRevision } from '../git/repo.js';
-import { isRecord, parseJson, stringifyJson } from '../kernel/json.js';
+import { createRefStore } from '../git/refStore.js';
 import { type Infer, s } from '../kernel/schema.js';
 
 /** The ref holding the shared proofs. */
 export const CONTROLS_REF = 'refs/fireforge/controls';
-
-/** Proofs of one control that stay: on different trees, for checkouts that differ. */
-const KEPT_PER_CONTROL = 4;
-/** Controls the blob holds in all; the ones proven longest ago go first. */
-const KEPT_CONTROLS = 2000;
-const PROOFS_VERSION = 1;
-/** Attempts to move the ref before giving up. */
-const ATTEMPTS = 5;
 
 const proofSchema = s.object({
   /** SHA-256 of the diff's bytes. */
@@ -60,31 +49,28 @@ const proofSchema = s.object({
 /** One run that caught a declared control on a committed tree. */
 export type ControlProof = Infer<typeof proofSchema>;
 
-const fileSchema = s.object({ version: s.int(), proofs: s.record(s.array(proofSchema)) });
-
 type Proofs = Record<string, ControlProof[]>;
 
-/** The blob the ref points at and what it holds; `foreign` for a blob another format wrote. */
-async function readRef(
-  repository: string
-): Promise<{ blob: string | undefined; proofs: Proofs; foreign: boolean }> {
-  const blob = await resolveRevision(repository, CONTROLS_REF);
-  if (blob === undefined) return { blob, proofs: {}, foreign: false };
-  try {
-    const content = (await readBlobs(repository, [blob])).get(blob);
-    const document = parseJson(content?.toString('utf8') ?? '', { source: CONTROLS_REF });
-    // A newer format may have changed everything but its version.
-    const version = isRecord(document) ? document['version'] : undefined;
-    if (typeof version === 'number' && version > PROOFS_VERSION) {
-      return { blob, proofs: {}, foreign: true };
-    }
-    const file = fileSchema.parse(document, { source: CONTROLS_REF });
-    return { blob, proofs: file.version === PROOFS_VERSION ? file.proofs : {}, foreign: false };
-  } catch {
-    // What cannot be read proves nothing, and the next proof replaces it.
-    return { blob, proofs: {}, foreign: false };
-  }
-}
+const proofStore = createRefStore<ControlProof>({
+  ref: CONTROLS_REF,
+  field: 'proofs',
+  version: 1,
+  itemSchema: proofSchema,
+  maxPerKey: 4,
+  maxKeys: 2000,
+  identity: (proof) =>
+    JSON.stringify([
+      proof.diff,
+      proof.test,
+      [...proof.assertions].sort(),
+      [...(proof.allowed ?? [])].sort(),
+      proof.expectCrash === true,
+      proof.headed,
+      proof.tree,
+      proof.tool,
+      proof.pin,
+    ]),
+});
 
 /**
  * The shared proofs by control ID, each list newest first. A missing or
@@ -94,47 +80,10 @@ async function readRef(
  */
 export async function readControlProofs(repository: string): Promise<Proofs> {
   try {
-    return (await readRef(repository)).proofs;
+    return (await proofStore.read(repository)).entries;
   } catch {
     return {};
   }
-}
-
-/** What makes two proofs the same proof, taken at different times. */
-const identity = (proof: ControlProof): string =>
-  JSON.stringify([
-    proof.diff,
-    proof.test,
-    [...proof.assertions].sort(),
-    [...(proof.allowed ?? [])].sort(),
-    proof.expectCrash === true,
-    proof.headed,
-    proof.tree,
-    proof.tool,
-    proof.pin,
-  ]);
-
-const newestFirst = (a: ControlProof, b: ControlProof): number =>
-  a.at < b.at ? 1 : a.at > b.at ? -1 : 0;
-
-/** `held` with `added`, the newest of each proof kept, bounded per control and in all. */
-function merged(held: Proofs, added: Readonly<Record<string, readonly ControlProof[]>>): Proofs {
-  const all: Proofs = { ...held };
-  for (const [id, proofs] of Object.entries(added)) {
-    const byIdentity = new Map<string, ControlProof>();
-    for (const proof of [...(Object.hasOwn(held, id) ? (held[id] ?? []) : []), ...proofs]
-      .sort(newestFirst)
-      .reverse()) {
-      byIdentity.set(identity(proof), proof);
-    }
-    all[id] = [...byIdentity.values()].sort(newestFirst).slice(0, KEPT_PER_CONTROL);
-  }
-  const latest = (id: string): string => all[id]?.[0]?.at ?? '';
-  const kept = Object.keys(all)
-    .sort((a, b) => (latest(a) < latest(b) ? 1 : latest(a) > latest(b) ? -1 : 0))
-    .slice(0, KEPT_CONTROLS)
-    .sort();
-  return Object.fromEntries(kept.map((id) => [id, all[id] ?? []]));
 }
 
 /**
@@ -144,19 +93,9 @@ function merged(held: Proofs, added: Readonly<Record<string, readonly ControlPro
  * @param added - The proofs, by control ID
  * @returns False when the ref could not be moved: it holds a newer format, or other writers won every attempt
  */
-export async function shareControlProofs(
+export function shareControlProofs(
   repository: string,
   added: Readonly<Record<string, readonly ControlProof[]>>
 ): Promise<boolean> {
-  if (Object.keys(added).length === 0) return true;
-  for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
-    const { blob, proofs, foreign } = await readRef(repository);
-    if (foreign) return false;
-    const text = stringifyJson({ version: PROOFS_VERSION, proofs: merged(proofs, added) });
-    const [next] = await writeBlobs(repository, [Buffer.from(text)]);
-    if (next === undefined) return false;
-    if (next === blob) return true;
-    if (await updateRef(repository, CONTROLS_REF, next, { expect: blob ?? null })) return true;
-  }
-  return false;
+  return proofStore.merge(repository, added);
 }

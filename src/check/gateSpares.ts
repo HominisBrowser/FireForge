@@ -2,21 +2,14 @@
 /**
  * The further built workspaces a gate works in beside the one it holds.
  *
- * A spare is leased as any command leases a workspace, without waiting, so a
- * gate that finds none free works on in its own and says so; a gate asked to
- * wait for its workers stands in the line for each instead. It is brought to the
- * checkout's tree, and a gate that judges one commit checks the checkout
- * right before that preparation and the workspace after it. A spare whose
- * build is behind the tree gets the build that catches up when that build
- * compiles nothing (a UI build, with the build backend regenerated first
- * when a moz.build lists other test manifests or script modules), and is
- * left out when it would compile sources or its volume is short of space.
- * The workspace the gate holds is the reference: a spare is ready only when
- * its engine, once prepared and built, is the same tree as the gate's own
- * after its build, so an upstream file edited by hand or output written for
- * another commit keeps it out. A spare that cannot be made ready, whatever
- * the cause, runs nothing of the gate, which says so in one line and is never
- * a red.
+ * A spare is leased as any command leases a workspace, without waiting unless
+ * `--wait-workers` sets `spareWaitMs`, brought to the checkout's tree, given a
+ * UI build when that catches up without compiling sources, and verified to
+ * match the gate's own engine tree. Spares prepare in parallel while the gate's
+ * own already-built workspace starts work immediately and hot-joins spares as
+ * they become ready. When a gate runs both lanes and controls, {@link withSparePool}
+ * keeps leased spares across phases so they are never released and re-prepared
+ * between lanes and controls.
  */
 import { ensureBuilt } from '../engine/build.js';
 import { buildStaleness } from '../engine/staleness.js';
@@ -36,6 +29,26 @@ export const isInterrupt = (error: unknown): boolean =>
   error instanceof FireForgeError &&
   (error.exitCode === ExitCode.USER_CANCELLED || error.exitCode === ExitCode.TERMINATED);
 
+/** Channel through which spares that become ready while `body` runs join the work. */
+export interface LateSpares {
+  /** Whether background spare acquisition or preparation is still active while `body` runs. */
+  readonly waiting: boolean;
+  /** Registers the handler invoked for each spare workspace that becomes ready after `body` started. */
+  onSpare(handler: (spare: Workspace) => Promise<void>): void;
+}
+
+/** A pool of spare workspaces held across one or more phases of a gate run. */
+export interface SparePool {
+  /** Runs `body` with up to `wanted` ready spares and delivers any further spares as they become ready. */
+  use<T>(
+    wanted: number,
+    what: string,
+    body: (spares: Workspace[], late: LateSpares) => Promise<T>
+  ): Promise<T>;
+  /** Releases held spares above `keep` and lowers the acquisition cap for subsequent phases. */
+  trimTo(keep: number): Promise<void>;
+}
+
 /** What a gate asks of the spare workspaces it works in. */
 export interface SpareRun {
   project: Project;
@@ -47,6 +60,8 @@ export interface SpareRun {
   spareWaitMs?: number | undefined;
   /** Optional upper bound on spare workspaces leased (e.g. to keep feedback runs from starving a full gate). */
   maxSpares?: number | undefined;
+  /** Optional hoisted spare pool shared across phases (lanes → controls) to avoid re-leasing between phases. */
+  pool?: SparePool | undefined;
   /** Whether the volumes a workspace writes to have room to start work. */
   hasRoom: (workspace: Workspace) => Promise<boolean>;
   /** The engine tree of the workspace the gate holds, captured after its build. */
@@ -66,6 +81,44 @@ export interface SpareRun {
   };
 }
 
+interface Deferred<T = void> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+}
+
+function deferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+const IDLE_LATE: LateSpares = {
+  waiting: false,
+  onSpare: () => undefined,
+};
+
+const EMPTY_POOL: SparePool = {
+  use: (_wanted, _what, body) => body([], IDLE_LATE),
+  trimTo: () => Promise.resolve(),
+};
+
+/** Logs why the gate ran in fewer workspaces than `gate.<kind>Workers` allowed. */
+function logShortfall(
+  what: string,
+  sparesUsed: number,
+  wanted: number,
+  why: string,
+  left: readonly string[]
+): void {
+  const kind = what.endsWith('s') ? what.slice(0, -1) : what;
+  info(
+    `Gate: the ${what} run in ${sparesUsed + 1} of the ${wanted + 1} workspaces they could run in (gate.${kind}Workers). ` +
+      `${why.replace(/\.$/, '')}.${left.length === 0 ? '' : ` Left out, as said above: ${left.join(', ')}.`}`
+  );
+}
+
 /**
  * Why a leased workspace cannot work for the gate, or undefined once its
  * build and its engine are the gate's own. A failure to find out is a reason
@@ -75,7 +128,8 @@ async function unready(
   workspace: Workspace,
   options: SpareRun,
   what: string,
-  isDone: () => boolean
+  isDone: () => boolean,
+  onSlow?: () => void
 ): Promise<string | undefined> {
   try {
     if (isDone()) return undefined;
@@ -87,6 +141,7 @@ async function unready(
         return `its build would compile sources first (${staleness.why})`;
       }
       if (isDone()) return undefined;
+      onSlow?.();
       try {
         info(`Gate: workspace "${workspace.name}" gets a UI build before it runs ${what}.`);
         await ensureBuilt(workspace, { build: true, waitMs: options.waitMs });
@@ -110,370 +165,370 @@ async function unready(
   }
 }
 
-/** Channel through which spares that free up while `body` runs join the work. */
-export interface LateSpares {
-  /** Whether a background wait for further spares is active while `body` runs. */
-  readonly waiting: boolean;
-  /** Registers the handler invoked for each spare workspace that becomes ready after `body` started. */
-  onSpare(handler: (spare: Workspace) => Promise<void>): void;
+interface HeldSpare {
+  workspace: Workspace;
+  release: () => void;
+  finished: Promise<void>;
 }
 
-interface LateAcquireState {
-  readonly signal: AbortSignal;
-  readonly isDone: () => boolean;
-  readonly isWaiting: () => boolean;
-  readonly markWaiting: () => void;
-  readonly recordJoined: () => void;
-  readonly joinedCount: () => number;
-  readonly waitForHandler: () => Promise<((spare: Workspace) => Promise<void>) | undefined>;
-  readonly setHandler: (handler: (spare: Workspace) => void | Promise<void>) => void;
-  readonly markDone: () => void;
-  readonly lateJobs: Promise<unknown>[];
-  readonly left: string[];
+interface ActivePhase {
+  limit: number;
+  delivered: Set<Workspace>;
+  handler?: (spare: Workspace) => Promise<void>;
+  tasks: Set<Promise<void>>;
 }
 
-/** Creates the mutable coordination state shared between initial and background spare acquisition. */
-function createLateState(): LateAcquireState {
-  const controller = new AbortController();
-  let done = false;
-  let waiting = false;
-  let joined = 0;
-  let handler: ((spare: Workspace) => Promise<void>) | undefined;
-  const isDone = (): boolean => done;
-  const getHandler = (): ((spare: Workspace) => Promise<void>) | undefined => handler;
-  const waiters: Array<() => void> = [];
-  const notify = (): void => {
-    for (const wake of waiters.splice(0)) wake();
-  };
-  return {
-    signal: controller.signal,
-    isDone,
-    isWaiting: () => waiting,
-    markWaiting() {
-      waiting = true;
-    },
-    recordJoined() {
-      joined += 1;
-    },
-    joinedCount: () => joined,
-    async waitForHandler() {
-      if (isDone()) return undefined;
-      const current = getHandler();
-      if (current !== undefined) return current;
-      await new Promise<void>((resolve) => {
-        waiters.push(resolve);
-      });
-      return isDone() ? undefined : getHandler();
-    },
-    setHandler(next) {
-      handler = async (spare) => {
-        await next(spare);
-      };
-      notify();
-    },
-    markDone() {
-      done = true;
-      controller.abort();
-      notify();
-    },
-    lateJobs: [],
-    left: [],
-  };
-}
-
-/** Logs why the gate ran in fewer workspaces than `gate.<kind>Workers` allowed. */
-function logShortfall(
-  what: string,
-  sparesUsed: number,
-  wanted: number,
-  why: string,
-  left: readonly string[]
-): void {
-  info(
-    `Gate: the ${what} run in ${sparesUsed + 1} of the ${wanted + 1} workspaces they could run in (gate.${what.slice(0, -1)}Workers). ` +
-      `${why.replace(/\.$/, '')}.${left.length === 0 ? '' : ` Left out, as said above: ${left.join(', ')}.`}`
-  );
-}
-
-interface LateAcquireContext {
+interface PoolContext {
   options: SpareRun;
-  what: string;
   wanted: number;
-  capped: number;
+  what: string;
   until: number;
-  alreadyHeld: number;
-  initialExcept: readonly string[];
-  state: LateAcquireState;
+  waitBudget: number;
+  controller: AbortController;
+  except: Set<string>;
+  left: string[];
+  held: HeldSpare[];
+  slotTasks: Set<Promise<void>>;
+  probe: Deferred;
+  cap: number;
+  preparing: number;
+  closed: boolean;
+  exhausted: boolean;
+  waiting: boolean;
+  pendingShortfall: string | undefined;
+  failure: unknown;
+  phase: ActivePhase | undefined;
+  phaseCount: number;
+  kick: () => void;
 }
 
-/** Acquires additional spares up to `capped` in the background while `body` is running. */
-async function acquireLateSpares(context: LateAcquireContext): Promise<void> {
-  const { options, what, wanted, capped, until, alreadyHeld, initialExcept, state } = context;
-  let count = alreadyHeld;
-  const except = [...initialExcept];
-  while (!state.isDone() && count < capped && Date.now() < until) {
-    let name = '';
-    let releaseNext!: () => void;
-    const handedOff = new Promise<void>((resolve) => {
-      releaseNext = resolve;
+/** Delivers a newly ready spare workspace to the currently active phase if it still wants more spares. */
+function deliverToPhase(ctx: PoolContext, workspace: Workspace): void {
+  const { phase } = ctx;
+  if (phase === undefined || phase.handler === undefined) return;
+  if (phase.delivered.has(workspace) || phase.delivered.size >= phase.limit) return;
+  phase.delivered.add(workspace);
+  const task = Promise.resolve()
+    .then(() => phase.handler?.(workspace))
+    .catch((error: unknown) => {
+      ctx.failure ??= error;
+    })
+    .finally(() => {
+      phase.tasks.delete(task);
     });
-    const attempt = { failed: false };
-    const leaseTask = withSpareWorkspace(
-      options.project,
-      {
-        command: 'gate',
-        except: [...except],
-        waitMs: Math.max(0, until - Date.now()),
-        signal: state.signal,
-        ...(options.guard === undefined
-          ? {}
-          : { before: options.guard.before, prepared: options.guard.after }),
+  phase.tasks.add(task);
+}
+
+/** Logs a deferred shortfall once no spare is still preparing. */
+function flushPendingShortfall(ctx: PoolContext): void {
+  if (ctx.pendingShortfall === undefined || ctx.closed || ctx.held.length >= ctx.wanted) return;
+  logShortfall(ctx.what, ctx.held.length, ctx.wanted, ctx.pendingShortfall, ctx.left);
+  ctx.pendingShortfall = undefined;
+}
+
+/** Records a rejected spare or shortfall once an attempt finishes without holding a workspace. */
+function noteSpareOutcome(
+  ctx: PoolContext,
+  spare:
+    | { taken: false; name?: string; why?: string }
+    | { taken: true; result: { done: true } | { why: string } },
+  leasedName: string
+): void {
+  const rejected = !spare.taken ? spare.name : 'why' in spare.result ? leasedName : undefined;
+  const why = !spare.taken ? spare.why : 'why' in spare.result ? spare.result.why : undefined;
+  if (rejected !== undefined) {
+    if (!ctx.closed) {
+      info(
+        `Gate: workspace "${rejected}" runs no ${ctx.what} of this gate: ${(why ?? '').replace(/\.$/, '')}.`
+      );
+    }
+    ctx.except.add(rejected);
+    ctx.left.push(`"${rejected}"`);
+    return;
+  }
+  if (!spare.taken) {
+    if (!ctx.closed && why !== undefined) {
+      ctx.pendingShortfall ??= why;
+    }
+    ctx.exhausted = true;
+  }
+}
+
+/** Runs one spare lease + prepare + verify attempt, holding the workspace until the pool releases it. */
+function launchAttempt(ctx: PoolContext, onClaimed: () => void): Promise<void> {
+  const { options, what, until, waitBudget, controller } = ctx;
+  let claimed = false;
+  const claim = (): void => {
+    if (claimed) return;
+    claimed = true;
+    onClaimed();
+  };
+  let name = '';
+  const slotDone = deferred();
+  const release = deferred();
+  const markSlow = (): void => {
+    ctx.waiting = true;
+    ctx.probe.resolve();
+  };
+  let preparing = true;
+  const finishPreparing = (): void => {
+    if (!preparing) return;
+    preparing = false;
+    ctx.preparing -= 1;
+  };
+  ctx.preparing += 1;
+  const task = withSpareWorkspace(
+    options.project,
+    {
+      command: 'gate',
+      except: [...ctx.except],
+      waitMs: Math.max(0, until - Date.now()),
+      signal: controller.signal,
+      ...(waitBudget > 0
+        ? {
+            onWait: () => {
+              if (!ctx.waiting && !ctx.closed) {
+                info(
+                  `Gate: starting ${what} in ${ctx.held.length + 1} workspace(s) while waiting for up to ${Math.max(1, ctx.cap - ctx.held.length)} more.`
+                );
+              }
+              markSlow();
+            },
+          }
+        : {}),
+      onPrepare: (leasedName) => {
+        name = leasedName;
+        ctx.except.add(leasedName);
+        markSlow();
+        claim();
       },
-      async (workspace) => {
-        ({ name } = workspace);
-        if (state.isDone()) return { done: true as const };
-        const why = await unready(workspace, options, what, state.isDone);
-        if (why !== undefined) return { why };
-        const handler = await state.waitForHandler();
-        if (state.isDone() || handler === undefined) return { done: true as const };
-        count += 1;
-        state.recordJoined();
-        except.push(name);
-        releaseNext();
-        await handler(workspace);
-        return { done: true as const };
-      }
-    )
-      .then((spare) => {
-        if (!spare.taken) {
-          if (spare.name !== undefined) {
-            if (!state.isDone()) {
-              info(
-                `Gate: workspace "${spare.name}" runs no ${what} of this gate: ${(spare.why ?? '').replace(/\.$/, '')}.`
-              );
-            }
-            except.push(spare.name);
-            state.left.push(`"${spare.name}"`);
-          } else {
-            if (!state.isDone() && spare.why !== undefined) {
-              logShortfall(what, count, wanted, spare.why, state.left);
-            }
-            attempt.failed = true;
-          }
-        } else if ('why' in spare.result) {
-          if (!state.isDone()) {
-            info(
-              `Gate: workspace "${name}" runs no ${what} of this gate: ${spare.result.why.replace(/\.$/, '')}.`
-            );
-          }
-          except.push(name);
-          state.left.push(`"${name}"`);
-        }
-      })
-      .catch((error: unknown) => {
-        if (!state.isDone() && !isInterrupt(error)) {
+      ...(options.guard === undefined
+        ? {}
+        : { before: options.guard.before, prepared: options.guard.after }),
+    },
+    async (workspace) => {
+      ({ name } = workspace);
+      ctx.except.add(name);
+      const isClosed = (): boolean => ctx.closed;
+      if (isClosed() || ctx.held.length >= ctx.cap) return { done: true as const };
+      const why = await unready(workspace, options, what, isClosed, () => {
+        markSlow();
+        claim();
+      });
+      if (why !== undefined) return { why };
+      if (isClosed() || ctx.held.length >= ctx.cap) return { done: true as const };
+      finishPreparing();
+      ctx.held.push({ workspace, release: release.resolve, finished: slotDone.promise });
+      claim();
+      deliverToPhase(ctx, workspace);
+      await release.promise;
+      return { done: true as const };
+    }
+  )
+    .then((spare) => {
+      noteSpareOutcome(ctx, spare, name);
+    })
+    .catch((error: unknown) => {
+      if (!ctx.closed) {
+        if (isInterrupt(error)) {
+          ctx.failure ??= error;
+        } else {
           verbose(
-            `Gate: background wait for further ${what} workspaces ended early: ${toError(error).message}`
+            `Gate: background wait for further ${ctx.what} workspaces ended early: ${toError(error).message}`
           );
         }
-        attempt.failed = true;
-      })
-      .finally(releaseNext);
-    state.lateJobs.push(leaseTask);
-    await handedOff;
-    if (attempt.failed) break;
-  }
+      }
+      ctx.exhausted = true;
+    })
+    .finally(() => {
+      finishPreparing();
+      ctx.slotTasks.delete(task);
+      slotDone.resolve();
+      claim();
+      if (!ctx.closed && !ctx.exhausted) ctx.kick();
+      if (ctx.preparing === 0 && (ctx.exhausted || ctx.held.length >= ctx.cap || ctx.closed)) {
+        flushPendingShortfall(ctx);
+        ctx.waiting = false;
+        ctx.probe.resolve();
+      }
+    });
+  ctx.slotTasks.add(task);
+  return task;
 }
 
-type SpareOutcome<T> =
-  | { taken: false; name?: string; why?: string }
-  | { taken: true; result: { done: true } | { why: string } | { value: T } };
-
-/** Handles a spare result returned after `body` was already started in the background. */
-async function finishStartedBody<T>(params: {
-  spare: SpareOutcome<T>;
-  name: string;
-  bodyPromise: Promise<T>;
-  context: Omit<LateAcquireContext, 'initialExcept'> & { except: readonly string[] };
-}): Promise<T> {
-  const { spare, name, bodyPromise, context } = params;
-  const { options, what, wanted, capped, until, alreadyHeld, except, state } = context;
-  const rejectedName =
-    !spare.taken && spare.name !== undefined
-      ? spare.name
-      : spare.taken && 'why' in spare.result
-        ? name
-        : undefined;
-  if (rejectedName !== undefined) {
-    const why = !spare.taken ? (spare.why ?? '') : 'why' in spare.result ? spare.result.why : '';
-    if (!state.isDone()) {
-      info(
-        `Gate: workspace "${rejectedName}" runs no ${what} of this gate: ${why.replace(/\.$/, '')}.`
-      );
-    }
-    state.left.push(`"${rejectedName}"`);
-    if (!state.isDone()) {
-      state.lateJobs.push(
-        acquireLateSpares({
-          options,
-          what,
-          wanted,
-          capped,
-          until,
-          alreadyHeld,
-          initialExcept: [...except, rejectedName],
-          state,
-        })
-      );
-    }
-  } else if (!state.isDone() && !spare.taken && spare.why !== undefined) {
-    logShortfall(what, alreadyHeld + state.joinedCount(), wanted, spare.why, state.left);
-  }
-  try {
-    return await bodyPromise;
-  } finally {
-    state.markDone();
-    await Promise.allSettled(state.lateJobs);
-  }
+function createPoolContext(
+  options: SpareRun,
+  wanted: number,
+  what: string,
+  capped: number,
+  kick: () => void
+): PoolContext {
+  const waitBudget = options.spareWaitMs ?? 0;
+  return {
+    options,
+    wanted,
+    what,
+    until: Date.now() + waitBudget,
+    waitBudget,
+    controller: new AbortController(),
+    except: new Set(options.ownWorkspace === undefined ? [] : [options.ownWorkspace]),
+    left: [],
+    held: [],
+    slotTasks: new Set(),
+    probe: deferred(),
+    cap: capped,
+    preparing: 0,
+    closed: false,
+    exhausted: false,
+    waiting: false,
+    pendingShortfall: undefined,
+    failure: undefined,
+    phase: undefined,
+    phaseCount: 0,
+    kick,
+  };
 }
 
 /**
- * Runs `body` with up to `wanted` spare workspaces: one per free built
- * workspace that can be leased, without waiting or within
- * `options.spareWaitMs`, and made ready. When `options.spareWaitMs` is set and
- * no further spare is immediately free, `body` starts right away on the
- * workspaces already held while remaining spares are awaited in the background
- * and delivered through `late.onSpare` as they free up (cancelling the wait
- * as soon as `body` ends). Each spare is held until its work ends.
+ * Opens a shared pool of up to `wanted` spare workspaces for one or more gate
+ * phases. Spares are acquired and prepared in parallel in the background while
+ * the gate's own workspace runs immediately, and remain leased across phases
+ * until `trimTo` or the outer `body` finishes.
+ *
+ * @param options - See {@link SpareRun}
+ * @param wanted - Maximum number of spare workspaces to hold
+ * @param what - Human label for log lines (`lanes`, `controls`, or `lanes and controls`)
+ * @param body - Work executed with the live {@link SparePool}
+ * @returns What `body` returned
+ * @throws What `body` throws, or an interrupt from spare acquisition once `body` settles
+ */
+export async function withSparePool<T>(
+  options: SpareRun,
+  wanted: number,
+  what: string,
+  body: (pool: SparePool) => Promise<T>
+): Promise<T> {
+  const capped = Math.max(
+    0,
+    options.maxSpares === undefined ? wanted : Math.min(wanted, options.maxSpares)
+  );
+  if (capped === 0 || options.project.mode === 'patches') return body(EMPTY_POOL);
+  let pumping = false;
+  const ctx = createPoolContext(options, wanted, what, capped, () => {
+    void pump();
+  });
+  const pump = async (): Promise<void> => {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (!ctx.closed && !ctx.exhausted && ctx.held.length + ctx.preparing < ctx.cap) {
+        const claimed = deferred();
+        void launchAttempt(ctx, claimed.resolve);
+        await claimed.promise;
+      }
+    } finally {
+      pumping = false;
+      if (ctx.preparing === 0 && (ctx.exhausted || ctx.held.length >= ctx.cap || ctx.closed)) {
+        flushPendingShortfall(ctx);
+        ctx.waiting = false;
+      }
+      ctx.probe.resolve();
+    }
+  };
+  let pumpingTask = pump();
+  const pool: SparePool = {
+    async use<R>(
+      phaseWanted: number,
+      phaseWhat: string,
+      phaseBody: (spares: Workspace[], late: LateSpares) => Promise<R>
+    ): Promise<R> {
+      const limit = Math.max(
+        0,
+        options.maxSpares === undefined ? phaseWanted : Math.min(phaseWanted, options.maxSpares)
+      );
+      if (limit === 0) return phaseBody([], IDLE_LATE);
+      ctx.what = phaseWhat;
+      ctx.wanted = phaseWanted;
+      if (ctx.phaseCount > 0 && ctx.exhausted && ctx.held.length < Math.min(limit, ctx.cap)) {
+        ctx.exhausted = false;
+        ctx.pendingShortfall = undefined;
+        ctx.until = Date.now() + ctx.waitBudget;
+        ctx.probe = deferred();
+        pumpingTask = pump();
+      }
+      ctx.phaseCount += 1;
+      await ctx.probe.promise;
+      if (ctx.failure !== undefined && ctx.held.length === 0 && !ctx.waiting) {
+        throw toError(ctx.failure);
+      }
+      const initial = ctx.held.slice(0, limit).map((item) => item.workspace);
+      const phase: ActivePhase = { limit, delivered: new Set(initial), tasks: new Set() };
+      ctx.phase = phase;
+      const late: LateSpares = {
+        get waiting() {
+          return (
+            !ctx.closed &&
+            phase.delivered.size < limit &&
+            (ctx.preparing > 0 || (!ctx.exhausted && (ctx.waiting || pumping)))
+          );
+        },
+        onSpare(handler) {
+          phase.handler = handler;
+          for (const item of ctx.held) deliverToPhase(ctx, item.workspace);
+        },
+      };
+      try {
+        return await phaseBody(initial, late);
+      } finally {
+        ctx.phase = undefined;
+        await Promise.allSettled([...phase.tasks]);
+      }
+    },
+    async trimTo(keep: number): Promise<void> {
+      const target = Math.max(0, keep);
+      ctx.cap = Math.min(ctx.cap, target);
+      if (ctx.held.length <= target) return;
+      const excess = ctx.held.splice(target);
+      for (const item of excess) item.release();
+      await Promise.allSettled(excess.map((item) => item.finished));
+    },
+  };
+  let bodyError: unknown;
+  let hasBodyError = false;
+  let result!: T;
+  try {
+    result = await body(pool);
+  } catch (error: unknown) {
+    bodyError = error;
+    hasBodyError = true;
+  } finally {
+    ctx.closed = true;
+    ctx.controller.abort();
+    for (const item of ctx.held) item.release();
+    await Promise.allSettled([pumpingTask, ...ctx.slotTasks]);
+  }
+  if (hasBodyError) throw bodyError;
+  if (ctx.failure !== undefined) throw toError(ctx.failure);
+  return result;
+}
+
+/**
+ * Runs `body` with up to `wanted` spare workspaces, reusing `options.pool`
+ * when hoisted across phases or opening a dedicated pool for this call.
  *
  * @param options - See {@link SpareRun}
  * @param wanted - The most spares to take
  * @param what - What the spares run, for the lines: `controls` or `lanes`
- * @param body - The work, given the spares immediately ready and an optional late-spare channel
+ * @param body - The work, given the spares immediately ready and a hot-join late-spare channel
  * @returns What `body` returned
  * @throws What `body` throws, and an interrupt while a spare is prepared
  */
-export async function withSpares<T>(
+export function withSpares<T>(
   options: SpareRun,
   wanted: number,
   what: string,
   body: (spares: Workspace[], late: LateSpares) => Promise<T>
 ): Promise<T> {
-  const capped = options.maxSpares === undefined ? wanted : Math.min(wanted, options.maxSpares);
-  const waitBudget = options.spareWaitMs ?? 0;
-  const until = Date.now() + waitBudget;
-  const state = createLateState();
-  let bodyPromise: Promise<T> | undefined;
-  const late: LateSpares = {
-    get waiting() {
-      return state.isWaiting();
-    },
-    onSpare(handler) {
-      state.setHandler(handler);
-    },
-  };
-  const startBody = (initial: Workspace[]): Promise<T> => {
-    if (bodyPromise === undefined) {
-      bodyPromise = Promise.resolve()
-        .then(() => body(initial, late))
-        .finally(() => {
-          state.markDone();
-        });
-      // Prevent unhandled rejection if `body` throws before `take` reaches `await bodyPromise`.
-      void bodyPromise.catch(() => undefined);
-    }
-    return bodyPromise;
-  };
-  const take = async (held: readonly Workspace[], except: readonly string[]): Promise<T> => {
-    if (held.length >= capped) return startBody([...held]);
-    const passed = (name: string, why: string): Promise<T> => {
-      info(`Gate: workspace "${name}" runs no ${what} of this gate: ${why.replace(/\.$/, '')}.`);
-      state.left.push(`"${name}"`);
-      return take(held, [...except, name]);
-    };
-    let name = '';
-    let spare: SpareOutcome<T>;
-    try {
-      spare = await withSpareWorkspace(
-        options.project,
-        {
-          command: 'gate',
-          // Said in the line too, so a workspace left out goes to whoever asks next while the gate waits for another.
-          except,
-          waitMs: Math.max(0, until - Date.now()),
-          ...(waitBudget > 0
-            ? {
-                signal: state.signal,
-                onWait: () => {
-                  if (bodyPromise === undefined) {
-                    state.markWaiting();
-                    info(
-                      `Gate: starting ${what} in ${held.length + 1} workspace(s) while waiting for up to ${capped - held.length} more.`
-                    );
-                    void startBody([...held]);
-                  }
-                },
-              }
-            : {}),
-          ...(options.guard === undefined
-            ? {}
-            : { before: options.guard.before, prepared: options.guard.after }),
-        },
-        async (workspace) => {
-          ({ name } = workspace);
-          if (state.isDone()) return { done: true as const };
-          const why = await unready(workspace, options, what, state.isDone);
-          if (why !== undefined) return { why };
-          if (bodyPromise !== undefined) {
-            const handler = await state.waitForHandler();
-            if (state.isDone() || handler === undefined) return { done: true as const };
-            state.recordJoined();
-            state.lateJobs.push(
-              acquireLateSpares({
-                options,
-                what,
-                wanted,
-                capped,
-                until,
-                alreadyHeld: held.length + 1,
-                initialExcept: [...except, name],
-                state,
-              })
-            );
-            await handler(workspace);
-            return { done: true as const };
-          }
-          return { value: await take([...held, workspace], [...except, name]) };
-        }
-      );
-    } catch (error: unknown) {
-      if (bodyPromise === undefined) throw error;
-      state.markDone();
-      const [bodyOutcome] = await Promise.allSettled([bodyPromise, ...state.lateJobs]);
-      if (isInterrupt(error)) throw error;
-      if (bodyOutcome.status === 'rejected') throw bodyOutcome.reason;
-      throw error;
-    }
-    if (bodyPromise !== undefined) {
-      return finishStartedBody({
-        spare,
-        name,
-        bodyPromise,
-        context: { options, what, wanted, capped, until, alreadyHeld: held.length, except, state },
-      });
-    }
-    if (!spare.taken) {
-      if (spare.name !== undefined) return passed(spare.name, spare.why ?? '');
-      // None is free: the gate works with the workspaces it has. A patch-mode project has one engine and says nothing.
-      if (spare.why !== undefined) {
-        logShortfall(what, held.length, wanted, spare.why, state.left);
-      }
-      return startBody([...held]);
-    }
-    // Left out only once its lease is released, so another command can take it.
-    if ('why' in spare.result) return passed(name, spare.result.why);
-    if ('done' in spare.result) return startBody([...held]);
-    return spare.result.value;
-  };
-  return take([], options.ownWorkspace === undefined ? [] : [options.ownWorkspace]);
+  if (options.pool !== undefined) return options.pool.use(wanted, what, body);
+  return withSparePool(options, wanted, what, (pool) => pool.use(wanted, what, body));
 }

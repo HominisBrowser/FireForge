@@ -18,16 +18,16 @@ import {
 import { withQuiet } from '../engine/hostLocks.js';
 import { runBrowser } from '../engine/run.js';
 import type { Workspace } from '../engine/workspace.js';
+import { mergeBase, resolveRevision } from '../git/repo.js';
 import { appendText, copyFile, ensureDir, exists, move, remove } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
-import { run } from '../kernel/process/spawn.js';
 import type { InTurn } from '../kernel/turns.js';
 import type { EngineReader } from '../lint/rule.js';
 import { checkoutEngine, mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
 import { type ControlSession, greenDispatches, runControl } from '../test/control.js';
 import { preflightControl } from '../test/controlDiff.js';
-import { type ControlRun, recordControlRun } from '../test/controlRecord.js';
+import { type ControlRun, type ControlRunInput, recordControlRun } from '../test/controlRecord.js';
 import { readTestDurations } from '../test/durations.js';
 import {
   gtestControlReport,
@@ -36,6 +36,7 @@ import {
   runGtest,
   runGtestControl,
 } from '../test/gtest.js';
+import { runValidator } from '../test/host.js';
 import { planTests, type TestPlan, type TestRequest } from '../test/plan.js';
 import { describeLostPref, lostPrefs } from '../test/prefPins.js';
 import {
@@ -45,7 +46,6 @@ import {
   lastFailure,
   runTests,
   type TestRunResult,
-  validatorEnvironment,
 } from '../test/run.js';
 import { controlReport, runReport, writeResults } from '../test/verdict.js';
 import { affectedTests } from './affected.js';
@@ -54,7 +54,13 @@ import { compareLaneScenes, compareRedLaneScenes, scenesDir, sceneSuffix } from 
 import { type PeakLoad, sampleLoad } from './hostLoad.js';
 import type { Failed } from './hostWatch.js';
 import { type ControlWay, controlWay } from './proofs.js';
-import type { Blocked, GateEntry, RunRecorder } from './record.js';
+import {
+  type Blocked,
+  DEEP_REF,
+  type GateEntry,
+  type RunRecorder,
+  VERIFIED_REF,
+} from './record.js';
 
 /** What the entries of one gate take turns in, whichever workspaces they run in. */
 export interface Turns {
@@ -62,6 +68,14 @@ export interface Turns {
   validator: InTurn;
   /** The runs that need the host's ports as they are: they follow each other before a host lock is asked. */
   ports: InTurn;
+}
+
+/** Collects passing overlay control runs to commit atomically once the worker verifies its engine tree. */
+export interface ControlWaveBatch {
+  /** Queues a passing overlay control run for batched recording at wave verification. */
+  deferRecord: (input: ControlRunInput, onRecorded?: (run: ControlRun) => void) => void;
+  /** Marks an entry ID whose gate pass should be persisted only after wave verification. */
+  markProvisional: (id: string) => void;
 }
 
 /** What the entries of one run share. */
@@ -108,6 +122,8 @@ export interface RunContext {
   reference?: string | undefined;
   /** Reads the highest mid-entry host load observed so far during this entry. */
   peakLoad?: (() => PeakLoad | undefined) | undefined;
+  /** Defers recording of passing overlay controls until the worker verifies its engine tree. */
+  waveBatch?: ControlWaveBatch | undefined;
 }
 
 /** How one declared entry came out. */
@@ -116,6 +132,8 @@ export interface Judged {
   detail: string;
   /** Set on a red that says nothing about the commit. */
   blocked?: Blocked | undefined;
+  /** True when a passing overlay control awaits wave-end engine-tree verification before persistence. */
+  provisional?: boolean | undefined;
   /** A negative control's outcome. */
   control?: GateEntry['control'];
   /** Where the green of a control's unmutated tests came from. */
@@ -314,8 +332,14 @@ async function validateRed(
   let exit: number | undefined;
   for (const { validate, env } of validators) {
     if (validate === undefined) continue;
-    info(`Validating the harness output: ${validate.command.join(' ')}`);
-    const status = await validated(context, validate, env);
+    const status = await runValidator(
+      context.workspace,
+      validate,
+      env ?? {},
+      'the harness output',
+      context.turns.validator
+    );
+    if (status === undefined) continue;
     exit = exit === undefined || exit === 0 ? status : exit;
   }
   return exit;
@@ -340,19 +364,6 @@ async function keepChunkLogs(result: TestRunResult, artifacts: string): Promise<
     }
   }
   return red.length === 0 ? '' : `, red in ${red.join(', ')}`;
-}
-
-/** Runs a validator in the gate's validator turn, printing what it prints, and gives its exit status. */
-async function validated(
-  { workspace, turns }: Pick<RunContext, 'workspace' | 'turns'>,
-  { command, cwd }: { command: readonly string[]; cwd: string },
-  env: Readonly<Record<string, string>> = {}
-): Promise<number> {
-  const [program = '', ...args] = command;
-  const judged = await turns.validator(() =>
-    run(program, args, { cwd, env: { ...env, ...validatorEnvironment(workspace) }, onLine: info })
-  );
-  return judged.exitCode;
 }
 
 /** How a lane runs a test, with its output directory in place of `{artifacts}`; its upload directory is made. */
@@ -483,6 +494,26 @@ function isolatedFlakeCandidates(result: TestRunResult): string[] | undefined {
   return failed.size > 0 && failed.size <= MAX_FLAKE_RERUN_FILES ? [...failed] : undefined;
 }
 
+/** Resolves the affected test set against the relevant gate ref; returns undefined when no base exists or the commit has no diff. */
+async function flakeAffectedSet(
+  project: Project,
+  deep: boolean,
+  headCommitOverride: string | undefined
+): Promise<Set<string> | undefined> {
+  const baseRef = deep ? DEEP_REF : VERIFIED_REF;
+  const target = await resolveRevision(project.root, baseRef, 'commit').catch(() => undefined);
+  if (target === undefined) return undefined;
+  const headCommit =
+    headCommitOverride ??
+    (await resolveRevision(project.root, 'HEAD', 'commit').catch(() => undefined));
+  if (headCommit === undefined) return undefined;
+  const since = await mergeBase(project.root, headCommit, target).catch(() => undefined);
+  // Fail closed when no merge-base exists or the diff against the relevant gate ref is empty.
+  if (since === undefined || since === headCommit) return undefined;
+  const affected = await affectedTests(project, { since });
+  return new Set(affected.tests.map((test) => test.path));
+}
+
 /**
  * When a non-scene full-gate lane fails only in a small set of untouched test
  * files while host load peaked above 2x CPUs, reruns each failing file once in
@@ -502,24 +533,29 @@ async function tryHighLoadFlakeRerun(
     turns: Turns;
   }
 ): Promise<{ recovered?: string[]; failedRerun?: string }> {
-  if (declared.scenes !== undefined || project.config.gate?.flakeRerunOnLoad === false) return {};
-  if (result.reason !== 'test-failures') return {};
-  if (result.validateExit !== undefined && result.validateExit !== 0) return {};
+  if (
+    id.startsWith('stress:') ||
+    declared.scenes !== undefined ||
+    project.config.gate?.flakeRerunOnLoad === false ||
+    result.reason !== 'test-failures' ||
+    (result.validateExit !== undefined && result.validateExit !== 0)
+  ) {
+    return {};
+  }
   const failedFiles = isolatedFlakeCandidates(result);
-  if (failedFiles === undefined) return {};
-  const sample = sampleLoad();
-  if (sample === undefined) return {};
+  const sample = failedFiles === undefined ? undefined : sampleLoad();
+  if (failedFiles === undefined || sample === undefined) return {};
   const peakValue = Math.max(sample.load, context.peakLoad?.()?.load ?? 0);
   if (peakValue <= FLAKE_RERUN_LOAD_FACTOR * sample.cpus) return {};
-  // Only rerun files provably outside the commit's affected test set.
-  let affectedSet: Set<string>;
+  let affectedSet: Set<string> | undefined;
   try {
-    const affected = await affectedTests(project);
-    affectedSet = new Set(affected.tests.map((test) => test.path));
+    affectedSet = await flakeAffectedSet(project, declared.deep, context.head?.commit);
   } catch {
     return {};
   }
-  if (failedFiles.some((file) => affectedSet.has(file))) return {};
+  if (affectedSet === undefined || failedFiles.some((file) => affectedSet.has(file))) {
+    return {};
+  }
   const recovered: string[] = [];
   for (let i = 0; i < failedFiles.length; i += 1) {
     const file = failedFiles[i] ?? '';
@@ -882,10 +918,21 @@ function gtestControl(project: Project, declared: Control): Declared['run'] {
   };
 }
 
-function control(project: Project, declared: Control, way: ControlWay): Declared['run'] {
+function control(
+  project: Project,
+  declared: Control,
+  way: ControlWay,
+  cachedPlan?: (workspace: Workspace) => Promise<TestPlan>
+): Declared['run'] {
   if (declared.gtest !== undefined) return gtestControl(project, declared);
-  return async ({ workspace, waitMs, session, source, head, proofs, reference }, artifacts) => {
-    const plan = await controlPlan(workspace, way, declared, artifacts);
+  return async (
+    { workspace, waitMs, session, source, head, proofs, reference, waveBatch },
+    artifacts
+  ) => {
+    const plan =
+      cachedPlan !== undefined
+        ? await cachedPlan(workspace)
+        : await controlPlan(workspace, way, declared, artifacts);
     const diff = join(project.root, declared.diff);
     const result = await runControl(
       workspace,
@@ -909,7 +956,7 @@ function control(project: Project, declared: Control, way: ControlWay): Declared
         blocked: 'inconclusive',
       };
     }
-    const recorded = await recordControlRun(project, {
+    const recordInput: ControlRunInput = {
       source,
       id: declared.id,
       diff,
@@ -921,13 +968,24 @@ function control(project: Project, declared: Control, way: ControlWay): Declared
       result,
       against: head,
       share: proofs === undefined ? 'now' : 'later',
-    });
-    if (recorded !== undefined) proofs?.push(recorded);
+    };
+    const provisional =
+      waveBatch !== undefined && result.via === 'overlay' && result.outcome === 'caught';
+    if (provisional) {
+      waveBatch.deferRecord(recordInput, (recorded) => {
+        proofs?.push(recorded);
+      });
+      waveBatch.markProvisional(`control:${declared.id}`);
+    } else {
+      const recorded = await recordControlRun(project, recordInput);
+      if (recorded !== undefined) proofs?.push(recorded);
+    }
     await writeResults(join(artifacts, 'results.json'), controlReport(result).document);
     return {
       pass: result.outcome === 'caught',
       detail: result.why === undefined ? result.outcome : `${result.outcome}: ${result.why}`,
       control: result.outcome,
+      ...(provisional ? { provisional: true } : {}),
       ...(result.baselineFrom === undefined ? {} : { baseline: result.baselineFrom }),
       ...(result.via === undefined ? {} : { via: result.via }),
       ...(result.outcome === 'inconclusive' ? { blocked: 'inconclusive' as const } : {}),
@@ -953,11 +1011,14 @@ function smoke(
     });
     const started = `smoke start of ${declared.smokeExit}s`;
     if (declared.validate === undefined) return { pass: true, detail: started };
-    const exit = await validated(
-      { workspace, turns },
-      validator(project, declared.validate, artifacts)
+    const exit = await runValidator(
+      workspace,
+      validator(project, declared.validate, artifacts),
+      {},
+      'the smoke output',
+      turns.validator
     );
-    return exit === 0
+    return exit === 0 || exit === undefined
       ? { pass: true, detail: started }
       : { pass: false, detail: `${started}; its validator exited ${exit}` };
   };
@@ -1005,15 +1066,28 @@ export function declaredEntries(project: Project): Declared[] {
     })),
     ...(gate?.controls ?? []).map((entry) => {
       const way = controlWay(gate, entry);
+      const staticPlan =
+        entry.gtest === undefined && (way.lane === undefined || !usesArtifacts(way.lane));
+      const planCache = new Map<string, Promise<TestPlan>>();
+      const cachedPlan = staticPlan
+        ? (workspace: Workspace): Promise<TestPlan> => {
+            const existing = planCache.get(workspace.engineDir);
+            if (existing !== undefined) return existing;
+            const pending = controlPlan(workspace, way, entry, '').catch((error: unknown) => {
+              planCache.delete(workspace.engineDir);
+              throw error;
+            });
+            planCache.set(workspace.engineDir, pending);
+            return pending;
+          }
+        : undefined;
       return {
         id: `control:${entry.id}`,
         deep: entry.deep,
         ...(way.headed ? { headed: true } : {}),
-        run: control(project, entry, way),
+        run: control(project, entry, way, cachedPlan),
         // A plan that names the control's output directory (or a gtest control) is made only when the control runs.
-        ...(entry.gtest !== undefined || (way.lane !== undefined && usesArtifacts(way.lane))
-          ? {}
-          : { plan: (workspace: Workspace) => controlPlan(workspace, way, entry, '') }),
+        ...(cachedPlan === undefined ? {} : { plan: cachedPlan }),
         preflight: async () => {
           if (entry.gtest !== undefined) planGtest({ filters: [entry.gtest] });
           engine ??= checkoutEngine(project).catch((error: unknown) => {

@@ -4,17 +4,8 @@ import type { CommandContext } from '../cli/context.js';
 import type { Workspace } from '../engine/workspace.js';
 import { loadFurnaceConfig } from '../furnace/config.js';
 import { type DeploymentResult, deploymentStatus } from '../furnace/deploy.js';
-import { componentDiff } from '../furnace/diff.js';
 import type { EditResult } from '../furnace/edit.js';
-import {
-  createComponent,
-  overrideComponent,
-  removeComponent,
-  renameComponent,
-  updateTypingFiles,
-} from '../furnace/operations.js';
-import { TEST_STYLES } from '../furnace/scaffold.js';
-import { typingDrift } from '../furnace/typing.js';
+import { typingDrift, updateTypingFiles } from '../furnace/typing.js';
 import { validateComponents, validationPasses } from '../furnace/validate.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { trackedFiles } from '../mode/tracked.js';
@@ -79,42 +70,6 @@ function reportDeployment(ctx: CommandContext, result: DeploymentResult, dry: bo
   if (!result.changed) ctx.out.line('Components are current.');
   ctx.out.json({ ...result, dryRun: dry });
 }
-
-const create = defineCommand({
-  name: 'create',
-  summary: 'Create a custom component',
-  args: { name: arg.string('Tag of the new element, such as moz-my-widget') },
-  options: {
-    description: opt.string('What the component is', { short: 'd', valueName: 'text' }),
-    localized: opt.flag('Give it its own Fluent file'),
-    sharedFtl: opt.string('Share this existing feature Fluent file instead (implies --localized)', {
-      valueName: 'path',
-    }),
-    register: opt.flag('Register the element in customElements.js when deployed', {
-      negatable: true,
-      default: true,
-    }),
-    compose: opt.list('A component it renders inside its template', { valueName: 'tag' }),
-    tests: opt.enum(TEST_STYLES, 'Scaffold a test in this harness'),
-    dryRun,
-    ...lockOptions,
-  },
-  json: true,
-  run: async (ctx, { name }, opts) => {
-    const { project, tracked } = await target(ctx);
-    const result = await createComponent(project, tracked, name, {
-      ...(opts.description === undefined ? {} : { description: opts.description }),
-      localized: opts.localized,
-      ...(opts.sharedFtl === undefined ? {} : { sharedFtl: opts.sharedFtl }),
-      register: opts.register,
-      composes: opts.compose,
-      ...(opts.tests === undefined ? {} : { tests: opts.tests }),
-      dryRun: opts.dryRun,
-      waitMs: lockWaitMs(opts.waitLock),
-    });
-    reportEdit(ctx, result, opts.dryRun);
-  },
-});
 
 const apply = defineCommand({
   name: 'apply',
@@ -233,81 +188,9 @@ const types = defineCommand({
   },
 });
 
-const diff = defineCommand({
-  name: 'diff',
-  summary:
-    'Show how components differ from their deployed copy (custom) or the stock files (override), and what a deployment would remove',
-  args: { name: arg.string('Only this component', { optional: true }) },
-  options: { ...workspaceOptions },
-  run: async (ctx, { name }, opts) => {
-    const { project } = await target(ctx);
-    ctx.out.write(
-      await inWorkspace(project, 'diff', opts, (workspace) =>
-        componentDiff(project, workspace, name)
-      )
-    );
-  },
-});
-
-const rename = defineCommand({
-  name: 'rename',
-  summary: 'Rename a component, its files, its tests and every reference to it',
-  args: { from: arg.string('Current name'), to: arg.string('New name') },
-  options: { dryRun, ...lockOptions },
-  json: true,
-  run: async (ctx, { from, to }, opts) => {
-    const { project, tracked } = await target(ctx);
-    const options = { dryRun: opts.dryRun, waitMs: lockWaitMs(opts.waitLock) };
-    reportEdit(ctx, await renameComponent(project, tracked, from, to, options), opts.dryRun);
-  },
-});
-
-const remove = defineCommand({
-  name: 'remove',
-  summary: 'Remove a component, its tests and its furnace.json entry',
-  args: { name: arg.string('The component') },
-  options: { dryRun, ...lockOptions },
-  json: true,
-  run: async (ctx, { name }, opts) => {
-    const { project, tracked } = await target(ctx);
-    const options = { dryRun: opts.dryRun, waitMs: lockWaitMs(opts.waitLock) };
-    reportEdit(ctx, await removeComponent(project, tracked, name, options), opts.dryRun);
-  },
-});
-
-const override = defineCommand({
-  name: 'override',
-  summary: 'Start overriding a stock component with a copy in components/overrides/',
-  args: { name: arg.string('The stock component, such as moz-button') },
-  options: {
-    description: opt.string('Why it is overridden', { short: 'd', valueName: 'text' }),
-    cssOnly: opt.flag('Copy and deploy only its stylesheets'),
-    from: opt.string(
-      'Engine directory of the stock component (default toolkit/content/widgets/<name>)',
-      { valueName: 'dir' }
-    ),
-    dryRun,
-    ...workspaceOptions,
-  },
-  json: true,
-  run: async (ctx, { name }, opts) => {
-    const { project, tracked } = await target(ctx);
-    const result = await inWorkspace(project, 'override', opts, (workspace) =>
-      overrideComponent(project, tracked, workspace, name, {
-        ...(opts.description === undefined ? {} : { description: opts.description }),
-        cssOnly: opts.cssOnly,
-        ...(opts.from === undefined ? {} : { from: opts.from }),
-        dryRun: opts.dryRun,
-        waitMs: lockWaitMs(opts.waitLock),
-      })
-    );
-    reportEdit(ctx, result, opts.dryRun);
-  },
-});
-
 export const furnace = defineCommand({
   name: 'furnace',
-  summary: 'Create, deploy and validate UI components',
+  summary: 'Deploy, type-check and validate UI components',
   group: 'Components',
-  subcommands: [create, apply, status, validate, types, diff, rename, remove, override],
+  subcommands: [apply, status, validate, types],
 });

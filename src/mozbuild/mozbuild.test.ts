@@ -2,7 +2,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  addToMozBuildList,
   findMozBuildLists,
   mozBuildChangesInstallsOnly,
   mozBuildEntryChanges,
@@ -10,7 +9,6 @@ import {
   mozBuildSortViolations,
   mozBuildTestManifests,
   parseMozBuild,
-  removeFromMozBuildList,
 } from './mozbuild.js';
 
 /** Whether a list of `variable` the selector allows holds `value`. */
@@ -93,9 +91,6 @@ describe('parseMozBuild', () => {
       ['EXTRA_JS_MODULES', true],
       ['XPIDL_SOURCES', false],
     ]);
-    expect(() => addToMozBuildList(text, 'EXTRA_JS_MODULES', 'New.sys.mjs')).toThrow(
-      /No list assigned to EXTRA_JS_MODULES/
-    );
   });
 
   it('does not read brackets or quotes inside comments and strings as structure', () => {
@@ -179,217 +174,6 @@ describe('queries', () => {
       'OTHER += ["Owned.sys.mjs"]\nEXTRA_JS_MODULES += []\nEXTRA_JS_MODULES += ["Real.sys.mjs"] # retained\n';
     expect(contains(css, 'EXTRA_JS_MODULES', 'Real.sys.mjs')).toBe(true);
     expect(contains(css, 'EXTRA_JS_MODULES', 'Owned.sys.mjs')).toBe(false);
-  });
-});
-
-describe('addToMozBuildList', () => {
-  it('inserts case-insensitively, as mozbuild orders', () => {
-    const text = lines('EXTRA_JS_MODULES += [', '    "HomesteadAppMenuIntegration.sys.mjs",', ']');
-    const placed = addToMozBuildList(
-      text,
-      'EXTRA_JS_MODULES',
-      'HomesteadAppearanceController.sys.mjs'
-    );
-    expect(placed.text).toBe(
-      lines(
-        'EXTRA_JS_MODULES += [',
-        '    "HomesteadAppearanceController.sys.mjs",',
-        '    "HomesteadAppMenuIntegration.sys.mjs",',
-        ']'
-      )
-    );
-    expect(placed.line).toBe(1);
-  });
-
-  it('reports the entry it follows and copies indentation and quotes', () => {
-    const text = lines(
-      'if X:',
-      '    EXTRA_JS_MODULES += [',
-      "        'A.sys.mjs',",
-      "        'C.sys.mjs',",
-      '    ]'
-    );
-    const placed = addToMozBuildList(text, 'EXTRA_JS_MODULES', 'B.sys.mjs', { conditional: true });
-    expect(placed.text.split('\n')[3]).toBe("        'B.sys.mjs',");
-    expect(placed.previous).toBe("'A.sys.mjs',");
-  });
-
-  it('appends when the list is not sorted', () => {
-    const text = lines('DIRS += [', '    "zebra",', '    "alpha",', ']');
-    expect(addToMozBuildList(text, 'DIRS', 'mid').text).toBe(
-      lines('DIRS += [', '    "zebra",', '    "alpha",', '    "mid",', ']')
-    );
-  });
-
-  it('adds the missing comma after a last item that lacks one', () => {
-    const text = lines('DIRS += [', '    "a",', '    "b"', ']');
-    expect(addToMozBuildList(text, 'DIRS', 'c').text).toBe(
-      lines('DIRS += [', '    "a",', '    "b",', '    "c",', ']')
-    );
-  });
-
-  it('expands a one-line list into the multi-line shape', () => {
-    expect(
-      addToMozBuildList('EXTRA_JS_MODULES += []\n', 'EXTRA_JS_MODULES', 'First.sys.mjs').text
-    ).toBe(lines('EXTRA_JS_MODULES += [', '    "First.sys.mjs",', ']'));
-    expect(addToMozBuildList('X += ["b.js", "d.js"] # note\n', 'X', 'c.js').text).toBe(
-      lines('X += [', '    "b.js",', '    "c.js",', '    "d.js",', '] # note')
-    );
-    expect(
-      addToMozBuildList('  FOO["k"] += ["a"]\n', 'FOO["k"]', 'b', { conditional: true }).text
-    ).toBe(lines('  FOO["k"] += [', '      "a",', '      "b",', '  ]'));
-  });
-
-  it('fills an empty multi-line list', () => {
-    expect(addToMozBuildList('X += [\n]\n', 'X', 'a').text).toBe('X += [\n    "a",\n]\n');
-  });
-
-  it('keeps a comment attached to the item below it', () => {
-    const text = lines('X += [', '    "a",', '    # explains c', '    "c",', ']');
-    expect(addToMozBuildList(text, 'X', 'b').text).toBe(
-      lines('X += [', '    "a",', '    "b",', '    # explains c', '    "c",', ']')
-    );
-  });
-
-  it('changes nothing for an item already present', () => {
-    const text = lines('X += [', '    "a",', ']');
-    expect(addToMozBuildList(text, 'X', 'a')).toEqual({ text, changed: false, line: 1 });
-  });
-
-  it('refuses a missing list unless asked to create it', () => {
-    expect(() => addToMozBuildList('Y += ["a"]\n', 'X', 'a')).toThrow(/No list assigned to X/);
-    expect(addToMozBuildList('Y += ["a"]\n', 'X', 'a', { create: true }).text).toBe(
-      lines('Y += ["a"]', '', 'X += [', '    "a",', ']')
-    );
-    expect(addToMozBuildList('', 'X', 'a', { create: true }).text).toBe(
-      lines('X += [', '    "a",', ']')
-    );
-  });
-
-  it('refuses two candidate lists and takes the line option to choose', () => {
-    const text = lines('X += []', 'X += ["b"]');
-    expect(() => addToMozBuildList(text, 'X', 'a')).toThrow(/several places/);
-    expect(addToMozBuildList(text, 'X', 'a', { line: 1 }).text).toContain('"a"');
-  });
-
-  it('chooses the unconditional list when a conditional one exists too', () => {
-    const text = lines('X += [', '    "a",', ']', 'if Y:', '    X += [', '        "z",', '    ]');
-    expect(addToMozBuildList(text, 'X', 'b').text.split('\n').slice(0, 4)).toEqual([
-      'X += [',
-      '    "a",',
-      '    "b",',
-      ']',
-    ]);
-  });
-
-  it('refuses a list holding anything but quoted strings, one-line or multi-line', () => {
-    const foreign: [string, string][] = [
-      ['EXTRA_JS_MODULES += [generated_module, "existing.sys.mjs"]\n', 'generated_module'],
-      ['EXTRA_JS_MODULES += [f("nested.sys.mjs"), "b.sys.mjs"]\n', 'f("nested.sys.mjs")'],
-      ['EXTRA_JS_MODULES += ["a.sys.mjs" "b.sys.mjs"]\n', '"b.sys.mjs"'],
-      ['EXTRA_JS_MODULES += ["a.sys.mjs", *more]\n', '*more'],
-      ['EXTRA_JS_MODULES += ["a.sys.mjs", "b.sys.mjs" if X else "c.sys.mjs"]\n', 'if'],
-      ['EXTRA_JS_MODULES += [\n    "a.sys.mjs",\n    generated,\n]\n', 'generated'],
-      ['EXTRA_JS_MODULES += [\n    "a.sys.mjs",\n    ["nested"],\n]\n', '["nested"'],
-    ];
-    for (const [text, shown] of foreign) {
-      expect(() => addToMozBuildList(text, 'EXTRA_JS_MODULES', 'new.sys.mjs')).toThrow(
-        /not a plain quoted string/
-      );
-      expect(() => addToMozBuildList(text, 'EXTRA_JS_MODULES', 'new.sys.mjs')).toThrow(
-        expect.objectContaining({
-          message: expect.stringContaining(JSON.stringify(shown)) as unknown,
-        })
-      );
-    }
-  });
-
-  it('still adds to a list of quoted strings with comments, and keeps each literal as written', () => {
-    expect(
-      addToMozBuildList(
-        `EXTRA_JS_MODULES += ['b.sys.mjs', "a\\\\.sys.mjs"]  # keep, [x]\n`,
-        'EXTRA_JS_MODULES',
-        'c.sys.mjs'
-      ).text
-    ).toBe(
-      lines(
-        'EXTRA_JS_MODULES += [',
-        `    'b.sys.mjs',`,
-        '    "a\\\\.sys.mjs",',
-        `    'c.sys.mjs',`,
-        ']  # keep, [x]'
-      )
-    );
-  });
-
-  it('does not take an item already present from a list it cannot otherwise edit', () => {
-    const text = 'EXTRA_JS_MODULES += [generated, "a.sys.mjs"]\n';
-    expect(addToMozBuildList(text, 'EXTRA_JS_MODULES', 'a.sys.mjs').changed).toBe(false);
-  });
-
-  it('refuses a value with a quote, a backslash or a line break', () => {
-    for (const value of ['a"b.sys.mjs', 'a\\b.sys.mjs', 'a\nb.sys.mjs']) {
-      expect(() =>
-        addToMozBuildList('EXTRA_JS_MODULES += [\n    "a.sys.mjs",\n]\n', 'EXTRA_JS_MODULES', value)
-      ).toThrow(/does not write into a manifest/);
-      expect(() => addToMozBuildList('', 'EXTRA_JS_MODULES', value, { create: true })).toThrow(
-        /does not write into a manifest/
-      );
-    }
-  });
-
-  it('keeps CRLF line endings', () => {
-    const text = 'X += [\r\n    "a",\r\n]\r\n';
-    expect(addToMozBuildList(text, 'X', 'b').text).toBe('X += [\r\n    "a",\r\n    "b",\r\n]\r\n');
-  });
-
-  it('reports the line of the entry it wrote, in a long, expanded and created list alike', () => {
-    const cases: [string, Parameters<typeof addToMozBuildList>[3]][] = [
-      [lines('X += [', '    "b.js",', ']'), {}],
-      ['X += ["b.js"]\n', {}],
-      ['Y += ["b.js"]\n', { create: true }],
-    ];
-    for (const [text, options] of cases) {
-      const placed = addToMozBuildList(text, 'X', 'c.js', options);
-      expect(placed.text.split('\n')[placed.line]?.trim()).toBe('"c.js",');
-    }
-  });
-
-  it('refuses a list with an item sharing its line with other code', () => {
-    expect(() => addToMozBuildList('X += ["A.js"\n]\n', 'X', 'B.js')).toThrow(/sharing its line/);
-  });
-
-  it('keeps the bytes after the last statement when it creates a list', () => {
-    expect(addToMozBuildList('Y += []\r\n  ', 'X', 'a', { create: true }).text).toBe(
-      'Y += []\r\n\r\nX += [\r\n    "a",\r\n]\r\n  '
-    );
-  });
-});
-
-describe('removeFromMozBuildList', () => {
-  const text = lines('X += [', '    "a",', '    "b",', '    "c",', ']', 'Y += ["p", "q", "r"]');
-
-  it('removes an item that is alone on its line along with the line', () => {
-    expect(removeFromMozBuildList(text, 'X', 'b').text).toBe(
-      lines('X += [', '    "a",', '    "c",', ']', 'Y += ["p", "q", "r"]')
-    );
-  });
-
-  it('removes an item sharing its line with a neighbouring comma', () => {
-    expect(removeFromMozBuildList(text, 'Y', 'q').text).toContain('Y += ["p", "r"]');
-    expect(removeFromMozBuildList(text, 'Y', 'r').text).toContain('Y += ["p", "q"]');
-    expect(removeFromMozBuildList(text, 'Y', 'p').text).toContain('Y += ["q", "r"]');
-  });
-
-  it('is a no-op for an absent item', () => {
-    expect(removeFromMozBuildList(text, 'X', 'zzz')).toEqual({ text, changed: false });
-  });
-
-  it('refuses a list that holds an expression, which removing an item would break', () => {
-    const conditional = 'X += ["a.toml" if enabled else "b.toml"]\n';
-    expect(() => removeFromMozBuildList(conditional, 'X', 'a.toml')).toThrow(
-      /not a plain quoted string/
-    );
   });
 });
 

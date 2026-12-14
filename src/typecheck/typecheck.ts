@@ -28,6 +28,7 @@ import {
 import { hash } from '../kernel/hash.js';
 import { type JsonObject, readJsonIfExists, writeJson } from '../kernel/json.js';
 import { s } from '../kernel/schema.js';
+import { pruneCache } from '../lint/cache.js';
 import type { EngineReader, Finding } from '../lint/rule.js';
 import { checkOwnedTypes } from '../lint/run.js';
 import {
@@ -55,6 +56,8 @@ export interface TypecheckRequest {
   readonly cacheDir?: string;
   /** Projects to check instead of `typecheck.projects`, with the block's other settings. */
   readonly projects?: readonly string[];
+  /** Owned-file checkJs findings already computed by a prior lint step in the same run. */
+  readonly ownedFindings?: readonly Finding[];
 }
 
 /** One diagnostic of a project. */
@@ -85,7 +88,7 @@ export interface TypecheckReport {
 }
 
 /** The projects of a run and the settings they share. */
-export function projectsOf(request: TypecheckRequest): {
+function projectsOf(request: TypecheckRequest): {
   projects: readonly string[];
   settings: Omit<TypecheckConfig, 'projects'> | undefined;
 } {
@@ -105,7 +108,7 @@ export function projectsOf(request: TypecheckRequest): {
  *
  * @param request - The project directory and the engine
  */
-export async function projectLayout(
+async function projectLayout(
   request: Pick<TypecheckRequest, 'projectRoot' | 'engineDir'>
 ): Promise<string> {
   const { projectRoot, engineDir } = request;
@@ -136,7 +139,7 @@ export async function projectLayout(
  * @param layout - From {@link projectLayout}
  * @param path - A path as configured or typed
  */
-export function resolveProjectPath(layout: string, path: string): string {
+function resolveProjectPath(layout: string, path: string): string {
   if (isAbsolute(path)) return path;
   const named = configuredPath(path);
   return named.tree === 'engine' ? join(layout, 'engine', named.path) : join(layout, named.path);
@@ -150,7 +153,7 @@ export function resolveProjectPath(layout: string, path: string): string {
  * @param layout - From {@link projectLayout}
  * @param file - An absolute path
  */
-export function displayPath(
+function displayPath(
   request: Pick<TypecheckRequest, 'projectRoot' | 'engineDir'>,
   layout: string,
   file: string
@@ -170,7 +173,7 @@ export function displayPath(
  * @param settings - The `typecheck` block
  * @param project - The project as configured or given
  */
-export function projectShim(
+function projectShim(
   settings: Omit<TypecheckConfig, 'projects'> | undefined,
   project: string
 ): string | undefined {
@@ -221,7 +224,7 @@ function diagnosticIssue(
 }
 
 /** Reads and parses a project's jsconfig, or explains why it cannot be. */
-export function parseProject(
+function parseProject(
   ts: TypeScript,
   configFile: string
 ):
@@ -246,7 +249,7 @@ export function parseProject(
  *
  * @param parsed - The parsed project
  */
-export function optsOut(parsed: import('typescript').ParsedCommandLine): boolean {
+function optsOut(parsed: import('typescript').ParsedCommandLine): boolean {
   return parsed.options.checkJs === false;
 }
 
@@ -267,13 +270,13 @@ const projectCacheSchema = s.object({
 });
 
 async function readProjectCache(
-  cacheDir: string | undefined,
+  projectCacheDir: string | undefined,
   key: string,
   project: string
 ): Promise<ProjectResult | undefined> {
-  if (cacheDir === undefined) return undefined;
+  if (projectCacheDir === undefined) return undefined;
   const cached = await readJsonIfExists(
-    join(cacheDir, 'projects', `${key}.json`),
+    join(projectCacheDir, `${key}.json`),
     projectCacheSchema
   ).catch(() => undefined);
   if (cached === undefined) return undefined;
@@ -285,13 +288,13 @@ async function readProjectCache(
 }
 
 async function writeProjectCache(
-  cacheDir: string | undefined,
+  projectCacheDir: string | undefined,
   key: string,
   result: ProjectResult,
   inputs: Record<string, string>
 ): Promise<void> {
-  if (cacheDir === undefined) return;
-  await writeJson(join(cacheDir, 'projects', `${key}.json`), {
+  if (projectCacheDir === undefined) return;
+  await writeJson(join(projectCacheDir, `${key}.json`), {
     version: 1,
     filesChecked: result.filesChecked,
     inputs,
@@ -416,6 +419,12 @@ export async function runTypecheck(request: TypecheckRequest): Promise<Typecheck
   if (projects.length > 0) {
     const ts = await loadTypeScript();
     const layout = await projectLayout(request);
+    // Scope project caches per engine directory so pruning never wipes another pool workspace's cache.
+    const projectCacheDir =
+      request.cacheDir === undefined
+        ? undefined
+        : join(request.cacheDir, 'projects', hash(request.engineDir).slice(0, 16));
+    const usedProjectKeys = new Set<string>();
     for (const project of projects) {
       const configFile = resolveProjectPath(layout, project);
       if (!(await exists(configFile))) {
@@ -462,6 +471,7 @@ export async function runTypecheck(request: TypecheckRequest): Promise<Typecheck
         continue;
       }
       const { parsed } = read;
+      const hasConfigErrors = parsed.errors.length > 0;
       // Include resolved options (covering `extends` chains) and matched file list (covering added/removed files).
       const cacheKey = hash(
         JSON.stringify([
@@ -475,22 +485,31 @@ export async function runTypecheck(request: TypecheckRequest): Promise<Typecheck
           [...parsed.fileNames].sort(),
         ])
       );
-      const cached = await readProjectCache(request.cacheDir, cacheKey, project);
-      if (cached !== undefined) {
-        results.push(cached);
-        continue;
+      if (!hasConfigErrors) {
+        usedProjectKeys.add(cacheKey);
+        const cached = await readProjectCache(projectCacheDir, cacheKey, project);
+        if (cached !== undefined) {
+          results.push(cached);
+          continue;
+        }
       }
       const checked = checkProject(runInfo, configFile, parsed);
       results.push(checked.result);
-      if (checked.cacheable) {
-        await writeProjectCache(request.cacheDir, cacheKey, checked.result, checked.inputs);
+      if (checked.cacheable && !hasConfigErrors) {
+        await writeProjectCache(projectCacheDir, cacheKey, checked.result, checked.inputs);
       }
     }
+    if (projectCacheDir !== undefined && request.projects === undefined) {
+      await pruneCache(projectCacheDir, usedProjectKeys);
+    }
   }
-  const owned = await checkOwnedTypes(request.changes, request.engine, request.config, {
-    projectRoot: request.projectRoot,
-    ...(request.cacheDir === undefined ? {} : { cacheDir: request.cacheDir }),
-  });
+  const owned =
+    request.ownedFindings !== undefined
+      ? [...request.ownedFindings]
+      : await checkOwnedTypes(request.changes, request.engine, request.config, {
+          projectRoot: request.projectRoot,
+          ...(request.cacheDir === undefined ? {} : { cacheDir: request.cacheDir }),
+        });
   return { projects: results, owned };
 }
 

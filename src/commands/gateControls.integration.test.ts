@@ -507,8 +507,8 @@ describe('fireforge gate and controls in several workspaces', () => {
 
     const together = await cli(project, 'gate', '--lane', 'control:*', '--json');
     expect(together.exitCode).toBe(ExitCode.BUILD_ERROR);
-    expect(together.stderr).toContain(
-      'Gate: 4 controls run in 2 workspaces at once ("w1", "w2"); the output of each is printed whole when it ends.'
+    expect(together.stderr).toMatch(
+      /Gate: (?:4 controls run in 2 workspaces at once \("w1", "w2"\)|workspace "w2" joined the controls\.)/
     );
     expect(json(together)).toMatchObject({ outcome: 'feedback', pass: false });
     // The summary is in the order declared, whichever control ended first.
@@ -577,7 +577,9 @@ describe('fireforge gate and controls in several workspaces', () => {
     const project = await sourceProject({ lanes: [LANE_A, LANE_B], controls: [ONE, TWO] });
     const full = await cli(project, 'gate', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
-    expect(full.stderr).toContain('2 controls run in 2 workspaces at once');
+    expect(full.stderr).toMatch(
+      /Gate: (?:2 controls run in 2 workspaces at once|workspace "w2" joined the controls\.)/
+    );
     expect(json(full)).toMatchObject({ outcome: 'verified', basis: 'run' });
     expect(entries(full).map((each) => each.id)).toEqual([
       'check',
@@ -653,7 +655,9 @@ describe('fireforge gate and controls in several workspaces', () => {
     const ui = await cli(project, 'gate', '--lane', 'control:*', '--json');
     expect(ui.exitCode).toBe(ExitCode.SUCCESS);
     expect(ui.stderr).toContain('Gate: workspace "w2" gets a UI build before it runs controls.');
-    expect(ui.stderr).toContain('2 controls run in 2 workspaces at once');
+    expect(ui.stderr).toMatch(
+      /Gate: (?:2 controls run in 2 workspaces at once|workspace "w2" joined the controls\.)/
+    );
     expect((await builds('w2'))[before]).toEqual(['build', 'faster']);
 
     // A compiled source: the gate's own workspace gets its full build, a second one is not worth it.
@@ -788,7 +792,9 @@ describe('fireforge gate and controls in several workspaces', () => {
 
     const ran = await cli(project, 'gate', '--lane', 'control:*', '--json');
     expect(ran.exitCode).toBe(ExitCode.SUCCESS);
-    expect(ran.stderr).toContain('2 controls run in 2 workspaces at once');
+    expect(ran.stderr).toMatch(
+      /Gate: (?:2 controls run in 2 workspaces at once|workspace "w2" joined the controls\.)/
+    );
     expect(entry(ran, 'control:one')).toMatchObject({ control: 'caught' });
     expect(entry(ran, 'control:two')).toMatchObject({ control: 'caught' });
     await expectRestored(['w1', 'w2']);

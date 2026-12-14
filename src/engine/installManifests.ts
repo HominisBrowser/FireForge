@@ -26,6 +26,7 @@ import {
   readText,
   readTextIfExists,
   realPath,
+  remove,
   toPosixPath,
   touchFile,
   walkFiles,
@@ -443,25 +444,43 @@ export async function ensureTestManifests(
   await installTestSymlinks(workspace.engineDir, workspace.objDir, paths);
 }
 
+/** Ensures `dest` is a symlink pointing to `sourceAbs`, repairing dangling or stale links. */
+async function ensureSymlink(sourceAbs: string, dest: string): Promise<boolean> {
+  if (await linksTo(dest, sourceAbs)) return true;
+  const info = await pathInfo(dest);
+  if (info !== undefined) {
+    if (info.kind !== 'symlink') return true;
+    await remove(dest).catch(() => undefined);
+  }
+  try {
+    await createSymlink(sourceAbs, dest);
+    return true;
+  } catch {
+    return linksTo(dest, sourceAbs);
+  }
+}
+
 /** Ensures one pattern entry (type 5 symlink or type 6 copy) is installed on disk. */
 async function ensurePatternInstalled(
   engineDir: string,
   pattern: PatternInstall
 ): Promise<boolean> {
   if (pattern.destination === undefined) return true;
-  if (!pattern.symlink) return exists(pattern.destination);
   const baseAbs = join(engineDir, pattern.base);
   if (!(await exists(baseAbs))) return true;
+  if (!pattern.symlink) {
+    // Copy-pattern completeness cannot be guaranteed without verifying every matching source file.
+    for (const rel of await walkFiles(baseAbs)) {
+      if (!pattern.pattern.test(rel)) continue;
+      if ((await pathInfo(join(pattern.destination, rel))) === undefined) return false;
+    }
+    return exists(pattern.destination);
+  }
   let ready = true;
   for (const rel of await walkFiles(baseAbs)) {
     if (!pattern.pattern.test(rel)) continue;
     const dest = join(pattern.destination, rel);
-    if (await exists(dest)) continue;
-    try {
-      await createSymlink(join(baseAbs, rel), dest);
-    } catch {
-      if (!(await exists(dest))) ready = false;
-    }
+    if (!(await ensureSymlink(join(baseAbs, rel), dest))) ready = false;
   }
   return ready;
 }
@@ -503,18 +522,13 @@ export async function installTestSymlinks(
   for (const [sourceRel, installs] of loaded.index.files) {
     for (const install of installs) {
       if (install.destination === undefined || !inScope(toPosixPath(install.destination))) continue;
-      if (await exists(install.destination)) continue;
       if (!install.symlink) {
-        allReady = false;
+        if (!(await exists(install.destination))) allReady = false;
         continue;
       }
       const sourceAbs = join(engineDir, sourceRel);
       if (!(await exists(sourceAbs))) continue;
-      try {
-        await createSymlink(sourceAbs, install.destination);
-      } catch {
-        if (!(await exists(install.destination))) allReady = false;
-      }
+      if (!(await ensureSymlink(sourceAbs, install.destination))) allReady = false;
     }
   }
   for (const pattern of loaded.index.patterns) {

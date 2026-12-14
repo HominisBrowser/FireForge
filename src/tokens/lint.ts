@@ -229,7 +229,7 @@ function lockstep(file: string, text: string, prefix: string): TokenLintFinding[
       token: d.name,
       message:
         `${d.name} is declared in ${blockPath(d.block)} but not in the base :root block, so every ` +
-        'other theme resolves it to nothing. Declare the base value first (fireforge token add), or drop the override.',
+        'other theme resolves it to nothing. Declare the base value first in the token file, or drop the override.',
     }));
 }
 

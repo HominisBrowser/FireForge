@@ -65,13 +65,17 @@ describe('the packed package', () => {
         'dist/src/commands/index.js',
         'templates/configs/common.mozconfig',
         'templates/licenses/MPL-2.0.md',
+        'skills/fireforge-register-and-wire/SKILL.md',
+        'skills/fireforge-furnace-authoring/SKILL.md',
+        'skills/fireforge-design-tokens/SKILL.md',
+        'skills/fireforge-negative-controls/SKILL.md',
         'docs/README.md',
         'docs/exit-codes.md',
         'docs/machine-output.md',
       ])
     );
     const allowed =
-      /^(?:dist|templates|docs)\/|^(?:package\.json|README\.md|CHANGELOG\.md|LICENSE\.md)$/;
+      /^(?:dist|templates|skills|docs)\/|^(?:package\.json|README\.md|CHANGELOG\.md|LICENSE\.md)$/;
     expect(files.filter((path) => !allowed.test(path))).toEqual([]);
     const unwanted = /\.test\.|^dist\/src\/testing\/|\.d\.ts$|\.map$|\.ts$|(?:^|\/)legacy\//;
     expect(files.filter((path) => unwanted.test(path))).toEqual([]);

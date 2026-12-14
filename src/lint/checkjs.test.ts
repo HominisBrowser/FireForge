@@ -13,7 +13,7 @@ import { lintSteps } from '../testing/lint.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { moduleMatcher, pathsCandidates } from './checkjs.js';
 import type { Finding } from './rule.js';
-import { checkOwnedTypes, explainOwnedTypes } from './run.js';
+import { checkOwnedTypes } from './run.js';
 
 const dir = useTempDir();
 
@@ -287,18 +287,6 @@ describe('checkJs over created test scripts', () => {
     expect((await typeFindings(steps, config)).map((f) => [f[0], f[1], f[3].slice(0, 6)])).toEqual([
       ['browser/tests/browser_a.js', 2, 'TS2304'],
     ]);
-    const view = await explainOwnedTypes(
-      textChangeSet(steps),
-      engineFiles(),
-      testConfig(config),
-      { projectRoot: dir() },
-      'browser/tests/browser_a.js'
-    );
-    expect(view.heads).toEqual([
-      'browser/shared/globals.js',
-      'browser/shared/head_addressed.js',
-      'browser/shared/head_far.js',
-    ]);
   });
 });
 
@@ -346,48 +334,5 @@ describe('a cache that cannot be used', () => {
     }
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('could not be used');
-  });
-});
-
-describe('explainOwnedTypes', () => {
-  it('names the program a file is checked in and how its imports resolve', async () => {
-    const changes = textChangeSet([
-      { path: 'browser/modules/Lib.sys.mjs', after: 'export const x = 1;\n' },
-      {
-        path: 'browser/A.sys.mjs',
-        after: 'import "resource:///modules/Lib.sys.mjs";\nimport "chrome://x/content/up.mjs";\n',
-      },
-      { path: 'browser/up.js', before: 'a', after: 'b' },
-    ]);
-    const config = testConfig(checkJs());
-    const view = await explainOwnedTypes(
-      changes,
-      engineFiles(),
-      config,
-      { projectRoot: dir() },
-      'browser/A.sys.mjs'
-    );
-    expect(view).toEqual({
-      program: 'module',
-      heads: [],
-      imports: [
-        { specifier: 'chrome://x/content/up.mjs', resolution: 'any' },
-        {
-          specifier: 'resource:///modules/Lib.sys.mjs',
-          resolution: 'owned',
-          target: 'browser/modules/Lib.sys.mjs',
-        },
-      ],
-    });
-    const upstream = await explainOwnedTypes(
-      changes,
-      engineFiles(),
-      config,
-      { projectRoot: dir() },
-      'browser/up.js'
-    );
-    expect(upstream.reason).toBe(
-      'the project modifies this upstream file; only files it creates are checked'
-    );
   });
 });

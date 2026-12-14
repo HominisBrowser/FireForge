@@ -153,18 +153,6 @@ async function harnessRefusal(
   return undefined;
 }
 
-/** The install manifests of an object directory as last read, and the build they were read for. */
-const indexes = new Map<string, { build: string; index: Promise<InstallIndex | undefined> }>();
-
-/** The install manifests of the workspace's build, read once per build. */
-function installIndex(workspace: Workspace, build: string): Promise<InstallIndex | undefined> {
-  const known = indexes.get(workspace.objDir);
-  if (known?.build === build) return known.index;
-  const index = readInstallIndex(workspace.engineDir, workspace.objDir);
-  indexes.set(workspace.objDir, { build, index });
-  return index;
-}
-
 /** Whether a path inside the bundle is a symlink that ends at the source file. */
 async function linksTo(place: string, source: string): Promise<boolean> {
   try {
@@ -244,7 +232,7 @@ export async function planOverlay(
   const harness = await harnessRefusal(plan, app);
   if (harness !== undefined) return { refused: harness };
   if (files.length === 0) return { refused: 'the mutation changes no file' };
-  const index = await installIndex(workspace, build);
+  const index = await readInstallIndex(workspace.engineDir, workspace.objDir);
   if (index === undefined) {
     return { refused: 'the object directory holds no install manifests to judge the mutation by' };
   }

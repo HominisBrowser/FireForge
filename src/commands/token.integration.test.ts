@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** `token` through the CLI against a project whose engine is a real git checkout. */
-import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -26,136 +25,10 @@ const CONFIG = {
   },
 };
 
-async function tokenFile(): Promise<string> {
-  return readFile(join(dir(), 'engine', TOKEN_FILE), 'utf8');
-}
-
 beforeEach(async () => {
   await writeTree(dir(), { 'fireforge.json': `${JSON.stringify(CONFIG)}\n` });
   await initRepo(join(dir(), 'engine'), { 'browser/base/content/browser.js': '// upstream\n' });
   await writeTree(join(dir(), 'engine'), { [TOKEN_FILE]: TOKENS_CSS });
-});
-
-describe('fireforge token add', () => {
-  it('adds a bare name with the default prefix and writes the file', async () => {
-    const result = await runCli(
-      ['token', 'add', '--category', 'Spacing', '--mode', 'static', 'tight', '2px'],
-      { cwd: dir() }
-    );
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(`Added --acme-tight to ${TOKEN_FILE}`);
-    expect(await tokenFile()).toContain('--acme-tight: 2px; /* static, fork-specific */');
-  });
-
-  it('reads the prefix from furnace.json and accepts a --name after the -- separator', async () => {
-    await writeTree(dir(), {
-      'furnace.json': JSON.stringify({ componentPrefix: 'moz-', tokenPrefix: '--brand-' }),
-    });
-    const bare = await runCli(
-      ['token', 'add', '--category', 'Spacing', '--mode', 'static', 'wide', '3px'],
-      { cwd: dir() }
-    );
-    expect(bare.stdout).toContain('Added --brand-wide');
-    const full = await runCli(
-      ['token', 'add', '--category', 'Spacing', '--mode', 'static', '--', '--brand-wider', '4px'],
-      { cwd: dir() }
-    );
-    expect(full.exitCode).toBe(0);
-    expect(await tokenFile()).toContain('--brand-wider: 4px;');
-  });
-
-  it('previews under --dry-run without writing, and reports an existing token as unchanged', async () => {
-    const dry = await runCli(
-      [
-        'token',
-        'add',
-        '--category',
-        'Spacing',
-        '--mode',
-        'static',
-        '--dry-run',
-        '--json',
-        'tight',
-        '2px',
-      ],
-      { cwd: dir() }
-    );
-    expect(JSON.parse(dry.stdout)).toMatchObject({
-      token: '--acme-tight',
-      changed: true,
-      dryRun: true,
-    });
-    expect(await tokenFile()).toBe(TOKENS_CSS);
-    const again = await runCli(
-      ['token', 'add', '--category', 'Spacing', '--mode', 'static', 'gap', '8px'],
-      { cwd: dir() }
-    );
-    expect(again.exitCode).toBe(0);
-    expect(again.stdout).toContain('already declared in category "Spacing" (line 10); unchanged');
-  });
-
-  it('requires --mode and refuses an unknown category with the known ones', async () => {
-    const noMode = await runCli(['token', 'add', '--category', 'Spacing', 'x', '1px'], {
-      cwd: dir(),
-    });
-    expect(noMode.exitCode).toBe(8);
-    const unknown = await runCli(
-      ['token', 'add', '--category', 'Nope', '--mode', 'static', 'x', '1px'],
-      { cwd: dir() }
-    );
-    expect(unknown.exitCode).toBe(1);
-    expect(unknown.stderr).toContain('"Colors", "Spacing"');
-  });
-
-  it('adds an override to the dark and theme blocks', async () => {
-    const result = await runCli(
-      [
-        'token',
-        'add',
-        '--category',
-        'Colors',
-        '--mode',
-        'override',
-        '--dark-value',
-        '#000',
-        'tint',
-        '#fff',
-      ],
-      { cwd: dir() }
-    );
-    expect(result.stdout).toContain('also written to :root[data-theme="dark"]');
-    const shown = await runCli(['token', 'show', 'tint'], { cwd: dir() });
-    expect(shown.stdout.split('\n').filter(Boolean)).toHaveLength(4);
-  });
-
-  it('names the token file when it is missing', async () => {
-    await rm(join(dir(), 'engine', TOKEN_FILE));
-    const result = await runCli(['token', 'add', '--category', 'A', '--mode', 'static', 'x', '1'], {
-      cwd: dir(),
-    });
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain(`Token file not found: ${TOKEN_FILE}`);
-  });
-});
-
-describe('fireforge token list and show', () => {
-  it('lists categories and tokens, optionally one category', async () => {
-    const all = await runCli(['token', 'list'], { cwd: dir() });
-    expect(all.stdout).toContain(
-      'Colors (2)\n  --acme-ink\n  --acme-paper\nSpacing (1)\n  --acme-gap'
-    );
-    const one = await runCli(['token', 'list', '--category', 'Spacing', '--json'], { cwd: dir() });
-    expect((JSON.parse(one.stdout) as { categories: unknown[] }).categories).toHaveLength(1);
-    const missing = await runCli(['token', 'list', '--category', 'Nope'], { cwd: dir() });
-    expect(missing.exitCode).toBe(1);
-  });
-
-  it('shows every block a token is declared in', async () => {
-    const result = await runCli(['token', 'show', '--', '--acme-gap'], { cwd: dir() });
-    expect(result.stdout).toContain('8px  (:root, line 10)');
-    expect(result.stdout).toContain('4px  (:root[data-skin="plain"]');
-    expect((await runCli(['token', 'show', 'nothing'], { cwd: dir() })).exitCode).toBe(1);
-  });
 });
 
 describe('fireforge token lint and coverage', () => {

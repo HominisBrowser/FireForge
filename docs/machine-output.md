@@ -41,7 +41,6 @@ These commands take `--json`:
 - `fireforge build`
 - `fireforge run`
 - `fireforge test`
-- `fireforge control new`
 - `fireforge gate`
 - `fireforge gate accept`
 - `fireforge gate status`
@@ -55,26 +54,17 @@ These commands take `--json`:
 - `fireforge restore`
 - `fireforge upstream`
 - `fireforge merge-driver install`
-- `fireforge register`
-- `fireforge wire`
-- `fireforge token add`
-- `fireforge token list`
-- `fireforge token show`
 - `fireforge token lint`
 - `fireforge token coverage`
-- `fireforge furnace create`
 - `fireforge furnace apply`
 - `fireforge furnace status`
 - `fireforge furnace validate`
 - `fireforge furnace types`
-- `fireforge furnace rename`
-- `fireforge furnace remove`
-- `fireforge furnace override`
 - `fireforge version`
 
 <!-- /json-commands -->
 
-`bootstrap`, `watch`, `furnace diff` and `merge-driver run` have no JSON form: they hand the terminal to another program, stream until stopped, or write a patch body. `--json` written before a subcommand's name (`gate --json status`) reaches a subcommand that takes it.
+`bootstrap`, `watch`, and `merge-driver run` have no JSON form: they hand the terminal to another program or stream until stopped. `--json` written before a subcommand's name (`gate --json status`) reaches a subcommand that takes it.
 
 ## The verdict line
 
@@ -409,37 +399,31 @@ A removed worktree is `{ path, branch, head }` and a removed branch `{ name, hea
 
 Each of these writes one document; a key shown as `x?` may be absent, and a value that does not apply is `null`.
 
-| Command                                                   | Document                                                                                                                                                                      |
-| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `setup`                                                   | `{ name, vendor, firefoxVersion, appId, binaryName, product, license, mode, files }`, `files` the project-relative files written                                              |
-| `config get`                                              | `{ key, value, default, type, doc }`                                                                                                                                          |
-| `config set`                                              | `{ key, value, changed }`                                                                                                                                                     |
-| `version`                                                 | `{ version, build, node }`                                                                                                                                                    |
-| `download`                                                | `{ commit, pristine, engine, replaced, recovery }`: the pin's commit, the pristine repository, and in patch mode `engine/`, whether it was replaced and the recovery snapshot |
-| `build`                                                   | `{ workspace, kind, escalated, durationMs, unpackaged }`                                                                                                                      |
-| `run`                                                     | `{ exitCode, smoke, screenshot, profile }`                                                                                                                                    |
-| `package`                                                 | `{ objDir, outputs, outputDir, materialized }`                                                                                                                                |
-| `lint`                                                    | `{ pass, errors, warnings, notices, findings, suppressed, waivers }`; a finding is `{ rule, severity, message, path, line, group, measurement?, share? }`                     |
-| `typecheck`                                               | `{ pass, errors, warnings, projects, owned }`; with `--explain`, `{ file, exists, projects, owned }`                                                                          |
-| `verify`                                                  | `{ mode, problems, pass }`, each problem `{ code, subject?, message, hint? }`                                                                                                 |
-| `workspace add`                                           | `{ name, path, pin, built, static, for, buildMs }`                                                                                                                            |
-| `workspace remove`                                        | `{ name, removed }`, or with `--for` `{ for, removed, leased }`, the names removed and the names left in use                                                                  |
-| `rebase`                                                  | `{ status, pin, entries, conflicts }`: `status` is `complete`, `conflicts`, or `up-to-date`; `entries` is `{ subject, outcome }` per owned path                               |
-| `export`                                                  | `{ out, patches, digest }`, each patch `{ filename, files }`                                                                                                                  |
-| `import`                                                  | `{ patches, written }`, each patch `{ patch, status, replaced? }`                                                                                                             |
-| `control new`                                             | `{ path, out, hunks, added, removed }`: the path the diff names the file by, where it was written, and its hunks and changed lines                                            |
-| `scenes export`                                           | `{ commit, lane, to, exported }`: the commit hash, scenes lane ID, destination directory, and exported scene names                                                            |
-| `override`                                                | `{ path, record, driverInstalled }`; with `--update`, `{ path, record, previous, updated }`                                                                                   |
-| `restore`                                                 | `{ path, wasDeletion, removedFile }`                                                                                                                                          |
-| `upstream`                                                | `{ path, commit, blob, mode }` for a file; with `--list`, `{ path, commit, entries }`, the names in the directory, a directory with a trailing `/`                            |
-| `merge-driver install`                                    | `{ driver, changed, labelSupported, removed }`                                                                                                                                |
-| `register`                                                | `{ path, manifest, entry, changed, dryRun, steps }`                                                                                                                           |
-| `wire`                                                    | `{ name, dryRun, steps }`                                                                                                                                                     |
-| `token add`                                               | `{ token, file, changed, dryRun, categoryCreated, mirrored }`                                                                                                                 |
-| `token list`                                              | `{ categories }`, each `{ category, tokens }`                                                                                                                                 |
-| `token show`                                              | `{ token, values }`                                                                                                                                                           |
-| `token lint`                                              | `{ filesScanned, findings }`                                                                                                                                                  |
-| `token coverage`                                          | `{ files, percent, tokenUsages, allowlisted, unknownVars, rawColors, foreignDeclarations }`                                                                                   |
-| `furnace create`, `override`, `rename`, `remove`, `types` | `{ dryRun, paths, notes }`; `types --check` is `{ current, drift }`                                                                                                           |
-| `furnace apply`                                           | `{ changed, components, written, removed, dryRun }`                                                                                                                           |
-| `furnace status`                                          | `{ current, components }`, each component with its `name`, `kind`, `status` and `reasons`                                                                                     |
+| Command                | Document                                                                                                                                                                      |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `setup`                | `{ name, vendor, firefoxVersion, appId, binaryName, product, license, mode, files }`, `files` the project-relative files written                                              |
+| `config get`           | `{ key, value, default, type, doc }`                                                                                                                                          |
+| `config set`           | `{ key, value, changed }`                                                                                                                                                     |
+| `version`              | `{ version, build, node }`                                                                                                                                                    |
+| `download`             | `{ commit, pristine, engine, replaced, recovery }`: the pin's commit, the pristine repository, and in patch mode `engine/`, whether it was replaced and the recovery snapshot |
+| `build`                | `{ workspace, kind, escalated, durationMs, unpackaged }`                                                                                                                      |
+| `run`                  | `{ exitCode, smoke, screenshot, profile }`                                                                                                                                    |
+| `package`              | `{ objDir, outputs, outputDir, materialized }`                                                                                                                                |
+| `lint`                 | `{ pass, errors, warnings, notices, findings, suppressed, waivers }`; a finding is `{ rule, severity, message, path, line, group, measurement?, share? }`                     |
+| `typecheck`            | `{ pass, errors, warnings, projects, owned }`                                                                                                                                 |
+| `verify`               | `{ mode, problems, pass }`, each problem `{ code, subject?, message, hint? }`                                                                                                 |
+| `workspace add`        | `{ name, path, pin, built, static, for, buildMs }`                                                                                                                            |
+| `workspace remove`     | `{ name, removed }`, or with `--for` `{ for, removed, leased }`, the names removed and the names left in use                                                                  |
+| `rebase`               | `{ status, pin, entries, conflicts }`: `status` is `complete`, `conflicts`, or `up-to-date`; `entries` is `{ subject, outcome }` per owned path                               |
+| `export`               | `{ out, patches, digest }`, each patch `{ filename, files }`                                                                                                                  |
+| `import`               | `{ patches, written }`, each patch `{ patch, status, replaced? }`                                                                                                             |
+| `scenes export`        | `{ commit, lane, to, exported }`: the commit hash, scenes lane ID, destination directory, and exported scene names                                                            |
+| `override`             | `{ path, record, driverInstalled }`; with `--update`, `{ path, record, previous, updated }`                                                                                   |
+| `restore`              | `{ path, wasDeletion, removedFile }`                                                                                                                                          |
+| `upstream`             | `{ path, commit, blob, mode }` for a file; with `--list`, `{ path, commit, entries }`, the names in the directory, a directory with a trailing `/`                            |
+| `merge-driver install` | `{ driver, changed, labelSupported, removed }`                                                                                                                                |
+| `token lint`           | `{ filesScanned, findings }`                                                                                                                                                  |
+| `token coverage`       | `{ files, percent, tokenUsages, allowlisted, unknownVars, rawColors, foreignDeclarations }`                                                                                   |
+| `furnace types`        | `{ dryRun, paths, notes }`; `types --check` is `{ current, drift }`                                                                                                           |
+| `furnace apply`        | `{ changed, components, written, removed, dryRun }`                                                                                                                           |
+| `furnace status`       | `{ current, components }`, each component with its `name`, `kind`, `status` and `reasons`                                                                                     |

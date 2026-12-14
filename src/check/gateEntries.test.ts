@@ -36,6 +36,16 @@ const state = vi.hoisted(() => ({
   load: undefined as { load: number; cpus: number } | undefined,
   /** Affected test paths returned by affectedTests. */
   affected: [] as string[],
+  /** Resolved ref map for resolveRevision (ref -> commit). */
+  refs: new Map<string, string>(),
+  /** Merge-base override returned by mergeBase. */
+  mergeBaseCommit: undefined as string | undefined,
+}));
+
+vi.mock('../git/repo.js', async (original) => ({
+  ...(await original<typeof import('../git/repo.js')>()),
+  resolveRevision: (_root: string, ref: string) => Promise.resolve(state.refs.get(ref)),
+  mergeBase: () => Promise.resolve(state.mergeBaseCommit),
 }));
 
 vi.mock('../kernel/process/spawn.js', async (original) => ({
@@ -504,6 +514,8 @@ describe('high-load isolated flake recovery', () => {
     const artifacts = join(dir(), 'lane-flake');
     await ensureDir(hostRoot);
     await ensureDir(artifacts);
+    state.refs = new Map([['refs/fireforge/verified', 'a'.repeat(40)]]);
+    state.mergeBaseCommit = 'a'.repeat(40);
     state.load = { load: 24, cpus: 8 };
     state.affected = ['browser/other.js'];
     state.dispatches = [failedDispatch('browser/untouched_flake.js')];
@@ -528,6 +540,8 @@ describe('high-load isolated flake recovery', () => {
     const artifacts = join(dir(), 'lane-no');
     await ensureDir(hostRoot);
     await ensureDir(artifacts);
+    state.refs = new Map([['refs/fireforge/verified', 'a'.repeat(40)]]);
+    state.mergeBaseCommit = 'a'.repeat(40);
     state.dispatches = [failedDispatch('browser/touched.js')];
 
     // Affected file: never rerun even at high load.
@@ -578,6 +592,71 @@ describe('high-load isolated flake recovery', () => {
     ];
     state.reasons = ['test-failures', undefined];
     expect(await runFullLane(makeLaneProject(hostRoot), artifacts)).toMatchObject({ pass: false });
+    expect(state.events).toEqual(['tests']);
+
+    // Stress runs are never auto-recovered as flakes under high load.
+    state.events = [];
+    state.affected = [];
+    state.load = { load: 24, cpus: 8 };
+    state.dispatches = [failedDispatch('browser/untouched_flake.js')];
+    state.reasons = ['test-failures', undefined];
+    const stressProject = {
+      root: dir(),
+      host: { root: hostRoot },
+      config: {
+        test: {},
+        gate: {
+          stress: [{ id: 's', files: ['browser/untouched_flake.js'], repeat: 3 }],
+          flakeRerunOnLoad: true,
+        },
+      },
+    } as unknown as Project;
+    const stressEntry = declaredEntries(stressProject).find((item) => item.id === 'stress:s');
+    const stressResult = await stressEntry?.run(
+      {
+        workspace: { name: 'w1', engineDir: '/e', objDir: '/o' } as unknown as Workspace,
+        waitMs: undefined,
+        session: undefined,
+        source: 'gate',
+        head: { commit: 'c'.repeat(40), tree: 't'.repeat(40) },
+        turns,
+        peakLoad: () => ({ load: 24, at: 10 }),
+      } satisfies RunContext,
+      artifacts
+    );
+    expect(stressResult).toMatchObject({ pass: false });
+    expect(state.events).toEqual(['tests']);
+
+    // Deep lane with no refs/fireforge/deep yet fails closed instead of falling back to refs/fireforge/verified.
+    state.events = [];
+    state.refs = new Map([['refs/fireforge/verified', 'c'.repeat(40)]]);
+    state.mergeBaseCommit = 'c'.repeat(40);
+    state.reasons = ['test-failures', undefined];
+    const deepProject = {
+      root: dir(),
+      host: { root: hostRoot },
+      config: {
+        test: {},
+        gate: {
+          lanes: [{ id: 'd', files: ['browser/untouched_flake.js'], deep: true }],
+          flakeRerunOnLoad: true,
+        },
+      },
+    } as unknown as Project;
+    const deepEntry = declaredEntries(deepProject).find((item) => item.id === 'lane:d');
+    const deepResult = await deepEntry?.run(
+      {
+        workspace: { name: 'w1', engineDir: '/e', objDir: '/o' } as unknown as Workspace,
+        waitMs: undefined,
+        session: undefined,
+        source: 'gate',
+        head: { commit: 'c'.repeat(40), tree: 't'.repeat(40) },
+        turns,
+        peakLoad: () => ({ load: 24, at: 10 }),
+      } satisfies RunContext,
+      artifacts
+    );
+    expect(deepResult).toMatchObject({ pass: false });
     expect(state.events).toEqual(['tests']);
   });
 });

@@ -19,10 +19,10 @@
  * bytes on disk, so a reset engine, a hand edit or a lost record is repaired
  * by the next run, and an unchanged component costs a read and a hash.
  */
-import { join, posix } from 'node:path';
+import { join } from 'node:path';
 
 import { markerComment } from '../config/schema/sections.js';
-import { listTree, readBlobs } from '../git/objects.js';
+import { readBlobs } from '../git/objects.js';
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
 import {
   listDir,
@@ -38,7 +38,6 @@ import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { JOURNALS, LOCKS } from '../project/project.js';
-import { elementJarEntry, type JarFile } from '../register/register.js';
 import {
   componentDir,
   type ComponentKind,
@@ -57,6 +56,8 @@ import {
 import { expandFragments } from './fragments.js';
 import {
   elementEntries,
+  elementJarEntry,
+  type JarFile,
   missingJarFiles,
   planJar,
   registerElement,
@@ -141,7 +142,7 @@ function missingComponent(kind: ComponentKind, name: string): FireForgeError {
     'furnace-component-missing',
     `furnace.json lists ${kind} component "${name}", but components/${kind === 'custom' ? 'custom' : 'overrides'}/${name}/ does not exist.`,
     {
-      hint: `Restore the directory, or remove the component with "fireforge furnace remove ${name}".`,
+      hint: `Restore the directory, or remove "${name}" from furnace.json and re-run "fireforge furnace types".`,
     }
   );
 }
@@ -605,35 +606,6 @@ export async function deploymentStatus(
   return { current: !engineChanges(plan), components: plan.components };
 }
 
-/** An engine path a deployment would take away or put back to upstream. */
-export type PendingRemoval = {
-  /** The component the path was deployed for. */
-  component: string;
-  path: string;
-  /** What the path holds afterwards: the upstream bytes, or null when it is deleted. */
-  after: Buffer | null;
-};
-
-/**
- * The engine paths a deployment would remove or restore, without changing
- * anything.
- *
- * @param project - The project
- * @param workspace - The engine to compare
- * @throws what planning a deployment throws
- */
-export async function pendingRemovals(
-  project: FurnaceProject,
-  workspace: FurnaceWorkspace
-): Promise<PendingRemoval[]> {
-  const plan = await makePlan(project, workspace, await loadFurnaceConfig(project));
-  return [...plan.removals].map(([path, after]) => ({
-    component: plan.owners.get(path) ?? '',
-    path,
-    after,
-  }));
-}
-
 /**
  * The upstream bytes of engine paths at the engine's `HEAD`.
  *
@@ -655,36 +627,6 @@ export async function upstreamFiles(
       return blob === undefined ? [] : [[path, blob] as const];
     })
   );
-}
-
-/**
- * The upstream files of an engine directory at `HEAD`, by name (one level).
- *
- * @param workspace - The engine
- * @param dir - Engine directory
- */
-export async function upstreamDirectory(
-  workspace: FurnaceWorkspace,
-  dir: string
-): Promise<string[]> {
-  const entries = await listTree(workspace.engineDir, 'HEAD', { paths: [dir] });
-  return entries
-    .filter((entry) => entry.type === 'blob' && posix.dirname(entry.path) === dir)
-    .map((entry) => posix.basename(entry.path));
-}
-
-/** The deployed content each component file wants, for comparing with the engine. */
-export async function deployedContent(
-  project: FurnaceProject,
-  config: FurnaceConfig,
-  name: string
-): Promise<Map<string, Buffer>> {
-  const entry = config.custom[name];
-  if (entry !== undefined) return (await wantedCustom(project, config, name, entry)).files;
-  const override = config.overrides[name];
-  return override === undefined
-    ? new Map()
-    : (await wantedOverride(project, config, name, override)).files;
 }
 
 /**

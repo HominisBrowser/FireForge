@@ -434,7 +434,9 @@ async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
       ...jars,
     ]);
   }
-  const backend = sinceLast.filter((path) => installsOnly.has(path));
+  // Once full-build escalation is ruled out, any moz.build changed since the last build
+  // (including an install-only addition reverted back to fullTree) needs backend regeneration.
+  const backend = sinceLast.filter((path) => path.slice(path.lastIndexOf('/') + 1) === 'moz.build');
   const frontEnd = [
     ...backend,
     ...sinceLast.filter((path) => buildInputClass(path) === 'jar'),

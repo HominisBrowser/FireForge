@@ -377,13 +377,6 @@ export interface ControlRunInput {
   share?: 'now' | 'later';
 }
 
-/** Whether a control result came from a browser/xpcshell control run rather than a gtest control run. */
-function isBrowserControlResult(
-  result: ControlResult | GtestControlResult
-): result is ControlResult {
-  return result.mutated !== undefined && 'headed' in result.mutated.plan;
-}
-
 /** Extracts browser/gtest-specific fields for a recorded control run. */
 function resultExtras(
   result: ControlResult | GtestControlResult,
@@ -398,16 +391,93 @@ function resultExtras(
     if (result.via !== undefined) extras.via = result.via;
     if (result.overlay !== undefined) extras.overlay = result.overlay;
   }
-  if (result.mutated !== undefined) {
-    if (isBrowserControlResult(result)) {
-      extras.headed = result.mutated.plan.headed;
-      extras.plain = lane !== undefined || isPlainPlan(result.mutated.plan);
+  const plan =
+    result.mutated?.plan ?? result.baseline?.plan ?? ('plan' in result ? result.plan : undefined);
+  if (plan !== undefined) {
+    if ('headed' in plan) {
+      extras.headed = plan.headed;
+      extras.plain = lane !== undefined || isPlainPlan(plan);
     } else {
       extras.headed = false;
-      extras.plain = isPlainGtestPlan(result.mutated.plan);
+      extras.plain = isPlainGtestPlan(plan);
     }
   }
   return extras;
+}
+
+/**
+ * Appends one or more control runs to the record in a single lock/write cycle,
+ * verifying checkout cleanliness once for the batch and sharing caught runs
+ * unless `share: 'later'`. Never throws: a record that cannot be written is a warning.
+ *
+ * @param project - The project
+ * @param inputs - The runs to record
+ * @returns The runs as recorded (same order as `inputs`), or empty on failure
+ */
+export async function recordControlRuns(
+  project: Project,
+  inputs: readonly ControlRunInput[]
+): Promise<ControlRun[]> {
+  if (inputs.length === 0) return [];
+  try {
+    const needsCheckout = inputs.some((input) => input.against !== undefined);
+    const after = needsCheckout ? await cleanCheckout(project) : undefined;
+    const tool = await proofSemanticsVersion();
+    const pin = controlPin(project);
+    const at = new Date().toISOString();
+    const built: Array<{ input: ControlRunInput; run: ControlRun }> = [];
+    for (const input of inputs) {
+      const checkout =
+        input.against !== undefined &&
+        after?.commit === input.against.commit &&
+        after.tree === input.against.tree
+          ? after
+          : undefined;
+      const named = await diffIdentity(project, input.diff);
+      const run: ControlRun = {
+        at,
+        source: input.source,
+        ...(input.id === undefined ? {} : { id: input.id }),
+        // The bytes the run applied, which a file replaced during the run no longer holds.
+        diff: { path: named.path, hash: input.result.diff ?? named.hash },
+        tests: [...input.tests],
+        expect: [...input.expect],
+        ...((input.allow ?? []).length === 0 ? {} : { allow: [...(input.allow ?? [])] }),
+        ...(input.expectCrash === true ? { expectCrash: true } : {}),
+        against: {
+          ...(checkout === undefined ? {} : { commit: checkout.commit, tree: checkout.tree }),
+          ...(input.result.engine === undefined ? {} : { engine: input.result.engine }),
+        },
+        outcome: input.result.outcome,
+        red: input.result.red ?? [],
+        unexpected: input.result.unexpected ?? [],
+        ...resultExtras(input.result, input.lane),
+        ...(input.lane === undefined ? {} : { lane: input.lane }),
+        tool,
+        pin,
+      };
+      built.push({ input, run });
+    }
+    const path = controlRecordPath(project);
+    await withLock(
+      join(project.paths.stateDir, 'gate', '.lock-controls'),
+      { label: 'control record', waitMs: 10_000 },
+      async () => {
+        const runs = [...(await readControlRuns(project)), ...built.map((item) => item.run)];
+        await writeJson(path, { version: RECORD_VERSION, runs: bound(runs) });
+      }
+    );
+    const toShare = built.filter((item) => item.input.share !== 'later').map((item) => item.run);
+    if (toShare.length === 1 && toShare[0] !== undefined) {
+      await shareControlRun(project, toShare[0]);
+    } else if (toShare.length > 1) {
+      await shareControlRuns(project, toShare);
+    }
+    return built.map((item) => item.run);
+  } catch (error: unknown) {
+    warn(`The control record was not updated: ${toError(error).message}`);
+    return [];
+  }
 }
 
 /**
@@ -423,87 +493,7 @@ export async function recordControlRun(
   project: Project,
   input: ControlRunInput
 ): Promise<ControlRun | undefined> {
-  try {
-    const after = input.against === undefined ? undefined : await cleanCheckout(project);
-    const checkout =
-      after?.commit === input.against?.commit && after?.tree === input.against?.tree
-        ? after
-        : undefined;
-    const named = await diffIdentity(project, input.diff);
-    const run: ControlRun = {
-      at: new Date().toISOString(),
-      source: input.source,
-      ...(input.id === undefined ? {} : { id: input.id }),
-      // The bytes the run applied, which a file replaced during the run no longer holds.
-      diff: { path: named.path, hash: input.result.diff ?? named.hash },
-      tests: [...input.tests],
-      expect: [...input.expect],
-      ...((input.allow ?? []).length === 0 ? {} : { allow: [...(input.allow ?? [])] }),
-      ...(input.expectCrash === true ? { expectCrash: true } : {}),
-      against: {
-        ...(checkout === undefined ? {} : { commit: checkout.commit, tree: checkout.tree }),
-        ...(input.result.engine === undefined ? {} : { engine: input.result.engine }),
-      },
-      outcome: input.result.outcome,
-      red: input.result.red ?? [],
-      unexpected: input.result.unexpected ?? [],
-      ...resultExtras(input.result, input.lane),
-      ...(input.lane === undefined ? {} : { lane: input.lane }),
-      tool: await proofSemanticsVersion(),
-      pin: controlPin(project),
-    };
-    const path = controlRecordPath(project);
-    await withLock(
-      join(project.paths.stateDir, 'gate', '.lock-controls'),
-      { label: 'control record', waitMs: 10_000 },
-      async () => {
-        const runs = [...(await readControlRuns(project)), run];
-        await writeJson(path, { version: RECORD_VERSION, runs: bound(runs) });
-      }
-    );
-    if (input.share !== 'later') await shareControlRun(project, run);
-    return run;
-  } catch (error: unknown) {
-    warn(`The control record was not updated: ${toError(error).message}`);
-    return undefined;
-  }
-}
-
-/**
- * Marks locally recorded `caught` runs for `ids` at or after `since` as
- * `inconclusive` when an end-of-wave workspace tree check shows the engine
- * moved during an overlay wave. Never throws.
- */
-export async function invalidateControlRuns(
-  project: Pick<Project, 'paths'>,
-  ids: ReadonlySet<string>,
-  since: string
-): Promise<void> {
-  if (ids.size === 0) return;
-  try {
-    const path = controlRecordPath(project);
-    await withLock(
-      join(project.paths.stateDir, 'gate', '.lock-controls'),
-      { label: 'control record', waitMs: 10_000 },
-      async () => {
-        const runs = await readControlRuns(project);
-        const next = runs.map((run) =>
-          run.id !== undefined && ids.has(run.id) && run.outcome === 'caught' && run.at >= since
-            ? {
-                ...run,
-                outcome: 'inconclusive' as const,
-                why: 'the engine changed while overlay controls ran',
-              }
-            : run
-        );
-        if (next.some((run, index) => run !== runs[index])) {
-          await writeJson(path, { version: RECORD_VERSION, runs: next });
-        }
-      }
-    );
-  } catch (error: unknown) {
-    warn(`The control record could not be invalidated: ${toError(error).message}`);
-  }
+  return (await recordControlRuns(project, [input]))[0];
 }
 
 /** What a run belongs to: the declared ID, else the diff. */

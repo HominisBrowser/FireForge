@@ -23,7 +23,6 @@
 import { basename, dirname, join } from 'node:path';
 
 import { captureWorktree } from '../git/capture.js';
-import { diffTrees } from '../git/diff.js';
 import { readBlobs } from '../git/objects.js';
 import { isRepository, resolveRevision } from '../git/repo.js';
 import { status } from '../git/status.js';
@@ -531,30 +530,4 @@ export async function writeStates(
     }
   }
   return changed.map(([path]) => path);
-}
-
-/**
- * The one way a patch body is produced from an engine: the diff, in the
- * pinned format (`git/diff.ts`), between the state before the patch and the
- * state after it, limited to `paths`. Deleted files, binary files and file
- * modes survive; renames are a deletion and an addition.
- *
- * @param engine - The engine checkout
- * @param options - `before`: a tree holding the paths' states before the
- *   patch. `after`: a tree holding them after; default the working tree,
- *   captured through a private index. `paths`: the paths the body covers
- * @returns The body and the tree it was taken from
- */
-export async function regeneratePatchBody(
-  engine: string,
-  options: { before: string; after?: string; paths: readonly string[] }
-): Promise<{ body: Buffer; after: string }> {
-  const after =
-    options.after ??
-    (await captureWorktree(engine, { base: options.before, paths: options.paths }));
-  const body =
-    options.paths.length === 0
-      ? Buffer.alloc(0)
-      : await diffTrees(engine, options.before, after, { paths: options.paths });
-  return { body, after };
 }

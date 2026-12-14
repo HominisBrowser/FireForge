@@ -6,7 +6,7 @@
  */
 import type { FireForgeConfig } from '../config/schema/index.js';
 import type { ChangeSet } from '../project/changes.js';
-import { type CheckJsInput, checkOwnedJs, explainOwnedJs, type OwnedTypesView } from './checkjs.js';
+import { type CheckJsInput, checkOwnedJs } from './checkjs.js';
 import { loadOwnedFiles } from './input.js';
 import type { LintReport } from './report.js';
 import {
@@ -178,24 +178,4 @@ export async function checkOwnedTypes(
   return applyWaivers(changes, findings)
     .kept.filter((finding) => finding.rule === checkJs.id)
     .sort(compare);
-}
-
-/**
- * How the strict typing pass sees one file, without checking anything.
- *
- * @param changes - The owned changes
- * @param engine - Reads the targets of a reviewed `paths` mapping
- * @param config - The project configuration
- * @param options - The project root
- * @param path - Engine-relative path of the file
- */
-export async function explainOwnedTypes(
-  changes: ChangeSet,
-  engine: EngineReader,
-  config: FireForgeConfig,
-  options: Pick<LintOptions, 'projectRoot'>,
-  path: string
-): Promise<OwnedTypesView> {
-  const context = await contextFor(changes, engine, config, options);
-  return explainOwnedJs(checkJsInput(context), path);
 }

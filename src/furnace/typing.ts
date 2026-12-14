@@ -33,8 +33,15 @@ import {
   furnaceError,
   type FurnaceProject,
   jsconfigPaths,
+  loadFurnaceConfig,
 } from './config.js';
-import { diskView, type ProjectView } from './edit.js';
+import {
+  diskView,
+  type EditOptions,
+  editProject,
+  type EditResult,
+  type ProjectView,
+} from './edit.js';
 
 /** One generated typing file whose content is not what the components want. */
 export type TypingDrift = {
@@ -313,7 +320,7 @@ export async function typingDrift(
  * @param view - How the project's files are read, by default from disk; a dry run passes its own edits
  * @returns The files written
  */
-export async function writeTypingFiles(
+async function writeTypingFiles(
   project: FurnaceProject,
   config: FurnaceConfig,
   tracked: TrackedFiles,
@@ -332,4 +339,22 @@ export async function writeTypingFiles(
     written.push(file.file);
   }
   return written;
+}
+
+/**
+ * Brings the generated typing files up to date.
+ *
+ * @param project - The project
+ * @param tracked - The project's tracked engine files
+ * @param options - See {@link EditOptions}
+ */
+export async function updateTypingFiles(
+  project: FurnaceProject,
+  tracked: TrackedFiles,
+  options: EditOptions = {}
+): Promise<EditResult> {
+  return editProject(project, 'updating the component typing files', options, async (tx, view) => {
+    await writeTypingFiles(project, await loadFurnaceConfig(project), tracked, tx, view);
+    return [];
+  });
 }

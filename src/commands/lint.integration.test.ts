@@ -93,10 +93,28 @@ describe('a source-mode project with Furnace components', () => {
   it('judges the files its components deploy, in one group per component, with no deployment by hand', async () => {
     const project = await makeSourceProject(dir(), {
       config: { license: 'EUPL-1.2' },
-      files: { 'src/browser/a.mjs': `${HEADER}export {};\n` },
+      files: {
+        'src/browser/a.mjs': `${HEADER}export {};\n`,
+        'furnace.json': JSON.stringify({
+          version: 1,
+          componentPrefix: 'moz-',
+          custom: {
+            'moz-acme-chip': {
+              description: 'A chip',
+              targetPath: 'toolkit/content/widgets/moz-acme-chip',
+              register: true,
+              localized: false,
+            },
+          },
+        }),
+        'components/custom/moz-acme-chip/moz-acme-chip.mjs':
+          `${HEADER}import { html } from "chrome://global/content/vendor/lit.all.mjs";\n` +
+          `import { MozLitElement } from "chrome://global/content/lit-utils.mjs";\n` +
+          `export class MozAcmeChip extends MozLitElement {\n  render() {\n    return html\`<span data-l10n-id="chip"></span>\`;\n  }\n}\n` +
+          `customElements.define("moz-acme-chip", MozAcmeChip);\n`,
+        'components/custom/moz-acme-chip/moz-acme-chip.css': `${HEADER}:host { display: block; }\n`,
+      },
     });
-    const created = await cli(project.root, 'furnace', 'create', 'moz-acme-chip', '-d', 'A chip');
-    expect(created.exitCode).toBe(ExitCode.SUCCESS);
     const vendored = 'toolkit/content/widgets/moz-acme-chip/moz-acme-chip-vendor.mjs';
     await writeTree(project.root, {
       'components/custom/moz-acme-chip/moz-acme-chip-vendor.mjs': 'export const vendored = 1;\n',
@@ -174,7 +192,7 @@ describe('a source-mode project with Furnace components', () => {
 });
 
 describe('fireforge typecheck', () => {
-  it('checks the owned files in a leased workspace, and explains a file', async () => {
+  it('checks the owned files in a leased workspace', async () => {
     const project = await makeSourceProject(dir(), {
       config: { license: 'EUPL-1.2', patchLint: { checkJs: true } },
       files: {
@@ -186,19 +204,6 @@ describe('fireforge typecheck', () => {
     expect(result.stdout).toContain(
       "[owned files] engine/browser/A.sys.mjs:3 error TS2322: Type 'string' is not assignable to type 'number'."
     );
-    expect(result.stderr).toContain('--explain');
-    const explained = await cli(
-      project.root,
-      'typecheck',
-      '--explain',
-      'engine/browser/A.sys.mjs',
-      '--json'
-    );
-    expect(explained.exitCode).toBe(ExitCode.SUCCESS);
-    expect(JSON.parse(explained.stdout)).toMatchObject({
-      file: 'engine/browser/A.sys.mjs',
-      owned: { program: 'module' },
-    });
   }, 120_000);
   it('checks an engine project that names project files beside the engine, wherever the workspace is', async () => {
     const jsconfig = {

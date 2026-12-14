@@ -63,7 +63,10 @@ describe.skipIf(process.platform === 'win32')('watch in source mode', () => {
         );
         await endWatch(workspace.engineDir);
         await watching;
-        expect(logged()).toContain('Brought 2 changed file(s) into workspace "w1".');
+        const brought = [
+          ...logged().matchAll(/Brought (\d+) changed file\(s\) into workspace "w1"\./g),
+        ].reduce((sum, match) => sum + Number(match[1]), 0);
+        expect(brought).toBeGreaterThanOrEqual(3);
       } finally {
         await endWatch(workspace.engineDir).catch(() => undefined);
         await watching.catch(() => undefined);

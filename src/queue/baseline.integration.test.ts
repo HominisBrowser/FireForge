@@ -12,8 +12,7 @@ import { useTempDir } from '../testing/temp.js';
 import { projectQueue, writeStates } from './baseline.js';
 import { engineChanges, queueChanges } from './changes.js';
 import { importQueue } from './import.js';
-import { mutateQueue } from './queue.js';
-import { loadQueue } from './queue.js';
+import { loadQueue, writeQueue } from './queue.js';
 import { queueStatus, verifyQueue } from './status.js';
 
 const dir = useTempDir();
@@ -109,9 +108,9 @@ describe('projectQueue', () => {
       '002-ui-new.patch',
       '006-ui-new-more.patch',
     ]);
-    await mutateQueue(project, 'test', (draft) => {
-      draft.patches = draft.patches.filter((patch) => patch.name !== 'ui-new-more');
-    });
+    const kept = (await loadQueue(project)).patches.filter((patch) => patch.name !== 'ui-new-more');
+    await rm(project.paths.patches, { recursive: true, force: true });
+    await writeQueue(project.paths.patches, { patches: kept });
     const third = await projectQueue(project, await loadQueue(project));
     expect(third.digest).not.toBe(first.digest);
     expect(third.steps).toHaveLength(5);

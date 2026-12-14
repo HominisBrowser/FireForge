@@ -89,6 +89,7 @@ import {
 import {
   buildAndRun,
   checkAndRun,
+  createGateRecorder,
   decidedCheck,
   lowDisk,
   showFirstCheck,
@@ -126,7 +127,6 @@ import {
   readResult,
   readResumable,
   type Resumable,
-  type RunRecorder,
   VERIFIED_REF,
   withFeedbackDir,
   withGateRun,
@@ -521,24 +521,14 @@ async function executeRun(
     carried: [...reuse.values(), ...carried],
   });
   const passes = openPassRecorder(project, head, declaredEntries(project), dir);
-  // A killed run never reaches the check that the checkout did not move, so
-  // a pass is recorded for a later `--resume`, and for the gates of later
-  // commits, only on a checkout still at the commit.
-  const recorder: RunRecorder = {
-    begin: (id, workspace) => opened.begin(id, workspace),
-    complete: async (entry) => {
-      const stands =
-        entry.status !== 'pass' ||
-        (await cleanHead(project).catch(() => undefined))?.commit === commit;
-      await opened.complete(stands ? entry : { ...entry, status: 'skipped' });
-      if (stands && !partial) await passes.record(entry);
-      await planned.watch?.check();
-    },
-    interrupted: (id, load) => opened.interrupted(id, load),
-    close: () => opened.close(),
-    // Each entry boundary looks at the refs the gate may move.
-    halted: async () => planned.watch?.check(),
-  };
+  const recorder = createGateRecorder({
+    project,
+    commit,
+    partial,
+    opened,
+    passes,
+    watch: planned.watch,
+  });
   // Once the new record holds everything the old result did, the old one can go.
   if (reuse.size > 0 && opened.saved) await dropResult(project, commit);
   const proofs: ControlRun[] = [];
@@ -716,7 +706,10 @@ async function staleResult(
   const unfit = staleControls(found, declared, asked);
   if (unfit !== undefined) return unfit;
   const left = (found.notRun ?? []).filter((entry) => entry.state === 'not-owed');
-  if (asked.allLanes && left.length > 0) {
+  if (
+    asked.allLanes &&
+    (left.length > 0 || found.entries.some((entry) => entry.stood !== undefined))
+  ) {
     return 'not every lane ran in it, and --all-lanes asks for every one';
   }
   if (asked.deep && found.deep !== true) {
@@ -1275,7 +1268,10 @@ async function resolveLaneNames(
   for (const name of names) {
     if (name === 'control:owed' && !declared.some((entry) => entry.id === 'control:owed')) {
       hadOwed = true;
-      owedIds ??= (await owedFor(project)).map((entry) => `control:${entry.id}`);
+      if (owedIds === undefined) {
+        const head = await cleanHead(project).catch(() => undefined);
+        owedIds = (await owedControls(project, head)).map((entry) => `control:${entry.id}`);
+      }
       ids.push(...owedIds);
       continue;
     }

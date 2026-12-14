@@ -39,7 +39,7 @@ import { mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
 import { normalizeRequest } from '../test/plan.js';
 import { type LightChange, lightChange } from './controls.js';
-import { acceptanceNeeds } from './gateAccept.js';
+import { acceptanceNeeds, namedPaths } from './gateAccept.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { type RangeChange, rangeChange } from './gateRange.js';
@@ -92,12 +92,6 @@ export async function shortRun(
     ? light
     : undefined;
 }
-
-/** The first few of an entry's globs, and how many more there are. */
-const namedPaths = (paths: readonly string[]): string =>
-  paths.length <= 3
-    ? paths.join(', ')
-    : `${paths.slice(0, 3).join(', ')} and ${paths.length - 3} more`;
 
 /** What changed since a base commit, or why that cannot be asked of it. */
 type Since = { change: RangeChange } | { unknown: 'none' | 'diverged' | 'unreadable' };

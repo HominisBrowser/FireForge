@@ -164,11 +164,12 @@ function tracked(
  */
 export function watchHost(
   sources: WatchSources = HOST,
-  options: { input?: boolean } = {}
+  options: { input?: boolean; display?: boolean } = {}
 ): HostWatch {
   const started = sources.now();
   const seen: Disturbance[] = [];
   const network = tracked('network-lost', started, seen);
+  const watchDisplay = options.display !== false;
   const display = tracked('display-asleep', started, seen);
   let last = started;
   let displayRead = Number.NEGATIVE_INFINITY;
@@ -214,6 +215,7 @@ export function watchHost(
   };
 
   const readDisplay = (): void => {
+    if (!watchDisplay) return;
     const at = sources.now();
     displayRead = at;
     busy = true;
@@ -245,7 +247,7 @@ export function watchHost(
     } catch {
       // A host whose interfaces cannot be read says nothing about its network.
     }
-    if (!busy && now - displayRead >= sources.displayMs) readDisplay();
+    if (watchDisplay && !busy && now - displayRead >= sources.displayMs) readDisplay();
     if (!inputBusy && now - inputRead >= (sources.inputMs ?? INPUT_MS)) readInput();
   };
 
@@ -257,7 +259,7 @@ export function watchHost(
       clearInterval(timer);
       sample();
       await reading;
-      if (thorough && sources.now() > displayRead) {
+      if (watchDisplay && thorough && sources.now() > displayRead) {
         readDisplay();
         await reading;
       }
@@ -273,17 +275,20 @@ export function watchHost(
 }
 
 /**
- * Waits for the host to have its network and an awake display, for a run
- * that follows one they left. A display that sleeps is woken once.
+ * Waits for the host to have its network and (for headed entries) an awake
+ * display, for a run that follows one they left. A display that sleeps is woken once.
  *
  * @param limitMs - How long to wait at most
  * @param sources - Where the host is read (default the host)
+ * @param options - Set `display: false` for headless entries that do not require an awake display
  * @returns Whether the host is ready
  */
 export async function hostBack(
   limitMs: number = HOST_BACK_MS,
-  sources: WatchSources = HOST
+  sources: WatchSources = HOST,
+  options: { display?: boolean } = {}
 ): Promise<boolean> {
+  const checkDisplay = options.display !== false;
   const deadline = sources.now() + limitMs;
   let woken = false;
   for (;;) {
@@ -291,7 +296,7 @@ export async function hostBack(
     let awake: boolean | undefined;
     try {
       online = sources.online();
-      awake = await sources.display();
+      awake = checkDisplay ? await sources.display() : true;
     } catch {
       // A host that cannot be read is not waited for.
     }
@@ -380,15 +385,19 @@ export interface HostReaders {
 }
 
 const READERS: HostReaders = {
-  watch: (options) => watchHost(HOST, options),
-  back: (limitMs) => hostBack(limitMs),
+  watch: (options) => watchHost(HOST, { ...options, display: options?.input === true }),
+  back: (limitMs) => hostBack(limitMs, HOST, { display: false }),
 };
 
 /**
- * The readers for an entry that runs with a window: the host's, with input
- * watched as well.
+ * The readers for an entry that runs with a window: the host's, with display
+ * and input watched as well.
  */
-export const HEADED_READERS: HostReaders = { ...READERS, input: true };
+export const HEADED_READERS: HostReaders = {
+  watch: (options) => watchHost(HOST, { ...options, display: true }),
+  input: true,
+  back: (limitMs) => hostBack(limitMs, HOST, { display: true }),
+};
 
 /** The error of an entry whose work a signal ended: an interrupt, not a result. */
 export const interrupted = (): FireForgeError =>
@@ -599,8 +608,11 @@ export async function readDisplayAwake(
   platform: NodeJS.Platform = process.platform
 ): Promise<boolean | undefined> {
   if (platform !== 'darwin') return undefined;
+  const rootDomain = await reading('/usr/sbin/ioreg', ['-r', '-k', 'AppleClamshellState', '-d1']);
+  // Avoid spawning system_profiler when root power domain already reports graphics disabled.
+  if (displayAwake(rootDomain, undefined) === false) return false;
   return displayAwake(
-    await reading('/usr/sbin/ioreg', ['-r', '-k', 'AppleClamshellState', '-d1']),
+    rootDomain,
     await reading('/usr/sbin/system_profiler', ['SPDisplaysDataType'])
   );
 }

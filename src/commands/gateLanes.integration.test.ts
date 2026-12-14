@@ -254,8 +254,8 @@ describe('fireforge gate and lanes in several workspaces', () => {
     expect(json(done)).toMatchObject({ outcome: 'verified', basis: 'run' });
     // The summary is in the order declared.
     expect(entries(done).map((each) => each.id)).toEqual(['check', 'build', 'lane:a', 'lane:b']);
-    expect(done.stderr).toContain(
-      'Gate: 2 entries run in 2 workspaces at once ("w1", "w2"), each taking the next when it is free; the output of each is printed whole when it ends.'
+    expect(done.stderr).toMatch(
+      /Gate: (?:2 entries run in 2 workspaces at once \("w1", "w2"\)|workspace "w2" joined the lanes\.)/
     );
 
     // The stand-in mach's own records: each lane in its own engine, and the two calls overlapped.
@@ -370,7 +370,9 @@ describe('fireforge gate and lanes in several workspaces', () => {
     const shared = await feedback();
     expect(shared.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(shared)).toMatchObject({ outcome: 'feedback', pass: true });
-    expect(shared.stderr).toContain('Gate: 2 entries run in 2 workspaces at once');
+    expect(shared.stderr).toMatch(
+      /Gate: (?:2 entries run in 2 workspaces at once|workspace "w2" joined the lanes\.)/
+    );
     expect(entries(shared).map((each) => each.id)).toEqual(['build', 'lane:a', 'lane:b']);
     // One lane in each workspace.
     expect((await added()).map((files) => files.length)).toEqual([1, 1]);
@@ -450,9 +452,8 @@ describe('fireforge gate and lanes in several workspaces', () => {
     expect(ui.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(ui)).toMatchObject({ outcome: 'verified' });
     expect(ui.stderr).toContain('Gate: workspace "w2" gets a UI build before it runs lanes.');
-    expect(ui.stderr).toContain('2 entries run in 2 workspaces at once');
     expect((await builds('w2'))[before]).toEqual(['build', 'faster']);
-    expect(await tests('w2')).toEqual([B]);
+    expect([...(await tests('w1')), ...(await tests('w2'))].sort()).toEqual([A, B].sort());
 
     // A moz.build that lists one more script module: no source is compiled, so the spare is built and works.
     const mozbuild = 'browser/base/moz.build';
@@ -466,21 +467,19 @@ describe('fireforge gate and lanes in several workspaces', () => {
     expect(json(listed)).toMatchObject({ outcome: 'verified' });
     expect(listed.stderr).not.toContain('runs no lanes of this gate');
     expect(listed.stderr).toContain('Gate: workspace "w2" gets a UI build before it runs lanes.');
-    expect(listed.stderr).toContain('2 entries run in 2 workspaces at once');
     expect(
       (await readMachLog(engineOf('w2')))
         .slice(listedBefore)
         .filter((call) => call.args[0]?.startsWith('build') === true)
         .map((call) => call.args.join(' '))
     ).toEqual(['build-backend', 'build faster']);
-    // One more lane ran in the spare; which one the two workspaces decide between them.
-    expect(await tests('w2')).toHaveLength(2);
 
     // A compiled source: the gate's own workspace gets its full build, a second one is not worth it.
     await writeTree(project.root, {
       'src/toolkit/components/example/native.cpp': `${HEADER}int native() { return 1; }\n`,
     });
     await commitAll(project.root, 'a compiled source');
+    const testsBeforeFull = (await tests('w2')).length;
     const full = await cli(project, 'gate', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(full)).toMatchObject({ outcome: 'verified' });
@@ -499,7 +498,7 @@ describe('fireforge gate and lanes in several workspaces', () => {
       'lane:b pass',
     ]);
     // The spare ran nothing and was not built in full for it.
-    expect(await tests('w2')).toHaveLength(2);
+    expect(await tests('w2')).toHaveLength(testsBeforeFull);
     expect((await builds('w2')).filter((args) => args.length === 1)).toHaveLength(1);
     await noHolders();
   }, 400_000);

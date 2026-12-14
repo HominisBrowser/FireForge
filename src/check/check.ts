@@ -23,8 +23,9 @@ import { ensureDir, exists, writeFile } from '../kernel/fs.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
 import { run } from '../kernel/process/spawn.js';
 import { tailLines } from '../kernel/text.js';
-import { formatDuration, mapLimit } from '../kernel/time.js';
+import { formatDuration } from '../kernel/time.js';
 import { lintReportJson, lintVerdict, renderLintReport } from '../lint/report.js';
+import type { Finding } from '../lint/rule.js';
 import { runLint } from '../lint/run.js';
 import {
   lintSubject,
@@ -133,6 +134,8 @@ interface Shared {
   engine: () => Promise<Workspace>;
   /** Engine paths the project owns and still holds. */
   ownedPaths: () => Promise<string[]>;
+  /** CheckJs findings computed by `lint` when it ran in this check, reused by `typecheck`. */
+  ownedFindings?: readonly Finding[] | undefined;
 }
 
 function once<T>(compute: () => Promise<T>): () => Promise<T> {
@@ -175,7 +178,8 @@ async function verifyStep({ project, read }: Shared): Promise<Outcome> {
   };
 }
 
-async function lintStep({ project, read }: Shared): Promise<Outcome> {
+async function lintStep(shared: Shared): Promise<Outcome> {
+  const { project, read } = shared;
   const subject = await read(() => lintSubject(project, { scope: 'queue' }));
   const report = await runLint(subject.changes, subject.engine, project.config, {
     projectRoot: project.root,
@@ -184,6 +188,14 @@ async function lintStep({ project, read }: Shared): Promise<Outcome> {
     cacheDir: typeCacheDir(project),
     ...(subject.tokens === undefined ? {} : { tokens: subject.tokens }),
   });
+  if (
+    project.mode === 'source' &&
+    project.config.patchLint.rules?.['checkjs-type-error'] !== 'off'
+  ) {
+    shared.ownedFindings = report.findings.filter(
+      (finding) => finding.rule === 'checkjs-type-error'
+    );
+  }
   const verdict = lintVerdict(report, project.config.check.maxWarnings?.lint);
   const { lintReport } = project.config.check;
   if (lintReport !== undefined) {
@@ -196,7 +208,7 @@ async function lintStep({ project, read }: Shared): Promise<Outcome> {
   };
 }
 
-async function typecheckStep({ project, engine }: Shared): Promise<Outcome> {
+async function typecheckStep({ project, engine, ownedFindings }: Shared): Promise<Outcome> {
   if (project.config.typecheck === undefined) {
     return { unavailable: 'no "typecheck" block in fireforge.json' };
   }
@@ -210,6 +222,7 @@ async function typecheckStep({ project, engine }: Shared): Promise<Outcome> {
     changes: subject.changes,
     engine: subject.engine,
     cacheDir: typeCacheDir(project),
+    ...(ownedFindings === undefined ? {} : { ownedFindings }),
   });
   const verdict = typecheckVerdict(report);
   return {
@@ -487,7 +500,7 @@ async function runStep(step: Step, logs: CheckLogs): Promise<StepResult> {
   }
 }
 
-/** Runs the steps in waves: each wave is every step whose `after` steps have finished. */
+/** Runs steps as soon as their `after` dependencies finish, bounded by {@link CONCURRENCY}. */
 async function runSteps(
   steps: readonly Step[],
   logs: CheckLogs,
@@ -495,19 +508,42 @@ async function runSteps(
 ): Promise<StepResult[]> {
   const selected = new Set(steps.map((step) => step.name));
   const finished = new Map<string, StepResult>();
-  let waiting = [...steps];
-  while (waiting.length > 0) {
-    const ready = waiting.filter((step) =>
+  const pending = [...steps];
+  const inFlight = new Set<Promise<void>>();
+  const failure: { error?: unknown; set: boolean } = { set: false };
+  const readyIndex = (): number =>
+    pending.findIndex((step) =>
       step.after.every((name) => !selected.has(name) || finished.has(name))
     );
-    const results = await mapLimit(ready, CONCURRENCY, async (step) => {
-      const result = await runStep(step, logs);
-      done(result);
-      return result;
-    });
-    for (const result of results) finished.set(result.name, result);
-    waiting = waiting.filter((step) => !finished.has(step.name));
+  while (!failure.set && (pending.length > 0 || inFlight.size > 0)) {
+    while (inFlight.size < CONCURRENCY) {
+      const idx = readyIndex();
+      if (idx < 0) break;
+      const [step] = pending.splice(idx, 1);
+      if (step === undefined) break;
+      const task = runStep(step, logs)
+        .then(
+          (result) => {
+            finished.set(result.name, result);
+            done(result);
+          },
+          (error: unknown) => {
+            if (!failure.set) {
+              failure.set = true;
+              failure.error = error;
+            }
+          }
+        )
+        .finally(() => {
+          inFlight.delete(task);
+        });
+      inFlight.add(task);
+    }
+    if (inFlight.size === 0) break;
+    await Promise.race(inFlight);
   }
+  if (inFlight.size > 0) await Promise.allSettled(inFlight);
+  if (failure.set) throw failure.error;
   return steps.flatMap((step) => finished.get(step.name) ?? []);
 }
 
@@ -544,7 +580,9 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
           }
           throw error;
         });
-        await deployComponents(leased, { waitMs: options.waitMs });
+        if (options.held === undefined || project.mode === 'patches') {
+          await deployComponents(leased, { waitMs: options.waitMs });
+        }
         return leased;
       }),
       ownedPaths: once(async () =>

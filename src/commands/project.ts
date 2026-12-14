@@ -16,7 +16,6 @@ import {
   opt,
   usageError,
 } from '../cli/command.js';
-import type { CommandContext } from '../cli/context.js';
 import { cliVersion, packageVersion } from '../cli/version.js';
 import { getConfigValue, setConfigValue } from '../config/edit.js';
 import {
@@ -30,33 +29,16 @@ import { renderDoctor, runDoctor } from '../doctor/index.js';
 import { FireForgeError } from '../kernel/errors.js';
 import type { JsonValue } from '../kernel/json.js';
 import { step } from '../kernel/log.js';
-import { ask, choose } from '../kernel/tty.js';
 import { createProject, type ProjectSpec, refuseExistingProject } from '../mode/setup.js';
 import { findProjectRoot, loadProject } from '../project/project.js';
 
-/** The answers that have no default, with the question asked for each. */
-const QUESTIONS = {
-  name: 'What is the name of your browser?',
-  vendor: 'What is your vendor or company name?',
-  firefoxVersion: 'Firefox version to build on (such as 140.9.0esr)',
-} as const;
-
-/** The value of an option, or the answer to its question when a terminal is attached. */
-async function required(
-  ctx: CommandContext,
-  key: keyof typeof QUESTIONS,
-  given: string | undefined
-): Promise<string> {
-  if (given !== undefined) return given;
-  if (!ctx.interactive) {
-    throw usageError(
-      `--${kebabCase(key)} is required.`,
-      'Without a terminal, pass --name, --vendor and --firefox-version.'
-    );
-  }
-  return ask(QUESTIONS[key], {
-    validate: (answer) => (answer === '' ? 'An answer is required' : undefined),
-  });
+/** Returns a required option or throws a usage error naming the missing flag. */
+function required(key: 'name' | 'vendor' | 'firefoxVersion', given: string | undefined): string {
+  if (given !== undefined && given.trim() !== '') return given.trim();
+  throw usageError(
+    `--${kebabCase(key)} is required.`,
+    'Pass --name, --vendor and --firefox-version.'
+  );
 }
 
 export const setup = defineCommand({
@@ -64,10 +46,9 @@ export const setup = defineCommand({
   summary: 'Create a FireForge project in this directory',
   description:
     'Writes fireforge.json, the mozconfig templates in configs/, the license text and the ' +
-    'ignore rules. Values not given as options are asked for on a terminal. A source-mode ' +
-    'project pins the pristine commit of its Firefox, so creating one downloads that Firefox ' +
-    'when this host does not have it yet. A directory that already holds fireforge.json is ' +
-    'refused; change an existing project with "fireforge config set".',
+    'ignore rules. A source-mode project pins the pristine commit of its Firefox, so creating ' +
+    'one downloads that Firefox when this host does not have it yet. A directory that already ' +
+    'holds fireforge.json is refused; change an existing project with "fireforge config set".',
   group: 'Project',
   options: {
     name: opt.string('Display name of the browser', { valueName: 'name' }),
@@ -87,11 +68,10 @@ export const setup = defineCommand({
   json: true,
   run: async (ctx, _args, opts) => {
     await refuseExistingProject(ctx.cwd);
-    const name = await required(ctx, 'name', opts.name);
-    const vendor = await required(ctx, 'vendor', opts.vendor);
-    const firefoxVersion = await required(ctx, 'firefoxVersion', opts.firefoxVersion);
+    const name = required('name', opts.name);
+    const vendor = required('vendor', opts.vendor);
+    const firefoxVersion = required('firefoxVersion', opts.firefoxVersion);
     const slug = name.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const prompted = ctx.interactive && opts.name === undefined;
     const spec: ProjectSpec = {
       name,
       vendor,
@@ -99,23 +79,8 @@ export const setup = defineCommand({
       appId: opts.appId ?? `org.${slug}.browser`,
       binaryName: opts.binaryName ?? slug,
       product: opts.product ?? inferFirefoxProduct(firefoxVersion),
-      license:
-        opts.license ??
-        (prompted
-          ? await choose(
-              'Project license',
-              PROJECT_LICENSES.map((value) => ({ value, label: value })),
-              DEFAULT_LICENSE
-            )
-          : DEFAULT_LICENSE),
-      mode:
-        opts.mode ??
-        (prompted
-          ? await choose('Where do the owned changes live?', [
-              { value: 'source', label: 'Tracked files under src/ (source)' },
-              { value: 'patches', label: 'A patch queue over engine/ (patches)' },
-            ])
-          : 'source'),
+      license: opts.license ?? DEFAULT_LICENSE,
+      mode: opts.mode ?? 'source',
     };
     const written = await createProject(ctx.cwd, spec, {
       env: ctx.env,

@@ -62,9 +62,8 @@ const MODULE_IMPORTS = {
   lint: [...FEATURE, 'engine'],
   typecheck: [...FEATURE, 'engine', 'lint'],
   test: [...FEATURE, 'engine'],
-  furnace: [...FEATURE, 'engine', 'register', 'tokens'],
+  furnace: [...FEATURE, 'engine', 'tokens'],
   tokens: FEATURE,
-  register: FEATURE,
   scenes: FEATURE,
   mode: [...FEATURE, 'engine', 'queue', 'source', 'lint', 'furnace'],
 };

@@ -26,8 +26,8 @@ const state = vi.hoisted(() => ({
   settled: [] as string[],
   /** Tree hash returned by captureWorktree after an overlay wave (defaults to 'tree'). */
   afterTree: 'tree',
-  /** Control IDs invalidated via invalidateControlRuns. */
-  invalidated: [] as string[],
+  /** Batches of control IDs committed via recordControlRuns. */
+  recordedBatches: [] as string[][],
   /** When set, fires `onWait` and waits for `release` before yielding `w2`. */
   delayedSpare: undefined as { release: Promise<void> } | undefined,
 }));
@@ -80,9 +80,9 @@ vi.mock('../git/capture.js', () => ({
 
 vi.mock('../test/controlRecord.js', async (original) => ({
   ...(await original<typeof import('../test/controlRecord.js')>()),
-  invalidateControlRuns: (_project: unknown, ids: ReadonlySet<string>) => {
-    state.invalidated.push(...ids);
-    return Promise.resolve();
+  recordControlRuns: (_project: unknown, inputs: ReadonlyArray<{ id: string }>) => {
+    state.recordedBatches.push(inputs.map((item) => item.id));
+    return Promise.resolve(inputs.map((item) => ({ id: item.id })));
   },
 }));
 
@@ -149,7 +149,7 @@ beforeEach(() => {
   state.spare = true;
   state.settled = [];
   state.afterTree = 'tree';
-  state.invalidated = [];
+  state.recordedBatches = [];
 });
 
 const interrupt = (): FireForgeError =>
@@ -622,10 +622,44 @@ describe('runControls with controls laid over clones of the application', () => 
     expect(turns).toEqual([undefined, undefined]);
   });
 
-  it('marks overlay-wave controls inconclusive, amends them, cancels parked controls, and invalidates local records on tree drift', async () => {
+  it('commits deferred overlay passes in one batch only after post-wave tree verification succeeds', async () => {
+    state.afterTree = 'tree';
+    state.spare = false;
+    const committedWaves: string[][] = [];
+    const proofs: string[] = [];
+    await runControls([control('c1', 'X'), control('c2', 'Y')], {
+      project: overlaid(2),
+      workspace: workspace('w1'),
+      waitMs: undefined,
+      greens: [],
+      run: (entry, _ws, session, waveBatch) => {
+        session.engineTree = 'tree';
+        const shortId = entry.id.slice('control:'.length);
+        waveBatch?.deferRecord({ id: shortId } as never, (recorded) => {
+          if (recorded.id !== undefined) proofs.push(recorded.id);
+        });
+        waveBatch?.markProvisional(entry.id);
+        return Promise.resolve(passed(entry.id));
+      },
+      commitWave: (entries) => {
+        committedWaves.push(entries.map((entry) => entry.id));
+        return Promise.resolve();
+      },
+      hasRoom: () => Promise.resolve(true),
+      reference: 'tree',
+      engineTree: () => Promise.resolve('tree'),
+    });
+    expect(state.recordedBatches).toHaveLength(1);
+    expect(state.recordedBatches[0]?.sort()).toEqual(['c1', 'c2']);
+    expect(proofs.sort()).toEqual(['c1', 'c2']);
+    expect(committedWaves).toHaveLength(1);
+    expect(committedWaves[0]?.sort()).toEqual(['control:c1', 'control:c2']);
+  });
+
+  it('marks overlay-wave controls inconclusive, discards deferred records, and cancels parked controls on tree drift', async () => {
     state.afterTree = 'drifted-tree';
-    state.invalidated = [];
     const amended: GateEntry[] = [];
+    const committedWaves: string[][] = [];
     const parkedEngine = vi.fn(() => Promise.resolve());
     let observedSession: ControlSession | undefined;
     state.spare = false;
@@ -634,7 +668,7 @@ describe('runControls with controls laid over clones of the application', () => 
       workspace: workspace('w1'),
       waitMs: undefined,
       greens: [],
-      run: async (entry, _ws, session) => {
+      run: async (entry, _ws, session, waveBatch) => {
         observedSession = session;
         session.engineTree = 'tree';
         session.buildFreshFor = 'tree';
@@ -642,8 +676,15 @@ describe('runControls with controls laid over clones of the application', () => 
         session.green.set('k', { engine: 'tree', from: 'lane:a' });
         if (entry.id === 'control:c3') {
           await session.engineTurn?.(parkedEngine);
+        } else {
+          waveBatch?.deferRecord({ id: entry.id.slice('control:'.length) } as never);
+          waveBatch?.markProvisional(entry.id);
         }
         return passed(entry.id);
+      },
+      commitWave: (entries) => {
+        committedWaves.push(entries.map((entry) => entry.id));
+        return Promise.resolve();
       },
       amend: (entry) => {
         amended.push(entry);
@@ -670,7 +711,8 @@ describe('runControls with controls laid over clones of the application', () => 
     });
     expect(parkedEngine).not.toHaveBeenCalled();
     expect(amended.map((e) => e.id).sort()).toEqual(['control:c1', 'control:c2']);
-    expect(state.invalidated.sort()).toEqual(['c1', 'c2']);
+    expect(state.recordedBatches).toEqual([]);
+    expect(committedWaves).toEqual([]);
     expect(observedSession?.engineTree).toBeUndefined();
     expect(observedSession?.buildFreshFor).toBeUndefined();
     expect(observedSession?.buildIdentity).toBeUndefined();
@@ -678,9 +720,9 @@ describe('runControls with controls laid over clones of the application', () => 
     state.afterTree = 'tree';
   });
 
-  it('invalidates already-completed overlay passes when the wave is interrupted before tree verification', async () => {
-    state.invalidated = [];
+  it('discards deferred overlay passes when the wave is interrupted before tree verification', async () => {
     const amended: GateEntry[] = [];
+    const committedWaves: string[][] = [];
     const second = held();
     state.spare = false;
     const run = runControls([control('c1', 'X'), control('c2', 'Y')], {
@@ -688,11 +730,19 @@ describe('runControls with controls laid over clones of the application', () => 
       workspace: workspace('w1'),
       waitMs: undefined,
       greens: [],
-      run: async (entry, _ws, session) => {
+      run: async (entry, _ws, session, waveBatch) => {
         session.engineTree = 'tree';
-        if (entry.id === 'control:c1') return passed(entry.id);
+        if (entry.id === 'control:c1') {
+          waveBatch?.deferRecord({ id: 'c1' } as never);
+          waveBatch?.markProvisional(entry.id);
+          return passed(entry.id);
+        }
         await second.done;
         return passed(entry.id);
+      },
+      commitWave: (entries) => {
+        committedWaves.push(entries.map((entry) => entry.id));
+        return Promise.resolve();
       },
       amend: (entry) => {
         amended.push(entry);
@@ -708,7 +758,8 @@ describe('runControls with controls laid over clones of the application', () => 
     expect(amended).toMatchObject([
       { id: 'control:c1', status: 'fail', blocked: 'inconclusive', control: 'inconclusive' },
     ]);
-    expect(state.invalidated).toEqual(['c1']);
+    expect(state.recordedBatches).toEqual([]);
+    expect(committedWaves).toEqual([]);
   });
 
   it('credits parked engineTurn wait time and inner lock waits to tallyingWaits so durationMs excludes both', async () => {

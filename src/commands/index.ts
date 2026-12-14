@@ -7,13 +7,12 @@
 import type { Command } from '../cli/command.js';
 import type { ProgramSpec } from '../cli/program.js';
 import { cliVersion, issuesUrl } from '../cli/version.js';
-import { register, wire } from './authoring.js';
 import { build, packageCommand, run, watch } from './build.js';
 import { bootstrap, download, rebase } from './engine.js';
 import { furnace } from './furnace.js';
 import { gate } from './gate.js';
 import { config, doctor, setup, version, worktree } from './project.js';
-import { check, control, lint, scenes, status, typecheck, verify } from './quality.js';
+import { check, lint, scenes, status, typecheck, verify } from './quality.js';
 import {
   exportCommand,
   importCommand,
@@ -46,7 +45,6 @@ export const commands: readonly Command[] = [
   build,
   run,
   test,
-  control,
   gate,
   scenes,
   watch,
@@ -60,8 +58,6 @@ export const commands: readonly Command[] = [
   upstream,
   mergeDriver,
   // Authoring
-  register,
-  wire,
   token,
   // Components
   furnace,

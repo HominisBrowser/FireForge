@@ -19,7 +19,13 @@ import { ensureDir, exists, move, readTextIfExists, remove, writeFile } from '..
 import { COMMAND_WAIT_MS, PROGRESS_EVERY_MS, withLock } from '../kernel/lock.js';
 import { info } from '../kernel/log.js';
 import { startDetached } from '../kernel/process/detach.js';
-import { isProcessAlive } from '../kernel/process/identity.js';
+import {
+  isProcessAlive,
+  processHasExited,
+  type ProcessIdentity,
+  processIdentity,
+  terminateByIdentity,
+} from '../kernel/process/identity.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
@@ -42,6 +48,7 @@ import {
   readEndedRun,
   readFeedbackEnds,
   readResult,
+  readRunningGateIdentities,
   readRunningGates,
   type RunningGate,
   VERIFIED_REF,
@@ -145,6 +152,18 @@ export interface DetachedGate {
   state: 'running' | 'ended' | 'starting';
 }
 
+/** Parses a `detached.pid` file (`<pid> <start>` or legacy `<pid>`). */
+function parseDetachedPid(text: string): { pid: number; start?: string } | undefined {
+  const trimmed = text.trim();
+  if (trimmed === '') return undefined;
+  const space = trimmed.indexOf(' ');
+  const pidText = space < 0 ? trimmed : trimmed.slice(0, space);
+  const start = space < 0 ? undefined : trimmed.slice(space + 1).trim() || undefined;
+  const pid = Number(pidText);
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  return start === undefined ? { pid } : { pid, start };
+}
+
 /**
  * Starts a gate as a process that outlives the caller: the leader of a
  * session of its own, reading nothing, with its output appended to
@@ -164,6 +183,7 @@ export async function detachGate(
   const [program = '', ...args] = command;
   const gateStateDir = join(project.paths.stateDir, 'gate');
   const output = join(gateStateDir, DETACHED_OUTPUT);
+  const detachedPidPath = join(gateStateDir, DETACHED_PID_FILE);
   await ensureDir(gateStateDir);
   const pid = await withLock(
     join(gateStateDir, 'detached.lock'),
@@ -175,26 +195,32 @@ export async function detachGate(
     async () => {
       // Rotate an earlier run's detached.log only once no gate is running or starting in this checkout.
       const active = await readRunningGates(project).catch(() => []);
-      const lastPidText = await readTextIfExists(join(gateStateDir, DETACHED_PID_FILE)).catch(
-        () => undefined
-      );
-      const lastPid = lastPidText === undefined ? Number.NaN : Number(lastPidText.trim());
-      const lastAlive = Number.isInteger(lastPid) && lastPid > 0 && isProcessAlive(lastPid);
+      const lastPidText = await readTextIfExists(detachedPidPath).catch(() => undefined);
+      const last = lastPidText === undefined ? undefined : parseDetachedPid(lastPidText);
+      const lastAlive = last !== undefined && !(await processHasExited(last));
       if (active.length === 0 && !lastAlive && (await exists(output))) {
         const previous = join(gateStateDir, DETACHED_PREV_OUTPUT);
         await remove(previous).catch(() => undefined);
         await move(output, previous).catch(() => undefined);
       }
       const started = await startDetached(program, args, { cwd, output });
-      await writeFile(join(gateStateDir, DETACHED_PID_FILE), `${started}\n`).catch(() => undefined);
+      const identity = await processIdentity(started);
+      const record = identity === undefined ? `${started}\n` : `${started} ${identity.start}\n`;
+      await writeFile(detachedPidPath, record).catch(() => undefined);
       return started;
     }
   );
   const until = Date.now() + DETACHED_SETTLE_MS;
   for (;;) {
     const running = await readRunningGates(project).catch(() => []);
-    if (running.some((gate) => gate.pid === pid)) return { pid, output, state: 'running' };
-    if (!isProcessAlive(pid)) return { pid, output, state: 'ended' };
+    if (running.some((gate) => gate.pid === pid)) {
+      await remove(detachedPidPath).catch(() => undefined);
+      return { pid, output, state: 'running' };
+    }
+    if (!isProcessAlive(pid)) {
+      await remove(detachedPidPath).catch(() => undefined);
+      return { pid, output, state: 'ended' };
+    }
     if (Date.now() >= until) return { pid, output, state: 'starting' };
     await sleep(WAIT_POLL_MS / 5);
   }
@@ -298,6 +324,155 @@ async function laneStates(
     { ...scope, fresh: false }
   );
   return markStanding(states, standing);
+}
+
+/** How long `gate stop` gives SIGTERM before escalating to SIGKILL so locks and journals unwind cleanly. */
+const STOP_GRACE_MS = 15_000;
+
+/** One running gate process in this checkout targeted by {@link stopGate}. */
+export interface StoppedGate {
+  pid: number;
+  kind: 'full' | 'feedback' | 'starting';
+  commit?: string;
+}
+
+/** What {@link stopGate} did. */
+export interface StopGateResult {
+  /** Gates of this checkout that were signalled and exited cleanly. */
+  stopped: StoppedGate[];
+}
+
+/** Options for {@link stopGate}. */
+export interface StopGateOptions {
+  /** Stop only this specific PID (must belong to a running gate of this checkout). */
+  pid?: number | undefined;
+  /** Stop only feedback (`--lane`) runs of this checkout. */
+  feedbackOnly?: boolean | undefined;
+  /** Milliseconds to wait after SIGTERM before SIGKILL (defaults to 15s). */
+  graceMs?: number | undefined;
+}
+
+interface StopCandidate extends StoppedGate {
+  start?: string;
+}
+
+/**
+ * Stops running gate process(es) belonging strictly to this checkout.
+ * Never signals processes from other checkouts or arbitrary PIDs: candidates
+ * are taken exclusively from this checkout's active gate run locks (plus a
+ * starting `detached.pid` with its recorded birth identity) and terminated by
+ * exact recorded process identity (`SIGTERM`, then `SIGKILL` after grace).
+ *
+ * @param project - The project
+ * @param options - See {@link StopGateOptions}
+ * @throws `gate-not-running` when `--pid` does not match any running gate of this checkout
+ * @throws `gate-stop-failed` when a process could not be verified or survived termination
+ */
+export async function stopGate(
+  project: Project,
+  options: StopGateOptions = {}
+): Promise<StopGateResult> {
+  const active = await readRunningGateIdentities(project);
+  const candidates: StopCandidate[] = active
+    .filter((entry) => entry.pid !== process.pid)
+    .map((entry) => ({
+      pid: entry.pid,
+      kind: entry.kind,
+      ...(entry.commit === undefined ? {} : { commit: entry.commit }),
+      ...(entry.start === undefined ? {} : { start: entry.start }),
+    }));
+  const detachedPidPath = join(project.paths.stateDir, 'gate', DETACHED_PID_FILE);
+  const lastPidText = await readTextIfExists(detachedPidPath);
+  const last = lastPidText === undefined ? undefined : parseDetachedPid(lastPidText);
+  if (
+    last !== undefined &&
+    last.pid !== process.pid &&
+    !candidates.some((entry) => entry.pid === last.pid) &&
+    last.start !== undefined
+  ) {
+    if (await processHasExited(last)) {
+      await remove(detachedPidPath).catch(() => undefined);
+    } else {
+      candidates.push({ pid: last.pid, kind: 'starting', start: last.start });
+    }
+  }
+  const filtered = candidates.filter(
+    (entry) =>
+      (options.feedbackOnly !== true || entry.kind === 'feedback') &&
+      (options.pid === undefined || entry.pid === options.pid)
+  );
+  if (options.pid !== undefined && filtered.length === 0) {
+    const wrongKind =
+      options.feedbackOnly === true && candidates.some((entry) => entry.pid === options.pid);
+    throw new FireForgeError(
+      'gate-not-running',
+      wrongKind
+        ? `Gate PID ${options.pid} is not a feedback run in this checkout.`
+        : `No gate with PID ${options.pid} is running in this checkout.`,
+      {
+        exitCode: ExitCode.GENERAL_ERROR,
+        hint: wrongKind
+          ? 'Omit --feedback to stop it.'
+          : 'Run "fireforge gate status" to see running gates in this checkout.',
+      }
+    );
+  }
+  if (filtered.length === 0) return { stopped: [] };
+  const unidentifiable = filtered.filter((entry) => entry.start === undefined);
+  if (unidentifiable.length > 0) {
+    const identifiable = filtered.filter((entry) => entry.start !== undefined);
+    throw new FireForgeError(
+      'gate-stop-failed',
+      `Gate lock record(s) for PID ${unidentifiable.map((entry) => entry.pid).join(', ')} carry no process birth identity; refusing to signal.`,
+      {
+        exitCode: ExitCode.GENERAL_ERROR,
+        ...(identifiable.length > 0 && options.pid === undefined
+          ? {
+              hint: `Use --pid <n> to stop identifiable gate(s) individually (PID ${identifiable.map((entry) => entry.pid).join(', ')}).`,
+            }
+          : {}),
+      }
+    );
+  }
+  const identities: ProcessIdentity[] = filtered.map((entry) => ({
+    pid: entry.pid,
+    start: entry.start ?? '',
+  }));
+  const byPid = new Map<number, StoppedGate>(
+    filtered.map((entry) => [
+      entry.pid,
+      {
+        pid: entry.pid,
+        kind: entry.kind,
+        ...(entry.commit === undefined ? {} : { commit: entry.commit }),
+      },
+    ])
+  );
+  const result = await terminateByIdentity(identities, options.graceMs ?? STOP_GRACE_MS);
+  const survivorPids = new Set(result.survivors.map((id) => id.pid));
+  const stopped = result.signalled
+    .filter((id) => !survivorPids.has(id.pid))
+    .map((id) => byPid.get(id.pid))
+    .filter((entry): entry is StoppedGate => entry !== undefined);
+  if (last !== undefined && stopped.some((entry) => entry.pid === last.pid)) {
+    await remove(detachedPidPath).catch(() => undefined);
+  }
+  const survivors = [...survivorPids];
+  if (result.signalled.length === 0 && survivors.length > 0) {
+    throw new FireForgeError(
+      'gate-stop-failed',
+      `Could not read the host process table to verify gate process(es) (PID ${survivors.join(', ')}); nothing was signalled.`,
+      { exitCode: ExitCode.GENERAL_ERROR }
+    );
+  }
+  if (survivors.length > 0) {
+    throw new FireForgeError(
+      'gate-stop-failed',
+      `Gate process(es) did not exit after termination: PID ${survivors.join(', ')}.`,
+      { exitCode: ExitCode.GENERAL_ERROR }
+    );
+  }
+  return { stopped };
 }
 
 /**

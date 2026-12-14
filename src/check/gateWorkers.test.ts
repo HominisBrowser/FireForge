@@ -28,6 +28,8 @@ const state = vi.hoisted(() => ({
   afterTree: 'tree',
   /** Control IDs invalidated via invalidateControlRuns. */
   invalidated: [] as string[],
+  /** When set, fires `onWait` and waits for `release` before yielding `w2`. */
+  delayedSpare: undefined as { release: Promise<void> } | undefined,
 }));
 
 vi.mock('../test/control.js', async (original) => ({
@@ -91,9 +93,19 @@ vi.mock('../mode/workspace.js', () => ({
       except: string[];
       before?: () => Promise<void>;
       prepared?: (workspace: unknown) => Promise<void>;
+      onWait?: () => void;
+      signal?: AbortSignal;
     },
     body: (workspace: unknown) => Promise<unknown>
   ) => {
+    if (state.delayedSpare !== undefined && !options.except.includes('w2')) {
+      const delayed = state.delayedSpare;
+      state.delayedSpare = undefined;
+      options.onWait?.();
+      await delayed.release;
+      if (options.signal?.aborted === true) return { taken: false };
+      return { taken: true, result: await body({ name: 'w2' }) };
+    }
     if (!state.spare || options.except.includes('w2')) return { taken: false };
     const workspace = { name: 'w2', engineDir: '/pool/w2/engine' };
     try {
@@ -724,5 +736,38 @@ describe('runControls with controls laid over clones of the application', () => 
     });
     // Control c2 parked behind c1 (~40ms) AND incurred a 500ms lock wait inside body(): both credit waitedMs.
     expect(waited['control:c2']).toBeGreaterThanOrEqual(520);
+  });
+
+  it('starts own workspace immediately when spares are busy under --wait-workers and lets a late spare steal groups', async () => {
+    state.spare = false;
+    const spareGate = held();
+    const firstControl = held();
+    state.delayedSpare = { release: spareGate.done };
+    const where: Record<string, string> = {};
+    const running = runControls([control('c1', 'X'), control('c2', 'Y')], {
+      project: { mode: 'source', config: { gate: { controlWorkers: 2 } } } as unknown as Project,
+      workspace: workspace('w1'),
+      waitMs: undefined,
+      spareWaitMs: 60_000,
+      greens: [],
+      run: async (entry, ws) => {
+        where[entry.id] = ws.name;
+        if (entry.id === 'control:c1') await firstControl.done;
+        return passed(entry.id);
+      },
+      hasRoom: () => Promise.resolve(true),
+      reference: 'tree',
+      engineTree: () => Promise.resolve('tree'),
+    });
+    await vi.waitFor(() => {
+      expect(where['control:c1']).toBe('w1');
+    });
+    spareGate.pass();
+    await vi.waitFor(() => {
+      expect(where['control:c2']).toBe('w2');
+    });
+    firstControl.pass();
+    await running;
+    expect(where).toEqual({ 'control:c1': 'w1', 'control:c2': 'w2' });
   });
 });

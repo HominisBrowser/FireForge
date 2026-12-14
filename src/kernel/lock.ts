@@ -78,6 +78,8 @@ export interface LockOptions {
 /** A process holding a lock. */
 export interface LockHolder {
   pid: number;
+  /** Recorded kernel birth identity of the holder, when present on the lock record. */
+  start?: string;
   mode: LockMode;
   /** ISO timestamp of when the holder asked for the lock. */
   requestedAt: string;
@@ -813,8 +815,9 @@ export async function readLockStatus(path: string): Promise<LockStatus> {
     }
   }
   return {
-    holders: holders.map(({ pid, mode, requestedAt, info: details }) => ({
+    holders: holders.map(({ pid, start, mode, requestedAt, info: details }) => ({
       pid,
+      ...(start === undefined ? {} : { start }),
       mode,
       requestedAt,
       info: details,

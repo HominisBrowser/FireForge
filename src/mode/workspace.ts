@@ -182,12 +182,24 @@ export async function withSpareWorkspace<T>(
     before?: () => Promise<void>;
     /** Runs once the workspace is prepared; a workspace it throws for is one the command works without. */
     prepared?: (workspace: Workspace) => Promise<void>;
+    /** Called once when no spare is immediately free and the lease begins waiting. */
+    onWait?: () => void;
+    /** Stops waiting or preparing cleanly when aborted. */
+    signal?: AbortSignal;
   },
   body: (workspace: Workspace) => Promise<T>
 ): Promise<Spare<T>> {
   if (project.mode === 'patches') return { taken: false };
   // What the lease came to, as far as it got: a body that started owns its own failure.
-  const lease: { name?: string; entered: boolean } = { entered: false };
+  const lease: { name?: string | undefined; entered: boolean } = { entered: false };
+  const checkAborted = (): void => {
+    if (options.signal?.aborted === true) {
+      lease.name = undefined;
+      throw new FireForgeError('lock-timeout', 'Stopped waiting for a spare workspace.', {
+        exitCode: ExitCode.LOCK_TIMEOUT,
+      });
+    }
+  };
   try {
     const result = await leaseWorkspace(
       project,
@@ -196,11 +208,16 @@ export async function withSpareWorkspace<T>(
         waitMs: options.waitMs ?? 0,
         built: true,
         except: options.except,
+        ...(options.onWait === undefined ? {} : { onWait: options.onWait }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
         accept: (workspace) => workspace.built && !options.except.includes(workspace.name),
         prepare: async (workspace) => {
+          checkAborted();
           lease.name = workspace.name;
           await options.before?.();
+          checkAborted();
           await bringToCheckout(workspace);
+          checkAborted();
           await options.prepared?.(workspace);
         },
       },

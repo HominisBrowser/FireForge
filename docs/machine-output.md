@@ -253,6 +253,8 @@ The document is `{ outcome, basis, pass, commit, tree, entries, check, pending, 
 
 `gate accept --json` is `{ id, commit, tree, acceptance, pending }`, `acceptance` being the record as stored.
 
+`gate stop --json` is `{ stopped }`, where `stopped` lists each terminated gate of this checkout as `{ pid, kind, commit }` (`kind` is `full`, `feedback`, or `starting`; `commit` is `null` for `feedback` and `starting`). If `--pid` does not match a running gate of this checkout (`gate-not-running`) or a targeted gate cannot be verified or survives termination (`gate-stop-failed`), the command exits 1 with the standard error document.
+
 `deep` in `gate status --json` is `{ scheduled, entries, commit, ahead, passedAt, ageDays, owed, reasons, owedSince, grace, forced, error }` ([gate.md](gate.md#the-deep-run)):
 
 | Key         | Meaning                                                                                                                                              |

@@ -118,7 +118,40 @@ export interface LeaseOptions extends WorkspaceWait {
    * `prepare` makes holds its lease throughout.
    */
   giveBack?: boolean | undefined;
+  /** Called once before the first sleep when no workspace is immediately free. */
+  onWait?: (() => void) | undefined;
+  /** When aborted, the wait ends cleanly without taking or preparing a workspace. */
+  signal?: AbortSignal | undefined;
 }
+
+/** Sleeps for `ms` milliseconds, waking early if `signal` aborts. */
+async function sleepUntil(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) {
+    await sleep(ms);
+    return;
+  }
+  if (signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Whether an optional abort signal has fired. */
+const isAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
+
+/** Error thrown when a lease wait ends early because its caller's signal aborted. */
+const stoppedWait = (): FireForgeError =>
+  new FireForgeError('lock-timeout', 'Stopped waiting for a free workspace.', {
+    exitCode: ExitCode.LOCK_TIMEOUT,
+  });
 
 /** Whether a command with this need may work in the workspace: a static one is never built in. */
 const serves = (workspace: Pick<PoolWorkspace, 'static'>, needs: WorkspaceNeed): boolean =>
@@ -407,14 +440,17 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
         ? {}
         : { except: [...options.except] }),
     });
+  let notifiedWait = false;
   try {
     for (;;) {
+      if (isAborted(options.signal)) throw stoppedWait();
       const remaining = Math.max(0, waitMs - (Date.now() - startedAt));
       const ordered = await candidates(project, { ...options, waitMs: remaining });
       const mayWait = Date.now() - startedAt < waitMs;
       // One turn: nobody else of this Firefox reads the line or tries for a
       // workspace between this command's reading and its ticket.
       const turn = await withQueueTurn(project.host, key, remaining, async () => {
+        if (isAborted(options.signal)) return { taken: undefined, waiters: [] };
         // A waiter that was stopped has its place back from here on.
         await ticket?.heartbeat();
         let waiters = await readPoolQueue(project.host, key, ticket?.ticket);
@@ -424,19 +460,21 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
           ticket = await join();
           waiters = await readPoolQueue(project.host, key, ticket?.ticket);
         }
+        if (isAborted(options.signal)) return { taken: undefined, waiters };
         const own = ticket?.ticket;
         const ahead =
           own === undefined ? [] : waiters.filter((waiter) => arrivedBefore(waiter.ticket, own));
         const taken = await takeFree(taking, ordered, ahead);
         // Coming away empty-handed and lining up are one step, so a command
         // that arrives next finds this one in the line.
-        if (taken === undefined && ticket === undefined && mayWait) {
+        if (taken === undefined && ticket === undefined && mayWait && !isAborted(options.signal)) {
           ticket = await join();
           waiters = await readPoolQueue(project.host, key, ticket?.ticket);
         }
         return { taken, waiters };
       });
       if (turn.taken !== undefined) return await preferStatic(taking, turn.taken);
+      if (isAborted(options.signal)) throw stoppedWait();
       const { waiters } = turn;
       const own = ticket?.ticket;
 
@@ -461,6 +499,11 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
           }
         );
       }
+      if (!notifiedWait) {
+        notifiedWait = true;
+        options.onWait?.();
+        if (isAborted(options.signal)) throw stoppedWait();
+      }
       if (
         Date.now() - lastProgress >=
         (lastProgress === startedAt ? PROGRESS_FIRST_MS : PROGRESS_EVERY_MS)
@@ -470,7 +513,7 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
           `Waiting for a free workspace (${held})${position}: ${formatDuration(waited)} of up to ${formatDuration(waitMs)}.`
         );
       }
-      await sleep(Math.max(1, Math.min(pollMs, waitMs - waited)));
+      await sleepUntil(Math.max(1, Math.min(pollMs, 1_000, waitMs - waited)), options.signal);
       pollMs = Math.min(pollMs * 2, 1_000);
     }
   } finally {
@@ -537,6 +580,7 @@ export async function leaseWorkspace<T>(
             },
           }
         : undefined;
+    if (isAborted(options.signal)) throw stoppedWait();
     await claim(project, at);
     const workspace = workspaceAt(project, {
       name,
@@ -546,6 +590,7 @@ export async function leaseWorkspace<T>(
       stateFile: at.paths.state,
       lease: handle,
     });
+    if (isAborted(options.signal)) throw stoppedWait();
     await options.prepare?.(workspace);
     return await body(workspace);
   } finally {

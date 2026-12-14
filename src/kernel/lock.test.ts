@@ -552,6 +552,7 @@ describe('readLockStatus', () => {
     expect((await readLockStatus(lockPath())).holders).toEqual([
       {
         pid: process.pid,
+        start: expect.any(String) as string,
         mode: 'exclusive',
         requestedAt: expect.any(String) as string,
         info: { command: 'export' },

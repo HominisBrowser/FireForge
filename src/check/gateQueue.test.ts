@@ -34,6 +34,9 @@ const state = vi.hoisted(() => {
     built: [] as string[],
     /** What reading the build of a spare throws, when set. */
     probeError: undefined as Error | undefined,
+    /** When set, delays the first spare lease until resolved, firing `onWait` first. */
+    delayedSpare: undefined as
+      { name: string; release: Promise<void>; failWith?: Error } | undefined,
   };
 });
 
@@ -59,11 +62,22 @@ vi.mock('../mode/workspace.js', () => ({
       waitMs?: number;
       before?: () => Promise<void>;
       prepared?: (workspace: unknown) => Promise<void>;
+      onWait?: () => void;
+      signal?: AbortSignal;
     },
     body: (workspace: unknown) => Promise<unknown>
   ) => {
     state.asked += 1;
     state.waits.push(options.waitMs ?? 0);
+    if (state.delayedSpare !== undefined && !options.except.includes(state.delayedSpare.name)) {
+      const delayed = state.delayedSpare;
+      state.delayedSpare = undefined;
+      options.onWait?.();
+      await delayed.release;
+      if (delayed.failWith !== undefined) throw delayed.failWith;
+      if (options.signal?.aborted === true) return { taken: false };
+      return { taken: true, result: await body({ name: delayed.name }) };
+    }
     const name = state.free.find((candidate) => !options.except.includes(candidate));
     if (name === undefined) return { taken: false };
     const workspace = { name };
@@ -721,5 +735,75 @@ describe('runQueue', () => {
       )
     ).rejects.toMatchObject({ exitCode: ExitCode.TERMINATED });
     expect(started).toEqual(['lane:regular']);
+  });
+
+  it('starts the gate own workspace immediately under --wait-workers when spares are busy and lets a late spare join', async () => {
+    state.free = [];
+    const spareGate = held();
+    const firstLane = held();
+    state.delayedSpare = { name: 'w2', release: spareGate.until };
+    const where: Record<string, string> = {};
+    const running = runQueue(
+      ['a', 'b'].map(lane),
+      options(
+        { laneWorkers: 2 },
+        async (queued, ws) => {
+          where[queued.id] = ws.name;
+          if (queued.id === 'lane:a') await firstLane.until;
+          return entry(queued.id);
+        },
+        { spareWaitMs: 60_000 }
+      )
+    );
+    // Own workspace w1 starts lane:a right away without waiting for w2 to free up.
+    await vi.waitFor(() => {
+      expect(where['lane:a']).toBe('w1');
+    });
+    // Now w2 frees up mid-queue and joins to take lane:b!
+    spareGate.end();
+    await vi.waitFor(() => {
+      expect(where['lane:b']).toBe('w2');
+    });
+    firstLane.end();
+    await running;
+    expect(where).toEqual({ 'lane:a': 'w1', 'lane:b': 'w2' });
+  });
+
+  it('waits for the already-started body to settle before propagating an error from the background spare wait', async () => {
+    state.free = [];
+    const spareGate = held();
+    const firstLane = held();
+    state.delayedSpare = { name: 'w2', release: spareGate.until, failWith: interrupt() };
+    let bodySettled = false;
+    let laneStarted = false;
+    const running = runQueue(
+      ['a', 'b'].map(lane),
+      options(
+        { laneWorkers: 2 },
+        async (queued) => {
+          laneStarted = true;
+          if (queued.id === 'lane:a') await firstLane.until;
+          bodySettled = true;
+          return entry(queued.id);
+        },
+        { spareWaitMs: 60_000 }
+      )
+    );
+    const outcome = running.then(
+      () => 'ok',
+      (error: unknown) => error
+    );
+    await vi.waitFor(() => {
+      expect(laneStarted).toBe(true);
+    });
+    // Trigger the spare wait interrupt while lane:a is still running in w1.
+    spareGate.end();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await Promise.race([outcome, Promise.resolve('still-running')])).toBe('still-running');
+    expect(bodySettled).toBe(false);
+    // Once lane:a finishes, withSpares finishes cleanly and rethrows the interrupt.
+    firstLane.end();
+    expect(await outcome).toMatchObject({ exitCode: ExitCode.TERMINATED });
+    expect(bodySettled).toBe(true);
   });
 });

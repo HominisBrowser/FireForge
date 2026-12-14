@@ -78,6 +78,8 @@ A gate that exits 0 has not necessarily moved the ref: read `result=` on the ver
 
 `gate accept` exits 1 when a lane it stands on has no recorded pass for the commit (`gate-evidence-missing`), when a scene comparison decides the acceptance and the gate has not made it for the commit in this checkout (`gate-scenes-missing`) or made it and it failed (`gate-scenes-failed`), or when the tree is dirty, and 8 for an undeclared ID.
 
+`gate stop` exits 0 when it stopped the matching gate(s) of this checkout or when no gate was running (without `--pid`), and 1 when `--pid` does not match a running gate of this checkout (`gate-not-running`) or when a targeted gate could not be verified or survived termination (`gate-stop-failed`).
+
 `scenes diff` exits 0 whether or not scenes differ, and 8 for a path that is not a directory.
 
 ### Workspaces

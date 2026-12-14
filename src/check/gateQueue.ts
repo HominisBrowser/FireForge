@@ -117,6 +117,103 @@ async function browsersTaken(
   return costs;
 }
 
+/** Runs one wave of entries across all currently active and dynamically joining workspaces. */
+async function executeWave(params: {
+  queue: Declared[];
+  workspaces: readonly Workspace[];
+  browsers: number;
+  cost: (entry: Declared) => number;
+  one: (entry: Declared, workspace: Workspace) => Promise<GateEntry>;
+  done: Map<string, GateEntry>;
+  state: { stopped: boolean; addWorkspace: ((workspace: Workspace) => void) | undefined };
+}): Promise<void> {
+  const { queue, workspaces, browsers, cost, one, done, state } = params;
+  /** Entries a workspace is emptying for; another workspace that is idle first still takes them. */
+  const kept = new Set<Declared>();
+  const work = async (workspace: Workspace): Promise<void> => {
+    let free = browsers;
+    let waiting: Declared | undefined;
+    let failure: unknown;
+    const atWork = new Set<Promise<void>>();
+    const start = (entry: Declared): void => {
+      const takes = cost(entry);
+      free -= takes;
+      const running: Promise<void> = one(entry, workspace)
+        .then(
+          (result) => {
+            done.set(entry.id, result);
+          },
+          (error: unknown) => {
+            state.stopped = true;
+            failure ??= error;
+          }
+        )
+        .finally(() => {
+          free += takes;
+          atWork.delete(running);
+        });
+      atWork.add(running);
+    };
+    /** The next entry this workspace starts now, taken from the queue. */
+    const next = (): Declared | undefined => {
+      // Another workspace that was idle first has taken it.
+      if (waiting !== undefined && !queue.includes(waiting)) waiting = undefined;
+      if (waiting !== undefined && free < browsers) return undefined;
+      const index =
+        waiting === undefined
+          ? queue.findIndex((entry) => cost(entry) <= free)
+          : queue.indexOf(waiting);
+      const [entry] = index < 0 ? [] : queue.splice(index, 1);
+      if (entry !== undefined) {
+        kept.delete(entry);
+        waiting = undefined;
+        return entry;
+      }
+      // The first entry that needs a whole workspace and has none emptying for it gets this one.
+      waiting = queue.find((entry) => cost(entry) === browsers && !kept.has(entry));
+      if (waiting !== undefined) kept.add(waiting);
+      return undefined;
+    };
+    while (!state.stopped) {
+      // An interrupt can arrive while the entry before was being saved, before any sibling has recorded it.
+      if (isShuttingDown()) {
+        state.stopped = true;
+        failure ??= interrupted();
+        break;
+      }
+      const entry = next();
+      if (entry !== undefined) {
+        start(entry);
+        continue;
+      }
+      if (atWork.size === 0) break;
+      await Promise.race(atWork);
+    }
+    await Promise.all(atWork);
+    if (failure !== undefined) throw toError(failure);
+  };
+  const running = new Set<Promise<void>>();
+  let waveFailure: unknown;
+  const add = (ws: Workspace): void => {
+    const task = work(ws)
+      .catch((error: unknown) => {
+        waveFailure ??= error;
+      })
+      .finally(() => {
+        running.delete(task);
+      });
+    running.add(task);
+  };
+  state.addWorkspace = add;
+  for (const ws of workspaces) add(ws);
+  try {
+    while (running.size > 0) await Promise.all([...running]);
+  } finally {
+    state.addWorkspace = undefined;
+  }
+  if (waveFailure !== undefined) throw toError(waveFailure);
+}
+
 /**
  * Runs the lanes, stress runs and native test entries of a gate, each to its
  * own entry of the result, in as many workspaces as `gate.laneWorkers`
@@ -135,13 +232,14 @@ export async function runQueue(
   const done = new Map<string, GateEntry>();
   if (entries.length === 0) return done;
   const wanted = workersWanted(options, entries.length);
-  await withSpares(options, wanted - 1, 'lanes', async (spares) => {
+  await withSpares(options, wanted - 1, 'lanes', async (spares, late) => {
     const workspaces = [options.workspace, ...spares];
     const browsers = options.project.config.gate?.browsers ?? 1;
     const costs = await browsersTaken(entries, options.workspace, browsers);
     const cost = (entry: Declared): number => costs.get(entry) ?? browsers;
-    const together = workspaces.length > 1 || (browsers > 1 && entries.length > 1);
-    if (together) {
+    const mayGrow = late.waiting;
+    const together = workspaces.length > 1 || mayGrow || (browsers > 1 && entries.length > 1);
+    if (workspaces.length > 1 || (browsers > 1 && entries.length > 1)) {
       const names = workspaces.map((workspace) => `"${workspace.name}"`).join(', ');
       const where =
         workspaces.length > 1
@@ -159,7 +257,22 @@ export async function runQueue(
     // Non-quiet entries run in a first wave so they overlap with `check` and never
     // ping-pong against `withQuiet()`'s exclusive hold on host browser slots.
     const waves = [nonQuiet, quiet].filter((wave) => wave.length > 0).map(order);
-    let stopped = false;
+    const state = {
+      stopped: false,
+      allDone: false,
+      addWorkspace: undefined as ((workspace: Workspace) => void) | undefined,
+    };
+    let finishLate!: () => void;
+    const queueFinished = new Promise<void>((resolve) => {
+      finishLate = resolve;
+    });
+    late.onSpare(async (spare) => {
+      if (state.stopped || state.allDone) return;
+      info(`Gate: workspace "${spare.name}" joined the lanes.`);
+      workspaces.push(spare);
+      state.addWorkspace?.(spare);
+      await queueFinished;
+    });
     const one = (entry: Declared, workspace: Workspace): Promise<GateEntry> => {
       if (!together) return options.run(entry, workspace);
       info(`Gate: ${entry.id} runs in workspace "${workspace.name}".`);
@@ -171,78 +284,14 @@ export async function runQueue(
           (kept === undefined ? 'they could not be written to a file.' : `they are in ${kept}.`),
       });
     };
-    const runWave = async (queue: Declared[]): Promise<void> => {
-      /** Entries a workspace is emptying for; another workspace that is idle first still takes them. */
-      const kept = new Set<Declared>();
-      const work = async (workspace: Workspace): Promise<void> => {
-        let free = browsers;
-        let waiting: Declared | undefined;
-        let failure: unknown;
-        const atWork = new Set<Promise<void>>();
-        const start = (entry: Declared): void => {
-          const takes = cost(entry);
-          free -= takes;
-          const running: Promise<void> = one(entry, workspace)
-            .then(
-              (result) => {
-                done.set(entry.id, result);
-              },
-              (error: unknown) => {
-                stopped = true;
-                failure ??= error;
-              }
-            )
-            .finally(() => {
-              free += takes;
-              atWork.delete(running);
-            });
-          atWork.add(running);
-        };
-        /** The next entry this workspace starts now, taken from the queue. */
-        const next = (): Declared | undefined => {
-          // Another workspace that was idle first has taken it.
-          if (waiting !== undefined && !queue.includes(waiting)) waiting = undefined;
-          if (waiting !== undefined && free < browsers) return undefined;
-          const index =
-            waiting === undefined
-              ? queue.findIndex((entry) => cost(entry) <= free)
-              : queue.indexOf(waiting);
-          const [entry] = index < 0 ? [] : queue.splice(index, 1);
-          if (entry !== undefined) {
-            kept.delete(entry);
-            waiting = undefined;
-            return entry;
-          }
-          // The first entry that needs a whole workspace and has none emptying for it gets this one.
-          waiting = queue.find((entry) => cost(entry) === browsers && !kept.has(entry));
-          if (waiting !== undefined) kept.add(waiting);
-          return undefined;
-        };
-        while (!stopped) {
-          // An interrupt can arrive while the entry before was being saved, before any sibling has recorded it.
-          if (isShuttingDown()) {
-            stopped = true;
-            failure ??= interrupted();
-            break;
-          }
-          const entry = next();
-          if (entry !== undefined) {
-            start(entry);
-            continue;
-          }
-          if (atWork.size === 0) break;
-          await Promise.race(atWork);
-        }
-        await Promise.all(atWork);
-        if (failure !== undefined) throw toError(failure);
-      };
-      const ended = await Promise.allSettled(workspaces.map(work));
-      const failed = ended.find((result) => result.status === 'rejected');
-      if (failed !== undefined) throw toError(failed.reason);
-    };
-    for (const wave of waves) {
-      if (isShuttingDown()) throw interrupted();
-      await runWave(wave);
+    try {
+      for (const wave of waves) {
+        if (isShuttingDown()) throw interrupted();
+        await executeWave({ queue: wave, workspaces, browsers, cost, one, done, state });
+      }
+    } finally {
+      state.allDone = true;
+      finishLate();
     }
   });
   return done;

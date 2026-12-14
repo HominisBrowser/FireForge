@@ -11,7 +11,7 @@ import {
   renderLanes,
   renderOwed,
 } from '../check/gateReport.js';
-import { detachGate, type GateStatus, gateStatus } from '../check/gateStatus.js';
+import { detachGate, type GateStatus, gateStatus, stopGate } from '../check/gateStatus.js';
 import type { RefMove } from '../check/gateTurn.js';
 import { DEEP_REF, runningEntryJson, VERIFIED_REF } from '../check/record.js';
 import { clearAfterGate, clearingJson, renderClearing } from '../check/worktreeClear.js';
@@ -257,6 +257,49 @@ const status = defineCommand({
   },
 });
 
+const stop = defineCommand({
+  name: 'stop',
+  summary: 'Stop running gate process(es) of this checkout cleanly',
+  description:
+    'Sends SIGTERM (escalating to SIGKILL after 15 seconds) to running gate process(es) recorded ' +
+    'in this checkout so workspace leases and control journals unwind cleanly. Only gates belonging ' +
+    'to this checkout can be stopped; gates in other worktrees and unrelated processes are never touched.',
+  options: {
+    pid: opt.integer('Stop only this PID (must belong to a running gate of this checkout)', {
+      min: 1,
+    }),
+    feedback: opt.flag('Stop only feedback (--lane) runs of this checkout'),
+  },
+  json: true,
+  run: async (ctx, _args, opts) => {
+    const project = await loadProject(ctx.cwd, ctx.env);
+    const result = await stopGate(project, {
+      ...(opts.pid === undefined ? {} : { pid: opts.pid }),
+      feedbackOnly: opts.feedback,
+    });
+    if (result.stopped.length === 0) {
+      ctx.out.line('No gate is running in this checkout.');
+    } else {
+      for (const entry of result.stopped) {
+        const what =
+          entry.kind === 'feedback'
+            ? 'feedback run'
+            : entry.kind === 'starting'
+              ? 'starting detached gate'
+              : `gate of ${(entry.commit ?? '').slice(0, 12)}`;
+        ctx.out.line(`Stopped ${what} (PID ${entry.pid}).`);
+      }
+    }
+    ctx.out.json({
+      stopped: result.stopped.map((entry) => ({
+        pid: entry.pid,
+        kind: entry.kind,
+        commit: entry.commit ?? null,
+      })),
+    });
+  },
+});
+
 export const gate = defineCommand({
   name: 'gate',
   summary: 'Check, build and test the committed tree; on a pass, mark the commit verified',
@@ -361,7 +404,7 @@ export const gate = defineCommand({
   },
   json: true,
   verdict: true,
-  subcommands: [accept, status],
+  subcommands: [accept, status, stop],
   run: async (ctx, _args, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
     if (opts.detach) {

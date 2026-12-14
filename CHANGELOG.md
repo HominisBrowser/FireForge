@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.69.0
+
+Fixes Furnace `jar.mn` ordering drift across spare workspaces, prevents `--wait-workers` from idling the gate's own workspace, and adds checkout-scoped `fireforge gate stop`.
+
+### Gate Scheduling & Controls
+
+- **Canonical Furnace `toolkit/content/jar.mn` ordering**: `planJar` now rebuilds all owned component entries in deterministic sorted order so incremental workspace builds produce byte-identical `toolkit/content/jar.mn` trees to freshly deployed spare workspaces, preventing spare workspaces from being rejected with engine-tree mismatches.
+- **Non-blocking `--wait-workers` spare adoption**: When `--wait-workers` is passed and no spare workspace is immediately free, the gate now starts lanes and controls immediately in its own workspace while awaiting spare workspaces in the background (joining live queues/stealing control groups as spares free up and cancelling the wait as soon as the phase finishes).
+- **Checkout-scoped `fireforge gate stop`**: Added `fireforge gate stop [--pid <n>] [--feedback]` to cleanly terminate running or starting gate processes belonging strictly to the current checkout by exact recorded process identity (`SIGTERM`, then `SIGKILL` after 15s grace) so workspace leases and control journals unwind safely without requiring raw `kill`.
+
+### Other
+
+- Dev tooling: `knip` 6.53.0, `prettier` 3.10.2, `eslint-plugin-jsdoc`, `lint-staged`. CI: `actions/setup-node` 7.2.0.
+
+## 0.68.0
+
+Eliminates multi-manifest mochitest server port collisions with FireForge-leased server ports, syncs `_test_files` symlinks automatically for direct harness runs, prioritizes full landing and deep gates on host locks and spare workspaces, adds high-load isolated flake recovery, and adds `--lane control:owed`, `test.runAlone`, and `fireforge test --unstarted`.
+
+### Test Harness & Server Ports
+
+- **Dedicated mochitest server ports (`28700–29899`)**: Under `test.mochitestPorts: "auto"`, each direct mochitest run now leases three distinct server ports (HTTP, ssltunnel, WebSocket) from `28700–29899` and injects them into `mozprofile.DEFAULT_PORTS` before `runtests.py` imports `mochitest_options`, preventing multi-manifest server restarts and concurrent runs from colliding on `8888 / 4443 / 9988` (renewing the lease on pre-test `server-startup` retries).
+- **Inconclusive `server-startup` & `ssltunnel` classification**: Multi-manifest trailing `SERVER_STARTUP_FAILURE` lines and `ssltunnel` connection refusals (`could not open connection to the real server`) occurring inside a failing test's `TEST-START` window before a harness-level timeout now classify as `server-startup` with `ExitCode.INCONCLUSIVE` (exit 14) across `test`, `control`, `heldReport`, and `gate` (instead of false product reds).
+- **Automatic `_test_files` symlink installation**: `ensureTestManifests` and direct Python harness launches now install missing direct and pattern symlinks (types 1 and 5, scoped by suite) from `_build_manifests/install/_test_files` into `objdir/_tests/` before checking test files, fixing missing newly added `support-files` in direct harness and spare-workspace runs while falling back to `./mach` if any non-symlink entry is missing.
+- **Accurate incomplete-run counts & `fireforge test --unstarted`**: Incomplete runs no longer count manifest-skipped files toward `started=` (reporting the skipped count alongside), write all unstarted planned test files to `unstarted.txt` (`unstartedFile` in results JSON), and accept `fireforge test --unstarted <file|run-dir>` to rerun only the remaining files.
+- **Per-file isolation config (`test.runAlone`)**: Added optional `test.runAlone` globs/paths in `fireforge.json` so sensitive mochitest files always run in their own browser even under `one-browser` dispatch (`--no-shard`, `--affected`, or gate lanes).
+- **Surviving descendant diagnostics**: `command-output-incomplete` errors now list surviving descendant PIDs and executable basenames of the exited child process.
+
+### Gate Scheduling, Controls & Flake Recovery
+
+- **High-priority host locks & feedback spare caps**: Full landing and deep gates now queue ahead of normal waiters (`feedback` and `fireforge test`) on shared host locks, and feedback `--lane` runs cap spare workspaces to `0` while a full gate holds the repository gate turn (or at most `1` otherwise unless `--wait-workers` is passed).
+- **High-load isolated single-file flake recovery (`gate.flakeRerunOnLoad`, default `true`)**: When a non-scene full-gate lane fails only in 1–5 untouched test files (outside the commit's affected set, with no unplanned/unattributed failures and a passing or absent validator) while host load peaked above `2 × CPUs`, FireForge reruns each failing file once in isolation under the lane's full environment; if all reruns pass, the lane passes with `flaky` recorded in `result.json` and `~/.fireforge/flakes.jsonl` while excluding those files from control baseline reuse.
+- **`--lane control:owed` & smart owed hints**: Added `--lane control:owed` to run only currently owed declared controls (returning a clean empty feedback pass when none are owed), updated owed-control hints to point to `fireforge gate --deep` when all owed controls are deep-only, and clarified `--lane` help text to state that passing control proofs on a clean committed tree are shared.
+
 ## 0.67.0
 
 Eliminates quiet/non-quiet gate phase thrashing, fixes `deepControlsOnChange` on rebased branches, adds xpcshell headless mode and `TestManifestBackend` staleness detection, bounds `scenes.recheckChanged`, and adds `--expect-crash`, mid-entry peak load sampling, clean `test --control` crediting, and `--affected --max`.

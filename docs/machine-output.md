@@ -45,6 +45,7 @@ These commands take `--json`:
 - `fireforge gate`
 - `fireforge gate accept`
 - `fireforge gate status`
+- `fireforge gate stop`
 - `fireforge scenes diff`
 - `fireforge scenes export`
 - `fireforge package`
@@ -252,6 +253,8 @@ The document is `{ outcome, basis, pass, commit, tree, entries, check, pending, 
 `running` is read from the locks without taking or changing them: `kind` is `full` or `feedback`, `since` is the ISO time the process asked for its run slot, `commit` is the commit a full gate judges, `onHead` says it is HEAD, `entry` is `{ id, position, total, since }` for the entry it is on, or `null` when it recorded none, and `entries` lists every entry at work, in the order they started, each `{ id, position, total, since, workspace }` with `workspace` the name of the workspace it runs in (`engine` in a patch-mode project, `null` when the record does not say); a gate whose lanes or controls run in several workspaces is on several entries at once, `entry` is then the first of `entries`, and `entries` is empty when `entry` is `null`. A feedback run lists the entries it is at work on the same way, with `commit` `null`: `position` and `total` count its build and the entries it was asked for. `checkout` is the top directory of the worktree the gate runs from. `runningElsewhere` is read the same way from the other worktrees, as `worktree list` reads them, and its entries have the same keys but `onHead`.
 
 `gate accept --json` is `{ id, commit, tree, acceptance, pending }`, `acceptance` being the record as stored.
+
+`gate stop --json` is `{ stopped }`, where `stopped` lists each terminated gate of this checkout as `{ pid, kind, commit }` (`kind` is `full`, `feedback`, or `starting`; `commit` is `null` for `feedback` and `starting`). If `--pid` does not match a running gate of this checkout (`gate-not-running`) or a targeted gate cannot be verified or survives termination (`gate-stop-failed`), the command exits 1 with the standard error document.
 
 `deep` in `gate status --json` is `{ scheduled, entries, commit, ahead, passedAt, ageDays, owed, reasons, owedSince, grace, forced, error }` ([gate.md](gate.md#the-deep-run)):
 

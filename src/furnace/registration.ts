@@ -37,9 +37,10 @@ import { CUSTOM_ELEMENTS_JS, ELEMENTS_URL, furnaceError } from './config.js';
 const tagKey = (target: string): string => target.split('/').pop()?.split('.')[0] ?? target;
 
 /**
- * The jar manifest with exactly the wanted component lines: lines whose
- * source lies in an owned directory and that are not wanted are removed,
- * wanted lines that are missing are added. Everything else is untouched.
+ * The jar manifest with exactly the wanted component lines in canonical sorted
+ * order: every line whose source lies in an owned directory is rebuilt from
+ * `wanted` so incremental deployments produce the exact same bytes as a fresh
+ * deployment. Everything outside `ownedDirs` is untouched.
  *
  * @param text - jar.mn text
  * @param wanted - The lines the deployed components need
@@ -51,12 +52,9 @@ export function planJar(
   wanted: readonly JarFile[],
   ownedDirs: readonly string[]
 ): string {
-  const wantedSources = new Map(wanted.map((file) => [file.target, file.source]));
   const owned = (source: string | undefined): boolean =>
     source !== undefined && ownedDirs.some((dir) => source.startsWith(`${dir}/`));
-  let next = updateJarEntries(text, (entry) =>
-    owned(entry.source) && wantedSources.get(entry.target) !== entry.source ? null : undefined
-  ).text;
+  let next = updateJarEntries(text, (entry) => (owned(entry.source) ? null : undefined)).text;
   for (const file of [...wanted].sort((a, b) => compareBytes(a.target, b.target))) {
     next = insertJarEntry(next, file, { sortKey: tagKey }).text;
   }

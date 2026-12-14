@@ -35,11 +35,50 @@ describe('planJar', () => {
     );
   });
 
-  it('keeps an existing line, never duplicating it', () => {
+  it('keeps an existing line, never duplicating it, and canonicalizes order regardless of deployment history', () => {
     const wanted = ['moz-card.css', 'moz-card.mjs'].map((file) =>
       elementJarEntry('widgets/moz-card', file)
     );
-    expect(planJar(JAR, wanted, ['widgets/moz-card'])).toBe(JAR);
+    const once = planJar(JAR, wanted, ['widgets/moz-card']);
+    expect(planJar(once, wanted, ['widgets/moz-card'])).toBe(once);
+    expect(lines(once).filter((row) => row.includes('moz-card.css'))).toHaveLength(1);
+    expect(lines(once).filter((row) => row.includes('moz-card.mjs'))).toHaveLength(1);
+
+    // Incremental deployment (deploy B then add A & C) must match fresh deployment byte-for-byte,
+    // even when the manifest section has unsorted upstream entries (like real toolkit/content/jar.mn).
+    const unsortedBase = [
+      'toolkit.jar:',
+      '   content/global/elements/videocontrols.js    (widgets/videocontrols.js)',
+      '   content/global/elements/tree.js             (widgets/tree.js)',
+      '   content/global/elements/wizard.js           (widgets/wizard.js)',
+      '   content/global/vendor/lit.all.mjs           (widgets/vendor/lit.all.mjs)',
+      '',
+    ].join('\n');
+    const firstBatch = [
+      elementJarEntry('widgets/moz-hominis-checkbox', 'moz-hominis-checkbox.css'),
+      elementJarEntry(
+        'widgets/moz-hominis-workspace-switcher',
+        'moz-hominis-workspace-switcher-new-identity.mjs'
+      ),
+    ];
+    const secondBatch = [
+      ...firstBatch,
+      elementJarEntry('widgets/moz-hominis-bookmarks', 'moz-hominis-bookmarks-add.mjs'),
+      elementJarEntry('widgets/moz-hominis-peek', 'moz-hominis-peek.css'),
+    ];
+    const ownedDirs = [
+      'widgets/moz-hominis-checkbox',
+      'widgets/moz-hominis-workspace-switcher',
+      'widgets/moz-hominis-bookmarks',
+      'widgets/moz-hominis-peek',
+    ];
+    const incremental = planJar(
+      planJar(unsortedBase, firstBatch, ownedDirs),
+      secondBatch,
+      ownedDirs
+    );
+    const fresh = planJar(unsortedBase, secondBatch, ownedDirs);
+    expect(incremental).toBe(fresh);
   });
 
   it('drops owned lines that are not wanted and leaves everything else, prefix names included', () => {

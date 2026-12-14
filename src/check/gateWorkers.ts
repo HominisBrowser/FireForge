@@ -216,14 +216,15 @@ async function adopt(
 async function deal(
   controls: readonly Declared[],
   workers: readonly Worker[],
-  options: ControlRun
-): Promise<void> {
+  options: ControlRun,
+  mayGrow = false
+): Promise<Group[]> {
   const [own] = workers;
-  if (own === undefined) return;
+  if (own === undefined) return [];
   const lanes = options.greens.length > 0;
-  if (workers.length === 1 && !lanes) {
+  if (workers.length === 1 && !lanes && !mayGrow) {
     own.groups = [[...controls]];
-    return;
+    return [];
   }
   const planned = await Promise.all(
     controls.map(async (control) => ({
@@ -268,6 +269,7 @@ async function deal(
   const position = new Map(controls.map((control, index) => [control.id, index]));
   const first = (group: Declared[]): number => position.get(group[0]?.id ?? '') ?? 0;
   for (const worker of workers) worker.groups.sort((a, b) => first(a) - first(b));
+  return [...groups.values()];
 }
 
 /**
@@ -529,14 +531,15 @@ export async function runControls(
   if (controls.length === 0) return done;
   const wanted = Math.min(options.project.config.gate?.controlWorkers ?? 2, controls.length);
   const own = newWorker(options.workspace, controlSession(options.workspace));
-  await withSpares(options, wanted - 1, 'controls', async (spares) => {
+  await withSpares(options, wanted - 1, 'controls', async (spares, late) => {
     const workers = [own, ...spares.map((spare) => newWorker(spare, controlSession(spare)))];
-    await deal(controls, workers, options);
+    const mayGrow = late.waiting;
+    const groups = await deal(controls, workers, options, mayGrow);
     const gate = options.project.config.gate;
     const overlay = gate?.controlOverlay === 'on';
     const browsers = overlay ? (gate.controlBrowsers ?? gate.browsers) : 1;
     // A control laid over a clone may wait for its turn at the engine while others run: its output is kept whole too.
-    const together = workers.length > 1 || overlay;
+    const together = workers.length > 1 || mayGrow || overlay;
     if (workers.length > 1) {
       info(
         `Gate: ${controls.length} controls run in ${workers.length} workspaces at once ` +
@@ -564,20 +567,64 @@ export async function runControls(
         }
       } catch (error: unknown) {
         halt.stopped = true;
+        halt.error ??= error;
         throw error;
       }
       // An interrupted gate builds nothing more: the next build of the workspace catches up.
       if (!halt.stopped) await whole(() => settle(worker, options));
     };
+    const running = new Set<Promise<void>>();
+    let failure: unknown;
+    const phase = { done: false };
+    const canJoin = (): boolean =>
+      !halt.stopped && !phase.done && workers.some((w) => w.groups.length > 0);
+    const launch = (worker: Worker): Promise<void> => {
+      const task = work(worker)
+        .catch((error: unknown) => {
+          failure ??= error;
+        })
+        .finally(async () => {
+          await worker.session.overlayPool?.close().catch(() => undefined);
+          running.delete(task);
+        });
+      running.add(task);
+      return task;
+    };
+    late.onSpare(async (spare) => {
+      if (!canJoin()) return;
+      const joined = newWorker(spare, controlSession(spare));
+      if (options.greens.length > 0) {
+        try {
+          const plans = (
+            await Promise.all(groups.map(async (group) => group.plan?.(spare)))
+          ).filter((plan): plan is TestPlan => plan !== undefined);
+          await adoptBaselines(spare, joined.session, plans, options.greens, {
+            crossWorkspace: true,
+          });
+        } catch (error: unknown) {
+          if (isInterrupt(error)) {
+            halt.stopped = true;
+            halt.error ??= error;
+            failure ??= error;
+            return;
+          }
+          verbose(
+            `Cross-workspace lane baselines were not pre-populated in workspace "${spare.name}": ${toError(error).message}`
+          );
+        }
+      }
+      if (!canJoin()) return;
+      info(`Gate: workspace "${spare.name}" joined the controls.`);
+      workers.push(joined);
+      await launch(joined);
+    });
+    for (const worker of workers) void launch(worker);
     try {
-      const ended = await Promise.allSettled(workers.map(work));
-      const failed = ended.find((result) => result.status === 'rejected');
-      if (failed !== undefined) throw toError(failed.reason);
+      while (running.size > 0) await Promise.all([...running]);
     } finally {
-      await Promise.all(
-        workers.map((worker) => worker.session.overlayPool?.close() ?? Promise.resolve())
-      );
+      phase.done = true;
     }
+    if (failure !== undefined) throw toError(failure);
   });
   return done;
 }

@@ -820,14 +820,20 @@ export async function queuedRuns(project: Project, commit: string): Promise<numb
   return (await readLockStatus(commitLock(project, commit))).waiting;
 }
 
+/** A running gate with the kernel birth identity recorded on its lock, when present. */
+export interface RunningGateIdentity extends RunningGate {
+  start?: string;
+}
+
 /**
- * The gates running in this checkout right now, read from the locks without
- * taking or changing any.
+ * The gates running in this checkout right now, carrying the birth identity
+ * stored in each lock record so callers can signal them safely without
+ * re-probing a potentially reused PID.
  *
  * @param project - The project
  */
-export async function readRunningGates(project: Project): Promise<RunningGate[]> {
-  const found: RunningGate[] = [];
+export async function readRunningGateIdentities(project: Project): Promise<RunningGateIdentity[]> {
+  const found: RunningGateIdentity[] = [];
   for (const slot of await listDir(gateRoot(project))) {
     if (slot.kind !== 'directory' || !slot.name.startsWith(GATE_LOCK_PREFIX)) continue;
     const status = await readLockStatus(join(gateRoot(project), slot.name)).catch(() => undefined);
@@ -845,6 +851,7 @@ export async function readRunningGates(project: Project): Promise<RunningGate[]>
           : { id: first.id, position: first.position, total: first.total, since: first.since };
       found.push({
         pid: holder.pid,
+        ...(holder.start === undefined ? {} : { start: holder.start }),
         since: holder.requestedAt,
         kind: feedback ? 'feedback' : 'full',
         ...(commit === undefined ? {} : { commit }),
@@ -854,6 +861,20 @@ export async function readRunningGates(project: Project): Promise<RunningGate[]>
     }
   }
   return found;
+}
+
+/**
+ * The gates running in this checkout right now, read from the locks without
+ * taking or changing any.
+ *
+ * @param project - The project
+ */
+export async function readRunningGates(project: Project): Promise<RunningGate[]> {
+  return (await readRunningGateIdentities(project)).map((gate) => {
+    const copy: RunningGateIdentity = { ...gate };
+    delete copy.start;
+    return copy;
+  });
 }
 
 /**

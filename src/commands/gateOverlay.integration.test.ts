@@ -4,7 +4,7 @@
  * controls laid over a clone of the built application: which controls travel
  * that way under `gate.controlOverlay`, and where the record says so.
  */
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -119,11 +119,12 @@ describe.skipIf(process.platform !== 'darwin')('fireforge gate with gate.control
     expect(entry(full, 'control:title')).toMatchObject({ control: 'caught', via: 'overlay' });
     expect(entry(full, 'control:version')).toMatchObject({ control: 'caught', via: 'overlay' });
     expect(entry(full, 'control:panel')).toMatchObject({ control: 'caught', via: 'engine' });
-    // Two concurrent overlay controls each borrow their own pooled CoW clone, and none is left after close.
+    // Both overlay controls ran over pooled CoW clones (reusing or borrowing concurrently), and none is left after close.
     const apps = await pointedAt(made.engine);
     expect(apps).toHaveLength(2);
-    expect(new Set(apps).size).toBe(2);
+    expect(apps.every((arg) => arg.includes('/.fireforge/overlays/'))).toBe(true);
     expect(await exists(join(made.root, '.fireforge', 'overlays'))).toBe(true);
+    expect(await readdir(join(made.root, '.fireforge', 'overlays'))).toEqual([]);
     expect(await engineStatus(made.engine)).toBe('');
     expect(await readFile(join(made.engine, PANEL), 'utf8')).toBe('<panel title="baseline"/>\n');
 

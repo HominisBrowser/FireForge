@@ -806,4 +806,230 @@ describe('runQueue', () => {
     expect(await outcome).toMatchObject({ exitCode: ExitCode.TERMINATED });
     expect(bodySettled).toBe(true);
   });
+
+  it('lets an idle spare workspace steal chunks of a multi-browser lane and requests spares for a single spread lane', async () => {
+    state.free = ['w2'];
+    const spreadLane: Declared = {
+      ...packed('lane:captures', 2),
+      spreadBrowsers: 4,
+    };
+    const chunkGates = [held(), held(), held(), held()];
+    const chunkWorkspaces: string[] = [];
+    const done = await runQueue(
+      [spreadLane],
+      options({ laneWorkers: 2, browsers: 2 }, async (queued, _where, chunkPool) => {
+        expect(chunkPool?.maxWorkspaces).toBe(2);
+        await Promise.all(
+          chunkGates.map(async (gate, idx) => {
+            const lease = await chunkPool?.acquire();
+            expect(lease).toBeDefined();
+            chunkWorkspaces[idx] = lease?.workspace.name ?? '';
+            if (chunkWorkspaces.filter(Boolean).length === 4) {
+              for (const g of chunkGates) g.end();
+            }
+            await gate.until;
+            lease?.release();
+          })
+        );
+        return entry(queued.id);
+      })
+    );
+    expect(done.get('lane:captures')?.status).toBe('pass');
+    expect(chunkWorkspaces.filter((name) => name === 'w1')).toHaveLength(2);
+    expect(chunkWorkspaces.filter((name) => name === 'w2')).toHaveLength(2);
+  });
+
+  it('caps concurrent chunk leases across workspaces at host.browserSlots without deadlocking', async () => {
+    state.free = ['w2'];
+    const hostRoot = join(dir(), 'host-capped');
+    const { writeFile, mkdir } = await import('node:fs/promises');
+    await mkdir(hostRoot, { recursive: true });
+    await writeFile(join(hostRoot, 'host.json'), JSON.stringify({ browserSlots: 3 }));
+    const spreadLane: Declared = {
+      ...packed('lane:captures', 2),
+      spreadBrowsers: 4,
+    };
+    let active = 0;
+    let peak = 0;
+    const completed: number[] = [];
+    const done = await runQueue(
+      [spreadLane],
+      options(
+        { laneWorkers: 2, browsers: 2 },
+        async (queued, _where, chunkPool) => {
+          await Promise.all(
+            [0, 1, 2, 3].map(async (idx) => {
+              const lease = await chunkPool?.acquire();
+              expect(lease).toBeDefined();
+              active += 1;
+              peak = Math.max(peak, active);
+              await new Promise((resolve) => setTimeout(resolve, 15));
+              active -= 1;
+              completed.push(idx);
+              lease?.release();
+            })
+          );
+          return entry(queued.id);
+        },
+        {
+          project: {
+            mode: 'source',
+            config: { gate: { laneWorkers: 2, browsers: 2 } },
+            host: { root: hostRoot, locks: join(hostRoot, 'locks') },
+          } as unknown as Project,
+        }
+      )
+    );
+    expect(done.get('lane:captures')?.status).toBe('pass');
+    expect(peak).toBe(3);
+    expect(completed.sort()).toEqual([0, 1, 2, 3]);
+  });
+
+  it('does not lease a spare workspace when host.browserSlots fits inside one workspace', async () => {
+    state.free = ['w2'];
+    const hostRoot = join(dir(), 'host-no-spare');
+    const { writeFile, mkdir } = await import('node:fs/promises');
+    await mkdir(hostRoot, { recursive: true });
+    await writeFile(join(hostRoot, 'host.json'), JSON.stringify({ browserSlots: 2 }));
+    const spreadLane: Declared = {
+      ...packed('lane:captures', 2),
+      spreadBrowsers: 4,
+    };
+    let sawPool = false;
+    const done = await runQueue(
+      [spreadLane],
+      options(
+        { laneWorkers: 2, browsers: 2 },
+        (queued, _where, chunkPool) => {
+          sawPool = chunkPool !== undefined;
+          return Promise.resolve(entry(queued.id));
+        },
+        {
+          project: {
+            mode: 'source',
+            config: { gate: { laneWorkers: 2, browsers: 2 } },
+            host: { root: hostRoot, locks: join(hostRoot, 'locks') },
+          } as unknown as Project,
+        }
+      )
+    );
+    expect(done.get('lane:captures')?.status).toBe('pass');
+    expect(sawPool).toBe(false);
+    expect(state.asked).toBe(0);
+  });
+
+  it('isolates chunk pools sharing one owner workspace so one pool cannot hijack another pools waiters', async () => {
+    state.free = ['w2'];
+    const hostRoot = join(dir(), 'host-pool-isolation');
+    const { writeFile, mkdir } = await import('node:fs/promises');
+    await mkdir(hostRoot, { recursive: true });
+    await writeFile(join(hostRoot, 'host.json'), JSON.stringify({ browserSlots: 4 }));
+    const lanes: Declared[] = [
+      { ...packed('lane:a', 2), spreadBrowsers: 2 },
+      { ...packed('lane:b', 2), spreadBrowsers: 3 },
+      { ...packed('lane:c', 2), spreadBrowsers: 2 },
+    ];
+    const perWs = new Map<string, number>();
+    const peakPerWs = new Map<string, number>();
+    const done = await runQueue(
+      lanes,
+      options(
+        { laneWorkers: 2, browsers: 4 },
+        async (queued, _where, chunkPool) => {
+          const chunks = queued.id === 'lane:b' ? [0, 1, 2] : [0, 1];
+          await Promise.all(
+            chunks.map(async () => {
+              const lease = await chunkPool?.acquire();
+              expect(lease).toBeDefined();
+              const name = lease?.workspace.name ?? '';
+              const next = (perWs.get(name) ?? 0) + 1;
+              perWs.set(name, next);
+              peakPerWs.set(name, Math.max(peakPerWs.get(name) ?? 0, next));
+              await new Promise((resolve) => setTimeout(resolve, queued.id === 'lane:a' ? 5 : 25));
+              perWs.set(name, (perWs.get(name) ?? 1) - 1);
+              lease?.release();
+            })
+          );
+          return entry(queued.id);
+        },
+        {
+          project: {
+            mode: 'source',
+            config: { gate: { laneWorkers: 2, browsers: 4 } },
+            host: { root: hostRoot, locks: join(hostRoot, 'locks') },
+          } as unknown as Project,
+        }
+      )
+    );
+    expect(done.get('lane:a')?.status).toBe('pass');
+    expect(done.get('lane:b')?.status).toBe('pass');
+    expect(done.get('lane:c')?.status).toBe('pass');
+    for (const peak of peakPerWs.values()) expect(peak).toBeLessThanOrEqual(4);
+  });
+
+  it('caps chunkPool.maxWorkspaces by options.maxSpares during feedback runs', async () => {
+    state.free = ['w2', 'w3', 'w4'];
+    const spreadLane: Declared = {
+      ...packed('lane:captures', 2),
+      spreadBrowsers: 8,
+    };
+    let seenMax = 0;
+    const done = await runQueue(
+      [spreadLane],
+      options(
+        { laneWorkers: 4, browsers: 2 },
+        (queued, _where, chunkPool) => {
+          seenMax = chunkPool?.maxWorkspaces ?? 0;
+          return Promise.resolve(entry(queued.id));
+        },
+        { maxSpares: 1 }
+      )
+    );
+    expect(done.get('lane:captures')?.status).toBe('pass');
+    expect(seenMax).toBe(2);
+  });
+
+  it('drains waiting chunks across multiple concurrent spread lanes under a tight host.browserSlots cap', async () => {
+    state.free = ['w2'];
+    const hostRoot = join(dir(), 'host-multi-pool');
+    const { writeFile, mkdir } = await import('node:fs/promises');
+    await mkdir(hostRoot, { recursive: true });
+    await writeFile(join(hostRoot, 'host.json'), JSON.stringify({ browserSlots: 2 }));
+    const lanes: Declared[] = [
+      { ...packed('lane:a', 2), spreadBrowsers: 2 },
+      { ...packed('lane:b', 2), spreadBrowsers: 2 },
+    ];
+    let active = 0;
+    let peak = 0;
+    const done = await runQueue(
+      lanes,
+      options(
+        { laneWorkers: 2, browsers: 2 },
+        async (queued, _where, chunkPool) => {
+          await Promise.all(
+            [0, 1].map(async () => {
+              const lease = await chunkPool?.acquire();
+              expect(lease).toBeDefined();
+              active += 1;
+              peak = Math.max(peak, active);
+              await new Promise((resolve) => setTimeout(resolve, 15));
+              active -= 1;
+              lease?.release();
+            })
+          );
+          return entry(queued.id);
+        },
+        {
+          project: {
+            mode: 'source',
+            config: { gate: { laneWorkers: 2, browsers: 2 } },
+            host: { root: hostRoot, locks: join(hostRoot, 'locks') },
+          } as unknown as Project,
+        }
+      )
+    );
+    expect(done.get('lane:a')?.status).toBe('pass');
+    expect(done.get('lane:b')?.status).toBe('pass');
+    expect(peak).toBe(2);
+  });
 });

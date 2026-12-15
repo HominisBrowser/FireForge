@@ -32,21 +32,19 @@ import { ensureBuilt } from '../engine/build.js';
 import { holdBrowserSlot, withDisplay } from '../engine/hostLocks.js';
 import { ensureTestManifests } from '../engine/installManifests.js';
 import { runMach } from '../engine/mach.js';
-import {
-  type BuildKind,
-  buildStaleness,
-  interruptedBuild,
-  readBuildBaseline,
-} from '../engine/staleness.js';
+import { type BuildKind, buildStaleness } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
-import { captureWorktree } from '../git/capture.js';
 import { toError } from '../kernel/errors.js';
 import { copyFile, ensureDir, makeTempDir, readTextIfExists, remove } from '../kernel/fs.js';
-import { hash } from '../kernel/hash.js';
 import { info, warn } from '../kernel/log.js';
-import { s } from '../kernel/schema.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
-import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
+import {
+  type ChunkWorkspacePool,
+  createHelperWorkspaces,
+  detectAllEngineMoves,
+  type HelperWorkspaces,
+  withChunkWorkspace,
+} from './chunkWorkspaces.js';
 import {
   createMarkerTracker,
   type HarnessVerdict,
@@ -80,11 +78,11 @@ import {
 import { type AssertionFailure, type RawTestLog, readRawTestLog, type TaskTime } from './rawLog.js';
 import {
   compactFields,
-  detectEngineMove,
   type LogSink,
   logSink,
   openRunDirectory,
   prepareHostAndTree,
+  recordGreen,
   writeUnstartedList,
 } from './runDirectory.js';
 import { type SideBySide, sideBySide, under } from './sideBySide.js';
@@ -214,7 +212,11 @@ export interface TestRunResult {
   validateExit?: number;
   /** Path to `unstarted.txt` when any planned test files never started. */
   unstartedFile?: string;
+  /** Executing workspace for each chunk that ran on a helper workspace (in-memory only). */
+  helperChunks?: ReadonlyMap<number, Workspace>;
 }
+
+export type { ChunkWorkspacePool } from './chunkWorkspaces.js';
 
 /** What a run may do besides what its plan says. */
 export interface RunOptions {
@@ -252,59 +254,11 @@ export interface RunOptions {
   skipPostTreeCheck?: boolean;
   /** Skip `buildStaleness`/`ensureBuilt` when the caller already verified the build matches `knownEngineTree`. */
   buildVerified?: boolean;
+  /** Optional multi-workspace chunk pool so idle wave workspaces can help run chunks of a split lane. */
+  chunkWorkspaces?: ChunkWorkspacePool;
 }
 
-/** The workspace's last green run: what it tested and how, on which engine tree and build. */
-const lastGreenSection = defineStateSection(
-  'test',
-  s.object({
-    lastGreen: s
-      .object({
-        tree: s.string({ min: 1 }),
-        build: s.string({ min: 1 }),
-        tests: s.array(s.string()),
-        /** {@link planKey} of the run. */
-        plan: s.string().optional(),
-      })
-      .optional(),
-  }),
-  'fireforge test'
-);
-
-/** The build a run tests: the time the workspace's last build was recorded. */
-export async function buildIdentity(workspace: Workspace): Promise<string> {
-  // A build that did not end successfully leaves output no recorded build speaks for.
-  if ((await interruptedBuild(workspace)) !== undefined) return 'interrupted';
-  return (await readBuildBaseline(workspace))?.builtAt ?? 'unbuilt';
-}
-
-/**
- * Everything of a plan that decides how its tests run: the invocations, the
- * window, the repetitions and their order, the further mach arguments, the
- * harness environment and the validator. Where the artifacts go is left out.
- * Two plans with the same key prove the same thing.
- */
-export function planKey(plan: TestPlan): string {
-  return hash(
-    JSON.stringify({
-      dispatches: plan.dispatches,
-      headed: plan.headed,
-      repeat: plan.repeat,
-      shuffle: plan.shuffle ?? null,
-      machArgs: plan.machArgs ?? [],
-      throttle: plan.throttle === true,
-      profileFiles: plan.profileFiles ?? [],
-      env: Object.entries(plan.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-      validate: plan.validate ?? null,
-      // Absent for a plan that is not split, whose key is then what it always was.
-      chunks: plan.chunks?.map((chunk) => ({
-        dispatches: chunk.dispatches.length,
-        env: Object.entries(chunk.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-        validate: chunk.validate ?? null,
-      })),
-    })
-  );
-}
+export { buildIdentity, isRecordedGreen, planKey } from './runDirectory.js';
 
 /**
  * Whether a run of the plan holds the host's port locks exclusively, so that
@@ -324,58 +278,6 @@ export async function holdsPortsExclusively(
     join(workspace.engineDir, 'testing/mochitest/runtests.py')
   );
   return !harnessFallsBack(runtests).servers;
-}
-
-/**
- * Whether the workspace recorded a green run of exactly these tests, run
- * exactly this way, on the engine tree and build it has now. A plan with
- * profile files never has one: their contents can change in place.
- *
- * @param workspace - The workspace
- * @param plan - The tests
- * @param tree - The engine's tree, when the caller captured it just before and
- *   nothing that can change the engine has run since; captured here otherwise
- */
-export async function isRecordedGreen(
-  workspace: Workspace,
-  plan: TestPlan,
-  tree?: string
-): Promise<boolean> {
-  if ((plan.profileFiles ?? []).length > 0) return false;
-  // A record this FireForge cannot read is no record: the tests run.
-  const recorded = (await readStateIfReadable(workspace, lastGreenSection))?.lastGreen;
-  if (
-    recorded === undefined ||
-    recorded.plan !== planKey(plan) ||
-    recorded.tests.length !== plan.tests.length ||
-    plan.tests.some((test, index) => recorded.tests[index] !== test.path)
-  ) {
-    return false;
-  }
-  return (
-    recorded.build === (await buildIdentity(workspace)) &&
-    recorded.tree === (tree ?? (await captureWorktree(workspace.engineDir)))
-  );
-}
-
-/** Records a passed run as the workspace's last green, when every dispatch passed at its first launch and no file was skipped. */
-async function recordGreen(
-  workspace: Workspace,
-  plan: TestPlan,
-  tree: string,
-  dispatches: readonly DispatchResult[]
-): Promise<void> {
-  if (dispatches.some((entry) => entry.attempts > 1 || entry.files.some((file) => file.skipped))) {
-    return;
-  }
-  const tests = plan.tests.map((test) => test.path);
-  const build = await buildIdentity(workspace);
-  await updateState(
-    workspace,
-    lastGreenSection,
-    () => ({ lastGreen: { tree, build, tests, plan: planKey(plan) } }),
-    { replaceUnreadable: true }
-  );
 }
 
 /** Pairs each planned path with what the raw log, or else the stream, says about it. */
@@ -1007,6 +909,7 @@ const openingPorts = inTurns();
 
 /** What one part of a run gave. */
 interface PartOutcome {
+  workspace: Workspace;
   part: Part;
   dispatches: DispatchResult[];
   reaped: number;
@@ -1074,7 +977,14 @@ async function runPart(shared: RunShared, part: Part): Promise<PartOutcome> {
       context.ports = ports;
     }
     const dispatches = await dispatchAll(context);
-    return { part, dispatches, reaped: context.reaped, marionette: ports?.marionette, log };
+    return {
+      workspace,
+      part,
+      dispatches,
+      reaped: context.reaped,
+      marionette: ports?.marionette,
+      log,
+    };
   } finally {
     await ports?.release();
     live?.();
@@ -1108,9 +1018,16 @@ function runPartOnHost(shared: RunShared, part: Part, beside?: SideBySide): Prom
 /**
  * Runs the parts of a run: the chunks of a split plan side by side, each
  * with a browser of its own, unless the run holds the harness ports as they
- * are, which only one browser can bind at a time.
+ * are, which only one browser can bind at a time. When `chunkWorkspaces` is
+ * supplied, chunks acquire workspaces dynamically from the owner and any
+ * idle helper workspaces in the same wave.
  */
-async function runParts(shared: RunShared, parts: readonly Part[]): Promise<PartOutcome[]> {
+async function runParts(
+  shared: RunShared,
+  parts: readonly Part[],
+  chunkWorkspaces?: ChunkWorkspacePool,
+  helpers?: HelperWorkspaces
+): Promise<PartOutcome[]> {
   if (parts.length > 1 && (await holdsPortsExclusively(shared.workspace, shared.plan))) {
     info(
       `The run holds the harness ports as they are, so its ${parts.length} chunks run one after another.`
@@ -1120,9 +1037,14 @@ async function runParts(shared: RunShared, parts: readonly Part[]): Promise<Part
     return outcomes;
   }
   const beside = parts.length > 1 ? sideBySide() : undefined;
+  const pool = parts.length > 1 ? chunkWorkspaces : undefined;
   // Every part runs to its end before a refusal of one is thrown: none is left writing behind the run.
   const settled = await Promise.allSettled(
-    parts.map((part) => runPartOnHost(shared, part, beside))
+    parts.map((part) =>
+      withChunkWorkspace(shared.workspace, pool, helpers, (ws) =>
+        runPartOnHost(ws === shared.workspace ? shared : { ...shared, workspace: ws }, part, beside)
+      )
+    )
   );
   beside?.ended();
   const outcomes: PartOutcome[] = [];
@@ -1133,14 +1055,13 @@ async function runParts(shared: RunShared, parts: readonly Part[]): Promise<Part
   return outcomes;
 }
 
-/** Judges each chunk by its own invocations and runs its own validator, when the run is green so far. */
+/** Judges each chunk by its own invocations and runs its own validator on the workspace that executed it. */
 async function judgeChunks(
-  workspace: Workspace,
   outcomes: readonly PartOutcome[],
   validate: boolean
 ): Promise<ChunkResult[]> {
   const chunks: ChunkResult[] = [];
-  for (const { part, dispatches, log } of outcomes) {
+  for (const { workspace, part, dispatches, log } of outcomes) {
     if (part.chunk === undefined || log === undefined) continue;
     const dispatched = worstReason(dispatches.map((entry) => dispatchReason(entry.verdict)));
     const validateExit = validate
@@ -1176,7 +1097,7 @@ async function validateRun(
   plan: TestPlan,
   outcomes: readonly PartOutcome[]
 ): Promise<{ chunks: ChunkResult[]; validateExit: number | undefined }> {
-  const chunks = await judgeChunks(workspace, outcomes, true);
+  const chunks = await judgeChunks(outcomes, true);
   const exits = chunks.map((chunk) => chunk.validateExit);
   const rejected = exits.find((exit) => exit !== undefined && exit !== 0);
   if (rejected !== undefined) return { chunks, validateExit: rejected };
@@ -1231,13 +1152,30 @@ export async function runTests(
       ),
     };
     const { reaped, tree } = await prepareHostAndTree(workspace, options);
-    const outcomes = await runParts(shared, parts);
+    const helperTracker = createHelperWorkspaces(
+      tree,
+      (helperWs, { buildVerified }) =>
+        prepareEngine(helperWs, plan, { ...options, build: false, buildVerified }),
+      options
+    );
+    const outcomes = await runParts(shared, parts, options.chunkWorkspaces, helperTracker);
     ended();
+    const helpers = helperTracker.used();
+    const helperChunks = new Map<number, Workspace>();
+    for (const outcome of outcomes) {
+      if (outcome.workspace !== workspace && outcome.part.chunk !== undefined) {
+        helperChunks.set(outcome.part.chunk, outcome.workspace);
+      }
+    }
     const dispatches = outcomes
       .flatMap((o) => o.dispatches)
       .sort((a, b) => a.run - b.run || a.index - b.index);
-    const engineMoved =
-      options.skipPostTreeCheck === true ? undefined : await detectEngineMove(workspace, tree);
+    const engineMoved = await detectAllEngineMoves(
+      workspace,
+      tree,
+      helpers,
+      options.skipPostTreeCheck === true
+    );
     let reason = engineMoved === undefined ? runReason(dispatches) : 'inconclusive';
     const startup = outcomes
       .map((o) => harnessStartupOf(o.dispatches, o.marionette))
@@ -1246,10 +1184,13 @@ export async function runTests(
     const { chunks, validateExit } =
       reason === undefined
         ? await validating(() => validateRun(workspace, plan, outcomes))
-        : { chunks: await judgeChunks(workspace, outcomes, false), validateExit: undefined };
+        : { chunks: await judgeChunks(outcomes, false), validateExit: undefined };
     if (validateExit !== undefined && validateExit !== 0) reason = 'validate';
     if (reason === undefined && options.app === undefined) {
-      if (options.skipPostTreeCheck !== true) await recordGreen(workspace, plan, tree, dispatches);
+      const allPrimary = outcomes.every((o) => o.workspace === workspace);
+      if (options.skipPostTreeCheck !== true && allPrimary) {
+        await recordGreen(workspace, plan, tree, dispatches);
+      }
       await saveDispatchDurations(
         workspace.project.host,
         workspace.project.checkout.key,
@@ -1261,13 +1202,14 @@ export async function runTests(
       dir,
       dispatches.flatMap((entry) => entry.verdict.incomplete?.unstarted ?? [])
     );
+    const helperReaped = helpers.reduce((sum, helper) => sum + helper.reaped, 0);
     return {
       pass: reason === undefined,
       plan,
       dispatches,
       log,
       tree,
-      reaped: reaped + outcomes.reduce((sum, outcome) => sum + outcome.reaped, 0),
+      reaped: reaped + helperReaped + outcomes.reduce((sum, outcome) => sum + outcome.reaped, 0),
       ...compactFields({
         reason,
         chunks: plan.chunks === undefined ? undefined : chunks,
@@ -1277,6 +1219,7 @@ export async function runTests(
         marionettePort: marionette,
         validateExit,
         unstartedFile,
+        helperChunks: helperChunks.size === 0 ? undefined : helperChunks,
       }),
     };
   } finally {

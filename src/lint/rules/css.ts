@@ -17,6 +17,7 @@ import { matchesPropertyName, type PatchLintConfig } from '../../config/schema/l
 import { matchesAnyGlob } from '../../kernel/glob.js';
 import { escapeRegExp } from '../../kernel/text.js';
 import { type CssBlock, foreignVariables, parseCss, rawColors } from '../../syntax/css.js';
+import { fragmentExpansions } from '../../syntax/fragments.js';
 import type { OwnedFile } from '../input.js';
 import type { Draft, Rule, RuleContext } from '../rule.js';
 
@@ -29,17 +30,33 @@ function cssFiles(context: RuleContext, accept: (file: OwnedFile) => boolean): O
 }
 
 /**
+ * Returns true for 1-based lines lying inside a fenced `@fireforge-include`
+ * fragment expansion (so secondary component stylesheets match `furnace
+ * validate`'s unexpanded check on host component stylesheets).
+ */
+function inFragment(css: string): (line: number) => boolean {
+  const lines = css.split('\n');
+  const expansions = fragmentExpansions(lines);
+  if (expansions.length === 0) return () => false;
+  const mask = new Array<boolean>(lines.length).fill(false);
+  for (const [start, end] of expansions) mask.fill(true, start, end + 1);
+  return (line) => mask[line - 1] === true;
+}
+
+/**
  * The 1-based lines of a stylesheet the content rules judge: every line of
- * a created file, the added lines of a modified one. The file is parsed
- * whole, so a comment opened on an unchanged line still hides what it covers.
+ * a created file, the added lines of a modified one, excluding lines inside
+ * fenced `@fireforge-include` fragment expansions. The file is parsed whole,
+ * so a comment opened on an unchanged line still hides what it covers.
  */
 async function scannedLines(
   context: RuleContext,
   file: OwnedFile
 ): Promise<(line: number) => boolean> {
-  if (file.created) return () => true;
+  const inside = inFragment(file.text ?? '');
+  if (file.created) return (line) => !inside(line);
   const added = new Set((await context.owned.added(file.change)).map((entry) => entry.line));
-  return (line) => added.has(line);
+  return (line) => added.has(line) && !inside(line);
 }
 
 const rawColor: Rule = {

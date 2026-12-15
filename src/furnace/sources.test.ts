@@ -160,5 +160,23 @@ describe('componentSources', () => {
     );
     expect(await shared?.deploy('unused.css', bytes('x'))).toEqual([]);
     expect(shared?.unused).toBe('no component stylesheet includes');
+    expect(shared?.isSharedFragments).toBe(true);
+    // Deploying with fragmentOverrides composes sibling mutated fragments into one expansion.
+    const composed = texts(
+      (await shared?.deploy(
+        'base.css',
+        bytes(':host { display: none; }\n'),
+        new Map([
+          ['base.css', ':host { display: none; }\n'],
+          ['deep.css', '.deep { gap: 9px; }\n'],
+        ])
+      )) ?? []
+    );
+    expect(composed['toolkit/content/widgets/moz-acme-chip/moz-acme-chip.css']).toContain(
+      ':host { display: none; }'
+    );
+    expect(composed['toolkit/content/widgets/moz-acme-chip/moz-acme-chip.css']).toContain(
+      '.deep { gap: 9px; }'
+    );
   });
 });

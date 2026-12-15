@@ -159,7 +159,7 @@ export interface MutationSourceRoot {
    * top. The shared fragments have none, and carry their own directory here.
    */
   engine: string;
-  component?: Pick<ComponentSources, 'read' | 'deploy' | 'unused'>;
+  component?: Pick<ComponentSources, 'read' | 'deploy' | 'unused' | 'isSharedFragments'>;
 }
 
 /**
@@ -177,11 +177,18 @@ export async function mutationRoots(project: Project): Promise<MutationSourceRoo
   const components = toPosixPath(relative(project.root, project.paths.components));
   return [
     ...roots,
-    ...componentSources(project, furnace).map(({ directory, engine, read, deploy, unused }) => ({
-      directory: `${components}/${directory}`,
-      engine: engine ?? `${components}/${directory}`,
-      component: { read, deploy, unused },
-    })),
+    ...componentSources(project, furnace).map(
+      ({ directory, engine, read, deploy, unused, isSharedFragments }) => ({
+        directory: `${components}/${directory}`,
+        engine: engine ?? `${components}/${directory}`,
+        component: {
+          read,
+          deploy,
+          unused,
+          ...(isSharedFragments === true ? { isSharedFragments: true } : {}),
+        },
+      })
+    ),
   ];
 }
 

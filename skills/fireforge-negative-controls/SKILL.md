@@ -37,6 +37,12 @@ If the project configures `gate.controlsDir` (for example `"controlsDir": "contr
 
 Use `"expectCrash": true` instead of `"assertions"` only for controls meant to trigger a process crash after a planned test starts.
 
+### Label matching & shared fragments
+
+- **`--expect` / `assertions` are strictly exact** (either the `add_task` function name or the full assertion message up to ` - <details>`). Include any dynamic loop prefix verbatim, and keep the `Error: ` prefix when a browser test throws `new Error("...")` (e.g. a timed-out `waitForCondition`). On `wrong-red`, `control-red-msg=` on the verdict line shows a compact preview (truncated at 160 chars); read the full refusal summary for the exact label.
+- **`--allow` / `allowed` supports a trailing `*` prefix wildcard** (with a non-whitespace prefix, e.g. `"no unprefixed token:*"`) for collateral tripwires whose trailing output varies; `--expect` never treats `*` as a wildcard.
+- **Shared CSS fragments (`components/shared/*.css`)**: a single control diff may mutate multiple shared fragments included by the same widget stylesheet and FireForge composes them into that deployed stylesheet once.
+
 ## 3. Deterministic verification
 
 1. Fast static preflight (no workspace lease needed):

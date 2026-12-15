@@ -3,16 +3,20 @@
 import { join } from 'node:path';
 
 import { readHostConfig } from '../engine/hostLocks.js';
+import { interruptedBuild, readBuildBaseline } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
 import { captureWorktree } from '../git/capture.js';
 import { changedPaths } from '../git/diff.js';
 import { toError } from '../kernel/errors.js';
 import { appendText, ensureDir, listDir, pathInfo, remove, writeFile } from '../kernel/fs.js';
-import { randomId } from '../kernel/hash.js';
+import { hash, randomId } from '../kernel/hash.js';
 import { warn } from '../kernel/log.js';
 import { HOUR_MS, removable } from '../kernel/retention.js';
+import { s } from '../kernel/schema.js';
+import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
 import { isRunLive, reapLeftovers } from './host.js';
 import { pruneOverlays } from './overlay.js';
+import type { TestPlan } from './plan.js';
 
 /** Reaps leftovers/overlays (unless skipped) and returns the clean starting engine tree hash. */
 export async function prepareHostAndTree(
@@ -128,4 +132,108 @@ export function compactFields<T extends Record<string, unknown>>(
     if (value !== undefined) out[key as keyof T] = value as Exclude<T[keyof T], undefined>;
   }
   return out;
+}
+
+/**
+ * Everything of a plan that decides how its tests run: the invocations, the
+ * window, the repetitions and their order, the further mach arguments, the
+ * harness environment and the validator. Where the artifacts go is left out.
+ * Two plans with the same key prove the same thing.
+ */
+export function planKey(plan: TestPlan): string {
+  return hash(
+    JSON.stringify({
+      dispatches: plan.dispatches,
+      headed: plan.headed,
+      repeat: plan.repeat,
+      shuffle: plan.shuffle ?? null,
+      machArgs: plan.machArgs ?? [],
+      throttle: plan.throttle === true,
+      profileFiles: plan.profileFiles ?? [],
+      env: Object.entries(plan.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      validate: plan.validate ?? null,
+      // Absent for a plan that is not split, whose key is then what it always was.
+      chunks: plan.chunks?.map((chunk) => ({
+        dispatches: chunk.dispatches.length,
+        env: Object.entries(chunk.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+        validate: chunk.validate ?? null,
+      })),
+    })
+  );
+}
+
+/** The workspace's last green run: what it tested and how, on which engine tree and build. */
+const lastGreenSection = defineStateSection(
+  'test',
+  s.object({
+    lastGreen: s
+      .object({
+        tree: s.string({ min: 1 }),
+        build: s.string({ min: 1 }),
+        tests: s.array(s.string()),
+        /** {@link planKey} of the run. */
+        plan: s.string().optional(),
+      })
+      .optional(),
+  }),
+  'fireforge test'
+);
+
+/** The build a run tests: the time the workspace's last build was recorded. */
+export async function buildIdentity(workspace: Workspace): Promise<string> {
+  // A build that did not end successfully leaves output no recorded build speaks for.
+  if ((await interruptedBuild(workspace)) !== undefined) return 'interrupted';
+  return (await readBuildBaseline(workspace))?.builtAt ?? 'unbuilt';
+}
+
+/**
+ * Whether the workspace recorded a green run of exactly these tests, run
+ * exactly this way, on the engine tree and build it has now. A plan with
+ * profile files never has one: their contents can change in place.
+ *
+ * @param workspace - The workspace
+ * @param plan - The tests
+ * @param tree - The engine's tree, when the caller captured it just before and
+ *   nothing that can change the engine has run since; captured here otherwise
+ */
+export async function isRecordedGreen(
+  workspace: Workspace,
+  plan: TestPlan,
+  tree?: string
+): Promise<boolean> {
+  if ((plan.profileFiles ?? []).length > 0) return false;
+  // A record this FireForge cannot read is no record: the tests run.
+  const recorded = (await readStateIfReadable(workspace, lastGreenSection))?.lastGreen;
+  if (
+    recorded === undefined ||
+    recorded.plan !== planKey(plan) ||
+    recorded.tests.length !== plan.tests.length ||
+    plan.tests.some((test, index) => recorded.tests[index] !== test.path)
+  ) {
+    return false;
+  }
+  return (
+    recorded.build === (await buildIdentity(workspace)) &&
+    recorded.tree === (tree ?? (await captureWorktree(workspace.engineDir)))
+  );
+}
+
+/** Records a passed run as the workspace's last green, when every dispatch passed at its first launch and no file was skipped. */
+export async function recordGreen(
+  workspace: Workspace,
+  plan: TestPlan,
+  tree: string,
+  dispatches: readonly { attempts: number; files: readonly { skipped?: true }[] }[]
+): Promise<void> {
+  if (dispatches.some((entry) => entry.attempts > 1 || entry.files.some((file) => file.skipped))) {
+    return;
+  }
+  const tests = plan.tests.map((test) => test.path);
+  const build = await buildIdentity(workspace);
+  await updateState(
+    workspace,
+    lastGreenSection,
+    () => ({ lastGreen: { tree, build, tests, plan: planKey(plan) } }),
+    { replaceUnreadable: true }
+  );
 }

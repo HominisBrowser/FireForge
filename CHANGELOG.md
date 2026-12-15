@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.72.0
+
+Unlocks higher multi-workspace and multi-browser gate throughput on headless quiet lanes and long single-lane waves while enforcing strict host `browserSlots` bounds.
+
+### Gate Scheduling & Concurrency
+
+- **Opt-in multi-browser headless `quiet` lanes**: Decoupled `quiet: true` from hardcoded single-browser execution so headless `quiet` lanes can explicitly declare `browsers > 1` (e.g., `browsers: 2` on large `one-browser` suites), while headed lanes and quiet lanes without explicit `browsers` remain single-browser by default.
+- **In-process `host.browserSlots` semaphore inside `withQuiet`**: Exclusive quiet holds still lock out all compiles and other processes on the host, while bounding concurrent quiet browsers inside the gate process to `host.browserSlots` so multi-browser quiet waves never oversubscribe the machine.
+- **Multi-workspace chunk sharding for split lanes**: Lanes declaring `browsers > gate.browsers` now scale up to `min(lane.browsers, gate.browsers * workspaces)` chunks and request spare workspaces proportionally even when running alone; idle helper workspaces in the same wave dynamically steal waiting chunks (preparing helper engines on demand and verifying engine trees across every participating workspace), bounded by `host.browserSlots` to avoid self-wait contention on smaller hosts.
+
+### Lint & Negative Controls
+
+- **Skip fenced `@fireforge-include` expansions in CSS color/prefix lint rules**: `raw-color-value` and `token-prefix-violation` now ignore lines inside `/* @fireforge-include ... */` … `/* @fireforge-end-include ... */` blocks in deployed stylesheets so secondary component stylesheets match `furnace validate`'s unexpanded check on host component stylesheets (while `token-scale` continues checking the full deployed stylesheet).
+- **Compose multiple mutated shared fragments in one control**: Controls mutating two or more `components/shared/*.css` fragments included by the same component stylesheet now compose all mutated fragments into one deployed engine target instead of failing with `"changes <path> twice"`.
+- **Trailing `*` prefix matching on `--allow` / `allowed` labels**: Negative-control `--allow` / `allowed` entries ending with `*` (after a non-whitespace prefix) now match collateral reds by prefix (keeping `--expect` / `assertions` strictly exact), eliminating brittle exact-string lists for variable tripwire assertions.
+- **Clarified exact `--expect` label matching in docs & skills**: Documented exact `--expect` matching (loop prefixes, browser `Error: ` prefix, `control-red-msg=`), `--allow` trailing `*` prefixes, and multi-fragment controls in `docs/testing.md` and `skills/fireforge-negative-controls/SKILL.md`.
+
 ## 0.71.0
 
 Focuses on multi-branch landing throughput, merge-conflict elimination, cross-machine proof portability, smarter invalidation, scene comparison reliability, and host backpressure.

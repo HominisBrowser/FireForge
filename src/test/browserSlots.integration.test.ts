@@ -108,8 +108,8 @@ describe('the browser slots of a host under test runs', () => {
     expect((await first).pass).toBe(true);
   });
 
-  it('are all held by a quiet run: its own browsers start without one, and another command`s browser does not', async () => {
-    const [one, two] = await twoWorkspaces(1);
+  it('are all held by a quiet run: its own browsers run up to browserSlots, and another command`s browser does not', async () => {
+    const [one, two] = await twoWorkspaces(2);
     await scriptMach(one.engineDir, 'mochitest', { harness: { together: 2 } });
     await scriptMach(two.engineDir, 'mochitest', { harness: {} });
     let beside: unknown;
@@ -117,7 +117,7 @@ describe('the browser slots of a host under test runs', () => {
       one.project.host,
       { mode: 'exclusive', waitMs: 0, info: { command: 'gate', entry: 'lane:calm' } },
       async () => {
-        // Two browsers at once on a host of one slot: the quiet run holds them all.
+        // Two browsers at once on a host of two slots: the quiet run uses both while locking out other commands.
         const result = await runRequest(one, { paths: [FORK], browsers: 2 }, { waitMs: 0 });
         beside = await runOutside(() =>
           runRequest(two, { paths: [A] }, { waitMs: 0 }).catch((error: unknown) => error)

@@ -287,14 +287,31 @@ describe('the browser slots', () => {
     expect(await refused()).toBe('ran');
   });
 
-  it('are passed by the browsers a quiet run starts itself, however many, and by those of the quiet runs beside it', async () => {
-    await budget(1);
+  it('caps browsers inside a quiet run at host.browserSlots in FIFO order without timing out', async () => {
+    await budget(2);
     const order: string[] = [];
     const inside = async (name: string): Promise<void> => {
-      const held = await Promise.all([slot(), slot()]);
+      const held = await slot();
       order.push(name);
-      for (const hold of held) await hold.release();
+      await held.release();
     };
+    await quietRun(async () => {
+      const first = await slot();
+      const second = await slot();
+      let thirdAcquired = false;
+      // A third slot beyond browserSlots=2 queues inside the quiet hold (even with waitMs=0) until a sibling releases.
+      const thirdPending = holdBrowserSlot(host(), { waitMs: 0 }).then((held) => {
+        thirdAcquired = true;
+        return held;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(thirdAcquired).toBe(false);
+      await first.release();
+      const third = await thirdPending;
+      expect(thirdAcquired).toBe(true);
+      await second.release();
+      await third.release();
+    });
     await Promise.all([quietRun(() => inside('one')), quietRun(() => inside('two'))]);
     expect(order.sort()).toEqual(['one', 'two']);
     expect((await readHostLocks(host())).browsers.holders).toEqual([]);

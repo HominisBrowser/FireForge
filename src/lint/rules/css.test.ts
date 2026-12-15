@@ -54,6 +54,17 @@ describe('raw-color-value', () => {
     );
     expect(findings.map((f) => f.path)).toEqual(['browser/themes/other.css']);
   });
+
+  it('skips lines inside fenced @fireforge-include fragment expansions', async () => {
+    const css = [
+      '/* @fireforge-include base.css */',
+      '.inlined { color: #123456; }',
+      '/* @fireforge-end-include base.css */',
+      '.own { color: #abcdef; }',
+    ].join('\n');
+    const findings = await lint([{ path: 'browser/themes/x.css', after: css }]);
+    expect(findings.map((f) => f.line)).toEqual([4]);
+  });
 });
 
 describe('token-prefix-violation', () => {
@@ -79,6 +90,23 @@ describe('token-prefix-violation', () => {
     const findings = await lintSteps(['token-prefix-violation'], steps, { tokens });
     expect(findings.map((f) => f.message.slice(0, 15))).toEqual(['var(--moz-new) ']);
     expect(await lintSteps(['token-prefix-violation'], steps)).toEqual([]);
+  });
+
+  it('skips foreign variables inside fenced @fireforge-include fragment expansions', async () => {
+    const css = [
+      '/* @fireforge-include base.css */',
+      '.inlined { color: var(--moz-inlined); }',
+      '/* @fireforge-end-include base.css */',
+      '.own { color: var(--moz-own); }',
+    ].join('\n');
+    const findings = await lintSteps(
+      ['token-prefix-violation'],
+      [{ path: 'a/x.css', after: css }],
+      { tokens }
+    );
+    expect(findings.map((f) => [f.line, f.message.slice(0, 16)])).toEqual([
+      [4, 'var(--moz-own) d'],
+    ]);
   });
 });
 
@@ -174,5 +202,21 @@ describe('token scales', () => {
       { config }
     );
     expect(findings.map((f) => f.rule)).toEqual(['token-scale-vacuous']);
+  });
+
+  it('continues checking declarations inside fenced @fireforge-include fragment expansions', async () => {
+    const css = [
+      '/* @fireforge-include base.css */',
+      '.inlined { gap: 7px; }',
+      '/* @fireforge-end-include base.css */',
+      '.own { gap: 5px; }',
+    ].join('\n');
+    const findings = await lintSteps(['token-scale'], [{ path: 'browser/a.css', after: css }], {
+      config: { patchLint: { tokenScales: [space] } },
+    });
+    expect(findings.map((f) => [f.line, f.message.slice(0, 10)])).toEqual([
+      [2, 'gap: 7px i'],
+      [4, 'gap: 5px i'],
+    ]);
   });
 });

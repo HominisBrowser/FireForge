@@ -357,10 +357,16 @@ describe('a control diff written against component sources', () => {
     directory: 'components/shared',
     engine: 'components/shared',
     component: {
+      isSharedFragments: true,
       read: read('components/shared'),
       unused: 'no component stylesheet includes',
-      deploy: (file, source) =>
-        Promise.resolve(
+      deploy: (file, source, fragmentOverrides) => {
+        const overridden: Record<string, string> = { ...FILES };
+        for (const [name, text] of fragmentOverrides ?? []) {
+          overridden[`components/shared/${name}`] = text;
+        }
+        overridden[`components/shared/${file}`] = Buffer.from(source).toString();
+        return Promise.resolve(
           [
             [CHIP, CHIP_ENGINE],
             [ROW, ROW_ENGINE],
@@ -371,13 +377,11 @@ describe('a control diff written against component sources', () => {
             .map(([from = '', path = '']) => ({
               path,
               content: Buffer.from(
-                expanded((FILES as Record<string, string>)[from] ?? '', {
-                  ...FILES,
-                  [`components/shared/${file}`]: Buffer.from(source).toString(),
-                })
+                expanded((FILES as Record<string, string>)[from] ?? '', overridden)
               ),
             }))
-        ),
+        );
+      },
     },
   };
 
@@ -543,6 +547,120 @@ describe('a control diff written against component sources', () => {
     await expect(contents(root, places)).rejects.toThrow(
       /changes toolkit\/content\/widgets\/moz-acme-row\/moz-acme-row\.css twice, through components\/custom\/moz-acme-row\/moz-acme-row\.css and through components\/shared\/base\.css|twice, through components\/shared\/base\.css and through components\/custom\/moz-acme-row\/moz-acme-row\.css/
     );
+  });
+
+  it('composes two mutated shared fragments included by one stylesheet into a single target', async () => {
+    const BOTH = 'components/custom/moz-acme-both/moz-acme-both.css';
+    const BOTH_ENGINE = 'toolkit/content/widgets/moz-acme-both/moz-acme-both.css';
+    const bothFiles: Record<string, string> = {
+      ...FILES,
+      [BOTH]: '/* @fireforge-include base.css */\n/* @fireforge-include extra.css */\n.both {}\n',
+    };
+    const sharedBoth: MutationRoot = {
+      directory: 'components/shared',
+      engine: 'components/shared',
+      component: {
+        isSharedFragments: true,
+        read: (file) => {
+          const text = bothFiles[`components/shared/${file}`];
+          return Promise.resolve(text === undefined ? undefined : Buffer.from(text));
+        },
+        unused: 'no component stylesheet includes',
+        deploy: (file, source, fragmentOverrides) => {
+          const overridden: Record<string, string> = { ...bothFiles };
+          for (const [name, text] of fragmentOverrides ?? []) {
+            overridden[`components/shared/${name}`] = text;
+          }
+          overridden[`components/shared/${file}`] = Buffer.from(source).toString();
+          return Promise.resolve(
+            [
+              [CHIP, CHIP_ENGINE],
+              [BOTH, BOTH_ENGINE],
+            ]
+              .filter(([from = '']) => bothFiles[from]?.includes(`include ${file} `))
+              .map(([from = '', path = '']) => ({
+                path,
+                content: Buffer.from(expanded(bothFiles[from] ?? '', overridden)),
+              }))
+          );
+        },
+      },
+    };
+    const { root } = await setup([
+      ...section(
+        'components/shared/base.css',
+        ':host { display: block; }',
+        ':host { display: none; }'
+      ),
+      ...section('components/shared/extra.css', '.extra { gap: 0; }', '.extra { gap: 9px; }'),
+    ]);
+    const reached = await contents(root, {
+      engineDirs: [join(root, 'engine')],
+      roots: [sharedBoth],
+    });
+    expect(Object.keys(reached).sort()).toEqual([BOTH_ENGINE, CHIP_ENGINE]);
+    expect(reached[BOTH_ENGINE]).toBe(
+      [
+        '/* @fireforge-include base.css */',
+        ':host { display: none; }',
+        '/* @fireforge-end-include base.css */',
+        '/* @fireforge-include extra.css */',
+        '.extra { gap: 9px; }',
+        '/* @fireforge-end-include extra.css */',
+        '.both {}',
+        '',
+      ].join('\n')
+    );
+    expect(reached[CHIP_ENGINE]).toContain(':host { display: none; }');
+  });
+
+  it('applies multiple sections spelling the same shared fragment differently in sequence', async () => {
+    const multiFiles: Record<string, string> = {
+      ...FILES,
+      'components/shared/base.css': ':host { display: block; }\n.base { gap: 1px; }\n',
+    };
+    const sharedMulti: MutationRoot = {
+      directory: 'components/shared',
+      engine: 'components/shared',
+      component: {
+        isSharedFragments: true,
+        read: (file) => {
+          const text = multiFiles[`components/shared/${file}`];
+          return Promise.resolve(text === undefined ? undefined : Buffer.from(text));
+        },
+        unused: 'no component stylesheet includes',
+        deploy: (file, source, fragmentOverrides) => {
+          const overridden: Record<string, string> = { ...multiFiles };
+          for (const [name, text] of fragmentOverrides ?? []) {
+            overridden[`components/shared/${name}`] = text;
+          }
+          overridden[`components/shared/${file}`] = Buffer.from(source).toString();
+          return Promise.resolve([
+            { path: ROW_ENGINE, content: Buffer.from(expanded(multiFiles[ROW] ?? '', overridden)) },
+          ]);
+        },
+      },
+    };
+    const { root } = await setup([
+      '--- a/components/shared/base.css',
+      '+++ b/components/shared/base.css',
+      '@@ -1,2 +1,2 @@',
+      '-:host { display: block; }',
+      '+:host { display: none; }',
+      ' .base { gap: 1px; }',
+      '--- ./components/shared/base.css',
+      '+++ ./components/shared/base.css',
+      '@@ -1,2 +1,2 @@',
+      ' :host { display: none; }',
+      '-.base { gap: 1px; }',
+      '+.base { gap: 9px; }',
+    ]);
+    const reached = await contents(root, {
+      engineDirs: [join(root, 'engine')],
+      roots: [sharedMulti],
+    });
+    expect(reached[ROW_ENGINE]).toContain(':host { display: none; }');
+    expect(reached[ROW_ENGINE]).toContain('.base { gap: 9px; }');
   });
 
   it('is judged before the wait, from the sources alone', async () => {

@@ -295,13 +295,33 @@ export function matchesLabel(entry: AssertionFailure, label: string): boolean {
   return names(entry.message) || (uncaught !== '' && names(uncaught));
 }
 
+/** Exact text match, or prefix match when `label` ends with `*` after a non-whitespace prefix. */
+function matchesAllowedText(text: string, label: string): boolean {
+  const prefix = label.endsWith('*') ? label.slice(0, -1) : '';
+  return prefix.trim().length > 0 ? text.startsWith(prefix) : text === label;
+}
+
+/**
+ * Whether an allowed label names a red: exact match via {@link matchesLabel},
+ * or prefix match when `label` ends with `*` (e.g. a tripwire prefix whose
+ * trailing leaked values vary across runs).
+ */
+function matchesAllowed(entry: AssertionFailure, label: string): boolean {
+  const prefix = label.endsWith('*') ? label.slice(0, -1) : '';
+  if (prefix.trim().length === 0) return matchesLabel(entry, label);
+  if (entry.assertion.startsWith(prefix)) return true;
+  if (entry.message === undefined) return false;
+  const uncaught = entry.message.startsWith(UNCAUGHT) ? entry.message.slice(UNCAUGHT.length) : '';
+  return entry.message.startsWith(prefix) || (uncaught !== '' && uncaught.startsWith(prefix));
+}
+
 /**
  * Judges a control's labels against the reds it produced: every expected
  * label met, and every red named by an expected or an allowed label.
  *
  * @param expected - The labels that must go red
  * @param failures - The failing assertions
- * @param allowed - Labels a red may also carry; none of them has to go red
+ * @param allowed - Labels a red may also carry (exact or trailing `*` prefix); none of them has to go red
  */
 export function judgeLabels(
   expected: readonly string[],
@@ -309,8 +329,11 @@ export function judgeLabels(
   allowed: readonly string[] = []
 ): { matched: boolean; missing: string[]; unrelated: AssertionFailure[] } {
   const missing = expected.filter((label) => !failures.some((entry) => matchesLabel(entry, label)));
-  const named = [...expected, ...allowed];
-  const unrelated = failures.filter((entry) => !named.some((label) => matchesLabel(entry, label)));
+  const unrelated = failures.filter(
+    (entry) =>
+      !expected.some((label) => matchesLabel(entry, label)) &&
+      !allowed.some((label) => matchesAllowed(entry, label))
+  );
   return {
     matched: expected.length > 0 && missing.length === 0 && unrelated.length === 0,
     missing,
@@ -436,7 +459,12 @@ export function unaccounted(
       const cut = file.failures.find((entry) => !ENDED.has(entry.status));
       if (!file.started) found.push(`${file.test} never started`);
       else if (!file.finished) found.push(`${file.test} never finished`);
-      else if (file.status === 'TIMEOUT' && allowed.includes(file.message ?? '')) continue;
+      else if (
+        file.status === 'TIMEOUT' &&
+        file.message !== undefined &&
+        allowed.some((label) => matchesAllowedText(file.message ?? '', label))
+      )
+        continue;
       else if (file.status !== undefined && !ENDED.has(file.status)) {
         found.push(`${file.test} ended ${file.status}`);
       } else if (cut !== undefined) {

@@ -182,6 +182,50 @@ describe('control labels', () => {
     ).toMatch(/in every repetition; repetition 2/);
   });
 
+  it('supports trailing * prefix matching on allowed labels only, never on expected or bare *', () => {
+    const tripwire: AssertionFailure = {
+      assertion: 'test_palette_clean',
+      status: 'FAIL',
+      expected: 'PASS',
+      message: 'no unprefixed token: --accent-1, --accent-2 - Got 2, expected 0',
+    };
+    const timedOut: AssertionFailure = {
+      assertion: 'test_wait',
+      status: 'FAIL',
+      expected: 'PASS',
+      message: 'Uncaught exception in test - Error: row 42 never settled - timed out',
+    };
+    // Trailing * prefix matches allowed assertion message, uncaught exception message, and assertion name.
+    expect(
+      judgeLabels(['the stream settled'], [xpcshell, tripwire], ['no unprefixed token:*'])
+    ).toEqual({ matched: true, missing: [], unrelated: [] });
+    expect(judgeLabels(['the stream settled'], [xpcshell, timedOut], ['Error: row *'])).toEqual({
+      matched: true,
+      missing: [],
+      unrelated: [],
+    });
+    expect(judgeLabels(['the stream settled'], [xpcshell, tripwire], ['test_palette_*'])).toEqual({
+      matched: true,
+      missing: [],
+      unrelated: [],
+    });
+    // Expected labels stay strictly exact: trailing * is literal, not a wildcard.
+    expect(judgeLabels(['no unprefixed token:*'], [tripwire])).toMatchObject({
+      matched: false,
+      missing: ['no unprefixed token:*'],
+      unrelated: [tripwire],
+    });
+    // Bare "*" or whitespace-only prefix "*" does not match arbitrary failures.
+    expect(judgeLabels(['the stream settled'], [xpcshell, tripwire], ['*'])).toMatchObject({
+      matched: false,
+      unrelated: [tripwire],
+    });
+    expect(judgeLabels(['the stream settled'], [xpcshell, tripwire], ['  *'])).toMatchObject({
+      matched: false,
+      unrelated: [tripwire],
+    });
+  });
+
   it('refuses a label that is both expected and allowed', () => {
     expect(labelOverlap(['a', 'b'], ['c'])).toBeUndefined();
     expect(labelOverlap(['a', 'b'], [])).toBeUndefined();
@@ -265,6 +309,36 @@ describe('what a mutated run holds beyond its failing assertions', () => {
     const run = mutatedRun([{ ...failing, expected: 'OK', failures: [mochitest, timeout] }]);
     expect(unaccounted(['the guard holds'], run)).toBe(
       'expected "the guard holds" and nothing else; besides its failing assertions the run had a/browser_focus.js with "the wait" ending TIMEOUT'
+    );
+  });
+
+  it('matches trailing * prefix allowed labels for file-level TIMEOUT endings without weakening CRASH checks', () => {
+    const timedOut = mutatedRun([
+      {
+        test: 'a/test_hang.js',
+        started: true,
+        finished: true,
+        status: 'TIMEOUT',
+        expected: 'OK',
+        message: 'Test timed out after 300s',
+        failures: [xpcshell],
+      },
+    ]);
+    expect(unaccounted(['the stream settled'], timedOut, ['Test timed out*'])).toBeUndefined();
+    expect(unaccounted(['the stream settled'], timedOut, ['*'])).toMatch(/ended TIMEOUT/);
+    const crashed = mutatedRun([
+      {
+        test: 'a/test_crash.js',
+        started: true,
+        finished: true,
+        status: 'CRASH',
+        expected: 'OK',
+        message: 'Test timed out',
+        failures: [xpcshell],
+      },
+    ]);
+    expect(unaccounted(['the stream settled'], crashed, ['Test timed out*'])).toMatch(
+      /ended CRASH/
     );
   });
 

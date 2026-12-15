@@ -202,9 +202,14 @@ describe('laneBrowsers', () => {
     expect(laneBrowsers(gate(4), lane({ validate, browsers: 3 }))).toBe(3);
   });
 
-  it('gives no number to a headed or a quiet lane, which runs alone in its workspace', () => {
+  it('gives no number to a headed lane or a default quiet lane, while honoring explicit browsers on headless quiet and multi-workspace lanes', () => {
     expect(laneBrowsers(gate(4), lane({ headed: true }))).toBeUndefined();
+    expect(laneBrowsers(gate(4), lane({ headed: true, browsers: 2 }))).toBeUndefined();
     expect(laneBrowsers(gate(4), lane({ quiet: true }))).toBeUndefined();
+    expect(laneBrowsers(gate(4), lane({ quiet: true, browsers: 2 }))).toBe(2);
+    expect(laneBrowsers(gate(4), lane({ browsers: 8 }), 1)).toBe(4);
+    expect(laneBrowsers(gate(4), lane({ browsers: 8 }), 2)).toBe(8);
+    expect(laneBrowsers(gate(4), lane({ browsers: 8 }), 3)).toBe(8);
     const declared = declaredEntries({
       config: {
         gate: {

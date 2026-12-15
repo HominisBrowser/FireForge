@@ -33,6 +33,7 @@ import { inTurns } from '../kernel/turns.js';
 import { deployComponents } from '../mode/workspace.js';
 import type { HostPaths, Project } from '../project/project.js';
 import type { ControlSession } from '../test/control.js';
+import type { ChunkWorkspacePool } from '../test/run.js';
 import { writeResults } from '../test/verdict.js';
 import { type CheckReport, renderCheck, runCheck } from './check.js';
 import { diskLow } from './disk.js';
@@ -351,11 +352,12 @@ function makeEntryRunner(
   entry: Declared,
   session: ControlSession | undefined,
   where?: Workspace,
-  waveBatch?: ControlWaveBatch
+  waveBatch?: ControlWaveBatch,
+  chunkWorkspaces?: ChunkWorkspacePool
 ) => Promise<GateEntry> {
   const { workspace, recorder } = context;
   const turns = { validator: inTurns(), ports: inTurns() };
-  return async (entry, session, where = workspace, waveBatch) => {
+  return async (entry, session, where = workspace, waveBatch, chunkWorkspaces) => {
     const artifacts = entry.id.replace(':', '-');
     const output = join(dir, artifacts);
     const aside = `${DISTURBED_DIR}/${artifacts}`;
@@ -371,7 +373,16 @@ function makeEntryRunner(
         await ensureDir(output);
         const spare = where === workspace ? {} : { reference };
         const judged = await entry.run(
-          { ...context, workspace: where, session, turns, peakLoad, waveBatch, ...spare },
+          {
+            ...context,
+            workspace: where,
+            session,
+            turns,
+            peakLoad,
+            waveBatch,
+            ...(chunkWorkspaces === undefined ? {} : { chunkWorkspaces }),
+            ...spare,
+          },
           output
         );
         return judgedIn(entry, judged, { own: workspace, where, reference });
@@ -472,19 +483,26 @@ function hoistedSparesCount(
   project: Project,
   entries: readonly Declared[],
   reuse: ReadonlyMap<string, GateEntry> | undefined,
-  buildPassed: boolean
+  buildPassed: boolean,
+  browserSlots?: number
 ): number {
   if (!buildPassed) return 0;
   const gateConfig = project.config.gate;
-  const queuedOwed = entries.filter(
-    (entry) => isQueued(entry) && reuse?.has(entry.id) !== true
-  ).length;
+  const queuedOwed = entries.filter((entry) => isQueued(entry) && reuse?.has(entry.id) !== true);
+  const perWorkspace = Math.max(1, gateConfig?.browsers ?? 1);
+  const queuedDemand = queuedOwed.reduce((sum, entry) => {
+    const spread =
+      browserSlots === undefined
+        ? (entry.spreadBrowsers ?? 1)
+        : Math.min(entry.spreadBrowsers ?? 1, browserSlots);
+    return sum + Math.max(1, Math.ceil(spread / perWorkspace));
+  }, 0);
   const controlsOwed = entries.filter(
     (entry) => isControl(entry) && reuse?.has(entry.id) !== true
   ).length;
   const lanesSpares =
-    queuedOwed > 0 && !(gateConfig?.build === 'full' && project.mode === 'source')
-      ? Math.max(0, Math.min(gateConfig?.laneWorkers ?? 1, queuedOwed) - 1)
+    queuedDemand > 0 && !(gateConfig?.build === 'full' && project.mode === 'source')
+      ? Math.max(0, Math.min(gateConfig?.laneWorkers ?? 1, queuedDemand) - 1)
       : 0;
   const controlsSpares =
     controlsOwed > 0 ? Math.max(0, Math.min(gateConfig?.controlWorkers ?? 2, controlsOwed) - 1) : 0;
@@ -536,7 +554,8 @@ export async function buildAndRun(
             ...phaseSpares,
             workspace,
             durations: await recordedDurations(project).catch(() => undefined),
-            run: (queued, where) => runEntry(queued, undefined, where),
+            run: (queued, where, chunkWorkspaces) =>
+              runEntry(queued, undefined, where, undefined, chunkWorkspaces),
             keptAt: (queued) => join(dir, `${queued.id.replace(':', '-')}.${PRINTED_FILE}`),
           })
         );
@@ -583,7 +602,18 @@ export async function buildAndRun(
       results.push(await runEntry(entry, undefined));
     }
   };
-  const hoisted = hoistedSparesCount(project, entries, reuse, built.status === 'pass');
+  const host = (project as { host?: typeof project.host }).host;
+  const browserSlots =
+    host === undefined
+      ? undefined
+      : (await readHostConfig(host).catch(() => undefined))?.browserSlots;
+  const hoisted = hoistedSparesCount(
+    project,
+    entries,
+    reuse,
+    built.status === 'pass',
+    browserSlots
+  );
   if (hoisted > 0) await withSparePool(spares, hoisted, 'lanes', runAll);
   else await runAll();
   requireResults(entries, results);

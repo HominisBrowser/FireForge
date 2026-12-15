@@ -704,8 +704,8 @@ describe('gate', () => {
       'gate.lanes[0].browsers: must be an integer of at least 1 (got 0)',
     ],
     [
-      { lanes: [{ ...lane, browsers: 2, quiet: true }] },
-      'gate.lanes[0]: sets browsers above 1 and is quiet: such a lane runs one browser at a time',
+      { lanes: [{ ...lane, browsers: 2, headed: true }] },
+      'gate.lanes[0]: sets browsers above 1 and is headed: such a lane runs one browser at a time',
     ],
     [
       { stress: [{ ...lane, repeat: 2, browsers: 2, headed: true }] },

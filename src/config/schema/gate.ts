@@ -193,7 +193,7 @@ const laneKeys = {
   validate: validator.optional(),
   browsers: positive
     .describe(
-      'The most browsers the lane spreads its files over at once, each with a chunk of them, up to gate.browsers; 1 keeps it in one. Default: gate.browsers, and 1 for a lane with a validator or scenes'
+      'The most browsers the lane spreads its files over at once, each with a chunk of them (up to gate.browsers per workspace, or gate.browsers * workspaces when laneWorkers > 1, capped at host.browserSlots); 1 keeps it in one. Default: gate.browsers, and 1 for a quiet lane or a lane with a validator or scenes'
     )
     .optional(),
   paths: s
@@ -348,8 +348,8 @@ function splitProblem(lane: {
   scenes?: { dir: string } | undefined;
 }): string | undefined {
   if ((lane.browsers ?? 1) < 2) return undefined;
-  if (lane.headed || lane.quiet) {
-    return `sets browsers above 1 and is ${lane.headed ? 'headed' : 'quiet'}: such a lane runs one browser at a time`;
+  if (lane.headed) {
+    return 'sets browsers above 1 and is headed: such a lane runs one browser at a time';
   }
   return lane.scenes?.dir.startsWith(ARTIFACTS_PLACEHOLDER) === true
     ? `sets browsers above 1 and reads its scenes from ${ARTIFACTS_PLACEHOLDER}, the directory of one chunk: start scenes.dir with ${LANE_PLACEHOLDER}`
@@ -581,7 +581,7 @@ const gateObject = s.object({
   browsers: s
     .int({ min: 1 })
     .describe(
-      'The most browsers one workspace of a gate has at work at once: lanes and stress runs are spread over that many and run beside each other up to it; a headed or quiet entry and a native test entry run alone in their workspace'
+      'The most browsers one workspace of a gate has at work at once: lanes and stress runs are spread over that many and run beside each other up to it; a headed entry, a default quiet entry (without explicit browsers > 1), and a native test entry run alone in their workspace'
     )
     .default(1),
   controlBrowsers: s

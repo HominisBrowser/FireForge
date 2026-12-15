@@ -45,8 +45,11 @@ export interface ComponentForm {
   /** The engine files a text of `file` deploys to, each with its deployed content; none when deployment takes nothing from it. */
   deploy: (
     file: string,
-    source: Uint8Array
+    source: Uint8Array,
+    fragmentOverrides?: ReadonlyMap<string, string>
   ) => Promise<readonly { path: string; content: Uint8Array }[]>;
+  /** True for the shared fragments root (`components/shared/`). */
+  readonly isSharedFragments?: boolean | undefined;
   /** Why `deploy` gave nothing, as the end of a sentence about the file. */
   readonly unused: string;
 }
@@ -277,74 +280,161 @@ function applied(
   return content;
 }
 
+/** Applies hunks to one component source group before deployment. */
+async function prepareSourceEntry(
+  diff: string,
+  written: string,
+  entry: { form: ComponentForm; file: string; sections: FileDiff[] }
+): Promise<{
+  written: string;
+  form: ComponentForm;
+  file: string;
+  hunks: FileDiff[];
+  original: Uint8Array | undefined;
+  changed: Uint8Array | undefined;
+  misfit: string | undefined;
+}> {
+  const { form, file, sections: hunks } = entry;
+  const original = await form.read(file);
+  if (original === undefined && hunks[0]?.status !== 'added') {
+    throw refusal(
+      'negative-control',
+      `${diff} changes ${written}, which the checkout does not hold.`,
+      PATH_FORMS
+    );
+  }
+  try {
+    const changed = applied(hunks, original);
+    if (changed === undefined) {
+      throw refusal(
+        'negative-control',
+        `${diff} removes ${written}; a control changes a component source in place.`,
+        SOURCE_FORMS
+      );
+    }
+    return { written, form, file, hunks, original, changed, misfit: undefined };
+  } catch (error: unknown) {
+    if (error instanceof Error && 'code' in error && error.code === 'negative-control') throw error;
+    return {
+      written,
+      form,
+      file,
+      hunks,
+      original,
+      changed: undefined,
+      misfit: toError(error).message,
+    };
+  }
+}
+
+/** Deduplicates a shared-fragment target when identical bytes were already composed for `path`, refusing mismatched results. */
+function isDuplicateFragmentTarget(
+  composed: Map<string, { written: string; content: Buffer }>,
+  diff: string,
+  entry: { path: string; written: string; content: Buffer }
+): boolean {
+  const prior = composed.get(entry.path);
+  if (prior === undefined) {
+    composed.set(entry.path, { written: entry.written, content: entry.content });
+    return false;
+  }
+  if (Buffer.compare(prior.content, entry.content) !== 0) {
+    throw refusal(
+      'negative-control',
+      `${diff} changes ${entry.path} twice with different results, through ${prior.written} and through ${entry.written}.`,
+      SOURCE_FORMS
+    );
+  }
+  return true;
+}
+
 /**
  * The engine files the sections on component sources change. The sections
  * of one source apply to the source as the checkout holds it, and each
  * engine file the changed source deploys to is a target with its deployed
- * content. Sections of a component file that fit the deployed copy and not
- * the source are applied to the deployed form of the unchanged source.
+ * content. Mutated shared fragments are collected first and passed as
+ * in-memory overrides to deployment so a control can mutate several
+ * fragments included by the same stylesheet together without colliding.
+ * Sections of a component file that fit the deployed copy and not the source
+ * are applied to the deployed form of the unchanged source.
  *
  * @throws `negative-control` when a source is missing, the sections fit
  *   neither form, the change removes the source, the changed source cannot be
  *   deployed, or it reaches no engine file
  */
 async function sourceTargets(diff: string, sections: readonly Section[]): Promise<DiffTarget[]> {
-  const sources = new Map<string, { form: ComponentForm; file: string; sections: FileDiff[] }>();
+  const sources = new Map<
+    string,
+    { written: string; form: ComponentForm; file: string; sections: FileDiff[] }
+  >();
   for (const section of sections) {
     if (section.source === undefined) continue;
-    const group = sources.get(section.written) ?? { ...section.source, sections: [] };
+    const group = sources.get(section.path) ?? {
+      written: section.written,
+      ...section.source,
+      sections: [],
+    };
     group.sections.push(section.file);
-    sources.set(section.written, group);
+    sources.set(section.path, group);
   }
+  const prepared = [];
+  const fragmentOverrides = new Map<string, string>();
+  for (const entry of sources.values()) {
+    const state = await prepareSourceEntry(diff, entry.written, entry);
+    prepared.push(state);
+    if (state.form.isSharedFragments === true && state.changed !== undefined) {
+      fragmentOverrides.set(toPosixPath(state.file), Buffer.from(state.changed).toString('utf8'));
+    }
+  }
+  const overrides = fragmentOverrides.size > 0 ? fragmentOverrides : undefined;
+  const composedFragmentPaths = new Map<string, { written: string; content: Buffer }>();
   const targets: DiffTarget[] = [];
-  for (const [written, { form, file, sections: hunks }] of sources) {
+  for (const { written, form, file, hunks, original, changed, misfit } of prepared) {
     const refuse = (message: string, hint = SOURCE_FORMS): never => {
       throw refusal('negative-control', message, hint);
     };
     const deployedAs = async (
-      source: Uint8Array
+      source: Uint8Array,
+      withOverrides = overrides
     ): Promise<readonly { path: string; content: Uint8Array }[]> => {
       try {
-        return await form.deploy(file, source);
+        return await form.deploy(file, source, withOverrides);
       } catch (error: unknown) {
         return refuse(
           `${diff}: ${written} as the control leaves it cannot be deployed: ${toError(error).message}`
         );
       }
     };
-    const original = await form.read(file);
-    if (original === undefined && hunks[0]?.status !== 'added') {
-      refuse(`${diff} changes ${written}, which the checkout does not hold.`, PATH_FORMS);
-    }
-    let changed: Uint8Array | undefined;
-    let misfit: string | undefined;
-    try {
-      changed = applied(hunks, original);
-    } catch (error: unknown) {
-      misfit = toError(error).message;
-    }
-    if (misfit === undefined) {
-      if (changed === undefined) {
-        return refuse(`${diff} removes ${written}; a control changes a component source in place.`);
-      }
+    if (misfit === undefined && changed !== undefined) {
       const reached = await deployedAs(changed);
       if (reached.length === 0)
         refuse(`${diff} changes ${written}, which ${form.unused}, so it changes no engine file.`);
       for (const { path, content } of reached) {
+        const deployed = Buffer.from(content);
+        if (
+          form.isSharedFragments === true &&
+          isDuplicateFragmentTarget(composedFragmentPaths, diff, {
+            path,
+            written,
+            content: deployed,
+          })
+        ) {
+          continue;
+        }
         targets.push({
           path,
           written,
           sections: hunks,
-          deployed: { content: Buffer.from(content) },
+          deployed: { content: deployed },
         });
       }
       continue;
     }
     // Written against the engine's copy, where the fragments are inlined.
-    const now = original === undefined ? [] : await deployedAs(original);
+    const now = original === undefined ? [] : await deployedAs(original, undefined);
     const [only] = now;
     if (now.length !== 1 || only === undefined) {
-      return refuse(`The control does not apply to ${written}: ${misfit}`);
+      return refuse(`The control does not apply to ${written}: ${misfit ?? ''}`);
     }
     try {
       const content = applied(hunks, only.content);
@@ -361,7 +451,7 @@ async function sourceTargets(diff: string, sections: readonly Section[]): Promis
       if (error instanceof Error && 'code' in error && error.code === 'negative-control')
         throw error;
       refuse(
-        `The control does not apply to ${written}: its hunks fit neither the component source (${misfit}) ` +
+        `The control does not apply to ${written}: its hunks fit neither the component source (${misfit ?? ''}) ` +
           `nor the file as deployed, ${only.path} (${toError(error).message}).`
       );
     }

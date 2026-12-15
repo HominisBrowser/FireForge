@@ -49,11 +49,19 @@ export interface ComponentSources {
   read: (file: string) => Promise<Uint8Array | undefined>;
   /**
    * The engine files a text of `file` deploys to, each with its deployed
-   * content. Empty when deployment takes nothing from the file.
+   * content. Empty when deployment takes nothing from the file. Optional
+   * `fragmentOverrides` supplies in-memory mutated shared fragments so multi-
+   * fragment controls compose into every including stylesheet once.
    *
    * @throws `furnace-fragment-missing` when a stylesheet text includes a fragment that does not exist
    */
-  deploy: (file: string, source: Uint8Array) => Promise<DeployedFile[]>;
+  deploy: (
+    file: string,
+    source: Uint8Array,
+    fragmentOverrides?: ReadonlyMap<string, string>
+  ) => Promise<DeployedFile[]>;
+  /** True for the shared fragments root (`components/shared/`). */
+  isSharedFragments?: boolean;
   /** Why {@link deploy} gave nothing, as the end of a sentence about the file. */
   unused: string;
 }
@@ -108,11 +116,11 @@ export function componentSources(
       engine: entry.targetPath,
       read: (file) => readBytesIfExists(join(dir, file)),
       unused: 'deployment does not copy into the engine',
-      deploy: async (file, source) => {
+      deploy: async (file, source, fragmentOverrides) => {
         if (file.includes('/') || !customDeploys(name, entry, file)) return [];
         if (file.endsWith('.ftl')) return [{ path: `${ftlDir(config)}/${file}`, content: source }];
         const content = file.endsWith('.css')
-          ? Buffer.from(await expandFragments(text(source), shared))
+          ? Buffer.from(await expandFragments(text(source), shared, fragmentOverrides))
           : source;
         return [{ path: `${entry.targetPath}/${file}`, content }];
       },
@@ -141,11 +149,13 @@ export function componentSources(
   const fragments: ComponentSources = {
     directory: 'shared',
     engine: undefined,
+    isSharedFragments: true,
     read: (file) => readBytesIfExists(join(shared, file)),
     unused: 'no component stylesheet includes',
-    deploy: async (file, source) => {
+    deploy: async (file, source, fragmentOverrides) => {
       const fragment = toPosixPath(file);
-      const instead = new Map([[fragment, text(source)]]);
+      const instead = new Map<string, string>(fragmentOverrides);
+      instead.set(fragment, text(source));
       const reached: DeployedFile[] = [];
       for (const includer of await includers(project, config, fragment, instead)) {
         reached.push({

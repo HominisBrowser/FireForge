@@ -768,11 +768,15 @@ export function detectCrashSignature(
       signature.verdictReason = 'server-startup';
     }
     if (rule.reason.startsWith('no-output timeout')) {
-      const context = lines(evidence.stripped)
+      const startup = lines(evidence.stripped)
         .filter((candidate) => STARTUP_CONTEXT.test(candidate))
-        .slice(0, 5)
         .map((candidate) => candidate.trim());
+      const context = startup.slice(0, 5);
       if (context.length > 0) signature.harnessLines = context;
+      // A 370s hang stuck at "Waiting for browser..." before any test starts is a browser startup stall.
+      if (startup.some((candidate) => /Waiting for browser/i.test(candidate))) {
+        signature.verdictReason = 'harness-startup';
+      }
     }
     return signature;
   }

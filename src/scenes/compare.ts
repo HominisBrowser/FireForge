@@ -150,6 +150,17 @@ export const scenesDocument = s.object({
   volatile: s.array(volatileScene),
   /** The page showing the scenes side by side, or null when none was written. */
   page: s.union(s.string(), s.literal(null)),
+  /** Differing scenes that also varied across stored runs, keyed by scene name. */
+  history: s
+    .record(
+      s.object({
+        /** Number of stored sets checked that contained this scene. */
+        sets: s.int({ min: 2 }),
+        /** Number of distinct file hashes seen across those stored sets. */
+        distinct: s.int({ min: 2 }),
+      })
+    )
+    .optional(),
   /** Why the comparison could not be made; the lists are then empty. */
   error: s.string().optional(),
 });

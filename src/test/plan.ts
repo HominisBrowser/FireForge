@@ -18,10 +18,11 @@ import { usageError } from '../cli/command.js';
 import { errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, readTextIfExists, walkFiles } from '../kernel/fs.js';
 import { globToRegExp } from '../kernel/glob.js';
+import { info } from '../kernel/log.js';
 import { escapeRegExp } from '../kernel/text.js';
 import { mozBuildTestManifests } from '../mozbuild/mozbuild.js';
 import { type TestFlavor, testManifestFlavor } from '../mozbuild/paths.js';
-import { listTests, supportUsers } from '../mozbuild/testManifest.js';
+import { listTests, parseTestManifest, supportUsers } from '../mozbuild/testManifest.js';
 
 /** The harness family a test belongs to, and the mach command that runs it. */
 export type Suite = 'mochitest' | 'xpcshell' | 'generic';
@@ -699,33 +700,82 @@ function checkBrowsers(request: TestRequest): number {
   return browsers;
 }
 
-/**
- * Resolves and validates a request into a plan.
- *
- * @param engineDir - The workspace's engine
- * @param request - See {@link TestRequest}
- * @throws `invalid-argument` for an unusable option, and the refusals of {@link resolveTests}
- */
-export async function planTests(engineDir: string, request: TestRequest): Promise<TestPlan> {
-  if (request.paths.length === 0) throw usageError('Name at least one test path');
-  for (const arg of request.machArgs ?? []) checkMachArgument(arg);
-  for (const name of Object.keys(request.env ?? {})) checkEnvName(name);
-  const repeat = request.repeat ?? 1;
-  if (!Number.isSafeInteger(repeat) || repeat < 1) throw usageError('--repeat must be at least 1');
-  const browsers = checkBrowsers(request);
-  const tests = await resolveTests(engineDir, request.paths, request.exclude);
-  const mode = request.dispatch ?? 'shards';
-  const cut = cutChunks(tests, mode, browsers, request.weights);
-  const chunks =
-    cut.length < 2
-      ? undefined
-      : cut.map((part, index) => ({
-          index: index + 1,
-          tests: part,
-          dispatches: planDispatches(part, mode, request.runAlone),
-        }));
-  const dispatches =
-    chunks?.flatMap((chunk) => chunk.dispatches) ?? planDispatches(tests, mode, request.runAlone);
+/** Extracts complete condition expressions from a `skip-if` or `run-if` manifest key (without splitting INI expressions on whitespace). */
+function manifestConditions(
+  format: 'toml' | 'ini',
+  key: { raw: string; items: readonly { value: string }[] }
+): string[] {
+  if (format === 'toml') {
+    return key.items.map((item) => item.value.trim()).filter((value) => value !== '');
+  }
+  return key.raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+#.*$/, '').trim())
+    .filter((value) => value !== '');
+}
+
+/** Returns true when a manifest unconditionally marks `testPath` incompatible with headless mode (`skip-if = ["headless"]` or all effective `run-if` items are `"!headless"`). */
+function isSkippedWhenHeadless(manifestPath: string, text: string, testPath: string): boolean {
+  const parsed = parseTestManifest(manifestPath, text);
+  const dir = posix.dirname(manifestPath);
+  let defaultRunIf: string[] | undefined;
+  let ownRunIf: string[] | undefined;
+  for (const section of parsed.sections) {
+    const isOwn =
+      section.kind === 'test' &&
+      section.name !== undefined &&
+      posix.normalize(posix.join(dir, section.name)) === testPath;
+    const isDefault = section.kind === 'preamble' || section.kind === 'default';
+    if (!isDefault && !isOwn) continue;
+    for (const key of section.keys) {
+      if (key.name === 'skip-if') {
+        if (manifestConditions(parsed.format, key).some((expr) => expr === 'headless')) {
+          return true;
+        }
+      } else if (key.name === 'run-if') {
+        const exprs = manifestConditions(parsed.format, key);
+        if (isOwn) ownRunIf = exprs;
+        else defaultRunIf = exprs;
+      }
+    }
+  }
+  // `run-if` entries are ORed; a test's own `run-if` replaces `[DEFAULT]`'s.
+  const effectiveRunIf = ownRunIf ?? defaultRunIf;
+  return (
+    effectiveRunIf !== undefined &&
+    effectiveRunIf.length > 0 &&
+    effectiveRunIf.every((expr) => expr === '!headless')
+  );
+}
+
+/** Filters headless-incompatible mochitest files out of multi-file sharded headless plans so individual shards do not run and red them. */
+async function filterHeadlessIncompatible(
+  engineDir: string,
+  tests: readonly { path: string; suite: Suite }[]
+): Promise<{ kept: { path: string; suite: Suite }[]; skipped: string[] }> {
+  const manifests = new Manifests(engineDir);
+  const kept: { path: string; suite: Suite }[] = [];
+  const skipped: string[] = [];
+  for (const test of tests) {
+    if (test.suite !== 'mochitest') {
+      kept.push(test);
+      continue;
+    }
+    const near = await manifests.near(test.path);
+    const owner = near.find((manifest) =>
+      listTests(manifest.path, manifest.text).includes(test.path)
+    );
+    if (owner !== undefined && isSkippedWhenHeadless(owner.path, owner.text, test.path)) {
+      skipped.push(test.path);
+    } else {
+      kept.push(test);
+    }
+  }
+  return { kept, skipped };
+}
+
+/** Validates suite-specific flags (`--shuffle`, `--coverage`, `--profile-file`) against planned dispatches. */
+function validateSuiteOptions(request: TestRequest, dispatches: readonly PlannedDispatch[]): void {
   if (request.shuffle !== undefined && !dispatches.some((entry) => entry.suite === 'mochitest')) {
     throw usageError('--shuffle permutes mochitest files; the request selects none');
   }
@@ -743,6 +793,42 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
       'The xpcshell and reftest harnesses take no file for their profile.'
     );
   }
+}
+
+/**
+ * Resolves requested test paths, filters headless-incompatible mochitest files
+ * before multi-file sharding, and cuts browser chunks and dispatches.
+ */
+export async function planTests(engineDir: string, request: TestRequest): Promise<TestPlan> {
+  if (request.paths.length === 0) throw usageError('Name at least one test path');
+  for (const arg of request.machArgs ?? []) checkMachArgument(arg);
+  for (const name of Object.keys(request.env ?? {})) checkEnvName(name);
+  const repeat = request.repeat ?? 1;
+  if (!Number.isSafeInteger(repeat) || repeat < 1) throw usageError('--repeat must be at least 1');
+  const browsers = checkBrowsers(request);
+  let tests = await resolveTests(engineDir, request.paths, request.exclude);
+  const mode = request.dispatch ?? 'shards';
+  if (request.headed !== true && mode === 'shards' && tests.length > 1) {
+    const filtered = await filterHeadlessIncompatible(engineDir, tests);
+    if (filtered.skipped.length > 0 && filtered.kept.length > 0) {
+      tests = filtered.kept;
+      info(
+        `Skipping ${filtered.skipped.length} headless-incompatible test(s) (skip-if = headless) before sharding: ${filtered.skipped.slice(0, 3).join(', ')}${filtered.skipped.length > 3 ? ` (+${filtered.skipped.length - 3} more)` : ''}.`
+      );
+    }
+  }
+  const cut = cutChunks(tests, mode, browsers, request.weights);
+  const chunks =
+    cut.length < 2
+      ? undefined
+      : cut.map((part, index) => ({
+          index: index + 1,
+          tests: part,
+          dispatches: planDispatches(part, mode, request.runAlone),
+        }));
+  const dispatches =
+    chunks?.flatMap((chunk) => chunk.dispatches) ?? planDispatches(tests, mode, request.runAlone);
+  validateSuiteOptions(request, dispatches);
   return {
     ...request,
     tests,

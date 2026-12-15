@@ -15,7 +15,7 @@ import { REPO_ROOT } from '../testing/script.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import { override } from './edit.js';
-import { installMergeDriver, staleMergeDrivers } from './merge.js';
+import { installMergeDriver, mergeFireforgeConfigControls, staleMergeDrivers } from './merge.js';
 
 const dir = useTempDir();
 const PATH = 'browser/manifest.txt';
@@ -280,5 +280,27 @@ describe('stale FireForge drivers in the repository configuration', () => {
     await value.write({ 'src/.gitattributes': '* -text\n* merge=fireforge\n' });
     expect((await installMergeDriver(project)).removed).toEqual(['fireforge-authored']);
     expect(await staleMergeDrivers(project)).toEqual([]);
+  });
+
+  it('three-way merges gate.controls additions in fireforge.json and refuses conflicting edits to the same id', () => {
+    const make = (controls: unknown[]): string =>
+      JSON.stringify({ name: 'demo', gate: { controls } }, null, 2);
+    const a = { id: 'ctl-a', diff: 'a.diff', test: 't/a.js', assertions: ['a'] };
+    const b = { id: 'ctl-b', diff: 'b.diff', test: 't/b.js', assertions: ['b'] };
+    const c = { id: 'ctl-c', diff: 'c.diff', test: 't/c.js', assertions: ['c'] };
+
+    const merged = mergeFireforgeConfigControls(make([a]), make([a, b]), make([a, c]));
+    expect(merged?.clean).toBe(true);
+    if (merged?.clean) {
+      const parsed = JSON.parse(merged.content) as { gate: { controls: { id: string }[] } };
+      expect(parsed.gate.controls.map((item) => item.id)).toEqual(['ctl-a', 'ctl-b', 'ctl-c']);
+    }
+
+    const bAlt = { ...b, assertions: ['b-different'] };
+    const conflict = mergeFireforgeConfigControls(make([a]), make([a, b]), make([a, bAlt]));
+    expect(conflict).toMatchObject({
+      clean: false,
+      conflict: expect.stringContaining('ctl-b') as string,
+    });
   });
 });

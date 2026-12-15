@@ -102,10 +102,10 @@ export function sceneOf(
   return { scene: variant === undefined ? name : name.slice(0, -variant.length - 1), variant };
 }
 
-/** What the page needs to show one row per scene. */
+/** What the page needs to show one row per scene (or a gallery when no baseline exists). */
 export interface SceneRows {
   /** The declared variants, in the order a row shows their pictures after the plain one. */
-  variants: readonly string[];
+  variants?: readonly string[];
   /** Every picture of the set that is judged: a row names the ones that are the same. */
   names: readonly string[];
 }
@@ -131,7 +131,11 @@ const renamedRow = (from: string, to: string, source: string): string =>
   })}</article>`;
 
 /** One card per scene: its pictures in the declared order, under the names of those that are the same. */
-function sceneRows(pictures: Picture[], rows: SceneRows, listed: ReadonlySet<string>): string[] {
+function sceneRows(
+  pictures: Picture[],
+  rows: { variants: readonly string[]; names: readonly string[] },
+  listed: ReadonlySet<string>
+): string[] {
   const place = ({ name }: Picture): number =>
     rows.variants.indexOf(sceneOf(name, rows.variants).variant ?? '');
   const scenes = new Map<string, Picture[]>();
@@ -181,6 +185,12 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
   /** What a scene that took another name says first: where its before picture comes from. */
   const lead = (scene: { from?: string | undefined }): string =>
     scene.from === undefined ? '' : `renamed from ${scene.from}; `;
+  const stability = (name: string): string => {
+    const entry = document.history?.[name];
+    return entry === undefined
+      ? ''
+      : `; historically unstable (${entry.distinct} distinct hashes across ${entry.sets} stored runs)`;
+  };
 
   const changed = document.changed.map((scene) => {
     const where =
@@ -192,7 +202,8 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
       (scene.ratio === null
         ? (scene.note ?? 'compared byte for byte')
         : `${percent(scene.ratio)} of the pixels differ (${scene.pixels ?? 0})${where}` +
-          (scene.size === null ? '' : `; ${scene.size.join('×')}`));
+          (scene.size === null ? '' : `; ${scene.size.join('×')}`)) +
+      stability(scene.name);
     const mark =
       scene.box === null || scene.size === null ? undefined : { box: scene.box, size: scene.size };
     return card(scene.name, figures, both(scene.name, mark, scene.from));
@@ -200,7 +211,7 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
   const resized = document.resized.map((scene) =>
     card(
       scene.name,
-      `${lead(scene)}resized from ${scene.before.join('×')} to ${scene.after.join('×')}`,
+      `${lead(scene)}resized from ${scene.before.join('×')} to ${scene.after.join('×')}${stability(scene.name)}`,
       both(scene.name, undefined, scene.from)
     )
   );
@@ -213,7 +224,7 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
   const small = document.small.map((scene) =>
     card(
       scene.name,
-      `${lead(scene)}small difference: ${percent(scene.ratio)} of the pixels differ (${scene.pixels}), within ${scene.box[2] ?? 0}×${scene.box[3] ?? 0} at ${scene.box[0] ?? 0},${scene.box[1] ?? 0}; ${scene.size.join('×')}`,
+      `${lead(scene)}small difference: ${percent(scene.ratio)} of the pixels differ (${scene.pixels}), within ${scene.box[2] ?? 0}×${scene.box[3] ?? 0} at ${scene.box[0] ?? 0},${scene.box[1] ?? 0}; ${scene.size.join('×')}${stability(scene.name)}`,
       both(scene.name, { box: scene.box, size: scene.size }, scene.from)
     )
   );
@@ -254,6 +265,33 @@ export function renderScenesPage(
   const { counts } = document;
   const from = document.baseline?.slice(0, 12) ?? document.before ?? 'nothing';
   const after = (name: string): string => reference(pageDir, sceneFile(document.after, name));
+  const variantRows =
+    rows?.variants === undefined ? undefined : { variants: rows.variants, names: rows.names };
+  const title = document.lane === null ? 'Scenes' : `Scenes of lane ${document.lane}`;
+  if (document.before === null && document.baseline === null) {
+    const gallery = (rows?.names ?? []).map((name): Picture => ({
+      name,
+      figures: 'captured (no baseline)',
+      shots: [shot('after', after(name))],
+    }));
+    const cards =
+      variantRows === undefined
+        ? gallery.map((one) => `<article>${body('h3', one)}</article>`)
+        : sceneRows(gallery, variantRows, new Set(rows?.names ?? []));
+    return [
+      '<!doctype html>',
+      '<html lang="en"><head><meta charset="utf-8">',
+      '<meta name="viewport" content="width=device-width, initial-scale=1">',
+      `<title>${escapeHtml(title)}</title><style>${STYLE}</style></head><body>`,
+      `<h1>${escapeHtml(title)}</h1>`,
+      `<p>${counts.after} captured scene(s); no baseline to compare them with.</p>`,
+      ...(cards.length === 0
+        ? ['<p>No scenes captured.</p>']
+        : ['<h2 id="captured">Captured</h2>', ...cards]),
+      '</body></html>',
+      '',
+    ].join('\n');
+  }
   const {
     changed,
     resized,
@@ -269,9 +307,9 @@ export function renderScenesPage(
     ...document.renamed.map((pair) => pair.to),
   ]);
   const layout = (pictures: Picture[]): string[] =>
-    rows === undefined
+    variantRows === undefined
       ? pictures.map((one) => `<article>${body('h3', one)}</article>`)
-      : sceneRows(pictures, rows, listed);
+      : sceneRows(pictures, variantRows, listed);
   const volatile = layout(volatilePictures);
   // A renamed scene needs no look beyond its names: it follows what differs.
   const apart: [string, string, string[]][] = [
@@ -279,7 +317,7 @@ export function renderScenesPage(
     ['renamed', 'Renamed', renamed],
   ];
   const sections: [string, string, string[]][] =
-    rows === undefined
+    variantRows === undefined
       ? [
           ['changed', 'Changed', layout(changed)],
           ['resized', 'Resized', layout(resized)],
@@ -289,10 +327,9 @@ export function renderScenesPage(
         ]
       : [['changed', 'Rows that differ', layout(differing)], ...apart];
   const inRows =
-    rows === undefined
+    variantRows === undefined
       ? '.'
       : `; ${document.differing} differ in ${sections[0]?.[2].length ?? 0} row(s).`;
-  const title = document.lane === null ? 'Scenes' : `Scenes of lane ${document.lane}`;
   return [
     '<!doctype html>',
     '<html lang="en"><head><meta charset="utf-8">',

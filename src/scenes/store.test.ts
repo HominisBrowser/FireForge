@@ -66,14 +66,17 @@ describe('storeScenes', () => {
     expect(await storedSets(host(), '/another/.git', 'captures')).toEqual([]);
   });
 
-  it('keeps the three newest sets of a lane and leaves the other lanes alone', async () => {
+  it('keeps the six newest sets of a lane and leaves the other lanes alone', async () => {
     await store('a', ['home'], 'popups');
-    for (const letter of ['a', 'b', 'c']) await store(letter, ['home']);
-    const fourth = await store('d', ['home']);
-    expect(fourth.dropped).toEqual([commit('a')]);
-    const fifth = await store('e', ['home']);
-    expect(fifth.dropped).toEqual([commit('b')]);
+    for (const letter of ['a', 'b', 'c', 'd', 'e', 'f']) await store(letter, ['home']);
+    const seventh = await store('7', ['home']);
+    expect(seventh.dropped).toEqual([commit('a')]);
+    const eighth = await store('8', ['home']);
+    expect(eighth.dropped).toEqual([commit('b')]);
     expect((await storedSets(host(), REPOSITORY, 'captures')).map((set) => set.commit)).toEqual([
+      commit('8'),
+      commit('7'),
+      commit('f'),
       commit('e'),
       commit('d'),
       commit('c'),
@@ -82,9 +85,9 @@ describe('storeScenes', () => {
       commit('a'),
     ]);
     // The directory of a commit stays when its last lane is gone: a writer may be filling it.
-    await store('f', ['home']);
+    await store('9', ['home']);
     expect((await readdir(repositoryDir())).sort()).toEqual(
-      ['a', 'b', 'c', 'd', 'e', 'f'].map((letter) => commit(letter))
+      ['7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'].map((letter) => commit(letter))
     );
   });
 

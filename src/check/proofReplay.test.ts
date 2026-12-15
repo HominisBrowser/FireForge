@@ -107,7 +107,7 @@ describe('replayProofs', () => {
       'src/browser/moz.build': 'DIRS += ["test"]\n',
       'src/browser/test/moz.build': 'BROWSER_CHROME_MANIFESTS += ["browser.toml"]\n',
       'src/browser/test/browser.toml':
-        '[DEFAULT]\nsupport-files = ["file_data.json"]\n\n["browser_loading.js"]\n\n["browser_plain.js"]\n',
+        '[DEFAULT]\nsupport-files = ["file_data.json"]\n\n["browser_loading.js"]\nsupport-files = ["file_data.json"]\n\n["browser_plain.js"]\n',
       'src/browser/test/browser_loading.js': 'add_task(async function loading() {});\n',
       'src/browser/test/browser_plain.js': 'add_task(async function plain() {});\n',
       'src/browser/test/file_data.json': '{}\n',
@@ -115,13 +115,13 @@ describe('replayProofs', () => {
     const start = await f.commit('two controls');
     await f.write({
       'src/browser/test/browser.toml':
-        '[DEFAULT]\nsupport-files = ["file_data.json"]\n\n["browser_loading.js"]\ntags = "x"\n\n["browser_plain.js"]\n',
+        '[DEFAULT]\nsupport-files = ["file_data.json"]\n\n["browser_loading.js"]\nsupport-files = ["file_data.json"]\ntags = "x"\n\n["browser_plain.js"]\n',
       'src/browser/test/browser_plain.js': 'add_task(async function plainer() {});\n',
     });
     await f.commit('a table and a test');
     await f.write({
       'src/browser/test/browser.toml':
-        '[DEFAULT]\nprefs = ["a=1"]\nsupport-files = ["file_data.json"]\n\n["browser_loading.js"]\ntags = "x"\n\n["browser_plain.js"]\n',
+        '[DEFAULT]\nprefs = ["a=1"]\nsupport-files = ["file_data.json"]\n\n["browser_loading.js"]\nsupport-files = ["file_data.json"]\ntags = "x"\n\n["browser_plain.js"]\n',
       'src/browser/test/file_data.json': '{"a": 1}\n',
       'src/browser/moz.build': 'DIRS += ["test", "other"]\n',
       'src/browser/test/moz.build':
@@ -140,15 +140,25 @@ describe('replayProofs', () => {
           inputs: [{ path: at('test/browser_plain.js'), cause: 'test' }],
         },
       ],
-      ['loading', 'plain'].map((id) => ({
-        id,
-        inputs: [
-          { path: at('a.txt'), cause: 'patched' },
-          { path: at('moz.build'), cause: 'moz.build-above' },
-          { path: at('test/browser.toml'), cause: 'manifest-shared' },
-          { path: at('test/file_data.json'), cause: 'support' },
-        ],
-      })),
+      [
+        {
+          id: 'loading',
+          inputs: [
+            { path: at('a.txt'), cause: 'patched' },
+            { path: at('moz.build'), cause: 'moz.build-above' },
+            { path: at('test/browser.toml'), cause: 'manifest-shared' },
+            { path: at('test/file_data.json'), cause: 'support' },
+          ],
+        },
+        {
+          id: 'plain',
+          inputs: [
+            { path: at('a.txt'), cause: 'patched' },
+            { path: at('moz.build'), cause: 'moz.build-above' },
+            { path: at('test/browser.toml'), cause: 'manifest-shared' },
+          ],
+        },
+      ],
     ]);
     expect(steps[0]?.causes).toEqual({
       any: { 'manifest-own': 1, test: 1 },

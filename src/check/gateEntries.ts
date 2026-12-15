@@ -18,8 +18,7 @@ import {
 import { withQuiet } from '../engine/hostLocks.js';
 import { runBrowser } from '../engine/run.js';
 import type { Workspace } from '../engine/workspace.js';
-import { mergeBase, resolveRevision } from '../git/repo.js';
-import { appendText, copyFile, ensureDir, exists, move, remove } from '../kernel/fs.js';
+import { copyFile, ensureDir, exists, move, readTextIfExists, remove } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import type { InTurn } from '../kernel/turns.js';
 import type { EngineReader } from '../lint/rule.js';
@@ -48,19 +47,13 @@ import {
   type TestRunResult,
 } from '../test/run.js';
 import { controlReport, runReport, writeResults } from '../test/verdict.js';
-import { affectedTests } from './affected.js';
 import { recordGreen } from './gateBaselines.js';
+import { recoverFlakyLane } from './gateFlakes.js';
 import { compareLaneScenes, compareRedLaneScenes, scenesDir, sceneSuffix } from './gateScenes.js';
-import { type PeakLoad, sampleLoad } from './hostLoad.js';
+import type { PeakLoad } from './hostLoad.js';
 import type { Failed } from './hostWatch.js';
 import { type ControlWay, controlWay } from './proofs.js';
-import {
-  type Blocked,
-  DEEP_REF,
-  type GateEntry,
-  type RunRecorder,
-  VERIFIED_REF,
-} from './record.js';
+import { type Blocked, type GateEntry, type RunRecorder } from './record.js';
 
 /** What the entries of one gate take turns in, whichever workspaces they run in. */
 export interface Turns {
@@ -124,6 +117,8 @@ export interface RunContext {
   peakLoad?: (() => PeakLoad | undefined) | undefined;
   /** Defers recording of passing overlay controls until the worker verifies its engine tree. */
   waveBatch?: ControlWaveBatch | undefined;
+  /** Optional scene baseline override (commit or directory) for feedback `--lane` runs. */
+  against?: string | undefined;
 }
 
 /** How one declared entry came out. */
@@ -176,6 +171,30 @@ export interface Declared {
    * Undefined for one that runs alone in its workspace.
    */
   browsers?: ((workspace: Workspace) => Promise<number>) | undefined;
+  /** For a control: true when statically known to require engine mutation rather than an app-bundle overlay. */
+  engineOnly?: (() => Promise<boolean>) | undefined;
+}
+
+/** Paths that can never travel via a symlinked app-bundle overlay (compiled sources, build defs, test harnesses/files). */
+const STATIC_ENGINE_ONLY_PATH =
+  /(?:\.(?:c|cc|cpp|cxx|h|hh|hpp|m|mm|rs|idl|webidl|ipdl|toml|ini)$|(?:^|\/)moz\.build$|(?:^|\/)(?:browser_|test_|head_|head\.)[^/]*\.m?js$)/i;
+
+/** Returns true when a control's diff statically targets only/any non-overlayable file (or runs gtest). */
+async function isStaticallyEngineOnly(
+  project: Project,
+  entry: NonNullable<GateConfig['controls']>[number]
+): Promise<boolean> {
+  if (entry.gtest !== undefined) return true;
+  const text = await readTextIfExists(join(project.root, entry.diff)).catch(() => undefined);
+  if (text === undefined) return false;
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^(?:\+\+\+|---) (?:[ab]\/)?(.+)$/.exec(line);
+    const target = match?.[1]?.trim();
+    if (target !== undefined && target !== '/dev/null' && STATIC_ENGINE_ONLY_PATH.test(target)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -409,15 +428,22 @@ async function judgeLaneScenes(
     passed: boolean;
     artifacts: string;
     head: { commit: string; tree: string } | undefined;
+    against?: string | undefined;
     rerun: () => Promise<TestRunResult>;
   }
 ): Promise<{ scenes: GateEntry['scenes']; retryResult?: TestRunResult }> {
   if (!context.passed) {
     // A red lane still wrote its captures, and the comparison is what one reads to judge the red.
-    await compareRedLaneScenes(project, sceneLane, context.artifacts);
+    await compareRedLaneScenes(project, sceneLane, context.artifacts, context.against);
     return { scenes: undefined };
   }
-  let scenes = await compareLaneScenes(project, sceneLane, context.artifacts, context.head);
+  let scenes = await compareLaneScenes(
+    project,
+    sceneLane,
+    context.artifacts,
+    context.head,
+    context.against
+  );
   if (
     sceneLane.scenes.recheckChanged &&
     scenes !== undefined &&
@@ -449,173 +475,19 @@ async function judgeLaneScenes(
     await ensureDir(targetDir);
     const retry = await context.rerun();
     if (!retry.pass) {
-      await compareRedLaneScenes(project, sceneLane, context.artifacts);
+      await compareRedLaneScenes(project, sceneLane, context.artifacts, context.against);
       return { scenes: undefined, retryResult: retry };
     }
-    scenes = await compareLaneScenes(project, sceneLane, context.artifacts, context.head);
+    scenes = await compareLaneScenes(
+      project,
+      sceneLane,
+      context.artifacts,
+      context.head,
+      context.against
+    );
     return { scenes, retryResult: retry };
   }
   return { scenes };
-}
-
-/** Maximum untouched failing files eligible for a high-load isolated single-file rerun. */
-const MAX_FLAKE_RERUN_FILES = 5;
-/** Host load multiplier above logical CPU count required before high-load flake reruns engage. */
-const FLAKE_RERUN_LOAD_FACTOR = 2;
-
-/**
- * Returns the unique planned failing test files eligible for isolated flake
- * rerun, or undefined if the run had incomplete dispatches, unplanned
- * unexpected entries, or unattributed unexpected counts (e.g. leak checks).
- */
-function isolatedFlakeCandidates(result: TestRunResult): string[] | undefined {
-  if (
-    result.dispatches.some((dispatch) => dispatch.verdict.incomplete?.firstUnstarted !== undefined)
-  ) {
-    return undefined;
-  }
-  const failed = new Set<string>();
-  for (const dispatch of result.dispatches) {
-    if (dispatch.files.some((file) => !file.planned && file.unexpected)) return undefined;
-    const plannedUnexpected = dispatch.files.filter((file) => file.planned && file.unexpected);
-    if (dispatch.verdict.kind !== 'pass' && plannedUnexpected.length === 0) return undefined;
-    const attributedCount = plannedUnexpected.reduce(
-      (sum, file) => sum + Math.max(1, file.failures.length),
-      0
-    );
-    if (
-      dispatch.verdict.unexpected !== undefined &&
-      dispatch.verdict.unexpected > attributedCount
-    ) {
-      return undefined;
-    }
-    for (const file of plannedUnexpected) failed.add(file.test);
-  }
-  return failed.size > 0 && failed.size <= MAX_FLAKE_RERUN_FILES ? [...failed] : undefined;
-}
-
-/** Resolves the affected test set against the relevant gate ref; returns undefined when no base exists or the commit has no diff. */
-async function flakeAffectedSet(
-  project: Project,
-  deep: boolean,
-  headCommitOverride: string | undefined
-): Promise<Set<string> | undefined> {
-  const baseRef = deep ? DEEP_REF : VERIFIED_REF;
-  const target = await resolveRevision(project.root, baseRef, 'commit').catch(() => undefined);
-  if (target === undefined) return undefined;
-  const headCommit =
-    headCommitOverride ??
-    (await resolveRevision(project.root, 'HEAD', 'commit').catch(() => undefined));
-  if (headCommit === undefined) return undefined;
-  const since = await mergeBase(project.root, headCommit, target).catch(() => undefined);
-  // Fail closed when no merge-base exists or the diff against the relevant gate ref is empty.
-  if (since === undefined || since === headCommit) return undefined;
-  const affected = await affectedTests(project, { since });
-  return new Set(affected.tests.map((test) => test.path));
-}
-
-/**
- * When a non-scene full-gate lane fails only in a small set of untouched test
- * files while host load peaked above 2x CPUs, reruns each failing file once in
- * isolation. Returns recovered flaky file paths only if every rerun passes.
- */
-async function tryHighLoadFlakeRerun(
-  project: Project,
-  id: string,
-  declared: GateLane,
-  result: TestRunResult,
-  context: {
-    workspace: Workspace;
-    artifacts: string;
-    head: { commit: string; tree: string } | undefined;
-    peakLoad: (() => PeakLoad | undefined) | undefined;
-    runOptions: { build: false; beside: boolean; waitMs?: number };
-    turns: Turns;
-  }
-): Promise<{ recovered?: string[]; failedRerun?: string }> {
-  if (
-    id.startsWith('stress:') ||
-    declared.scenes !== undefined ||
-    project.config.gate?.flakeRerunOnLoad === false ||
-    result.reason !== 'test-failures' ||
-    (result.validateExit !== undefined && result.validateExit !== 0)
-  ) {
-    return {};
-  }
-  const failedFiles = isolatedFlakeCandidates(result);
-  const sample = failedFiles === undefined ? undefined : sampleLoad();
-  if (failedFiles === undefined || sample === undefined) return {};
-  const peakValue = Math.max(sample.load, context.peakLoad?.()?.load ?? 0);
-  if (peakValue <= FLAKE_RERUN_LOAD_FACTOR * sample.cpus) return {};
-  let affectedSet: Set<string> | undefined;
-  try {
-    affectedSet = await flakeAffectedSet(project, declared.deep, context.head?.commit);
-  } catch {
-    return {};
-  }
-  if (affectedSet === undefined || failedFiles.some((file) => affectedSet.has(file))) {
-    return {};
-  }
-  const recovered: string[] = [];
-  for (let i = 0; i < failedFiles.length; i += 1) {
-    const file = failedFiles[i] ?? '';
-    warn(
-      `Gate: ${id} failed untouched ${file} under high host load (peak ${peakValue.toFixed(1)} on ${sample.cpus} CPUs); rerunning once in isolation.`
-    );
-    const isoDir = join(context.artifacts, `flake-rerun-${i + 1}`);
-    await ensureDir(isoDir);
-    const laneDispatch = await dispatchOf(declared, isoDir);
-    const isoPlan = await planTests(context.workspace.engineDir, {
-      ...laneDispatch,
-      paths: [file],
-      dispatch: declared.dispatch === 'standalone' ? 'standalone' : 'shards',
-      headed: declared.headed,
-    });
-    const rerun = async (): Promise<TestRunResult> =>
-      declared.quiet
-        ? withQuiet(
-            project.host,
-            {
-              mode: 'exclusive',
-              waitMs: context.runOptions.waitMs,
-              info: { command: 'gate', entry: `${id}:flake-rerun`, checkout: project.root },
-            },
-            () =>
-              runTests(context.workspace, isoPlan, {
-                ...context.runOptions,
-                keepLog: join(isoDir, 'output.log'),
-              })
-          )
-        : runTests(context.workspace, isoPlan, {
-            ...context.runOptions,
-            keepLog: join(isoDir, 'output.log'),
-          });
-    const isolated = (await holdsPortsExclusively(context.workspace, isoPlan))
-      ? await context.turns.ports(rerun)
-      : await rerun();
-    if (!isolated.pass) return { failedRerun: file };
-    recovered.push(file);
-  }
-  // Persist host-level flake telemetry so repeat offenders stay visible across rounds.
-  try {
-    const lines = recovered
-      .map((test) =>
-        JSON.stringify({
-          at: new Date().toISOString(),
-          checkout: project.root,
-          ...(context.head === undefined ? {} : { commit: context.head.commit }),
-          lane: id,
-          test,
-          peak: Math.round(peakValue * 100) / 100,
-          cpus: sample.cpus,
-        })
-      )
-      .join('\n');
-    await appendText(join(project.host.root, 'flakes.jsonl'), `${lines}\n`);
-  } catch {
-    // Telemetry write failure never blocks a recovered pass.
-  }
-  return { recovered };
 }
 
 /** Summarizes a finished lane run into a {@link Judged} gate outcome. */
@@ -656,63 +528,8 @@ function judgeLaneResult(params: {
   };
 }
 
-/** Wraps high-load flake recovery for a failing non-scene full-gate lane. */
-async function recoverFlakyLane(params: {
-  project: Project;
-  id: string;
-  declared: GateLane;
-  result: TestRunResult;
-  source: RunContext['source'];
-  workspace: Workspace;
-  artifacts: string;
-  head: RunContext['head'];
-  peakLoad: RunContext['peakLoad'];
-  beside: boolean;
-  waitMs: number | undefined;
-  turns: Turns;
-}): Promise<{ flaky?: string[]; flakeNote: string }> {
-  const {
-    project,
-    id,
-    declared,
-    result,
-    source,
-    workspace,
-    artifacts,
-    head,
-    peakLoad,
-    beside,
-    waitMs,
-    turns,
-  } = params;
-  if (source !== 'gate' || result.pass || declared.scenes !== undefined) return { flakeNote: '' };
-  const recovery = await tryHighLoadFlakeRerun(project, id, declared, result, {
-    workspace,
-    artifacts,
-    head,
-    peakLoad,
-    runOptions: { build: false, beside, ...(waitMs === undefined ? {} : { waitMs }) },
-    turns,
-  });
-  if (recovery.recovered !== undefined && recovery.recovered.length > 0) {
-    const sample = sampleLoad();
-    const peak = Math.max(sample?.load ?? 0, peakLoad?.()?.load ?? 0);
-    const cpus = sample?.cpus ?? 1;
-    return {
-      flaky: recovery.recovered,
-      flakeNote: `, flaky=${recovery.recovered.length} (${recovery.recovered.join(', ')} passed in isolation after peak load ${peak.toFixed(1)}/${cpus})`,
-    };
-  }
-  return {
-    flakeNote:
-      recovery.failedRerun === undefined
-        ? ''
-        : `; isolated rerun also failed (${recovery.failedRerun})`,
-  };
-}
-
 function lane(project: Project, id: string, declared: GateLane): Declared['run'] {
-  return async ({ workspace, waitMs, source, head, turns, peakLoad }, artifacts) => {
+  return async ({ workspace, waitMs, source, head, turns, peakLoad, against }, artifacts) => {
     const shuffleSeed = declared.shuffle ? Math.floor(Math.random() * 0x7ffffffe) + 1 : undefined;
     const plan = await lanePlan(project, workspace, declared, artifacts, shuffleSeed);
     const pinned = await pinnedPrefs(workspace, id, declared, plan);
@@ -749,6 +566,24 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
     }
     let redChunks = await keepChunkLogs(result, artifacts);
     await writeResults(join(artifacts, 'results.json'), runReport(result).document);
+    // Recover isolated high-load flakes before comparing scenes so regenerated captures are included.
+    let { flaky, flakeNote } = await recoverFlakyLane({
+      project,
+      id,
+      declared,
+      result,
+      plan,
+      source,
+      workspace,
+      artifacts,
+      head,
+      peakLoad,
+      beside: options.beside,
+      waitMs,
+      portsTurn: turns.ports,
+      dispatchOf,
+      validateOnce: () => validateRed({ workspace, turns }, plan),
+    });
     // Only a full gate compares for its commit; a feedback run compares the working tree.
     let scenes: GateEntry['scenes'];
     if (declared.scenes !== undefined) {
@@ -757,15 +592,19 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
         id,
         { id: declared.id, scenes: declared.scenes },
         {
-          passed: result.pass,
+          passed: result.pass || (flaky !== undefined && flaky.length > 0),
           artifacts,
           head: source === 'gate' ? head : undefined,
+          against: source === 'feedback' ? against : undefined,
           rerun: runOne,
         }
       );
       scenes = judged.scenes;
       if (judged.retryResult !== undefined) {
         result = judged.retryResult;
+        // The full recheck retry supersedes any prior flake recovery so a red retry is never masked as pass.
+        flaky = undefined;
+        flakeNote = '';
         if (result.reason === 'test-failures') {
           const validateExit = await validateRed({ workspace, turns }, plan);
           if (validateExit !== undefined) result = { ...result, validateExit };
@@ -774,20 +613,6 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
         await writeResults(join(artifacts, 'results.json'), runReport(result).document);
       }
     }
-    const { flaky, flakeNote } = await recoverFlakyLane({
-      project,
-      id,
-      declared,
-      result,
-      source,
-      workspace,
-      artifacts,
-      head,
-      peakLoad,
-      beside: options.beside,
-      waitMs,
-      turns,
-    });
     // What a full gate's lane passed stands as the unmutated run of the controls that follow.
     // Exclude flake-recovered files so controls always prove their own clean baseline for them.
     if (source === 'gate') {
@@ -918,6 +743,10 @@ function gtestControl(project: Project, declared: Control): Declared['run'] {
   };
 }
 
+function controlOverlayMode(project: Project, session: ControlSession | undefined): 'off' | 'on' {
+  return session?.forceEngine === true ? 'off' : (project.config.gate?.controlOverlay ?? 'off');
+}
+
 function control(
   project: Project,
   declared: Control,
@@ -925,6 +754,8 @@ function control(
   cachedPlan?: (workspace: Workspace) => Promise<TestPlan>
 ): Declared['run'] {
   if (declared.gtest !== undefined) return gtestControl(project, declared);
+  const expect = declared.assertions ?? [];
+  const expectCrash = declared.expectCrash === true;
   return async (
     { workspace, waitMs, session, source, head, proofs, reference, waveBatch },
     artifacts
@@ -939,11 +770,11 @@ function control(
       plan,
       {
         diff,
-        expect: declared.assertions ?? [],
+        expect,
         ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
-        ...(declared.expectCrash === true ? { expectCrash: true } : {}),
+        ...(expectCrash ? { expectCrash: true } : {}),
         roots: await mutationRoots(project),
-        overlay: project.config.gate?.controlOverlay ?? 'off',
+        overlay: controlOverlayMode(project, session),
       },
       waitMs === undefined ? {} : { waitMs },
       session
@@ -961,9 +792,9 @@ function control(
       id: declared.id,
       diff,
       tests: [controlTarget(declared)],
-      expect: declared.assertions ?? [],
+      expect,
       allow: declared.allowed,
-      ...(declared.expectCrash === true ? { expectCrash: true } : {}),
+      ...(expectCrash ? { expectCrash: true } : {}),
       lane: way.key,
       result,
       against: head,
@@ -1088,6 +919,7 @@ export function declaredEntries(project: Project): Declared[] {
         run: control(project, entry, way, cachedPlan),
         // A plan that names the control's output directory (or a gtest control) is made only when the control runs.
         ...(cachedPlan === undefined ? {} : { plan: cachedPlan }),
+        engineOnly: () => isStaticallyEngineOnly(project, entry),
         preflight: async () => {
           if (entry.gtest !== undefined) planGtest({ filters: [entry.gtest] });
           engine ??= checkoutEngine(project).catch((error: unknown) => {

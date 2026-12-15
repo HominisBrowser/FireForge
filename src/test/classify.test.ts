@@ -1021,6 +1021,12 @@ describe('a startup timeout names the harness lines before it', () => {
       classifyHarnessRun(1, 'timed out after 370 seconds with no output\n', ['dir/browser_a.js'])
         .signature?.harnessLines
     ).toBeUndefined();
+    const stalled = classifyHarnessRun(
+      1,
+      ' 0:04.22 INFO runtests.py | Waiting for browser...\n 6:14.22 ERROR TEST-UNEXPECTED-FAIL | automation.py | application timed out after 370.0 seconds with no output\n',
+      ['dir/browser_a.js']
+    );
+    expect(stalled.signature?.verdictReason).toBe('harness-startup');
   });
 });
 

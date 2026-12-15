@@ -230,6 +230,7 @@ export const check = defineCommand({
       skip: opts.skip,
       workspace: opts.workspace,
       waitMs: lockWaitMs(opts.waitLock),
+      verbose: isVerbose(),
       // Each row is written as its step ends: a log read while the check runs shows how far it is.
       onStep: (lines) => {
         for (const line of lines) ctx.out.line(line);

@@ -430,7 +430,7 @@ const controlObject = s.object({
   deep,
 });
 
-const controlSchema = controlObject
+export const controlSchema = controlObject
   .refine(({ test, gtest, headed, lane, expectCrash, assertions, allowed }) => {
     if ((test === undefined) === (gtest === undefined)) {
       return 'must set either test or gtest, not both';
@@ -545,6 +545,11 @@ const gateObject = s.object({
   controls: byId(controlSchema, 'control')
     .describe('Expected reds: a mutation each test must catch')
     .optional(),
+  controlsDir: projectPath
+    .describe(
+      'Directory of per-control JSON files (*.json) merged with gate.controls so branches adding controls do not conflict on fireforge.json'
+    )
+    .optional(),
   runs: byId(runSchema, 'run').describe('Smoke starts of the built browser').optional(),
   acceptance: byId(acceptanceSchema, 'acceptance')
     .describe('Decisions only a person can make, recorded by gate accept')
@@ -600,7 +605,7 @@ const gateObject = s.object({
   flakeRerunOnLoad: s
     .boolean()
     .describe(
-      'When true (default), a full gate lane without scenes that fails only in untouched test files while host load peaked above 2x CPUs reruns each failing file once in isolation and records flaky passes instead of aborting the gate'
+      'When true (default), a full gate lane that fails only in untouched test files while host load peaked above 2x CPUs reruns each failing file once in isolation (re-running its validator and scene comparison if declared) and records flaky passes instead of aborting the gate'
     )
     .optional(),
   budgetMinutes: s

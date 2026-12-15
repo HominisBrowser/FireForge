@@ -588,6 +588,7 @@ const FA = `${OWN}/fa/browser_a.js`;
 const FB = `${OWN}/fb/browser_b.js`;
 const SHARED = `src/${OWN}/shared/head_shared.js`;
 const JS = '/* SPDX-License-Identifier: EUPL-1.2 */\n';
+const TEST_JS = `${JS}Services.scriptloader.loadSubScript("head_shared.js");\n`;
 const manifestOf = (test: string): string =>
   `# SPDX-License-Identifier: EUPL-1.2\n[DEFAULT]\nsupport-files = ["../shared/head_shared.js"]\n\n["${test}"]\n`;
 
@@ -620,9 +621,9 @@ describe('fireforge gate and what the tests of a lane that stands on a pass take
         'tools/b/note.txt': 'one\n',
         'tools/check-b.mjs': 'process.exit(0);\n',
         [`src/${OWN}/fa/browser.toml`]: manifestOf('browser_a.js'),
-        [`src/${FA}`]: JS,
+        [`src/${FA}`]: TEST_JS,
         [`src/${OWN}/fb/browser.toml`]: manifestOf('browser_b.js'),
-        [`src/${FB}`]: JS,
+        [`src/${FB}`]: TEST_JS,
         [SHARED]: `${JS}// one\n`,
       },
     });
@@ -691,7 +692,7 @@ const passesOf = async (at: Project, id: string): Promise<string[]> =>
   ((await readPasses(at)).passes[id] ?? []).map((pass) => String(pass['commit']));
 
 describe('fireforge gate and which runs record a pass', () => {
-  it('records none for a documents-only run, a --lane feedback run, or a lane whose checkout moved before it ended', async () => {
+  it('records none for a documents-only run, a dirty --lane feedback run, or a lane whose checkout moved before it ended', async () => {
     const dirtying = { ...LANES[1], validate: { command: ['node', 'tools/b/judge.mjs'] } };
     const at = await project(
       { lanes: [LANES[0], dirtying, LANES[2]], documents: ['docs/**'] },
@@ -709,11 +710,29 @@ describe('fireforge gate and which runs record a pass', () => {
     });
     expect(await refAt(at, PASSES)).toBe(before);
 
-    // A feedback run of a lane with paths passes it, and writes no pass either.
-    const feedback = await cli(at, 'gate', '--lane', 'lane:b', '--json');
-    expect(feedback.exitCode).toBe(ExitCode.SUCCESS);
-    expect(entry(feedback, 'lane:b')).toMatchObject({ status: 'pass' });
+    // A dirty feedback run of a lane passes it, and writes no pass.
+    await writeFile(join(at.root, 'tools/b/note.txt'), 'uncommitted\n');
+    const dirtyFeedback = await cli(at, 'gate', '--lane', 'lane:b', '--json');
+    expect(dirtyFeedback.exitCode).toBe(ExitCode.SUCCESS);
+    expect(entry(dirtyFeedback, 'lane:b')).toMatchObject({ status: 'pass' });
     expect(await refAt(at, PASSES)).toBe(before);
+    await git(at.root, ['checkout', '--', 'tools/b/note.txt']);
+
+    // A clean feedback run records a pass and a landing gate on the same commit reuses it via stood=.
+    const cleanCommit = await commit(at, { 'tools/b/note.txt': 'clean-feedback\n' });
+    const cleanFeedback = await cli(at, 'gate', '--lane', 'lane:b', '--json');
+    expect(cleanFeedback.exitCode).toBe(ExitCode.SUCCESS);
+    expect(entry(cleanFeedback, 'lane:b')).toMatchObject({ status: 'pass' });
+    expect(await passesOf(at, 'lane:b')).toContain(cleanCommit);
+
+    const [gated, ran] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(gated)).toMatchObject({ outcome: 'verified' });
+    expect(entry(gated, 'lane:b')).toMatchObject({
+      status: 'pass',
+      stood: { commit: cleanCommit },
+    });
+    // Only lane:c (no paths) ran; lane:a was not-owed and lane:b stood on its feedback pass.
+    expect(ran).toEqual([B]);
 
     // Lane b passes, but its validator leaves the checkout dirty before the lane ends.
     const moved = await commit(at, { 'tools/b/dirty-on': 'on\n', 'tools/b/note.txt': 'two\n' });

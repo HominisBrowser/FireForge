@@ -26,7 +26,7 @@ import { editJsonText } from '../kernel/json-edit.js';
 import { withLock } from '../kernel/lock.js';
 import { describeKeys, type Schema, schemaAt, type SchemaIssue } from '../kernel/schema.js';
 import { nearest } from '../kernel/text.js';
-import { CONFIG_FILE, readConfigDocument } from './load.js';
+import { CONFIG_FILE, readConfigDocument, withControlsDir } from './load.js';
 import { configSchema } from './schema/index.js';
 import { modeKey } from './schema/sections.js';
 
@@ -257,7 +257,7 @@ export async function setConfigValue(
       throw modeSwitch(value);
     }
     const next = withValue(current.document, key, segments, value);
-    const result = configSchema.validate(next);
+    const result = configSchema.validate(await withControlsDir(projectRoot, next));
     if (!result.ok) throw invalidValue('', result.issues);
     const edited = editJsonText(current.text, next) ?? stringifyJson(next);
     const changed = edited !== current.text;

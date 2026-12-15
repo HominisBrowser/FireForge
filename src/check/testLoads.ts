@@ -32,8 +32,10 @@ export interface ManifestShare {
    * manifest is not read whole.
    */
   shared: string | undefined;
-  /** The `support-files`, `head` and `tail` entries of those parts, as written. */
+  /** The `support-files`, `head` and `tail` entries that apply unconditionally to the test, as written. */
   installed: string[];
+  /** Concrete single-file `support-files` entries declared in `[DEFAULT]` / preamble (counted only when referenced by the test or its loaded scripts). */
+  sharedSupport: string[];
   /** The `head` entries of those parts, as written. */
   heads: string[];
   /**
@@ -77,7 +79,14 @@ function readWhole(parsed: TestManifest): boolean {
 export function manifestShare(manifest: string, text: string, test: string): ManifestShare {
   const parsed = parseTestManifest(manifest, text);
   if (!readWhole(parsed)) {
-    return { projection: text, shared: undefined, installed: [], heads: [], unread: true };
+    return {
+      projection: text,
+      shared: undefined,
+      installed: [],
+      sharedSupport: [],
+      heads: [],
+      unread: true,
+    };
   }
   const directory = posix.dirname(manifest);
   const ownTable = (name: string | undefined): boolean =>
@@ -100,8 +109,18 @@ export function manifestShare(manifest: string, text: string, test: string): Man
       .join('\n');
   const shared = linesOf(sections.filter((section) => section.kind !== 'test'));
   const applies = sections.some((section) => section.kind === 'include' || section.kind === 'test');
-  if (!applies) return { projection: undefined, shared, installed: [], heads: [], unread: false };
+  if (!applies) {
+    return {
+      projection: undefined,
+      shared,
+      installed: [],
+      sharedSupport: [],
+      heads: [],
+      unread: false,
+    };
+  }
   const installed: string[] = [];
+  const sharedSupport: string[] = [];
   const heads: string[] = [];
   let unread = false;
   for (const section of sections) {
@@ -110,12 +129,24 @@ export function manifestShare(manifest: string, text: string, test: string): Man
       if (!FILE_KEYS.some((wanted) => wanted === key.name)) continue;
       if (key.items.length === 0 && !NO_PATHS.test(key.raw.trim())) unread = true;
       for (const { value } of key.items) {
-        installed.push(value);
+        const concreteDefaultSupport =
+          section.kind !== 'test' &&
+          key.name === 'support-files' &&
+          !value.startsWith('!') &&
+          !value.startsWith('/') &&
+          !/[*?[\]{}@]/.test(value) &&
+          namesAFile(value) &&
+          posix.basename(value) !== 'head.js';
+        if (concreteDefaultSupport) {
+          sharedSupport.push(value);
+        } else {
+          installed.push(value);
+        }
         if (key.name === 'head') heads.push(value);
       }
     }
   }
-  return { projection: linesOf(sections), shared, installed, heads, unread };
+  return { projection: linesOf(sections), shared, installed, sharedSupport, heads, unread };
 }
 
 /**

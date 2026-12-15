@@ -8,6 +8,7 @@ import {
   renderAffected,
   topAffectedReasons,
 } from '../check/affected.js';
+import { waitForHostCapacity } from '../check/hostBackpressure.js';
 import { arg, defineCommand, lockWaitMs, opt, usageError } from '../cli/command.js';
 import type { Out, VerdictFields } from '../cli/output.js';
 import { withHostAwake } from '../engine/hostLocks.js';
@@ -44,7 +45,7 @@ import {
   type TestRequest,
 } from '../test/plan.js';
 import { describeLostPref, type LostPref, lostPrefs } from '../test/prefPins.js';
-import { buildIdentity, runTests } from '../test/run.js';
+import { buildIdentity, runTests, type TestRunResult } from '../test/run.js';
 import {
   controlReport,
   heldReport,
@@ -268,36 +269,128 @@ async function tryOverlayBuildRun(
   return runReport(ran, extra);
 }
 
+/** Runs up to two continuation passes over unstarted files after an incomplete run, preserving the original verdict. */
+async function continueUnstartedPasses(
+  workspace: Workspace,
+  initial: TestRunResult,
+  opts: PlanOptions,
+  profileFiles: readonly string[],
+  run: { build: boolean; waitMs: number; keepLog?: string }
+): Promise<TestRunResult> {
+  let pending = [
+    ...new Set(initial.dispatches.flatMap((d) => d.verdict.incomplete?.unstarted ?? [])),
+  ];
+  const allDispatches = initial.dispatches.map((d) => ({ ...d, files: [...d.files] }));
+  const allPlanDispatches = [...initial.plan.dispatches];
+  let lastUnstartedFile = initial.unstartedFile;
+  let movedEngine: string[] | undefined;
+  const continuedStarted = new Set<string>();
+  // Do not pass `keepLog` to continuation runs so the initial crashing/timing-out run's log is preserved.
+  const contRunOptions = { build: false, waitMs: run.waitMs };
+  for (let pass = 1; pass <= 2 && pending.length > 0; pass += 1) {
+    info(
+      `Continuing ${pending.length} unstarted test file(s) after incomplete run (pass ${pass}/2).`
+    );
+    const contPlan = await planTests(
+      workspace.engineDir,
+      requestOf(
+        opts,
+        pending,
+        profileFiles,
+        workspace.project.config.test.browsers,
+        workspace.project.config.test.runAlone
+      )
+    );
+    const cont = await runTests(workspace, contPlan, contRunOptions);
+    if (cont.engineMoved !== undefined) {
+      movedEngine = cont.engineMoved;
+      break;
+    }
+    const offset = allDispatches.length;
+    allPlanDispatches.push(...contPlan.dispatches);
+    for (const dispatch of cont.dispatches) {
+      const nextIndex = offset + dispatch.index;
+      allDispatches.push({
+        ...dispatch,
+        index: nextIndex,
+        files: dispatch.files.map((file) => ({ ...file, dispatch: nextIndex })),
+      });
+      for (const file of dispatch.files) {
+        if (file.planned && file.started) continuedStarted.add(file.test);
+      }
+    }
+    const nextPending = [
+      ...new Set(cont.dispatches.flatMap((d) => d.verdict.incomplete?.unstarted ?? [])),
+    ];
+    lastUnstartedFile = cont.unstartedFile;
+    if (nextPending.length >= pending.length) break;
+    pending = nextPending;
+  }
+  // Remove files that started during continuation passes from earlier dispatches' unstarted lists so summaries do not contradict each other.
+  const reconciled = allDispatches.map((dispatch, idx) => {
+    if (idx >= initial.dispatches.length || continuedStarted.size === 0) return dispatch;
+    const keptFiles = dispatch.files.filter(
+      (file) => file.started || !continuedStarted.has(file.test)
+    );
+    const inc = dispatch.verdict.incomplete;
+    if (inc === undefined) return { ...dispatch, files: keptFiles };
+    const remaining = (inc.unstarted ?? []).filter((file) => !continuedStarted.has(file));
+    return {
+      ...dispatch,
+      files: keptFiles,
+      verdict: {
+        ...dispatch.verdict,
+        incomplete: {
+          ...inc,
+          unstarted: remaining,
+        },
+      },
+    };
+  });
+  const merged: TestRunResult = {
+    ...initial,
+    plan: { ...initial.plan, dispatches: allPlanDispatches },
+    dispatches: reconciled,
+    ...(movedEngine === undefined ? {} : { engineMoved: movedEngine, reason: 'inconclusive' }),
+  };
+  if (lastUnstartedFile === undefined) delete merged.unstartedFile;
+  else merged.unstartedFile = lastUnstartedFile;
+  return merged;
+}
+
+interface WorkspaceExecutionParams {
+  project: Project;
+  paths: readonly string[];
+  requested: readonly string[];
+  profileFiles: readonly string[];
+  gtest:
+    | {
+        filters: readonly string[];
+        repeat: number;
+        machArgs: readonly string[];
+        env: Readonly<Record<string, string>>;
+      }
+    | undefined;
+  opts: PlanOptions & {
+    overlayBuild: boolean;
+    control: string | undefined;
+    expect: readonly string[];
+    allow: readonly string[];
+    expectGreen: boolean;
+    expectCrash: boolean;
+    overlay: 'off' | 'on' | undefined;
+    continueUnstarted: boolean;
+  };
+  run: { build: boolean; waitMs: number; keepLog?: string };
+  extra: Readonly<Record<string, string | number | undefined>>;
+  against: { commit: string; tree: string } | undefined;
+  onLost: (prefs: readonly LostPref[]) => void;
+}
+
 /** Executes the requested test, gtest, or control inside a leased workspace. */
 async function executeInWorkspace(
   workspace: Workspace,
-  params: {
-    project: Project;
-    paths: readonly string[];
-    requested: readonly string[];
-    profileFiles: readonly string[];
-    gtest:
-      | {
-          filters: readonly string[];
-          repeat: number;
-          machArgs: readonly string[];
-          env: Readonly<Record<string, string>>;
-        }
-      | undefined;
-    opts: PlanOptions & {
-      overlayBuild: boolean;
-      control: string | undefined;
-      expect: readonly string[];
-      allow: readonly string[];
-      expectGreen: boolean;
-      expectCrash: boolean;
-      overlay: 'off' | 'on' | undefined;
-    };
-    run: { build: boolean; waitMs: number; keepLog?: string };
-    extra: Readonly<Record<string, string | number | undefined>>;
-    against: { commit: string; tree: string } | undefined;
-    onLost: (prefs: readonly LostPref[]) => void;
-  }
+  params: WorkspaceExecutionParams
 ): Promise<TestReport> {
   const { project, paths, requested, profileFiles, gtest, opts, run, extra, against } = params;
   const planFor = async (): Promise<TestPlan> => {
@@ -353,7 +446,14 @@ async function executeInWorkspace(
     return gtestControlReport(gtestResult, extra);
   }
   const plan = await planFor();
-  if (opts.control === undefined) return runReport(await runTests(workspace, plan, run), extra);
+  if (opts.control === undefined) {
+    const initial = await runTests(workspace, plan, run);
+    const result =
+      opts.continueUnstarted && !initial.pass && initial.engineMoved === undefined
+        ? await continueUnstartedPasses(workspace, initial, opts, profileFiles, run)
+        : initial;
+    return runReport(result, extra);
+  }
   const roots = await mutationRoots(project);
   if (opts.expectGreen) {
     return heldReport(await runHeld(workspace, plan, { diff: opts.control, roots }, run), extra);
@@ -578,6 +678,9 @@ export const test = defineCommand({
     unstarted: opt.path(
       'Run the test files listed in an earlier incomplete run’s unstarted.txt (pass the file or its run directory)'
     ),
+    continueUnstarted: opt.flag(
+      'After a mid-run crash or timeout leaves unstarted files, automatically run up to 2 continuation passes over the remaining files while keeping the original failure verdict'
+    ),
     gtest: opt.list(
       'Run the native googletest cases this filter selects (Suite.Name, * and ?); repeat for more',
       { valueName: 'filter' }
@@ -626,9 +729,12 @@ export const test = defineCommand({
       ['gtest', 'paths'],
       ['control', 'affected'],
       ['control', 'unstarted'],
+      ['control', 'continueUnstarted'],
       ['affected', 'unstarted'],
       ['gtest', 'unstarted'],
+      ['gtest', 'continueUnstarted'],
       ['checkOnly', 'unstarted'],
+      ['checkOnly', 'continueUnstarted'],
       ['expectGreen', 'overlay'],
       ['overlayBuild', 'control'],
       ['checkOnly', 'affected'],
@@ -738,15 +844,16 @@ export const test = defineCommand({
       if (opts.checkOnly) {
         report = checkOnlyReport(preflighted?.targets ?? [], preflighted?.skipped ?? []);
       } else {
-        // What the control runs against, read before the workspace is brought to the checkout.
-        const against = opts.control === undefined ? undefined : await cleanCheckout(project);
         // A listing, or a change that affects no test file: nothing to run, so no workspace.
         const idle = idleReport(found, opts.list, requested, normalizedPaths);
         // Held from before the lease, so preparing the workspace is covered too.
         report =
           idle ??
-          (await withHostAwake(project.host, () =>
-            withWorkspace(
+          (await withHostAwake(project.host, async () => {
+            await waitForHostCapacity(project, { waitMs, label: 'test run' });
+            // What the control runs against, read after any host backpressure wait and before workspace materialization.
+            const against = opts.control === undefined ? undefined : await cleanCheckout(project);
+            return withWorkspace(
               project,
               {
                 command: 'test',
@@ -770,8 +877,8 @@ export const test = defineCommand({
                     lost = prefs;
                   },
                 })
-            )
-          ));
+            );
+          }));
       }
     } catch (error: unknown) {
       for (const line of refusalLines(error)) ctx.out.line(line);

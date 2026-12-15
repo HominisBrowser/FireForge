@@ -392,6 +392,75 @@ describe('planTests', () => {
     expect(plan.tests).toEqual(plan.chunks?.flatMap((chunk) => chunk.tests));
   });
 
+  it('filters skip-if = ["headless"] tests out of multi-file headless sharded plans but keeps them headed', async () => {
+    const root = await engine();
+    await writeTree(root, {
+      'browser/headless-mix/browser.toml': [
+        '[DEFAULT]',
+        '["browser_ok.js"]',
+        '["browser_native_only.js"]',
+        'skip-if = ["headless"]',
+        '["browser_runif_headed.js"]',
+        'run-if = ["!headless"]',
+        '',
+      ].join('\n'),
+      'browser/headless-mix/browser_ok.js': '',
+      'browser/headless-mix/browser_native_only.js': '',
+      'browser/headless-mix/browser_runif_headed.js': '',
+    });
+    const headlessPlan = await planTests(root, {
+      paths: ['browser/headless-mix'],
+      dispatch: 'shards',
+      headed: false,
+    });
+    expect(headlessPlan.tests.map((t) => t.path)).toEqual(['browser/headless-mix/browser_ok.js']);
+    const headedPlan = await planTests(root, {
+      paths: ['browser/headless-mix'],
+      dispatch: 'shards',
+      headed: true,
+    });
+    expect(headedPlan.tests).toHaveLength(3);
+  });
+
+  it('retains compound INI skip-if expressions and ORed multi-item run-if expressions in headless sharded plans', async () => {
+    const root = await engine();
+    await writeTree(root, {
+      'browser/headless-compound/browser.ini': [
+        '[browser_win_only.js]',
+        "skip-if = os == 'win' && headless",
+        '[browser_always_headed.js]',
+        'skip-if = headless',
+        '',
+      ].join('\n'),
+      'browser/headless-compound/browser_win_only.js': '',
+      'browser/headless-compound/browser_always_headed.js': '',
+      'browser/headless-or/browser.toml': [
+        '[DEFAULT]',
+        'run-if = ["!headless"]',
+        '["browser_or_mac.js"]',
+        'run-if = ["!headless", "os == \'mac\'"]',
+        '["browser_inherited.js"]',
+        '',
+      ].join('\n'),
+      'browser/headless-or/browser_or_mac.js': '',
+      'browser/headless-or/browser_inherited.js': '',
+    });
+    const iniPlan = await planTests(root, {
+      paths: ['browser/headless-compound'],
+      dispatch: 'shards',
+      headed: false,
+    });
+    expect(iniPlan.tests.map((t) => t.path)).toEqual([
+      'browser/headless-compound/browser_win_only.js',
+    ]);
+    const tomlPlan = await planTests(root, {
+      paths: ['browser/headless-or'],
+      dispatch: 'shards',
+      headed: false,
+    });
+    expect(tomlPlan.tests.map((t) => t.path)).toEqual(['browser/headless-or/browser_or_mac.js']);
+  });
+
   it.each([
     [{ paths: [] }, 'at least one test path'],
     [{ paths: [FORK], env: { FIREFORGE_TEST_RUN: 'x' } }, 'cannot set FIREFORGE_TEST_RUN'],

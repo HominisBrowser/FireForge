@@ -41,6 +41,7 @@ describe('manifestShare', () => {
         '\n'
       ),
       installed: ['head.js', 'file_*.html', 'head_one.js'],
+      sharedSupport: [],
       heads: ['head_one.js'],
       unread: false,
     });

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -244,5 +244,74 @@ describe('setConfigValue', () => {
       'MPL-2.0',
       'MINE',
     ]);
+  });
+
+  it('merges per-control JSON sidecars from gate.controlsDir with inline controls and refuses duplicate IDs', async () => {
+    const base = JSON.parse(DOCUMENT) as Record<string, unknown>;
+    base['gate'] = {
+      controlsDir: 'controls',
+      controls: [{ id: 'inline', diff: 'controls/inline.diff', test: 'a.js', assertions: ['a'] }],
+    };
+    const root = await project(JSON.stringify(base, null, 2));
+    await mkdir(join(root, 'controls'), { recursive: true });
+    await writeFile(
+      join(root, 'controls', 'from-stem.json'),
+      JSON.stringify({ diff: 'controls/from-stem.diff', test: 'b.js', assertions: ['b'] })
+    );
+    await writeFile(
+      join(root, 'controls', 'explicit.json'),
+      JSON.stringify({
+        id: 'named',
+        diff: 'controls/named.diff',
+        test: 'c.js',
+        assertions: ['c'],
+      })
+    );
+    await writeFile(join(root, 'controls', 'from-stem.diff'), 'ignored non-json\n');
+
+    const loaded = await loadConfig(root);
+    expect(loaded.gate?.controls?.map((c) => c.id)).toEqual(['inline', 'named', 'from-stem']);
+
+    await writeFile(
+      join(root, 'controls', 'dup.json'),
+      JSON.stringify({
+        id: 'inline',
+        diff: 'controls/dup.diff',
+        test: 'd.js',
+        assertions: ['d'],
+      })
+    );
+    const err = await failure(loadConfig(root));
+    expect(err.code).toBe('config-invalid');
+    expect(err.message).toContain('inline');
+  });
+
+  it('treats a missing gate.controlsDir as empty and refuses a non-directory path or invalid sidecar file', async () => {
+    const base = JSON.parse(DOCUMENT) as Record<string, unknown>;
+    base['gate'] = { controlsDir: 'controls' };
+    const root = await project(JSON.stringify(base, null, 2));
+    // Missing directory is allowed (git does not track empty folders).
+    const empty = await loadConfig(root);
+    expect(empty.gate?.controls).toBeUndefined();
+
+    // Non-directory path at controlsDir is refused.
+    await writeFile(join(root, 'controls'), 'not a directory');
+    const notDir = await failure(loadConfig(root));
+    expect(notDir.code).toBe('config-invalid');
+    expect(notDir.message).toContain('controlsDir');
+
+    // Invalid sidecar JSON schema points to the sidecar file.
+    await writeFile(
+      join(root, 'fireforge.json'),
+      JSON.stringify({ ...base, gate: { controlsDir: 'sidecars' } }, null, 2)
+    );
+    await mkdir(join(root, 'sidecars'), { recursive: true });
+    await writeFile(
+      join(root, 'sidecars', 'bad.json'),
+      JSON.stringify({ diff: 'sidecars/bad.diff', test: 'a.js', assertions: [] })
+    );
+    const bad = await failure(loadConfig(root));
+    expect(bad.code).toBe('config-invalid');
+    expect(bad.message).toContain('bad.json');
   });
 });

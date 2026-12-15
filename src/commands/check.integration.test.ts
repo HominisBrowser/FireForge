@@ -275,7 +275,8 @@ describe('fireforge check in patch mode', () => {
     expect(auditLog).toBe(join(directory, 'audit.log'));
     expect(await text(auditLog)).toContain('audit-finding-0\n');
     expect(await text(join(directory, 'policy.log'))).toContain('policy-finding-0\n');
-    expect(await exists(join(directory, 'quiet.log'))).toBe(false);
+    // Passing extra steps with output also preserve their log file for inspection.
+    expect(await exists(join(directory, 'quiet.log'))).toBe(true);
 
     // The document keeps the report's lines and names the log.
     const json = await cli(project, 'check', '--only', 'audit', '--json');
@@ -283,9 +284,13 @@ describe('fireforge check in patch mode', () => {
     expect(audit.output).toHaveLength(30);
     expect(audit.output[0]).toBe('audit-finding-70');
     expect(await text(audit.log)).toContain('audit-finding-0\n');
-    expect(steps(await cli(project, 'check', '--only', 'quiet', '--json'))['quiet']).toMatchObject({
-      log: null,
-    });
+    const quietStep = steps(await cli(project, 'check', '--only', 'quiet', '--json'))[
+      'quiet'
+    ] as Step & {
+      log: string;
+    };
+    expect(typeof quietStep.log).toBe('string');
+    expect(await text(quietStep.log)).toContain('quiet-finding-0');
   }, 60_000);
 
   it('keeps the logs of the newest runs only, by the settings that keep test runs', async () => {

@@ -422,7 +422,7 @@ describe('fireforge gate in patch mode', () => {
         '(passing control proofs on a clean committed tree are still shared).'
     );
     expect(help).toContain(
-      '--lane <id> Feedback only: run this declared entry (an ID, kind:id, or control:owed) and the build on ' +
+      '--lane <id> Feedback only: run this declared entry (an ID, kind:id, or control:owed; landing-only unless --deep) and the build on ' +
         'the working tree as it is, with no check, no gate verdict and no move of the verified ref ' +
         '(passing control proofs on a clean commit are still shared)'
     );

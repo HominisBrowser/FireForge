@@ -6,10 +6,11 @@
  * is measured from.
  */
 import { constants as osConstants } from 'node:os';
+import { join } from 'node:path';
 
 import { diskReader, GIB } from '../kernel/disk.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { exists } from '../kernel/fs.js';
+import { appendText, exists } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { formatDuration } from '../kernel/time.js';
 import { unpackagedChanges } from './audit.js';
@@ -278,6 +279,21 @@ async function runBuild(
     );
   }
   await recordBuild(workspace, kind, snapshot);
+  // Persist host-level build duration telemetry for historical tracking across runs.
+  try {
+    const entry = JSON.stringify({
+      at: new Date().toISOString(),
+      checkout: project.root,
+      workspace: workspace.name,
+      kind,
+      ...(escalated === undefined ? {} : { escalated }),
+      ...(chosen.backend === true ? { backend: true } : {}),
+      durationMs,
+    });
+    await appendText(join(project.host.root, 'builds.jsonl'), `${entry}\n`);
+  } catch {
+    // Telemetry write failure never blocks a completed build.
+  }
   return {
     kind,
     ...(escalated === undefined ? {} : { escalated }),

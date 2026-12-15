@@ -1012,11 +1012,11 @@ describe('controlStandings and the directory of the test', () => {
       },
     ]);
     await proveAgain(f);
-    // In the order git lists them.
+    // In the order git lists them: browser_manifest.js loads browser_loaded.js, data/test_sub.html, and head.js, plus its own diff.
     const heads = [
-      `${DIR}/browser_listed.js`,
+      'src/browser/manifest.txt',
       `${DIR}/browser_loaded.js`,
-      `${DIR}/file_page.html`,
+      `${DIR}/data/test_sub.html`,
       `${DIR}/head.js`,
     ];
     const entries = await after(
@@ -1054,9 +1054,19 @@ describe('controlStandings and the directory of the test', () => {
     await proveAgain(f);
     expect(await owedBy(f, { [page]: '<p>edited</p>\n' })).toEqual({ manifest: [page] });
     await proveAgain(f);
-    // A manifest names one as a file it installs, for every test it lists.
+    // A concrete file in [DEFAULT] support-files counts only for tests that reference it, not unrelated tests in the folder.
     const listed = `${DIR}/browser_listed.js`;
-    expect(await owedBy(f, { [listed]: '// edited\n' })).toEqual(both(listed));
+    expect(await owedBy(f, { [listed]: '// edited\n' })).toEqual({});
+    // A test that names the [DEFAULT] support-file (e.g. a shared .sjs or helper) IS owed when it changes, while siblings stay standing.
+    await f.write({
+      [`${DIR}/browser_manifest.js`]:
+        'add_task(async function manifest() { loadSubScript(`${dir}browser_loaded.js`); loadSubScript("data/test_sub.html"); const u = "file_page.html"; });\n',
+    });
+    await f.commit('reference file_page.html in manifest test');
+    await proveAgain(f);
+    expect(await owedBy(f, { [`${DIR}/file_page.html`]: '<p>updated</p>\n' })).toEqual({
+      manifest: [`${DIR}/file_page.html`],
+    });
     await proveAgain(f);
     // Taking the name out of the manifest changes the manifest, which counts whole.
     const unlisted = TOML.replace(', "browser_listed.js"', '');
@@ -1180,9 +1190,8 @@ describe('controlStandings and the directory of the test', () => {
       'src/browser/tail_x.js': '// tail\n',
     });
     const edited = (path: string): Record<string, string> => ({ [path]: '// edited\n' });
-    // A path, a glob (everything below its fixed directory), a path from the engine's top, a tail.
+    // A glob (everything below its fixed directory), a rooted path from the engine's top, and a tail apply to every test.
     for (const path of [
-      'src/browser/shared/file_fixture.html',
       'src/browser/globbed/sub/data.txt',
       'src/browser/globbed/new.html',
       'src/browser/rooted/file_r.js',
@@ -1191,6 +1200,8 @@ describe('controlStandings and the directory of the test', () => {
       expect(await owedBy(f, edited(path))).toEqual(both(path));
       await proveAgain(f);
     }
+    // A concrete relative [DEFAULT] support-file outside the directory counts only when referenced by a test.
+    expect(await owedBy(f, edited('src/browser/shared/file_fixture.html'))).toEqual({});
     // What no manifest names stands.
     expect(await owedBy(f, edited('src/browser/shared/file_other.html'))).toEqual({});
   });

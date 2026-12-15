@@ -41,7 +41,7 @@ import { isCompatibleProofTool, proofSemanticsVersion } from '../cli/version.js'
 import { createRefStore } from '../git/refStore.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
 import { toError } from '../kernel/errors.js';
-import { cloneTree, pathInfo, remove, walkFiles } from '../kernel/fs.js';
+import { cloneTree, ensureDir, listDir, pathInfo, remove, walkFiles } from '../kernel/fs.js';
 import { hash, hashFile } from '../kernel/hash.js';
 import { stringifyJson } from '../kernel/json.js';
 import { info, verbose } from '../kernel/log.js';
@@ -89,6 +89,8 @@ const passSchema = s.object({
    * the run left it, and a digest of its files.
    */
   output: s.object({ dir: s.string({ min: 1 }), digest: s.string({ min: 1 }) }).optional(),
+  /** Whether the pass came from a full gate (default) or a clean feedback `--lane` run. */
+  source: s.enum(['gate', 'feedback']).optional(),
 });
 
 /** One full run of a lane or stress run that passed in a gate. */
@@ -117,6 +119,34 @@ const passStore = createRefStore<EntryPass>({
       pass.declaration,
     ]),
 });
+
+export const entryPassSchema = passSchema;
+
+/** Reads stored passes from `refs/fireforge/passes`, returning an empty map when absent or unreadable. */
+export async function readStoredPasses(repository: string): Promise<Record<string, EntryPass[]>> {
+  try {
+    const { entries, foreign } = await passStore.read(repository);
+    if (foreign) {
+      info(
+        `refs/fireforge/passes was written by a newer FireForge version; skipping export of passes.`
+      );
+    }
+    return entries;
+  } catch (error: unknown) {
+    info(
+      `refs/fireforge/passes could not be read (${toError(error).message}); exporting no passes.`
+    );
+    return {};
+  }
+}
+
+/** Merges imported passes into `refs/fireforge/passes` via compare-and-swap. */
+export function mergeStoredPasses(
+  repository: string,
+  added: Readonly<Record<string, readonly EntryPass[]>>
+): Promise<boolean> {
+  return passStore.merge(repository, added);
+}
 
 const readRef = async (
   repository: string
@@ -198,10 +228,12 @@ export function openPassRecorder(
   project: Project,
   head: Head,
   declared: readonly Declared[],
-  dir: string
+  dir: string,
+  options?: { source?: 'gate' | 'feedback' }
 ): PassRecorder {
   let writing: Promise<unknown> = Promise.resolve();
   const eligible = new Set(declared.filter(recordsPass).map((entry) => entry.id));
+  const source = options?.source;
   return {
     record(entry) {
       if (
@@ -235,6 +267,7 @@ export function openPassRecorder(
             ...(output === undefined || digest === undefined
               ? {}
               : { output: { dir: output, digest } }),
+            ...(source === undefined ? {} : { source }),
           };
           if (!(await sharePasses(head.repository, { [entry.id]: [pass] }))) {
             verbose(`The pass of ${entry.id} was not recorded: ${PASSES_REF} did not move.`);
@@ -247,6 +280,87 @@ export function openPassRecorder(
       return written.then(() => undefined);
     },
   };
+}
+
+/** Number of commit-scoped feedback pass artifact directories kept under `.fireforge/gate/feedback-passes`. */
+const KEPT_FEEDBACK_PASS_DIRS = 6;
+
+/**
+ * Records passing lane/stress entries from a clean, unmoved `gate --lane`
+ * feedback run into `refs/fireforge/passes`, copying output-bearing lane
+ * artifacts into a commit-scoped directory that survives later feedback runs.
+ *
+ * @returns How many passes were recorded
+ */
+export async function recordFeedbackPasses(
+  project: Project,
+  head: Head,
+  declared: readonly Declared[],
+  entries: readonly GateEntry[],
+  feedbackDir: string
+): Promise<number> {
+  const eligible = new Set(declared.filter(recordsPass).map((entry) => entry.id));
+  const passing = entries.filter(
+    (entry) =>
+      entry.status === 'pass' &&
+      entry.blocked === undefined &&
+      entry.reused !== true &&
+      entry.stood === undefined &&
+      eligible.has(entry.id)
+  );
+  if (passing.length === 0) return 0;
+  const passesRoot = join(project.paths.stateDir, 'gate', 'feedback-passes');
+  // Unique per-run directory so concurrent feedback runs never overwrite each other's preserved captures.
+  const runDirName = `${head.commit}-${process.pid}-${Date.now()}`;
+  const stableBase = join(passesRoot, runDirName);
+  let copiedAny = false;
+  const recorder = openPassRecorder(project, head, declared, stableBase, { source: 'feedback' });
+  let count = 0;
+  for (const entry of passing) {
+    if (outputLooked(project, entry.id)) {
+      if (entry.artifacts === undefined) continue;
+      const from = join(feedbackDir, entry.artifacts);
+      const to = join(stableBase, entry.artifacts);
+      if ((await pathInfo(from))?.kind !== 'directory') continue;
+      try {
+        await ensureDir(stableBase);
+        await remove(to);
+        await cloneTree(from, to, { allowCopy: true });
+        copiedAny = true;
+      } catch (error: unknown) {
+        verbose(
+          `The feedback output of ${entry.id} could not be preserved: ${toError(error).message}`
+        );
+        continue;
+      }
+    }
+    await recorder.record(entry);
+    count += 1;
+  }
+  if (copiedAny) await pruneFeedbackPassDirs(passesRoot, runDirName);
+  return count;
+}
+
+/** Keeps the newest {@link KEPT_FEEDBACK_PASS_DIRS} feedback pass output directories, never removing `keep`. */
+async function pruneFeedbackPassDirs(root: string, keep: string): Promise<void> {
+  try {
+    const names = (await listDir(root))
+      .filter((entry) => entry.kind === 'directory')
+      .map((entry) => entry.name);
+    if (names.length <= KEPT_FEEDBACK_PASS_DIRS) return;
+    const dated = await Promise.all(
+      names.map(async (name) => ({
+        name,
+        mtimeMs: (await pathInfo(join(root, name)).catch(() => undefined))?.mtimeMs ?? 0,
+      }))
+    );
+    dated.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const item of dated.slice(KEPT_FEEDBACK_PASS_DIRS)) {
+      if (item.name !== keep) await remove(join(root, item.name)).catch(() => undefined);
+    }
+  } catch {
+    // Best-effort pruning never fails a feedback run.
+  }
 }
 
 /** An entry a gate of HEAD does not run, because a pass of it at an ancestor stands. */
@@ -312,7 +426,7 @@ export async function standingPasses(
     const passes = (Object.hasOwn(recorded, entry.id) ? (recorded[entry.id] ?? []) : [])
       .filter(
         (pass) =>
-          pass.commit !== head.commit &&
+          (pass.commit !== head.commit || pass.source === 'feedback') &&
           isCompatibleProofTool(pass.tool, tool) &&
           pass.pin === pin &&
           pass.platform === process.platform &&

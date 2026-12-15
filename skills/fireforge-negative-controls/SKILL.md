@@ -22,9 +22,9 @@ A negative control is a minimal unified diff that breaks the exact behavior a te
    ```
    Ensure the diff has 3 lines of context, clean hunks, and leaves the target file parseable (Acorn checks JS syntax during preflight).
 
-## 2. Declare the control in `fireforge.json`
+## 2. Declare the control in `fireforge.json` or `gate.controlsDir`
 
-Add an entry to `gate.controls`:
+If the project configures `gate.controlsDir` (for example `"controlsDir": "controls"`), write one JSON file per control beside its diff (e.g. `controls/feature-guard-broken.json`) so parallel branches never conflict on `fireforge.json` (`id` defaults to the filename stem when omitted). Otherwise, add an entry to `gate.controls` in `fireforge.json`:
 
 ```json
 {

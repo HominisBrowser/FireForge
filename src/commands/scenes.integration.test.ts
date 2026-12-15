@@ -168,8 +168,8 @@ describe('scenes in the gate', () => {
     // Nothing is stored yet: the comparison says so, and the acceptance is owed as its paths say.
     const early = await cli(at, 'gate');
     expect(early.exitCode).toBe(ExitCode.SUCCESS);
-    expect(early.stderr).toContain(
-      "scenes: 4 scene(s) and no baseline to compare them with; this run's set becomes the baseline once its commit is verified"
+    expect(early.stderr).toMatch(
+      /scenes: 4 scene\(s\) and no baseline to compare them with; gallery .*scenes\.html; this run's set becomes the baseline once its commit is verified/
     );
     expect(early.stdout).toMatch(/^lane:captures +pass .*1 test file\(s\), no scene baseline$/m);
     expect(verdict(early)).toBe(
@@ -375,11 +375,11 @@ describe('scenes in the gate', () => {
     expect(await refAt(at)).toBe(third);
   }, 120_000);
 
-  it('keeps the sets of the three commits verified last', async () => {
+  it('keeps the sets of the six commits verified last', async () => {
     const at = await project(BASE);
     const commits = [await head(at)];
     await verify(at);
-    for (const shade of [1, 2, 3]) {
+    for (const shade of [1, 2, 3, 4, 5, 6]) {
       commits.push(await commit(at, { 'shots/home.png': shot({ '0,0': [shade, 0, 0, 255] }) }));
       await verify(at);
     }

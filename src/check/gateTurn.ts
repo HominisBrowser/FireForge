@@ -65,13 +65,22 @@ function turnPath(project: Project, ref: GateRef): string {
   return join(common, 'fireforge', ref === VERIFIED_REF ? 'gate-turn' : 'gate-turn-deep');
 }
 
+/** Environment variable holding the PID of an ancestor gate process so child commands (e.g. `check.extraSteps`) never yield to themselves. */
+const ACTIVE_GATE_PID_ENV = 'FIREFORGE_ACTIVE_GATE_PID';
+
 /** Whether another process currently holds the repository's landing or deep gate turn. */
 export async function hasActiveFullGate(project: Project): Promise<boolean> {
   if (project.checkout.commonDir === undefined) return false;
+  const ancestorGatePid = Number(process.env[ACTIVE_GATE_PID_ENV]);
   for (const ref of [VERIFIED_REF, DEEP_REF] as const) {
     try {
       const status = await readLockStatus(turnPath(project, ref));
-      if (status.unidentified > 0 || status.holders.some((holder) => holder.pid !== process.pid)) {
+      if (
+        status.unidentified > 0 ||
+        status.holders.some(
+          (holder) => holder.pid !== process.pid && holder.pid !== ancestorGatePid
+        )
+      ) {
         return true;
       }
     } catch {
@@ -191,9 +200,13 @@ async function withOneTurn<T>(
     waitMs: options.waitMs ?? COMMAND_WAIT_MS,
     info: lockInfo,
   });
+  const prevGatePid = process.env['FIREFORGE_ACTIVE_GATE_PID'];
+  process.env['FIREFORGE_ACTIVE_GATE_PID'] = String(process.pid);
   try {
     return await body();
   } finally {
+    if (prevGatePid === undefined) delete process.env['FIREFORGE_ACTIVE_GATE_PID'];
+    else process.env['FIREFORGE_ACTIVE_GATE_PID'] = prevGatePid;
     await lock.release();
   }
 }

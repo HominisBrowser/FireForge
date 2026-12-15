@@ -8,6 +8,7 @@
 import { basename, posix as posixPath } from 'node:path';
 
 import { listTree } from '../git/objects.js';
+import { hash } from '../kernel/hash.js';
 import { fragmentIncludes } from '../syntax/fragments.js';
 import {
   asText,
@@ -217,7 +218,7 @@ async function narrowReach(
   if (sides.every((side) => side.test === undefined)) return unbounded('test-missing');
   const shared = manifestReach(inputs, sides, place);
   if ('fallback' in shared) return shared;
-  const files = new Set(sides.flatMap((side) => side.files));
+  const files = new Set([...sides.flatMap((side) => side.files), ...shared.sharedSupportFiles]);
   const head = `${place.directory}/head.js`;
   const scripts = [place.test, ...(files.has(head) ? [head] : []), ...shared.heads];
   const beside = installedBeside(inputs, sides, place);
@@ -241,9 +242,17 @@ function manifestReach(
   inputs: Inputs,
   sides: readonly Side[],
   place: TestPlace & { test: string }
-): { prefixes: string[]; manifests: Narrow['manifests']; heads: string[] } | Unbounded {
+):
+  | {
+      prefixes: string[];
+      sharedSupportFiles: string[];
+      manifests: Narrow['manifests'];
+      heads: string[];
+    }
+  | Unbounded {
   const { test, directory } = place;
   const prefixes = new Set<string>();
+  const sharedSupportFiles = new Set<string>();
   const manifests: Narrow['manifests'] = new Map();
   const heads: string[] = [];
   let listed = false;
@@ -273,12 +282,24 @@ function manifestReach(
           if (found !== undefined) prefixes.add(found.directory);
         }
       }
+      const optional = installedFrom(engine, share.sharedSupport, false);
+      if (optional.everything) return unbounded('install-unplaced');
+      for (const file of optional.prefixes) {
+        for (const repoPath of filesAt(inputs.roots, file)) sharedSupportFiles.add(repoPath);
+      }
       for (const file of installedFrom(engine, share.heads, false).prefixes) {
         heads.push(...filesAt(inputs.roots, file));
       }
     }
   }
-  return listed ? { prefixes: [...prefixes], manifests, heads } : unbounded('test-not-listed');
+  return listed
+    ? {
+        prefixes: [...prefixes],
+        sharedSupportFiles: [...sharedSupportFiles],
+        manifests,
+        heads,
+      }
+    : unbounded('test-not-listed');
 }
 
 /** Characters that make a written path a pattern rather than one file. */
@@ -386,11 +407,59 @@ function yielded<T>(
   return cache.get(key);
 }
 
+/** Text/markup/script fixture extensions scanned transitively when named from a test or support file. */
+const SCANNABLE_FIXTURE = /\.(?:m?js|html?|xhtml|svg|sjs|css)$/i;
+
+/** Follows transitive references across named text/markup/script support fixtures (e.g. `page.html` -> `frame.html` / `child.js`). */
+async function scanTransitiveFixtures(
+  context: Context,
+  trees: { proof: string; head: string },
+  where: LoadPlace,
+  counted: Narrow['files'],
+  alreadyLoaded: ReadonlySet<string>
+): Promise<void> {
+  const scanned = new Set<string>(alreadyLoaded);
+  let queue = [...counted.keys()].filter(
+    (path) => !scanned.has(path) && SCANNABLE_FIXTURE.test(path)
+  );
+  while (queue.length > 0) {
+    const batch = queue.filter((path) => !scanned.has(path));
+    for (const path of batch) scanned.add(path);
+    if (batch.length === 0) break;
+    const blobs = await Promise.all(
+      [trees.proof, trees.head].map((tree) => blobsAt(context, tree, batch))
+    );
+    const discovered: string[] = [];
+    for (const map of blobs) {
+      for (const [, bytes] of map) {
+        const text = bytes === undefined ? null : asText(bytes);
+        if (text === null) continue;
+        for (const candidate of where.files) {
+          if (!counted.has(candidate) && namesFile(text, basename(candidate))) {
+            counted.set(candidate, 'named');
+            if (SCANNABLE_FIXTURE.test(candidate)) discovered.push(candidate);
+          }
+        }
+        for (const engine of harnessPaths(text)) {
+          for (const candidate of filesAt(where.roots, engine)) {
+            if (!counted.has(candidate)) {
+              counted.set(candidate, 'named');
+              if (SCANNABLE_FIXTURE.test(candidate)) discovered.push(candidate);
+            }
+          }
+        }
+      }
+    }
+    queue = discovered;
+  }
+}
+
 /**
  * Every file a test reaches through its scripts on two trees: the scripts,
  * what they load (followed while each load can be placed), and the files of
- * the directory or harness addresses their text names. Undefined when a
- * script is no text, does not parse, or loads what cannot be placed.
+ * the directory or harness addresses their text names (plus transitive fixture
+ * references such as `page.html` -> `frame.html` / `child.js`). Undefined when
+ * a script is no text, does not parse, or loads what cannot be placed.
  */
 async function loadReach(
   context: Context,
@@ -402,8 +471,9 @@ async function loadReach(
   const name = (file: string): void => {
     if (!counted.has(file)) counted.set(file, 'named');
   };
-  // The directory's files are those of both trees, so a script names the same ones for every test of it.
-  const listed = `${trees.proof}\0${trees.head}\0${where.place.directory}`;
+  // Cache by directory and exact file-set digest so multi-manifest directories never alias.
+  const filesDigest = hash([...where.files].sort().join('\0')).slice(0, 16);
+  const listed = `${trees.proof}\0${trees.head}\0${where.place.directory}\0${filesDigest}`;
   const named = (reading: ScriptReading, text: string): void => {
     let found = reading.named.get(listed);
     if (found === undefined) {
@@ -456,6 +526,7 @@ async function loadReach(
     }
     round = next.filter(isScript);
   }
+  await scanTransitiveFixtures(context, trees, where, counted, seen);
   return counted;
 }
 

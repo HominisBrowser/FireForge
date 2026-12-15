@@ -161,6 +161,7 @@ function controlVerdictFields(
       control: control.outcome,
       via: control.via,
       'control-red': control.outcome === 'wrong-red' ? redNames(control) : undefined,
+      'control-red-msg': control.outcome === 'wrong-red' ? redMessage(control) : undefined,
       'control-restore-build': control.restoreBuild,
     },
   };
@@ -179,6 +180,16 @@ function redNames(control: ControlResult): string | undefined {
   if (names.length === 0) return undefined;
   const rest = names.length - NAMED_REDS;
   return `${names.slice(0, NAMED_REDS).join(',')}${rest > 0 ? `,+${rest}` : ''}`;
+}
+
+/** First distinct failing assertion message of a wrong-red control, clipped to one compact verdict token. */
+function redMessage(control: ControlResult): string | undefined {
+  const first = (control.seen ?? []).find(
+    (red) => red.message !== undefined && red.message !== '' && red.message !== red.name
+  );
+  if (first?.message === undefined) return undefined;
+  const flat = first.message.replace(/\s+/g, ' ').trim();
+  return flat.length <= 160 ? flat : `${flat.slice(0, 160)}…`;
 }
 
 /**

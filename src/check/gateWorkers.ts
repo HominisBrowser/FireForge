@@ -358,6 +358,8 @@ interface Shared {
   browsers: number;
   /** Set once an interrupt ended a control: nothing is started after it. */
   halt: { stopped: boolean; error?: unknown };
+  /** Statically engine-mutating controls grouped by test plan, drained across all workers after each worker's overlay wave. */
+  engineGroups: Declared[][];
 }
 
 /** Engine work a control of a worker waits with: run when its turn comes, or given up on an interrupt. */
@@ -615,11 +617,108 @@ async function runBeside(worker: Worker, shared: Shared): Promise<void> {
   }
   while (atWork > 0) await change();
   if (halt.stopped) throw toError(halt.error);
+  if (driftError === undefined) await drainEngineGroups(worker, shared);
   await whole(() => settle(worker, options));
 }
 
-/**
- * Runs the controls of a gate, each to its own entry, in as many workspaces
+/** Drains shared engine-only control groups on a worker after its overlay wave finishes. */
+async function drainEngineGroups(worker: Worker, shared: Shared): Promise<void> {
+  const { options, done, whole, halt } = shared;
+  const isStopped = (): boolean => halt.stopped;
+  const engineSession: ControlSession = new Proxy(worker.session, {
+    get: (target, prop, receiver): unknown =>
+      prop === 'forceEngine' ? true : Reflect.get(target, prop, receiver),
+  });
+  while (!isStopped()) {
+    const group = shared.engineGroups.shift();
+    if (group === undefined) break;
+    for (const entry of group) {
+      if (isStopped()) break;
+      const result = await whole(() => options.run(entry, worker.workspace, engineSession));
+      done.set(entry.id, result);
+      worker.last = result;
+    }
+  }
+  if (isStopped()) throw toError(halt.error);
+}
+
+/** Partitions statically engine-only controls into plan-grouped queues and adopts their lane baselines. */
+async function partitionEngineControls(
+  controls: readonly Declared[],
+  own: Worker,
+  workers: readonly Worker[],
+  options: ControlRun
+): Promise<{
+  overlayControls: Declared[];
+  engineGroups: Declared[][];
+  adoptedPlans: Group[];
+}> {
+  const classified = await Promise.all(
+    controls.map(async (entry) => ({
+      entry,
+      engineOnly: (await entry.engineOnly?.().catch(() => false)) === true,
+    }))
+  );
+  const overlayControls = classified.filter((c) => !c.engineOnly).map((c) => c.entry);
+  const engineOnly = classified.filter((c) => c.engineOnly).map((c) => c.entry);
+  const engineGroups: Declared[][] = [];
+  if (engineOnly.length > 0) {
+    const byPlan = new Map<string, Declared[]>();
+    for (const entry of engineOnly) {
+      const plan = await entry.plan?.(own.workspace).catch(() => undefined);
+      const key = plan === undefined ? `control:${entry.id}` : planKey(plan);
+      const list = byPlan.get(key) ?? [];
+      list.push(entry);
+      byPlan.set(key, list);
+    }
+    engineGroups.push(...byPlan.values());
+  }
+  const adoptedPlans: Group[] = [];
+  if (engineGroups.length > 0 && options.greens.length > 0) {
+    const plans = (
+      await Promise.all(
+        engineGroups.map(async (group): Promise<Group | undefined> => {
+          const first = group[0];
+          const ownPlan = await first?.plan?.(own.workspace).catch(() => undefined);
+          return first?.plan === undefined || ownPlan === undefined
+            ? undefined
+            : { controls: group, plan: first.plan, own: ownPlan };
+        })
+      )
+    ).filter((group): group is Group => group !== undefined);
+    if (plans.length > 0) {
+      await adopt(plans, workers, options);
+      adoptedPlans.push(...plans);
+    }
+  }
+  return { overlayControls, engineGroups, adoptedPlans };
+}
+
+/** Marks any undrained engine-only controls as inconclusive when all workers retired after drift. */
+async function markUndrainedEngineGroups(
+  engineGroups: Declared[][],
+  done: Map<string, GateEntry>,
+  options: ControlRun
+): Promise<void> {
+  for (const group of engineGroups.splice(0)) {
+    for (const entry of group) {
+      if (done.has(entry.id)) continue;
+      const blocked: GateEntry = {
+        id: entry.id,
+        status: 'fail',
+        blocked: 'inconclusive',
+        control: 'inconclusive',
+        detail:
+          'inconclusive: no healthy worker remained to run engine-only control after engine drift',
+        durationMs: 0,
+      };
+      done.set(entry.id, blocked);
+      await options.amend?.(blocked);
+    }
+  }
+}
+
+/** Runs the controls of a gate, each to its own entry, in as many workspaces
  * as `gate.controlWorkers` allows and are free. A red control does not stop
  * the next. Every workspace is left with its engine restored and built.
  *
@@ -639,9 +738,14 @@ export async function runControls(
   await withSpares(options, wanted - 1, 'controls', async (spares, late) => {
     const workers = [own, ...spares.map((spare) => newWorker(spare, controlSession(spare)))];
     const mayGrow = late.waiting;
-    const groups = await deal(controls, workers, options, mayGrow);
     const gate = options.project.config.gate;
     const overlay = gate?.controlOverlay === 'on';
+    const partitioned = overlay
+      ? await partitionEngineControls(controls, own, workers, options)
+      : { overlayControls: [...controls], engineGroups: [] as Declared[][], adoptedPlans: [] };
+    const { overlayControls, engineGroups, adoptedPlans } = partitioned;
+    const groups = await deal(overlayControls, workers, options, mayGrow);
+    const allGroups = [...groups, ...adoptedPlans];
     const browsers = overlay ? (gate.controlBrowsers ?? gate.browsers) : 1;
     // A control laid over a clone may wait for its turn at the engine while others run: its output is kept whole too.
     const together = workers.length > 1 || mayGrow || overlay;
@@ -653,7 +757,7 @@ export async function runControls(
     }
     const whole = <T>(body: () => Promise<T>): Promise<T> => (together ? logWhole(body) : body());
     const halt: Shared['halt'] = { stopped: false };
-    const shared: Shared = { workers, options, done, whole, browsers, halt };
+    const shared: Shared = { workers, options, done, whole, browsers, halt, engineGroups };
     const work = async (worker: Worker): Promise<void> => {
       try {
         // The first group is the worker's own from here on: engine-mutating workers prove baselines upfront,
@@ -686,7 +790,9 @@ export async function runControls(
     let failure: unknown;
     const phase = { done: false };
     const canJoin = (): boolean =>
-      !halt.stopped && !phase.done && workers.some((w) => w.groups.length > 0);
+      !halt.stopped &&
+      !phase.done &&
+      (workers.some((w) => w.groups.length > 0) || engineGroups.length > 0);
     const launch = (worker: Worker): Promise<void> => {
       const task = work(worker)
         .catch((error: unknown) => {
@@ -705,7 +811,7 @@ export async function runControls(
       if (options.greens.length > 0) {
         try {
           const plans = (
-            await Promise.all(groups.map(async (group) => group.plan?.(spare)))
+            await Promise.all(allGroups.map(async (group) => group.plan?.(spare)))
           ).filter((plan): plan is TestPlan => plan !== undefined);
           await adoptBaselines(spare, joined.session, plans, options.greens, {
             crossWorkspace: true,
@@ -734,6 +840,7 @@ export async function runControls(
       phase.done = true;
     }
     if (failure !== undefined) throw toError(failure);
+    await markUndrainedEngineGroups(engineGroups, done, options);
   });
   return done;
 }

@@ -126,12 +126,14 @@ describe('lightChange', () => {
     expect(await lightChange(await f.project(), first.commit, first.commit)).toEqual({
       rerun: [],
       documentsOnly: true,
+      codeUntouched: true,
     });
     await writeTree(f.root, { 'docs/guide.txt': 'more words\n' });
     const second = await commitAll(f.root, 'docs');
     expect(await lightChange(await f.project(), first.commit, second)).toEqual({
       rerun: [],
       documentsOnly: true,
+      codeUntouched: true,
     });
   });
 
@@ -143,12 +145,14 @@ describe('lightChange', () => {
     expect(await lightChange(await f.project(), first.commit, docs)).toEqual({
       rerun: [],
       documentsOnly: true,
+      codeUntouched: true,
     });
     await writeTree(f.root, { 'controls/a.diff': 'diff a, edited\n' });
     const control = await commitAll(f.repo, 'edit a control');
     expect(await lightChange(await f.project(), docs, control)).toEqual({
       rerun: ['a'],
       documentsOnly: false,
+      codeUntouched: false,
     });
   });
 
@@ -160,6 +164,7 @@ describe('lightChange', () => {
     expect(await lightChange(await f.project(), first.commit, second)).toEqual({
       rerun: ['a'],
       documentsOnly: false,
+      codeUntouched: false,
     });
   });
 
@@ -175,6 +180,7 @@ describe('lightChange', () => {
     expect(await lightChange(await f.project(), first.commit, second)).toEqual({
       rerun: ['b', 'c'],
       documentsOnly: false,
+      codeUntouched: false,
     });
 
     await f.declare({ controls: [CONTROL_A] });
@@ -183,6 +189,7 @@ describe('lightChange', () => {
     expect(await lightChange(await f.project(), second, third)).toEqual({
       rerun: [],
       documentsOnly: false,
+      codeUntouched: false,
     });
   });
 
@@ -220,6 +227,51 @@ describe('lightChange', () => {
     await writeTree(f.root, { 'controls/a.diff': 'diff a, edited\n' });
     const edited = await commitAll(f.root, 'the diff a lane reads changes');
     expect(await lightChange(await f.project(), declared, edited)).toBeUndefined();
+  });
+
+  it('treats added, edited, and removed gate.controlsDir sidecar files as a light change', async () => {
+    const f = await fixture();
+    await f.declare({ controlsDir: 'controls', controls: [CONTROL_A] });
+    await writeTree(f.root, {
+      'controls/side.json': JSON.stringify({
+        diff: 'controls/side.diff',
+        test: 'browser/b.js',
+        assertions: ['Side holds'],
+      }),
+      'controls/side.diff': 'diff side\n',
+    });
+    const base = await commitAll(f.root, 'with sidecar');
+
+    // Editing a sidecar JSON alone reruns only that control without touching fireforge.json.
+    await writeTree(f.root, {
+      'controls/side.json': JSON.stringify({
+        diff: 'controls/side.diff',
+        test: 'browser/b.js',
+        assertions: ['Side updated'],
+      }),
+    });
+    const edited = await commitAll(f.root, 'edit sidecar');
+    expect(await lightChange(await f.project(), base, edited)).toEqual({
+      rerun: ['side'],
+      documentsOnly: false,
+      codeUntouched: false,
+    });
+
+    // Adding a brand-new sidecar + diff reruns only the new control.
+    await writeTree(f.root, {
+      'controls/extra.json': JSON.stringify({
+        diff: 'controls/extra.diff',
+        test: 'browser/a.js',
+        assertions: ['Extra holds'],
+      }),
+      'controls/extra.diff': 'diff extra\n',
+    });
+    const added = await commitAll(f.root, 'add sidecar');
+    expect(await lightChange(await f.project(), edited, added)).toEqual({
+      rerun: ['extra'],
+      documentsOnly: false,
+      codeUntouched: false,
+    });
   });
 });
 

@@ -32,7 +32,7 @@ import type { HostPaths } from '../project/project.js';
 import { sceneFile, sceneNames } from './compare.js';
 
 /** Sets kept per repository and lane. */
-const KEPT_SETS = 3;
+const KEPT_SETS = 6;
 
 /** Files copied at once. */
 const IN_FLIGHT = 8;
@@ -137,7 +137,7 @@ export interface SceneSet {
 /**
  * Stores the scenes of a lane as a verified commit produced them, replacing a
  * set stored for the same commit, and drops the lane's oldest sets past the
- * three kept. Each file is a copy-on-write clone where the file system makes
+ * {@link KEPT_SETS} kept. Each file is a copy-on-write clone where the file system makes
  * them, a copy elsewhere.
  *
  * @param host - The host's locations

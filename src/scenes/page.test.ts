@@ -208,6 +208,45 @@ describe('renderScenesPage with renamed scenes', () => {
       '<p class="finding">The rename of a to b does not apply: b was not written.</p>'
     );
   });
+
+  it('renders a browseable gallery when no baseline exists and marks historically unstable scenes', () => {
+    const gallery = renderScenesPage(
+      document({
+        baseline: null,
+        before: null,
+        counts: {
+          before: 0,
+          after: 2,
+          same: 0,
+          changed: 0,
+          resized: 0,
+          added: 0,
+          removed: 0,
+          renamed: 0,
+          small: 0,
+          volatile: 0,
+        },
+        differing: 0,
+        changed: [],
+        resized: [],
+        added: [],
+        removed: [],
+      }),
+      OUT,
+      { names: ['home', 'menu'] }
+    );
+    expect(gallery).toContain('2 captured scene(s); no baseline to compare them with.');
+    expect(gallery).toContain('src="captures/home.png"');
+    expect(gallery).toContain('src="captures/menu.png"');
+
+    const withHistory = renderScenesPage(
+      document({
+        history: { panel: { sets: 5, distinct: 3 } },
+      }),
+      OUT
+    );
+    expect(withHistory).toContain('historically unstable (3 distinct hashes across 5 stored runs)');
+  });
 });
 
 describe('renderScenesPage with variants', () => {

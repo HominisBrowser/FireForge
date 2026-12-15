@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.71.0
+
+Focuses on multi-branch landing throughput, merge-conflict elimination, cross-machine proof portability, smarter invalidation, scene comparison reliability, and host backpressure.
+
+### Merge-Conflict Elimination, Proof Sharing & Host Backpressure
+
+- **Per-control sidecar directory (`gate.controlsDir`)**: Added optional `gate.controlsDir` in `fireforge.json` to load per-control JSON files (`*.json`, defaulting `id` to the filename stem when omitted) merged with inline `gate.controls`, ending `fireforge.json` merge conflicts when parallel branches declare new negative controls. `lightChange` treats sidecar JSON edits identically to `gate.controls` edits so adding or modifying a sidecar reruns only that control.
+- **3-way JSON merge for inline `gate.controls`**: Extended `fireforge`'s git merge driver (`runMergeDriver`) to automatically 3-way merge disjoint `gate.controls` additions/removals in `fireforge.json` while still refusing conflicting edits to the same control ID.
+- **Shared clean feedback lane passes (`gate --lane`)**: Clean, unmoved `fireforge gate --lane` runs now record passing lane and stress runs into `refs/fireforge/passes` (copying output-bearing scene/evidence artifacts into `.fireforge/gate/feedback-passes/<commit>/` so later feedback runs do not overwrite them), allowing subsequent landing gates on the same commit or clean merge commits to reuse them via `stood=`. Dirty or moved checkouts never record passes and warn when proofs/passes were withheld.
+- **Host backpressure (`yieldToGate` and `maxLoadFactor` in `host.json`)**: Added `yieldToGate` (default `false`) so standalone `fireforge test` and feedback `gate --lane` runs pause before leasing a workspace while a full landing or deep gate holds the repository turn, and `maxLoadFactor` (minimum `0.5`) to pause briefly while one-minute host load exceeds `maxLoadFactor × CPUs` (bounded so ambient load never deadlocks).
+- **Portable proof transfer (`fireforge gate export-proofs` / `import-proofs`)**: Added `fireforge gate export-proofs <file>` and `fireforge gate import-proofs <file> [--refs]` to transfer `refs/fireforge/passes`, `refs/fireforge/controls`, `refs/fireforge/accepted/*`, and optionally fast-forward `verified`/`deep` refs across machines without pushing raw git blobs through tree-checking pre-push hooks.
+
+### Gate, Controls & Scenes Improvements
+
+- **Narrower `[DEFAULT] support-files` control proof reach**: Concrete single-file `[DEFAULT] support-files` entries in test manifests are now counted only for controls whose test file or loaded scripts actually reference them (own-table `support-files`, globs, rooted paths, `head`, and `tail` remain unconditional), cutting unrelated control invalidation when shared directories add single-test fixtures.
+- **Parallelized engine-only controls across overlay workers**: Under `gate.controlOverlay: "on"`, statically engine-only controls (`gtest` and diffs targeting compiled/build/test files) now partition into a shared queue that drains in parallel across whichever workers finish their overlay waves first rather than parking serially on one worker's tail.
+- **Scoped `--lane control:owed` to landing controls by default**: `gate --lane control:owed` now skips `deep` controls unless `--deep` is also passed (allowing `--lane` and `--deep` to combine).
+- **High-load flake recovery for scenes lanes**: Enabled `gate.flakeRerunOnLoad` isolated single-file flake reruns for `scenes` lanes, re-capturing into the lane's artifact directory and re-running the validator once before scene comparison.
+- **Scene baseline accuracy, gallery & instability tracking**:
+  - `findBaseline` now verifies `refs/fireforge/verified` is an ancestor of `HEAD` before preferring it over stored ancestor scenes, preventing parallel builder branches from diffing against newer peer landings.
+  - Added `--against <commit|dir>` on feedback `gate --lane` runs and generated browseable `scenes.html` galleries even when no baseline exists.
+  - Retained the last `6` verified scene sets (up from `3`) and annotated differing scenes in `scenes.html` with historical instability counts across stored sets.
+- **One-step `fireforge gate accept --verify`**: Added `--verify` to `gate accept` to advance `refs/fireforge/verified` immediately after recording the last pending acceptance.
+- **Faster doc-only `checkAlone` & memoized `judgeControls`**: Pure doc-only commits in `gate` now skip code-only built-in `check` steps (`typecheck`, `furnace-validate`, `token-coverage`, `token-lint`, `controls`, and `lint` when no `lintReport` or `extraStep` depends on it), and `judgeControls` memoizes engine reads, manifest support maps, script loads, and assertion message extraction per run.
+
+### Test Harness, `check` & Diagnostics
+
+- **Passing `check.extraSteps` logs & exit-14 inconclusive handling**: Preserved stdout/stderr of passing `check.extraSteps` in `.fireforge/check/runs/<step>.log` (printed under `check --verbose`), treated exit `14` (`INCONCLUSIVE`) and `command-output-incomplete` errors in `check` steps as `inconclusive` with host-load attribution, and warned on dead `gate.lanes[].paths` globs matching zero tracked git files.
+- **Actionable `control-wrong-red` verdict line**: Added `control-red-msg=` carrying the first failing assertion message on `control-wrong-red` verdicts.
+- **Pre-test `Waiting for browser` stall retry & headless sharded skip filtering**: Classified pre-test no-output timeouts with `Waiting for browser` as `harness-startup` (triggering retry and `inconclusive` classification instead of red), and pre-filtered `skip-if = ["headless"]` / `run-if = ["!headless"]` mochitest files out of multi-file headless sharded plans.
+- **Auto-continuation for unstarted files (`fireforge test --continue-unstarted`)**: Added `--continue-unstarted` to automatically run up to 2 continuation passes over remaining unstarted files after a mid-run crash/timeout while preserving the original failure verdict.
+- **Build telemetry**: Appended per-build JSONL duration records to `~/.fireforge/builds.jsonl`.
+
+### Tooling
+
+- Bumped `typescript-eslint` from `^8.72.1` to `^8.75.0`.
+
 ## 0.70.0
 
 A major simplification, correctness, and throughput release: replaces brittle AST-rewriting authoring subcommands with shipped `skills/` agent playbooks, removes dead code and `@clack/prompts`, fixes nine gate/control/build/cache correctness bugs, unifies parallel hot-join spare workspaces across phases, eliminates redundant `captureWorktree`, `buildStaleness`, `deployComponents`, `system_profiler`, and `ps axeww` overhead, and deduplicates shared Git-blob CAS stores and validator execution.

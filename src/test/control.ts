@@ -214,6 +214,8 @@ export interface ControlSession {
    * only while no other control of the workspace has a clone or its tests at
    * work. Without it a control changes the engine when it gets there.
    */
+  /** When true, forces engine-mutation execution rather than an app-bundle overlay (used by engine-only worker drains). */
+  forceEngine?: boolean;
   engineTurn?: InTurn;
 }
 

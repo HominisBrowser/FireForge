@@ -58,24 +58,18 @@ import { withHostAwake } from '../engine/hostLocks.js';
 import { updateRef } from '../git/refs.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { matchesGlob } from '../kernel/glob.js';
 import { withLockPriority } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import { withWorkspace } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
-import { type ControlRun, shareControlRuns } from '../test/controlRecord.js';
+import type { ControlRun } from '../test/controlRecord.js';
 import { type CheckReport, runCheck } from './check.js';
-import { type OwedControl, owedControls } from './controls.js';
+import type { OwedControl } from './controls.js';
 import { acceptanceState, type NotOwed } from './gateAccept.js';
 import { carriedControls, preflightEntries, staleControls } from './gateCarry.js';
 import { type DeepStatus, deepStatus, recordDeepPass } from './gateDeep.js';
-import {
-  type Declared,
-  declaredEntries,
-  deepEntryIds,
-  judgedBeforeWait,
-  selectEntries,
-} from './gateEntries.js';
+import { type Declared, declaredEntries, deepEntryIds, judgedBeforeWait } from './gateEntries.js';
+import { owedFor, requireDisk, runFeedbackGate, sharePassingControlRuns } from './gateFeedback.js';
 import { cleanHead, type Head, requireConsumed, requireUnmoved } from './gateHead.js';
 import { inputsHash } from './gateInputs.js';
 import { entryStates, leftOut, type RunScope, shortRun } from './gateLanes.js';
@@ -87,11 +81,9 @@ import {
   standingSources,
 } from './gatePasses.js';
 import {
-  buildAndRun,
   checkAndRun,
   createGateRecorder,
   decidedCheck,
-  lowDisk,
   showFirstCheck,
   withLoadNote,
 } from './gateRun.js';
@@ -111,7 +103,6 @@ import {
   withGateTurn,
 } from './gateTurn.js';
 import { sampleLoad } from './hostLoad.js';
-import { slowHost } from './hostSpeed.js';
 import { decide } from './hostWatch.js';
 import {
   DEEP_REF,
@@ -121,14 +112,12 @@ import {
   type GateResult,
   hasArtifacts,
   type NotRun,
-  openFeedbackRecord,
   openRunRecord,
   prepareGateDir,
   readResult,
   readResumable,
   type Resumable,
   VERIFIED_REF,
-  withFeedbackDir,
   withGateRun,
   writeResult,
 } from './record.js';
@@ -167,6 +156,10 @@ export interface GateOptions {
   allowConcurrent?: boolean | undefined;
   /** The environment the project was loaded with, for reading the other worktrees. */
   env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** Optional scene baseline commit or directory for feedback `--lane` runs. */
+  against?: string | undefined;
+  /** Optional expected commit SHA; refuses to run if HEAD moved before verification began (used by `gate accept --verify`). */
+  expectedCommit?: string | undefined;
 }
 
 /** What a gate invocation came to. */
@@ -262,107 +255,17 @@ function counted(project: Project, entries: readonly GateEntry[], grace: boolean
   return entries.filter((entry) => !apart.has(entry.id));
 }
 
-/** The controls owed a run, read against the tree when the checkout is clean. */
-async function owedFor(project: Project): Promise<OwedControl[]> {
-  try {
-    const head = await cleanHead(project).catch(() => undefined);
-    return await owedControls(project, head);
-  } catch (error: unknown) {
-    verbose(`The control record was not read: ${toError(error).message}`);
-    return [];
-  }
-}
-
-/** Refuses to start work on a volume with too little free space, or on a host that runs short processes slowly. */
-async function requireDisk(project: Project): Promise<void> {
-  const low = await lowDisk(project);
-  if (low !== undefined) throw low;
-  const slow = await slowHost(project.host);
-  if (slow !== undefined) throw slow;
-}
-
-/** A subset of the declared entries on the working tree as it is: built, run, and nothing recorded. */
-async function feedback(
-  project: Project,
-  entries: readonly Declared[],
-  options: GateOptions
-): Promise<GateReport> {
-  const startedAt = Date.now();
-  await preflightEntries(judgedBeforeWait(project, entries));
-  await requireDisk(project);
-  // What the controls record they ran against: the commit, when the working tree equals it now.
-  const before = await cleanHead(project).catch(() => undefined);
-  const head = before === undefined ? undefined : { commit: before.commit, tree: before.tree };
-  const run = async (dir: string): Promise<{ dir: string; results: GateEntry[] }> => {
-    // What `gate status` names the entries at work from: no result, and gone when the run ends.
-    const order = ['build', ...entries.map((entry) => entry.id)];
-    const recorder = await openFeedbackRecord(project, dir, order);
-    const proofs: ControlRun[] = [];
-    let againstHead: { commit: string; tree: string } | undefined;
-    const results = await withWorkspace(
-      project,
-      { command: 'gate', waitMs: options.waitMs, workspace: options.workspace },
-      async (workspace) => {
-        // The lease may have waited: the commit stands only for a workspace prepared from it.
-        const kept =
-          head !== undefined &&
-          (await requireUnmoved(project, head.commit)
-            .then(() => requireConsumed(workspace, head.commit))
-            .then(
-              () => true,
-              () => false
-            ));
-        againstHead = kept ? head : undefined;
-        return buildAndRun(
-          project,
-          entries,
-          {
-            workspace,
-            waitMs: options.waitMs,
-            waitWorkers: options.waitWorkers,
-            source: 'feedback',
-            head: againstHead,
-            recorder,
-            proofs,
-          },
-          dir
-        );
-      }
-    ).finally(() => recorder.close());
-    // Share feedback control proofs only after the overlay wave and checkout verification have finished.
-    const stillUnmoved =
-      againstHead === undefined ||
-      (await cleanHead(project).catch(() => undefined))?.commit === againstHead.commit;
-    if (stillUnmoved) await sharePassingControlRuns(project, proofs, results);
-    return { dir, results };
-  };
-  const { dir, results } = await withFeedbackDir(project, options.waitMs, run);
-  return {
-    outcome: 'feedback',
-    basis: 'feedback',
-    pass: results.every((entry) => entry.status === 'pass'),
-    entries: results,
-    pending: [],
-    notOwed: [],
-    artifacts: dir,
-    durationMs: Date.now() - startedAt,
-    owed: await owedFor(project),
-    notRun: [],
-    deep: { ran: false },
-  };
-}
-
 /** The declared controls a commit's change makes run again, or undefined when it needs more than that. */
 async function lightRun(
   project: Project,
   head: Head,
   verified: string
-): Promise<{ declared: Declared[]; documentsOnly: boolean } | undefined> {
+): Promise<{ declared: Declared[]; documentsOnly: boolean; codeUntouched: boolean } | undefined> {
   const light = await shortRun(project, verified, head.commit);
   if (light === undefined) return undefined;
   const wanted = new Set(light.rerun.map((id) => `control:${id}`));
   const declared = declaredEntries(project).filter((entry) => wanted.has(entry.id));
-  return { declared, documentsOnly: light.documentsOnly };
+  return { declared, documentsOnly: light.documentsOnly, codeUntouched: light.codeUntouched };
 }
 
 /**
@@ -471,23 +374,6 @@ interface RunPlanned {
   grace?: boolean;
   /** The refs the gate may move: no entry starts once one has left the commit behind. */
   watch?: RefWatch;
-}
-
-/** Shares proofs only for controls whose final gate entry passed. */
-async function sharePassingControlRuns(
-  project: Project,
-  proofs: readonly ControlRun[],
-  entries: readonly GateEntry[]
-): Promise<void> {
-  const passed = new Set(
-    entries
-      .filter((entry) => entry.status === 'pass' && entry.id.startsWith('control:'))
-      .map((entry) => entry.id.slice('control:'.length))
-  );
-  await shareControlRuns(
-    project,
-    proofs.filter((proof) => proof.id === undefined || passed.has(proof.id))
-  );
 }
 
 /** Leases a workspace and runs the check, beside it the build and `entries`, recording each entry as it ends. */
@@ -618,9 +504,9 @@ async function checkAlone(
   project: Project,
   commit: string,
   options: GateOptions,
-  light: { documentsOnly: boolean; notRun: NotRun[] }
+  light: { documentsOnly: boolean; codeUntouched: boolean; notRun: NotRun[] }
 ): Promise<Ran> {
-  const { documentsOnly, notRun } = light;
+  const { documentsOnly, codeUntouched, notRun } = light;
   info(
     documentsOnly
       ? 'Only documents changed since the verified commit; the check alone decides.'
@@ -629,9 +515,29 @@ async function checkAlone(
   await requireDisk(project);
   const startedAt = Date.now();
   const startLoad = sampleLoad();
+  // On pure document commits touching no code/component/config roots, skip code-only built-in steps
+  // while still running status, verify, and all extraSteps (and lint if lintReport or an extraStep depends on it).
+  const needsLint =
+    project.config.check.lintReport !== undefined ||
+    (project.config.check.extraSteps ?? []).some((step) => step.after?.includes('lint') === true);
+  const docSkip = codeUntouched
+    ? [
+        ...(needsLint ? [] : ['lint']),
+        'typecheck',
+        'furnace-validate',
+        'token-coverage',
+        'token-lint',
+        'controls',
+      ]
+    : undefined;
   const decided = await decide(
     'check',
-    () => runCheck(project, { waitMs: options.waitMs, workspace: options.workspace }),
+    () =>
+      runCheck(project, {
+        waitMs: options.waitMs,
+        workspace: options.workspace,
+        ...(docSkip === undefined ? {} : { skip: docSkip }),
+      }),
     (ran) => !ran.pass,
     showFirstCheck
   );
@@ -876,7 +782,7 @@ async function partialRun(
   project: Project,
   head: Head,
   running: Running,
-  light: { declared: Declared[]; documentsOnly: boolean }
+  light: { declared: Declared[]; documentsOnly: boolean; codeUntouched: boolean }
 ): Promise<Ran> {
   const { options, declaration } = running;
   const runDeepChanged = project.config.gate?.deepControlsOnChange === true;
@@ -893,6 +799,7 @@ async function partialRun(
   if (entries.length === 0) {
     return checkAlone(project, head.commit, options, {
       documentsOnly: light.documentsOnly,
+      codeUntouched: light.codeUntouched,
       notRun,
     });
   }
@@ -922,6 +829,21 @@ async function fullRun(project: Project, head: Head, running: Running): Promise<
   const entries = owed.filter((entry) => !carried.has(entry.id));
   const scope = { ...asked, fresh: options.fresh === true };
   const standing = await standingPasses(project, head, entries, scope);
+  // Drop any same-commit feedback pass that predates a newer non-blocked failure recorded for this commit.
+  if (standing.size > 0) {
+    const prior = await readResult(project, head.commit, head.tree).catch(() => undefined);
+    if (prior !== undefined && !prior.pass) {
+      for (const [id, stood] of [...standing]) {
+        if (stood.pass.commit !== head.commit) continue;
+        const failed = prior.entries.find(
+          (entry) => entry.id === id && entry.status === 'fail' && entry.blocked === undefined
+        );
+        if (failed !== undefined && prior.finishedAt >= stood.pass.at) {
+          standing.delete(id);
+        }
+      }
+    }
+  }
   const planned = await planResume(project, head, options, {
     entries: entries.filter((entry) => !standing.has(entry.id)),
     declaration,
@@ -1256,31 +1178,6 @@ async function runsDeep(project: Project, head: Head, options: GateOptions): Pro
   );
 }
 
-/** What `--lane` values name: `control:owed` selects owed controls, a glob over `kind:id` stands for those it matches, anything else for itself. */
-async function resolveLaneNames(
-  project: Project,
-  declared: readonly Declared[],
-  names: readonly string[]
-): Promise<{ ids: string[]; hadOwed: boolean }> {
-  const ids: string[] = [];
-  let hadOwed = false;
-  let owedIds: string[] | undefined;
-  for (const name of names) {
-    if (name === 'control:owed' && !declared.some((entry) => entry.id === 'control:owed')) {
-      hadOwed = true;
-      if (owedIds === undefined) {
-        const head = await cleanHead(project).catch(() => undefined);
-        owedIds = (await owedControls(project, head)).map((entry) => `control:${entry.id}`);
-      }
-      ids.push(...owedIds);
-      continue;
-    }
-    const matched = declared.map((entry) => entry.id).filter((id) => matchesGlob(id, name));
-    ids.push(...(matched.length === 0 ? [name] : matched));
-  }
-  return { ids, hadOwed };
-}
-
 /**
  * Runs the gate on the checked-out commit and moves the verified ref when it
  * passed with every acceptance the commit owes recorded.
@@ -1306,25 +1203,26 @@ export async function runGate(project: Project, options: GateOptions = {}): Prom
   // Held from the start, so every wait (another gate of the commit, the outputs, a workspace) is covered.
   return withHostAwake(project.host, async () => {
     if (options.only !== undefined && options.only.length > 0) {
-      const { ids, hadOwed } = await resolveLaneNames(project, declared, options.only);
-      if (ids.length === 0 && hadOwed) {
-        info('No declared controls are owed a run.');
-        return {
-          outcome: 'feedback',
-          basis: 'feedback',
-          pass: true,
-          entries: [],
-          pending: [],
-          notOwed: [],
-          durationMs: 0,
-          owed: [],
-          notRun: [],
-          deep: { ran: false },
-        };
-      }
-      return feedback(project, selectEntries(declared, ids), options);
+      return runFeedbackGate(project, declared, {
+        only: options.only,
+        workspace: options.workspace,
+        waitMs: options.waitMs,
+        waitWorkers: options.waitWorkers,
+        deep: options.deep,
+        against: options.against,
+      });
     }
     const head = await cleanHead(project);
+    if (options.expectedCommit !== undefined && head.commit !== options.expectedCommit) {
+      throw new FireForgeError(
+        'gate-tree-moved',
+        `HEAD moved from ${options.expectedCommit.slice(0, 12)} to ${head.commit.slice(0, 12)} before verification started.`,
+        {
+          exitCode: ExitCode.INCONCLUSIVE,
+          hint: 'Check out the accepted commit and run "fireforge gate" again.',
+        }
+      );
+    }
     const turn = { waitMs: options.waitMs, concurrent: options.allowConcurrent, env: options.env };
     return withLockPriority('high', () =>
       withGateRun(project, head.commit, options.waitMs, async () => {

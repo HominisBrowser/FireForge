@@ -54,6 +54,7 @@ describe('the host configuration', () => {
       keepRunsHours: 24,
       keepTestRuns: 10,
       keepGateRuns: 5,
+      yieldToGate: false,
     });
   });
 
@@ -81,6 +82,7 @@ describe('the host configuration', () => {
       keepRunsHours: 0,
       keepTestRuns: 4,
       keepGateRuns: 5,
+      yieldToGate: false,
     });
     await writeTree(join(dir(), 'home'), { 'host.json': JSON.stringify({ maxWorkspaces: 0 }) });
     await expect(readHostConfig(host())).rejects.toMatchObject({ code: 'host-config-invalid' });
@@ -130,6 +132,7 @@ describe('a host.json another FireForge version also reads', () => {
       keepRunsHours: 24,
       keepTestRuns: 10,
       keepGateRuns: 5,
+      yieldToGate: false,
     });
     expect(await readHostConfig(host())).toMatchObject({ buildSlots: 2 });
     const warnings = logged.filter((line) => line.includes('does not know'));

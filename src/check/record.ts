@@ -42,7 +42,7 @@ export const VERIFIED_REF = 'refs/fireforge/verified';
 /** The ref a passed gate that ran the deep entries moves as well. */
 export const DEEP_REF = 'refs/fireforge/deep';
 
-const ACCEPTED_REF_PREFIX = 'refs/fireforge/accepted/';
+export const ACCEPTED_REF_PREFIX = 'refs/fireforge/accepted/';
 
 /** A run's directory is named after its commit. */
 const COMMIT_NAME = /^[0-9a-f]{40,64}$/;
@@ -1092,9 +1092,11 @@ export async function recordAcceptance(
   repository: string,
   tree: string,
   id: string,
-  acceptance: Acceptance
-): Promise<void> {
+  acceptance: Acceptance,
+  options?: { ifAbsent?: boolean }
+): Promise<boolean> {
   const { blob, accepted } = await readAcceptanceBlob(repository, tree);
+  if (options?.ifAbsent === true && Object.hasOwn(accepted, id)) return false;
   const text = stringifyJson({ ...accepted, [id]: acceptance });
   const [next] = await writeBlobs(repository, [Buffer.from(text)]);
   const moved =
@@ -1107,4 +1109,5 @@ export async function recordAcceptance(
       { exitCode: ExitCode.GIT_ERROR, hint: 'Run the command again.' }
     );
   }
+  return true;
 }

@@ -45,6 +45,8 @@ These commands take `--json`:
 - `fireforge gate accept`
 - `fireforge gate status`
 - `fireforge gate stop`
+- `fireforge gate export-proofs`
+- `fireforge gate import-proofs`
 - `fireforge scenes diff`
 - `fireforge scenes export`
 - `fireforge package`

@@ -18,9 +18,12 @@ import { CHECK_STEPS, type CheckExtraStep, type CheckStep } from '../config/sche
 import type { Workspace } from '../engine/workspace.js';
 import { loadFurnaceConfig } from '../furnace/config.js';
 import { validateComponents, validationPasses } from '../furnace/validate.js';
+import { git } from '../git/run.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { ensureDir, exists, writeFile } from '../kernel/fs.js';
+import { matchesAnyGlob } from '../kernel/glob.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
+import { warn } from '../kernel/log.js';
 import { run } from '../kernel/process/spawn.js';
 import { tailLines } from '../kernel/text.js';
 import { formatDuration } from '../kernel/time.js';
@@ -104,6 +107,8 @@ export interface CheckOptions {
   workspace?: string | undefined;
   /** The workspace the caller already holds; the check then takes none. */
   held?: Workspace;
+  /** When true, also print output lines from passing extra steps (their full output is always saved to a log when non-empty). */
+  verbose?: boolean | undefined;
   /**
    * Called with a step's rendered row and its output lines as the step ends,
    * so a reader sees progress while the check runs; the steps left out are
@@ -166,8 +171,25 @@ async function statusStep({ project, read }: Shared): Promise<Outcome> {
   };
 }
 
+async function warnDeadGateGlobs(project: Project): Promise<void> {
+  const worktree = project.checkout.worktree;
+  const lanes = project.config.gate?.lanes ?? [];
+  if (worktree === undefined || lanes.length === 0) return;
+  const raw = await git(['ls-files', '-z'], { cwd: worktree }).catch(() => '');
+  const tracked = raw.split('\0').filter((line) => line.length > 0);
+  if (tracked.length === 0) return;
+  for (const lane of lanes) {
+    for (const glob of lane.paths ?? []) {
+      if (!tracked.some((file) => matchesAnyGlob(file, [glob], { basename: true }))) {
+        warn(`fireforge.json: lane:${lane.id} path glob "${glob}" matches no tracked file.`);
+      }
+    }
+  }
+}
+
 async function verifyStep({ project, read }: Shared): Promise<Outcome> {
   const { problems } = await read(() => verify(project));
+  if (problems.length === 0) await warnDeadGateGlobs(project);
   return {
     pass: problems.length === 0,
     detail: problems.length === 0 ? 'sound' : plural(problems.length, 'problem'),
@@ -369,8 +391,17 @@ async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome>
       ? { inconclusive: `${detail}; ${renderLoad(load)}`, output: lines, full }
       : { pass: false, detail, output: lines, full };
   }
+  if (result.exitCode === ExitCode.INCONCLUSIVE) {
+    const load = await attributeLoad(startLoad, hostLoad(project.host)).catch(() => undefined);
+    const loadNote = load === undefined ? '' : `; ${renderLoad(load)}`;
+    return {
+      inconclusive: `exit ${ExitCode.INCONCLUSIVE} (inconclusive)${loadNote}`,
+      output: lines,
+      full,
+    };
+  }
   return result.exitCode === 0
-    ? { pass: true, detail: '' }
+    ? { pass: true, detail: '', ...(full === '' ? {} : { output: lines, full }) }
     : { pass: false, detail: `exit ${result.exitCode}`, output: lines, full };
 }
 
@@ -431,17 +462,29 @@ function selectSteps(
   };
 }
 
-/** The result with the log of its whole output, for a step that is not a pass and reported any. */
+/** The result with the log of its whole output, for a non-passing step or a passing extra step that reported output. */
 async function withLog(result: StepResult, logs: CheckLogs, full?: string): Promise<StepResult> {
-  if (result.status !== 'fail' && result.status !== 'inconclusive') return result;
+  if (
+    result.status !== 'fail' &&
+    result.status !== 'inconclusive' &&
+    !(
+      result.status === 'pass' &&
+      result.kind === 'extra' &&
+      full !== undefined &&
+      full.trim() !== ''
+    )
+  ) {
+    return result;
+  }
   const text = full ?? result.output.join('\n');
   if (text.trim() === '') return result;
   const log = await logs.write(result.name, text);
   return log === undefined ? result : { ...result, log };
 }
 
-async function runStep(step: Step, logs: CheckLogs): Promise<StepResult> {
+async function runStep(step: Step, logs: CheckLogs, project: Project): Promise<StepResult> {
   const startedAt = Date.now();
+  const startLoad = sampleLoad();
   const base = { name: step.name, kind: step.kind };
   try {
     const outcome = await step.run();
@@ -470,10 +513,14 @@ async function runStep(step: Step, logs: CheckLogs): Promise<StepResult> {
         status: outcome.pass ? 'pass' : 'fail',
         detail: outcome.detail,
         durationMs,
-        output: outcome.pass ? [] : (outcome.output ?? []),
+        output: outcome.pass
+          ? step.kind === 'extra'
+            ? (outcome.output ?? [])
+            : []
+          : (outcome.output ?? []),
       },
       logs,
-      outcome.pass ? undefined : outcome.full
+      outcome.pass ? (step.kind === 'extra' ? outcome.full : undefined) : outcome.full
     );
   } catch (error: unknown) {
     // A lock that never came says nothing about the project: the check did not run.
@@ -487,6 +534,20 @@ async function runStep(step: Step, logs: CheckLogs): Promise<StepResult> {
     }
     const failure = toError(error);
     const hint = error instanceof FireForgeError ? error.hint : undefined;
+    if (error instanceof FireForgeError && error.code === 'command-output-incomplete') {
+      const load = await attributeLoad(startLoad, hostLoad(project.host)).catch(() => undefined);
+      const loadNote = load === undefined ? '' : `; ${renderLoad(load)}`;
+      return withLog(
+        {
+          ...base,
+          status: 'inconclusive',
+          detail: `${failure.message.split('\n')[0] ?? ''}${loadNote}`,
+          durationMs: Date.now() - startedAt,
+          output: [failure.message, ...(hint === undefined ? [] : [hint])],
+        },
+        logs
+      );
+    }
     return withLog(
       {
         ...base,
@@ -504,6 +565,7 @@ async function runStep(step: Step, logs: CheckLogs): Promise<StepResult> {
 async function runSteps(
   steps: readonly Step[],
   logs: CheckLogs,
+  project: Project,
   done: (result: StepResult) => void
 ): Promise<StepResult[]> {
   const selected = new Set(steps.map((step) => step.name));
@@ -521,7 +583,7 @@ async function runSteps(
       if (idx < 0) break;
       const [step] = pending.splice(idx, 1);
       if (step === undefined) break;
-      const task = runStep(step, logs)
+      const task = runStep(step, logs, project)
         .then(
           (result) => {
             finished.set(result.name, result);
@@ -594,9 +656,10 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
     };
     const { steps, excluded } = selectSteps(project, shared, options);
     const width = rowWidth([...steps, ...excluded]);
-    const report = (result: StepResult): void => options.onStep?.(renderStep(result, width));
+    const report = (result: StepResult): void =>
+      options.onStep?.(renderStep(result, width, options.verbose === true));
     for (const row of excluded) report(row);
-    const results = [...(await runSteps(steps, checkLogs(project), report)), ...excluded];
+    const results = [...(await runSteps(steps, checkLogs(project), project, report)), ...excluded];
     const order = new Map(
       [...CHECK_STEPS, ...(project.config.check.extraSteps ?? []).map((step) => step.name)].map(
         (name, index) => [name, index]
@@ -641,14 +704,15 @@ function rowWidth(steps: readonly { name: string }[]): number {
 
 /**
  * One step for a person: its row, then what a failed or inconclusive step
- * reported.
+ * (or a passing extra step under `verbose`) reported.
  */
-function renderStep(step: StepResult, width: number): string[] {
+function renderStep(step: StepResult, width: number, showPassingExtra = false): string[] {
   const time = step.status === 'skipped' ? '' : formatDuration(step.durationMs);
+  const showDetails = step.status !== 'pass' || (showPassingExtra && step.kind === 'extra');
   return [
     `${step.name.padEnd(width)}  ${step.status.padEnd(7)}  ${time.padStart(6)}  ${step.detail}`.trimEnd(),
-    ...step.output.map((line) => `    ${line}`),
-    ...(step.log === undefined ? [] : [`    whole output: ${step.log}`]),
+    ...(showDetails ? step.output.map((line) => `    ${line}`) : []),
+    ...(showDetails && step.log !== undefined ? [`    whole output: ${step.log}`] : []),
   ];
 }
 

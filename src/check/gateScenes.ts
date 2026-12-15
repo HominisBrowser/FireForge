@@ -12,7 +12,7 @@
  * and what a changed scene costs is decided by the acceptance the lane names
  * (`gateAccept.ts`).
  */
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 
 import { usageError } from '../cli/command.js';
 import {
@@ -22,11 +22,12 @@ import {
   leadingPlaceholder,
 } from '../config/schema/gate.js';
 import { countAhead, isAncestor, resolveRevision } from '../git/repo.js';
-import { toError } from '../kernel/errors.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { pathInfo, remove, writeFile } from '../kernel/fs.js';
 import { hashFile } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { info, warn } from '../kernel/log.js';
+import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
 import {
   compareScenes,
@@ -68,22 +69,136 @@ export const scenesDir = (lane: ScenesLane, artifacts: string): string =>
   );
 
 /** The stored set a lane's scenes are compared with, or undefined when the store holds none that fits. */
-async function findBaseline(project: Project, lane: string): Promise<StoredSet | undefined> {
+async function findBaseline(
+  project: Project,
+  lane: string,
+  sets?: readonly StoredSet[]
+): Promise<StoredSet | undefined> {
   const { worktree, commonDir } = project.checkout;
   if (worktree === undefined || commonDir === undefined) return undefined;
-  const sets = await storedSets(project.host, commonDir, lane);
-  if (sets.length === 0) return undefined;
+  const available = sets ?? (await storedSets(project.host, commonDir, lane));
+  if (available.length === 0) return undefined;
   const verified = await resolveRevision(worktree, VERIFIED_REF, 'commit');
-  const atVerified = sets.find((set) => set.commit === verified);
-  if (atVerified !== undefined) return atVerified;
+  const headCommit = await resolveRevision(worktree, 'HEAD', 'commit');
+  const atVerified = available.find((set) => set.commit === verified);
+  if (
+    atVerified !== undefined &&
+    verified !== undefined &&
+    (verified === headCommit || (await isAncestor(worktree, verified, 'HEAD').catch(() => false)))
+  ) {
+    return atVerified;
+  }
   let nearest: { set: StoredSet; distance: number } | undefined;
-  for (const set of sets) {
+  for (const set of available) {
     // A commit the repository no longer holds is no ancestor.
     if (!(await isAncestor(worktree, set.commit, 'HEAD').catch(() => false))) continue;
     const distance = await countAhead(worktree, set.commit, 'HEAD');
     if (nearest === undefined || distance < nearest.distance) nearest = { set, distance };
   }
   return nearest?.set;
+}
+
+/**
+ * Validates an explicit `--against <commit|dir>` target up front for feedback
+ * runs before leasing a workspace, rejecting missing targets, missing stored
+ * sets, or directories overlapping `.fireforge/gate/feedback*`.
+ */
+export async function validateAgainstBaseline(
+  project: Project,
+  selectedSceneLaneIds: readonly string[],
+  against: string
+): Promise<void> {
+  const dir = resolve(project.root, against);
+  if ((await pathInfo(dir))?.kind === 'directory') {
+    const feedbackRoot = resolve(project.paths.stateDir, 'gate');
+    const rel = relative(feedbackRoot, dir);
+    if (!rel.startsWith('..') && /^feedback(?:-\d+)?(?:[/\\]|$)/.test(rel)) {
+      throw new FireForgeError(
+        'invalid-argument',
+        `--against "${against}" points inside the active feedback directory (${dir}), which this run overwrites.`,
+        {
+          exitCode: ExitCode.INVALID_ARGUMENT,
+          hint: 'Copy the baseline captures outside .fireforge/gate/feedback* before passing --against.',
+        }
+      );
+    }
+    return;
+  }
+  const { worktree } = project.checkout;
+  const commit =
+    worktree === undefined ? undefined : await resolveRevision(worktree, against, 'commit');
+  if (commit === undefined) {
+    throw new FireForgeError(
+      'invalid-argument',
+      `--against "${against}" is neither an existing directory nor a git commit.`,
+      { exitCode: ExitCode.INVALID_ARGUMENT }
+    );
+  }
+  const commonDir = project.checkout.commonDir;
+  for (const laneId of selectedSceneLaneIds) {
+    const sets = commonDir === undefined ? [] : await storedSets(project.host, commonDir, laneId);
+    if (!sets.some((set) => set.commit === commit)) {
+      throw new FireForgeError(
+        'invalid-argument',
+        `No stored scene set for ${commit.slice(0, 12)} on lane:${laneId}.`,
+        {
+          exitCode: ExitCode.INVALID_ARGUMENT,
+          hint: 'Pass a commit verified with stored scenes, or a directory containing PNG captures.',
+        }
+      );
+    }
+  }
+}
+
+/** Resolves an explicit `--against` target (directory path or git revision with a stored set) or falls back to {@link findBaseline}. */
+async function resolveBaseline(
+  project: Project,
+  lane: string,
+  sets: readonly StoredSet[],
+  against?: string
+): Promise<{ commit: string | null; dir: string; label: string } | undefined> {
+  if (against === undefined) {
+    const found = await findBaseline(project, lane, sets);
+    return found === undefined
+      ? undefined
+      : { commit: found.commit, dir: found.dir, label: found.commit.slice(0, 12) };
+  }
+  const dir = resolve(project.root, against);
+  if ((await pathInfo(dir))?.kind === 'directory') {
+    return { commit: null, dir, label: dir };
+  }
+  const { worktree } = project.checkout;
+  const commit =
+    worktree === undefined ? undefined : await resolveRevision(worktree, against, 'commit');
+  if (commit === undefined) {
+    throw new Error(`--against "${against}" is neither an existing directory nor a git commit`);
+  }
+  const found = sets.find((set) => set.commit === commit);
+  if (found === undefined) {
+    throw new Error(`no stored scene set for ${commit.slice(0, 12)} on lane:${lane}`);
+  }
+  return { commit: found.commit, dir: found.dir, label: found.commit.slice(0, 12) };
+}
+
+/** Checks differing scenes against recent stored sets to flag historically unstable scenes. */
+async function sceneHistory(
+  sets: readonly StoredSet[],
+  names: readonly string[]
+): Promise<Record<string, { sets: number; distinct: number }> | undefined> {
+  if (sets.length < 2 || names.length === 0) return undefined;
+  const unstable: Record<string, { sets: number; distinct: number }> = {};
+  await mapLimit(names, 4, async (name) => {
+    const hashes = new Set<string>();
+    let seen = 0;
+    for (const set of sets) {
+      const digest = await hashFile(sceneFile(set.dir, name)).catch(() => undefined);
+      if (digest === undefined) continue;
+      seen += 1;
+      hashes.add(digest);
+    }
+    if (seen >= 2 && hashes.size >= 2) unstable[name] = { sets: seen, distinct: hashes.size };
+  });
+  return Object.keys(unstable).length === 0 ? undefined : unstable;
 }
 
 const NO_COUNTS = {
@@ -138,7 +253,8 @@ async function compareInto(
   project: Project,
   lane: ScenesLane,
   artifacts: string,
-  head: { commit: string; tree: string } | undefined
+  head: { commit: string; tree: string } | undefined,
+  against?: string
 ): Promise<Compared> {
   const after = scenesDir(lane, artifacts);
   const identity = { lane: lane.id, commit: head?.commit ?? null, tree: head?.tree ?? null };
@@ -149,17 +265,32 @@ async function compareInto(
   let page: string | undefined;
   let names: string[] = [];
   try {
-    const baseline = await findBaseline(project, lane.id);
+    const sets =
+      project.checkout.commonDir === undefined
+        ? []
+        : await storedSets(project.host, project.checkout.commonDir, lane.id);
+    const baseline = await resolveBaseline(project, lane.id, sets, against);
     names = await sceneNames(after);
     const count = names.length;
     if (count === 0) warn(`scenes: lane:${lane.id} wrote no PNG file directly into ${after}`);
     if (baseline === undefined) {
-      document = { ...uncompared(after, count), ...identity, tolerance };
+      page = count > 0 ? join(artifacts, PAGE_FILE) : undefined;
+      document = { ...uncompared(after, count), ...identity, tolerance, page: page ?? null };
       info(
-        `scenes: ${count} scene(s) and no baseline to compare them with; this run's set becomes the baseline once its commit is verified`
+        `scenes: ${count} scene(s) and no baseline to compare them with` +
+          (page === undefined ? '' : `; gallery ${page}`) +
+          `; this run's set becomes the baseline once its commit is verified`
       );
     } else {
       const comparison = await compareScenes(baseline.dir, after, lane.scenes);
+      const checkedNames = [
+        ...new Set([
+          ...comparison.changed.map((s) => s.name),
+          ...comparison.resized.map((s) => s.name),
+          ...comparison.small.map((s) => s.name),
+        ]),
+      ];
+      const history = await sceneHistory(sets, checkedNames);
       page = join(artifacts, PAGE_FILE);
       document = {
         schemaVersion: 1,
@@ -167,9 +298,13 @@ async function compareInto(
         baseline: baseline.commit,
         ...comparison,
         page,
+        ...(history === undefined ? {} : { history }),
       };
+      const unstableCount = history === undefined ? 0 : Object.keys(history).length;
+      const unstableNote =
+        unstableCount === 0 ? '' : `, ${unstableCount} historically unstable across stored runs`;
       info(
-        `scenes: ${comparison.counts.after} compared with ${baseline.commit.slice(0, 12)}: ${describeCounts(comparison.counts)}; page ${page}`
+        `scenes: ${comparison.counts.after} compared with ${baseline.label}: ${describeCounts(comparison.counts)}${unstableNote}; page ${page}`
       );
       for (const finding of comparison.findings) warn(`scenes: lane:${lane.id}: ${finding}`);
     }
@@ -182,7 +317,12 @@ async function compareInto(
   try {
     if (page !== undefined) {
       const { variants } = lane.scenes;
-      const rows = variants === undefined ? undefined : { variants, names };
+      const rows =
+        variants === undefined
+          ? document.before === null && document.baseline === null
+            ? { names }
+            : undefined
+          : { variants, names };
       await writeFile(page, renderScenesPage(document, artifacts, rows), { durable: false });
     }
     await writeJson(join(artifacts, DOCUMENT_FILE), document);
@@ -202,15 +342,17 @@ async function compareInto(
  * @param lane - The lane and its `scenes` declaration
  * @param artifacts - The lane's output directory
  * @param head - The commit and tree a full gate judges; absent for a feedback run
+ * @param against - Optional baseline commit or directory override (feedback runs)
  * @returns What the lane's entry says about its scenes, or undefined when they were not compared or the comparison could not be kept
  */
 export async function compareLaneScenes(
   project: Project,
   lane: ScenesLane,
   artifacts: string,
-  head: { commit: string; tree: string } | undefined
+  head: { commit: string; tree: string } | undefined,
+  against?: string
 ): Promise<GateEntry['scenes']> {
-  const { document, unsaved } = await compareInto(project, lane, artifacts, head);
+  const { document, unsaved } = await compareInto(project, lane, artifacts, head, against);
   if (unsaved !== undefined) {
     info(`scenes: the scenes of lane:${lane.id} were not compared: ${unsaved}`);
     return undefined;
@@ -228,18 +370,20 @@ export async function compareLaneScenes(
  * @param project - The project
  * @param lane - The lane and its `scenes` declaration
  * @param artifacts - The lane's output directory
+ * @param against - Optional baseline commit or directory override (feedback runs)
  */
 export async function compareRedLaneScenes(
   project: Project,
   lane: ScenesLane,
-  artifacts: string
+  artifacts: string,
+  against?: string
 ): Promise<void> {
   try {
     if ((await sceneNames(scenesDir(lane, artifacts))).length === 0) return;
   } catch {
     return;
   }
-  const { unsaved } = await compareInto(project, lane, artifacts, undefined);
+  const { unsaved } = await compareInto(project, lane, artifacts, undefined, against);
   if (unsaved !== undefined)
     info(`scenes: the scenes of lane:${lane.id} were not kept: ${unsaved}`);
 }
@@ -280,8 +424,9 @@ export async function headScenes(
 /** What a lane's entry says about its scenes, as {@link compareLaneScenes} returns it. */
 function summaryOf(document: ScenesDocument, artifacts: string): GateEntry['scenes'] {
   if (document.error !== undefined) return undefined;
+  const baseline = document.baseline ?? document.before ?? undefined;
   return {
-    ...(document.baseline === null ? {} : { baseline: document.baseline }),
+    ...(baseline === undefined ? {} : { baseline }),
     differing: document.differing,
     counts: document.counts,
     ...(document.page === null ? {} : { page: `${basename(artifacts)}/${PAGE_FILE}` }),

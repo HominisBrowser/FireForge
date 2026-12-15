@@ -21,7 +21,7 @@ import { type Infer, s } from '../kernel/schema.js';
 /** The ref holding the shared proofs. */
 export const CONTROLS_REF = 'refs/fireforge/controls';
 
-const proofSchema = s.object({
+export const controlProofSchema = s.object({
   /** SHA-256 of the diff's bytes. */
   diff: s.string({ min: 1 }),
   /** The engine-relative test that caught the mutation. */
@@ -47,7 +47,7 @@ const proofSchema = s.object({
 });
 
 /** One run that caught a declared control on a committed tree. */
-export type ControlProof = Infer<typeof proofSchema>;
+export type ControlProof = Infer<typeof controlProofSchema>;
 
 type Proofs = Record<string, ControlProof[]>;
 
@@ -55,7 +55,7 @@ const proofStore = createRefStore<ControlProof>({
   ref: CONTROLS_REF,
   field: 'proofs',
   version: 1,
-  itemSchema: proofSchema,
+  itemSchema: controlProofSchema,
   maxPerKey: 4,
   maxKeys: 2000,
   identity: (proof) =>

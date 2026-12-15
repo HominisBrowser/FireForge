@@ -74,6 +74,18 @@ const HostConfigShape = {
     .int({ min: 1 })
     .describe('Gate runs a checkout keeps whatever their age')
     .default(5),
+  yieldToGate: s
+    .boolean()
+    .describe(
+      'When true, standalone test and feedback gate --lane runs wait for an active landing or deep gate to finish before starting'
+    )
+    .default(false),
+  maxLoadFactor: s
+    .number({ min: 0.5 })
+    .describe(
+      'Maximum one-minute load-to-CPU ratio (e.g. 2.0) at which standalone test and feedback runs start without waiting for host load to drop'
+    )
+    .optional(),
 };
 
 const HostConfigSchema = s.object(HostConfigShape);
@@ -104,7 +116,7 @@ export async function readHostConfig(host: Pick<HostPaths, 'root'>): Promise<Hos
   const file = await readJsonIfExists(path, HostConfigFile, {
     code: 'host-config-invalid',
     exitCode: ExitCode.CONFIG_ERROR,
-    hint: `Fix ${path}: it takes "buildSlots", "browserSlots", "staticWorkspaces" and "maxWorkspaces" (counts), "minFreeGb" (a number), "slowCallMs" (milliseconds), "keepRunsHours", "keepTestRuns" and "keepGateRuns" (counts), "releaseSecrets" (a directory) and "keepAwake" (true or false).`,
+    hint: `Fix ${path}: it takes "buildSlots", "browserSlots", "staticWorkspaces" and "maxWorkspaces" (counts), "minFreeGb" and "maxLoadFactor" (numbers), "slowCallMs" (milliseconds), "keepRunsHours", "keepTestRuns" and "keepGateRuns" (counts), "releaseSecrets" (a directory), "keepAwake" and "yieldToGate" (true or false).`,
   });
   if (file === undefined) return HostConfigSchema.parse({});
   const unknown = Object.keys(file).filter((key) => !Object.hasOwn(HostConfigShape, key));

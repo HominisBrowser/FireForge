@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { resolve } from 'node:path';
+
 import { checkJson, renderCheck } from '../check/check.js';
 import { runGate } from '../check/gate.js';
 import { acceptGate } from '../check/gateAccept.js';
+import { exportGateProofs, importGateProofs } from '../check/gateProofsSync.js';
 import {
   gateFailure,
   gateVerdict,
@@ -17,8 +20,10 @@ import { DEEP_REF, runningEntryJson, VERIFIED_REF } from '../check/record.js';
 import { clearAfterGate, clearingJson, renderClearing } from '../check/worktreeClear.js';
 import type { WorktreeGate } from '../check/worktrees.js';
 import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '../cli/command.js';
+import type { Out } from '../cli/output.js';
+import { pathInfo } from '../kernel/fs.js';
 import type { JsonObject } from '../kernel/json.js';
-import { loadProject } from '../project/project.js';
+import { loadProject, type Project } from '../project/project.js';
 import { workspaceOptions } from './workspace.js';
 
 const accept = defineCommand({
@@ -37,6 +42,10 @@ const accept = defineCommand({
     by: opt.string("Who decides (default: the repository's user.name, else the login name)", {
       valueName: 'name',
     }),
+    verify: opt.flag(
+      'Immediately run "fireforge gate" after recording if no acceptances remain pending'
+    ),
+    ...lockOptions,
   },
   json: true,
   run: async (ctx, { id }, opts) => {
@@ -45,6 +54,22 @@ const accept = defineCommand({
     ctx.out.line(
       `Recorded "${id}" by ${result.acceptance.by} for commit ${result.commit.slice(0, 12)}.`
     );
+    if (opts.verify && result.pending.length === 0) {
+      const report = await runGate(project, {
+        env: ctx.env,
+        waitMs: lockWaitMs(opts.waitLock),
+        expectedCommit: result.commit,
+      });
+      for (const line of renderGate(report, project.config.gate?.budgetMinutes)) ctx.out.line(line);
+      ctx.out.json({
+        ...result,
+        gateOutcome: report.outcome,
+        verified: report.outcome === 'verified',
+      });
+      const failure = gateFailure(report);
+      if (failure !== undefined) throw failure;
+      return;
+    }
     ctx.out.line(
       result.pending.length === 0
         ? 'Every acceptance is recorded; run "fireforge gate" to move the verified ref.'
@@ -300,6 +325,86 @@ const stop = defineCommand({
   },
 });
 
+const exportProofs = defineCommand({
+  name: 'export-proofs',
+  summary: 'Export standing gate proofs and acceptances to a portable JSON archive',
+  description:
+    'Exports refs/fireforge/passes, refs/fireforge/controls, refs/fireforge/accepted/*, and the ' +
+    'verified/deep commit IDs into one JSON file for cross-machine transfer without pushing raw git blobs.',
+  args: { file: arg.path('Destination JSON archive path') },
+  json: true,
+  run: async (ctx, { file }) => {
+    const project = await loadProject(ctx.cwd, ctx.env);
+    const result = await exportGateProofs(project, resolve(ctx.cwd, file));
+    ctx.out.line(
+      `Exported ${result.passCount} lane pass(es), ${result.controlProofCount} control proof(s), and ${result.acceptedTrees} accepted tree(s) to ${result.file}.`
+    );
+    ctx.out.json({ ...result });
+  },
+});
+
+const importProofs = defineCommand({
+  name: 'import-proofs',
+  summary: 'Merge exported gate proofs from a JSON archive into this repository',
+  description:
+    'Merges lane passes, control proofs, and acceptances from an archive created by ' +
+    '"fireforge gate export-proofs" into this repository without overwriting local proofs. ' +
+    'Proofs whose commits or trees are not present locally are skipped. With --refs, also ' +
+    'fast-forwards refs/fireforge/verified and refs/fireforge/deep when absent or behind.',
+  args: { file: arg.path('Source JSON archive path') },
+  options: {
+    refs: opt.flag(
+      'Also fast-forward refs/fireforge/verified and refs/fireforge/deep when local refs are absent or behind'
+    ),
+  },
+  json: true,
+  run: async (ctx, { file }, opts) => {
+    const project = await loadProject(ctx.cwd, ctx.env);
+    const result = await importGateProofs(project, resolve(ctx.cwd, file), { refs: opts.refs });
+    ctx.out.line(
+      `Imported ${result.passesImported} lane pass(es), ${result.controlsImported} control proof(s), and ${result.acceptancesImported} acceptance(s) from ${result.file}` +
+        (result.skippedMissingCommits > 0
+          ? ` (${result.skippedMissingCommits} skipped for missing local commits/trees).`
+          : '.')
+    );
+    if (result.verifiedMoved !== null) {
+      ctx.out.line(`Moved ${VERIFIED_REF} to ${result.verifiedMoved.slice(0, 12)}.`);
+    }
+    if (result.deepMoved !== null) {
+      ctx.out.line(`Moved ${DEEP_REF} to ${result.deepMoved.slice(0, 12)}.`);
+    }
+    ctx.out.json({ ...result });
+  },
+});
+
+/** Resolves an existing directory passed to `--against` relative to `cwd`; leaves commits untouched. */
+async function resolveAgainstArg(
+  cwd: string,
+  against: string | undefined
+): Promise<string | undefined> {
+  if (against === undefined) return undefined;
+  const fromCwd = resolve(cwd, against);
+  return (await pathInfo(fromCwd))?.kind === 'directory' ? fromCwd : against;
+}
+
+/** Starts a detached copy of the current `gate` invocation and prints its status line. */
+async function startDetachedGate(project: Project, cwd: string, out: Out): Promise<void> {
+  if (out.isJson) {
+    throw usageError(
+      '--detach cannot be combined with --json: the command that starts the gate has no result of it to print.',
+      'Start it without --json; "fireforge gate status --wait --json" then waits for it and prints what it recorded.'
+    );
+  }
+  const own = process.argv.slice(1).filter((token) => token !== '--detach');
+  const started = await detachGate(project, [process.execPath, ...process.execArgv, ...own], cwd);
+  out.line(
+    started.state === 'ended'
+      ? `The detached gate (PID ${started.pid}) has ended already; what it printed is in ${started.output}.`
+      : `The gate runs detached as PID ${started.pid}; its output is appended to ${started.output}.\n` +
+          'Follow it with: fireforge gate status --wait'
+  );
+}
+
 export const gate = defineCommand({
   name: 'gate',
   summary: 'Check, build and test the committed tree; on a pass, mark the commit verified',
@@ -351,10 +456,14 @@ export const gate = defineCommand({
   group: 'Daily',
   options: {
     lane: opt.list(
-      'Feedback only: run this declared entry (an ID, kind:id, or control:owed) and the build on the working ' +
+      'Feedback only: run this declared entry (an ID, kind:id, or control:owed; landing-only unless --deep) and the build on the working ' +
         'tree as it is, with no check, no gate verdict and no move of the verified ref (passing control proofs on a clean commit are still shared); repeat for ' +
         "several, or give a glob over kind:id with * and ? (control:*, 'lane:tiles-*')",
       { valueName: 'id' }
+    ),
+    against: opt.string(
+      'With --lane: compare scene captures against this commit (with a stored set) or directory of PNGs instead of the default baseline',
+      { valueName: 'commit|dir' }
     ),
     allowRewrite: opt.flag('Move the verified ref to a commit that does not descend from it'),
     resume: opt.flag(
@@ -398,39 +507,28 @@ export const gate = defineCommand({
       ['lane', 'fresh'],
       ['lane', 'allControls'],
       ['lane', 'allLanes'],
-      ['lane', 'deep'],
       ['resume', 'fresh'],
     ],
   },
   json: true,
   verdict: true,
-  subcommands: [accept, status, stop],
+  subcommands: [accept, status, stop, exportProofs, importProofs],
   run: async (ctx, _args, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
     if (opts.detach) {
-      if (ctx.out.isJson) {
-        throw usageError(
-          '--detach cannot be combined with --json: the command that starts the gate has no result of it to print.',
-          'Start it without --json; "fireforge gate status --wait --json" then waits for it and prints what it recorded.'
-        );
-      }
-      // The same program and command line, without the flag: the gate itself, in a process of its own.
-      const own = process.argv.slice(1).filter((token) => token !== '--detach');
-      const started = await detachGate(
-        project,
-        [process.execPath, ...process.execArgv, ...own],
-        ctx.cwd
-      );
-      ctx.out.line(
-        started.state === 'ended'
-          ? `The detached gate (PID ${started.pid}) has ended already; what it printed is in ${started.output}.`
-          : `The gate runs detached as PID ${started.pid}; its output is appended to ${started.output}.\n` +
-              'Follow it with: fireforge gate status --wait'
-      );
+      await startDetachedGate(project, ctx.cwd, ctx.out);
       return;
     }
+    if (opts.against !== undefined && opts.lane.length === 0) {
+      throw usageError(
+        '--against is only valid with --lane (feedback runs).',
+        'Run e.g. "fireforge gate --lane captures --against <commit|dir>".'
+      );
+    }
+    const against = await resolveAgainstArg(ctx.cwd, opts.against);
     const report = await runGate(project, {
       only: opts.lane,
+      against,
       allowRewrite: opts.allowRewrite,
       resume: opts.resume,
       fresh: opts.fresh,

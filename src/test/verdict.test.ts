@@ -349,9 +349,21 @@ describe('controlReport', () => {
       exitCode: ExitCode.BUILD_ERROR,
     });
     const why = 'expected "the guard holds"; the run was red at "the tile keeps its size"';
-    const wrongRed = controlReport(control({ outcome: 'wrong-red', why, mutated: red }));
+    const wrongRed = controlReport(
+      control({
+        outcome: 'wrong-red',
+        why,
+        mutated: red,
+        seen: [{ test: 'browser/a.js', name: 'test_guard', message: 'raw SQL: expected 0 == 1' }],
+      })
+    );
     expect(wrongRed.pass).toBe(false);
-    expect(wrongRed.fields).toMatchObject({ reason: 'control-wrong-red', control: 'wrong-red' });
+    expect(wrongRed.fields).toMatchObject({
+      reason: 'control-wrong-red',
+      control: 'wrong-red',
+      'control-red': 'test_guard',
+      'control-red-msg': 'raw SQL: expected 0 == 1',
+    });
     expect(wrongRed.failure).toMatchObject({
       code: 'control-wrong-red',
       exitCode: ExitCode.BUILD_ERROR,

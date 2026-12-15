@@ -32,7 +32,15 @@ import { preflightControl } from '../test/controlDiff.js';
 import { planGtest } from '../test/gtest.js';
 import { controlStandings, type OwedControl, type StandingHead } from './proofs.js';
 import { isTestFile } from './testDirectory.js';
-import { harnessPaths, isScript, messagesOf, namesAFile, scriptLoads } from './testLoads.js';
+import {
+  harnessPaths,
+  isScript,
+  type Load,
+  type Messages,
+  messagesOf,
+  namesAFile,
+  scriptLoads,
+} from './testLoads.js';
 
 export type { OwedControl } from './proofs.js';
 
@@ -42,6 +50,8 @@ export interface LightChange {
   rerun: string[];
   /** Every changed path is one `gate.documents` covers. */
   documentsOnly: boolean;
+  /** True when none of the changed paths lie under code/component/patch/config roots. */
+  codeUntouched: boolean;
 }
 
 const posix = (path: string): string => toPosixPath(path).replace(/^\.\//, '');
@@ -116,11 +126,68 @@ function names(text: string, path: string): boolean {
   );
 }
 
+/** Parses a sidecar control JSON blob; returns null when absent and undefined when unreadable. */
+function parseSidecarBlob(
+  path: string,
+  bytes: Buffer | undefined
+): { id: string; entry: Record<string, unknown>; diff?: string } | null | undefined {
+  if (bytes === undefined) return null;
+  let document: unknown;
+  try {
+    document = parseJson(bytes.toString('utf8'), { source: path });
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(document)) return undefined;
+  const id =
+    typeof document['id'] === 'string' ? document['id'] : posixPath.basename(path, '.json');
+  const diff = typeof document['diff'] === 'string' ? posix(document['diff']) : undefined;
+  return { id, entry: { ...document, id }, ...(diff === undefined ? {} : { diff }) };
+}
+
+/** Reads changed sidecar control JSON files at `from` and `to`; returns undefined when any is unreadable. */
+async function readSidecarChanges(
+  repository: string,
+  offset: string,
+  from: string,
+  to: string,
+  sidecarPaths: readonly string[]
+): Promise<{ changedIds: Set<string>; removedDiffs: string[] } | undefined> {
+  const changedIds = new Set<string>();
+  const removedDiffs: string[] = [];
+  if (sidecarPaths.length === 0) return { changedIds, removedDiffs };
+  const repoPath = (path: string): string => (offset === '' ? path : `${offset}/${path}`);
+  const blobs = await readBlobs(
+    repository,
+    sidecarPaths.flatMap((path) => [`${from}:${repoPath(path)}`, `${to}:${repoPath(path)}`])
+  );
+  for (const path of sidecarPaths) {
+    const beforeSidecar = parseSidecarBlob(path, blobs.get(`${from}:${repoPath(path)}`));
+    const afterSidecar = parseSidecarBlob(path, blobs.get(`${to}:${repoPath(path)}`));
+    if (beforeSidecar === undefined || afterSidecar === undefined) return undefined;
+    if (beforeSidecar?.diff !== undefined) removedDiffs.push(beforeSidecar.diff);
+    if (!isDeepStrictEqual(beforeSidecar?.entry, afterSidecar?.entry)) {
+      if (beforeSidecar !== null) changedIds.add(beforeSidecar.id);
+      if (afterSidecar !== null) changedIds.add(afterSidecar.id);
+    }
+  }
+  return { changedIds, removedDiffs };
+}
+
+/** Predicate for direct `*.json` control sidecar files under `gate.controlsDir`. */
+function sidecarMatcher(controlsDir: string | undefined): (path: string) => boolean {
+  const normalized = controlsDir === undefined ? undefined : posix(controlsDir).replace(/\/$/, '');
+  if (normalized === undefined || normalized === '' || normalized === '.') return () => false;
+  const prefix = `${normalized}/`;
+  return (path) =>
+    path.startsWith(prefix) && !path.slice(prefix.length).includes('/') && path.endsWith('.json');
+}
+
 /**
  * Whether a change from `from` to `to` (commits or trees) is one the proof of
  * `from` survives: every changed path is a document, the diff file of a
- * declared control that nothing builds, or `fireforge.json` differing only
- * inside `gate.controls`.
+ * declared control that nothing builds, a per-control JSON file in
+ * `gate.controlsDir`, or `fireforge.json` differing only inside `gate.controls`.
  *
  * @param project - The project, whose declarations are those of `to`
  * @param from - The revision whose proof is carried
@@ -143,26 +210,33 @@ export async function lightChange(
   const documents = gate?.documents ?? [];
   const declared = gate?.controls ?? [];
   const configPath = posix(relative(project.root, project.paths.config));
+  const isSidecar = sidecarMatcher(gate?.controlsDir);
   const configChanged = changed.includes(configPath);
   const before = configChanged ? await rawConfigAt(project, from) : undefined;
   const after = configChanged ? await rawConfigAt(project, to) : undefined;
-  if (configChanged) {
-    if (
-      before === undefined ||
-      after === undefined ||
-      !isDeepStrictEqual(before.rest, after.rest)
-    ) {
-      return undefined;
-    }
+  if (
+    configChanged &&
+    (before === undefined || after === undefined || !isDeepStrictEqual(before.rest, after.rest))
+  ) {
+    return undefined;
   }
+  const sidecars = await readSidecarChanges(
+    repository,
+    offset,
+    from,
+    to,
+    changed.filter(isSidecar)
+  );
+  if (sidecars === undefined) return undefined;
   const diffs = new Set([
     ...declared.map((control) => posix(control.diff)),
+    ...sidecars.removedDiffs,
     ...[...(before?.controls.values() ?? [])].flatMap((entry) =>
       isRecord(entry) && typeof entry['diff'] === 'string' ? [posix(entry['diff'])] : []
     ),
   ]);
   for (const path of changed) {
-    if (diffs.has(path)) {
+    if (diffs.has(path) || isSidecar(path)) {
       if (readByTheBuild(project, path)) return undefined;
     } else if (path !== configPath && !matchesAnyGlob(path, documents, { basename: true })) {
       return undefined;
@@ -172,15 +246,20 @@ export async function lightChange(
     .filter(
       (control) =>
         changed.includes(posix(control.diff)) ||
+        sidecars.changedIds.has(control.id) ||
         (configChanged &&
           !isDeepStrictEqual(before?.controls.get(control.id), after?.controls.get(control.id)))
     )
     .map((control) => control.id);
   const documentsOnly = changed.every(
     (path) =>
-      !diffs.has(path) && path !== configPath && matchesAnyGlob(path, documents, { basename: true })
+      !diffs.has(path) &&
+      !isSidecar(path) &&
+      path !== configPath &&
+      matchesAnyGlob(path, documents, { basename: true })
   );
-  return { rerun, documentsOnly };
+  const codeUntouched = documentsOnly && changed.every((path) => !readByTheBuild(project, path));
+  return { rerun, documentsOnly, codeUntouched };
 }
 
 /**
@@ -285,6 +364,29 @@ async function supportScripts(
   return mapped;
 }
 
+/** Memoized readers shared across one {@link judgeControls} run to avoid re-reading and re-parsing shared heads/manifests. */
+interface JudgeCache {
+  engine: EngineReader;
+  support: Map<string, Promise<Map<string, string>>>;
+  loads: Map<string, Load[] | undefined>;
+  messages: Map<string, Messages | undefined>;
+}
+
+function createJudgeCache(engine: EngineReader): JudgeCache {
+  const reads = new Map<string, Promise<Uint8Array | undefined>>();
+  const cachedEngine: EngineReader = {
+    read: (path: string) => {
+      let pending = reads.get(path);
+      if (pending === undefined) {
+        pending = engine.read(path);
+        reads.set(path, pending);
+      }
+      return pending;
+    },
+  };
+  return { engine: cachedEngine, support: new Map(), loads: new Map(), messages: new Map() };
+}
+
 /**
  * The texts of a test and of what it loads statically: `head.js` of its
  * directory, scripts installed via `support-files` in its directory's
@@ -292,9 +394,14 @@ async function supportScripts(
  * `proofs.ts` follows them). Undefined when one of them cannot be read or
  * parsed, or a load cannot be placed, so nothing can be said of a label.
  */
-async function testTexts(engine: EngineReader, test: string): Promise<string[] | undefined> {
+async function testTexts(cache: JudgeCache, test: string): Promise<string[] | undefined> {
   const directory = posixPath.dirname(test);
-  const support = await supportScripts(engine, directory);
+  let supportPromise = cache.support.get(directory);
+  if (supportPromise === undefined) {
+    supportPromise = supportScripts(cache.engine, directory);
+    cache.support.set(directory, supportPromise);
+  }
+  const support = await supportPromise;
   const texts: string[] = [];
   const seen = new Set<string>();
   const pending = [test, `${directory}/head.js`];
@@ -302,11 +409,11 @@ async function testTexts(engine: EngineReader, test: string): Promise<string[] |
     if (seen.has(path)) continue;
     seen.add(path);
     if (seen.size > SCRIPT_LIMIT) return undefined;
-    let bytes = await engine.read(path);
+    let bytes = await cache.engine.read(path);
     if (bytes === undefined && path !== test) {
       const redirected = support.get(posixPath.basename(path));
       if (redirected !== undefined && !seen.has(redirected)) {
-        bytes = await engine.read(redirected);
+        bytes = await cache.engine.read(redirected);
         if (bytes !== undefined) seen.add(redirected);
       }
     }
@@ -315,7 +422,11 @@ async function testTexts(engine: EngineReader, test: string): Promise<string[] |
       continue;
     }
     const text = Buffer.from(bytes).toString('utf8');
-    const loads = scriptLoads(text);
+    let loads = cache.loads.get(text);
+    if (loads === undefined && !cache.loads.has(text)) {
+      loads = scriptLoads(text);
+      cache.loads.set(text, loads);
+    }
     if (loads === undefined) return undefined;
     texts.push(text);
     for (const load of loads) {
@@ -340,7 +451,7 @@ async function testTexts(engine: EngineReader, test: string): Promise<string[] |
  * one regular file, declares no function, or what it loads cannot all be read.
  */
 async function unknownLabels(
-  engine: EngineReader,
+  cache: JudgeCache,
   test: string,
   labels: readonly string[]
 ): Promise<string[]> {
@@ -348,13 +459,20 @@ async function unknownLabels(
     .replace(/^\.\//, '')
     .replace(/^engine\//, '');
   if (!isTestFile(posixPath.basename(path)) || /[*?[\]{}]/.test(path)) return [];
-  const texts = await testTexts(engine, path).catch(() => undefined);
+  const texts = await testTexts(cache, path).catch(() => undefined);
   if (texts === undefined) return [];
   const [own = ''] = texts;
   const functions = new Set([...own.matchAll(NAMED_FUNCTION)].map(([, name = '']) => name));
   // A test that declares no function is no test this can read: what it reports is the harness's.
   if (functions.size === 0) return [];
-  const messages = texts.flatMap((text) => messagesOf(text) ?? []);
+  const messages = texts.flatMap((text) => {
+    let found = cache.messages.get(text);
+    if (found === undefined && !cache.messages.has(text)) {
+      found = messagesOf(text);
+      cache.messages.set(text, found);
+    }
+    return found ?? [];
+  });
   const literals = messages.flatMap((found) => found.literals);
   const patterns = messages.flatMap((found) => found.patterns);
   // A label is a whole message, or its part before the ` - <details>` a harness or `Assert` adds.
@@ -386,7 +504,9 @@ export async function judgeControls(
   engineOverride?: EngineReader
 ): Promise<ControlJudgement> {
   const declared = project.config.gate?.controls ?? [];
-  const engine = engineOverride ?? (await checkoutEngine(project));
+  const rawEngine = engineOverride ?? (await checkoutEngine(project));
+  const cache = rawEngine === undefined ? undefined : createJudgeCache(rawEngine);
+  const engine = cache?.engine;
   const roots = await mutationRoots(project);
   // A judgement mostly waits for git to read a file, so several are at work at once; the findings keep the declared order.
   const found = await mapLimit(declared, CONTROLS_AT_ONCE, async (control) => {
@@ -405,8 +525,8 @@ export async function judgeControls(
     } catch (error: unknown) {
       return [{ id: control.id, message: toError(error).message }];
     }
-    if (engine === undefined || control.test === undefined || assertions.length === 0) return [];
-    const labels = await unknownLabels(engine, control.test, assertions);
+    if (cache === undefined || control.test === undefined || assertions.length === 0) return [];
+    const labels = await unknownLabels(cache, control.test, assertions);
     return labels.map((label) => ({
       id: control.id,
       message: `The label ${JSON.stringify(label)} is neither a function ${control.test} declares nor a message it or a script it loads writes, so no red can match it.`,

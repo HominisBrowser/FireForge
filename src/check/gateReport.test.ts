@@ -4,7 +4,14 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import type { GateReport } from './gate.js';
 import type { DeepStatus } from './gateDeep.js';
-import { gateFailure, gateVerdict, renderDeep, renderGate, renderLanes } from './gateReport.js';
+import {
+  gateFailure,
+  gateVerdict,
+  owedJson,
+  renderDeep,
+  renderGate,
+  renderLanes,
+} from './gateReport.js';
 import type { GateEntry } from './record.js';
 
 const entry = (id: string, extra: Partial<GateEntry> = {}): GateEntry => ({
@@ -152,8 +159,29 @@ describe('renderGate', () => {
       owed: [{ id: 'deep-guard', reason: 'never-run', detail: 'no run on record', deep: true }],
     });
     expect(lines).toContain(
-      'Run them with: fireforge gate --deep (or fireforge gate --lane control:owed for feedback)'
+      'Run them with: fireforge gate --deep (or fireforge gate --lane control:owed --deep for feedback)'
     );
+  });
+
+  it('counts the owed controls the change does not affect directly, and names the others', () => {
+    const owed = [
+      { id: 'own', reason: 'never-run' as const, detail: 'no run on record' },
+      { id: 'far', reason: 'tree-changed' as const, detail: 'head.js', deferred: true as const },
+      { id: 'farther', reason: 'missed' as const, detail: 'green', deferred: true as const },
+    ];
+    const verified = { ...report(entry('check')), outcome: 'verified' as const, owed };
+    const text = renderGate(verified).join('\n');
+    expect(text).toContain('Controls owed a run (1):\n  control:own  never-run');
+    expect(text).toContain('2 more control(s) are owed a run for a change that does not affect');
+    expect(text).not.toContain('control:far ');
+    expect(text).toContain(
+      'the last run of 1 did not catch the mutation:\n  control:farther  missed'
+    );
+    expect(gateVerdict(verified, undefined)).toMatchObject({
+      'controls-owed': 'own',
+      'controls-deferred': 2,
+    });
+    expect(owedJson(owed).map((control) => control['deferred'])).toEqual([false, true, true]);
   });
 });
 
@@ -368,6 +396,23 @@ describe('what a gate left out', () => {
     ],
   };
 
+  it('gives the controls it did not start one line together, and their number on the verdict line', () => {
+    const skipped = (id: string): GateEntry => ({
+      ...entry(id),
+      status: 'skipped',
+      detail: 'not started: lane:a is red',
+    });
+    const red = report(
+      { ...entry('lane:a'), status: 'fail' },
+      skipped('control:x'),
+      skipped('control:y')
+    );
+    const lines = renderGate(red);
+    expect(lines).toContain('2 control(s) skipped: not started: lane:a is red');
+    expect(lines.join('\n')).not.toContain('control:x');
+    expect(gateVerdict(red, undefined)).toMatchObject({ failed: 'lane:a', 'controls-skipped': 2 });
+  });
+
   it('lists each entry with its state and why, after the entries that ran', () => {
     const lines = renderGate(left);
     expect(lines.slice(3, 6)).toEqual([
@@ -454,7 +499,7 @@ describe('what a gate left out', () => {
     expect(gateVerdict(three, undefined)['controls-owed']).toBe('one,two,three');
   });
 
-  it('says that a gate was a deep run, why when nobody asked, and where the deep ref is', () => {
+  it('says that a gate was a deep run, and where the deep ref is', () => {
     const asked = { ...left, notRun: [], deep: { ran: true, commit } };
     expect(renderGate(asked)).toEqual(
       expect.arrayContaining([
@@ -463,48 +508,12 @@ describe('what a gate left out', () => {
       ])
     );
     expect(gateVerdict(asked, undefined)).toMatchObject({ deep: 'ran' });
-    const forced = { ...asked, deep: { ran: true, why: 'a deep run has been owed for a week' } };
-    expect(renderGate(forced)).toEqual(
-      expect.arrayContaining([
-        'This gate ran the deep entries too: a deep run has been owed for a week.',
-        'refs/fireforge/deep was not moved.',
-      ])
+    expect(renderGate({ ...asked, deep: { ran: true } })).toContain(
+      'refs/fireforge/deep was not moved.'
     );
     // A deep run that is not verified says nothing about a ref it did not try to move.
     const red = { ...asked, outcome: 'failed' as const };
     expect(renderGate(red).join('\n')).not.toContain('refs/fireforge/deep');
-  });
-
-  it('says what keeps the deep run owed in a gate that ran the deep entries for the grace', () => {
-    const short = commit.slice(0, 12);
-    const ids = ['lane:slow', 'stress:soak', 'control:guard', 'gtest:layers'];
-    const failed = { ...left, notRun: [], deep: { ran: true, why: 'the grace is over', red: ids } };
-    expect(renderGate(failed)).toEqual(
-      expect.arrayContaining([
-        `${short} is verified on its landing entries alone, and the deep run is still owed: ${ids.join(', ')} did not pass; the next landing gate runs the deep entries again.`,
-        'refs/fireforge/deep was not moved.',
-      ])
-    );
-    expect(gateVerdict(failed, undefined)).toMatchObject({
-      result: 'verified',
-      deep: 'failed',
-      'deep-red': 'lane:slow,stress:soak,control:guard,+1',
-    });
-    const waiting = {
-      ...failed,
-      outcome: 'pending' as const,
-      pending: ['look'],
-      deep: { ran: true, why: 'the grace is over', accept: ['budget'] },
-    };
-    expect(renderGate(waiting)).toContain(
-      `${short} is judged on its landing entries alone, and the deep run is still owed: budget stands on a deep entry and is not recorded; after "fireforge gate accept", "fireforge gate --deep" takes this run.`
-    );
-    expect(gateVerdict(waiting, undefined)).toMatchObject({
-      accept: 'look',
-      deep: 'pending',
-      'deep-accept': 'budget',
-    });
-    expect(gateVerdict(waiting, undefined)['deep-red']).toBeUndefined();
   });
 
   it('keeps the keys of a red verdict line and says where a baseline came from', () => {
@@ -581,9 +590,6 @@ describe('renderLanes and renderDeep', () => {
     reasons: [
       { reason: 'commits', detail: 'HEAD is 4 commit(s) ahead of the last deep pass, more than 3' },
     ],
-    owedSince: '2026-01-02T00:00:00.000Z',
-    grace: 2,
-    forced: false,
   };
 
   it('says which lanes a gate of HEAD runs and why it leaves the others out', () => {
@@ -602,17 +608,14 @@ describe('renderLanes and renderDeep', () => {
     expect(renderLanes([], 'ahead')).toEqual([]);
   });
 
-  it('says where the deep run stands, why one is owed and what happens after the grace', () => {
+  it('says where the deep run stands, and why one is owed', () => {
     expect(renderDeep(deep)).toEqual([
       'HEAD is 4 commit(s) ahead of refs/fireforge/deep (cccccccccccc, 2.3 day(s) ago).',
-      'A deep run is owed since 2026-01-02T00:00:00.000Z:',
+      'A deep run is owed:',
       '  commits: HEAD is 4 commit(s) ahead of the last deep pass, more than 3',
       'Run it with: fireforge gate --deep',
     ]);
-    expect(renderDeep({ ...deep, forced: true }).at(-1)).toBe(
-      'The next "fireforge gate" runs the deep entries itself: gate.deep.grace has passed.'
-    );
-    expect(renderDeep({ ...deep, ahead: 0, owed: false, reasons: [], owedSince: null })).toEqual([
+    expect(renderDeep({ ...deep, ahead: 0, owed: false, reasons: [] })).toEqual([
       'refs/fireforge/deep is at HEAD (cccccccccccc, 2.3 day(s) ago).',
     ]);
     expect(renderDeep({ ...deep, ahead: null })[0]).toBe(
@@ -628,7 +631,6 @@ describe('renderLanes and renderDeep', () => {
         entries: [],
         owed: false,
         reasons: [],
-        owedSince: null,
       })
     ).toEqual([]);
   });

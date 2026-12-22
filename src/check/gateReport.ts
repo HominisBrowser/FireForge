@@ -62,6 +62,15 @@ export function gateFailure(report: GateReport): FireForgeError | undefined {
       }
     );
   }
+  return redFailure(red);
+}
+
+/**
+ * The failure of a gate whose entries `red` say the commit is bad.
+ *
+ * @param red - Their IDs
+ */
+export function redFailure(red: readonly string[]): FireForgeError {
   const onlyCheck = red.every((id) => id === 'check');
   return new FireForgeError(
     onlyCheck ? 'gate-check-failed' : 'gate-failed',
@@ -73,21 +82,43 @@ export function gateFailure(report: GateReport): FireForgeError | undefined {
   );
 }
 
+/** Why a control is owed a run when its last run did not catch the mutation. */
+const FAILED: ReadonlySet<OwedControl['reason']> = new Set(['missed', 'wrong-red', 'not-caught']);
+
 /**
  * The lines that say which declared controls are owed a run and why.
  *
  * @param owed - From the report or the status
  */
 export function renderOwed(owed: readonly OwedControl[]): string[] {
-  if (owed.length === 0) return [];
-  const allDeep = owed.every((entry) => entry.deep === true);
+  // Those the deep run runs are many and share their reasons: one line counts them, and --json lists them.
+  const named = owed.filter((entry) => entry.deferred !== true);
+  const deferred = owed.length - named.length;
+  // One that failed is a defect to look at, not only a run to catch up on.
+  const failed = owed.filter((entry) => entry.deferred === true && FAILED.has(entry.reason));
+  const allDeep = named.every((entry) => entry.deep === true);
   const runHint = allDeep
-    ? 'Run them with: fireforge gate --deep (or fireforge gate --lane control:owed for feedback)'
+    ? 'Run them with: fireforge gate --deep (or fireforge gate --lane control:owed --deep for feedback)'
     : 'Run them with: fireforge gate --lane control:owed';
   return [
-    `Controls owed a run (${owed.length}):`,
-    ...owed.map((entry) => `  control:${entry.id}  ${entry.reason}: ${entry.detail}`),
-    runHint,
+    ...(named.length === 0
+      ? []
+      : [
+          `Controls owed a run (${named.length}):`,
+          ...named.map((entry) => `  control:${entry.id}  ${entry.reason}: ${entry.detail}`),
+          runHint,
+        ]),
+    ...(deferred === 0
+      ? []
+      : [
+          `${deferred} more control(s) are owed a run for a change that does not affect them directly; a landing gate leaves them to the deep run: fireforge gate --deep`,
+          ...(failed.length === 0
+            ? []
+            : [
+                `Of these, the last run of ${failed.length} did not catch the mutation:`,
+                ...failed.map((entry) => `  control:${entry.id}  ${entry.reason}: ${entry.detail}`),
+              ]),
+        ]),
   ];
 }
 
@@ -97,10 +128,11 @@ export function renderOwed(owed: readonly OwedControl[]): string[] {
  * @param owed - From the report or the status
  */
 export function owedJson(owed: readonly OwedControl[]): JsonObject[] {
-  return owed.map(({ id, reason, detail, inputCount, inputs }) => ({
+  return owed.map(({ id, reason, detail, inputCount, inputs, deferred }) => ({
     id,
     reason,
     detail,
+    deferred: deferred === true,
     ...(inputCount === undefined ? {} : { inputCount }),
     ...(inputs === undefined ? {} : { inputs: inputs.map((input) => ({ ...input })) }),
   }));
@@ -146,41 +178,33 @@ function renderSceneCounts(report: GateReport): string[] {
   });
 }
 
+/** The controls a gate did not start: they are many and share a reason, so they get one line together. */
+const skippedControls = (entries: readonly GateEntry[]): GateEntry[] =>
+  entries.filter((entry) => entry.status === 'skipped' && entry.id.startsWith('control:'));
+
 /** The declared entries a gate left out: they ran nothing and count for nothing, so they follow what ran. */
 function renderLeftOut(report: GateReport, width: number): string[] {
-  const wide = Math.max(width, ...report.notRun.map((entry) => entry.id.length));
-  return report.notRun.map(
-    (entry) => `${entry.id.padEnd(wide)}  ${entry.state.padEnd(8)}  ${entry.why}`
-  );
+  const shown = report.notRun.filter((entry) => entry.state !== 'deferred');
+  const deferred = report.notRun.length - shown.length;
+  const wide = Math.max(width, ...shown.map((entry) => entry.id.length));
+  return [
+    ...shown.map((entry) => `${entry.id.padEnd(wide)}  ${entry.state.padEnd(8)}  ${entry.why}`),
+    ...(deferred === 0
+      ? []
+      : [`${deferred} control(s) deferred: the change does not affect them directly`]),
+  ];
 }
 
-/**
- * What a gate that ran the deep entries says about them, and about the deep
- * ref once it is verified. One that ran them for the grace and passed without
- * them says what keeps the deep run owed.
- */
+/** What a gate that ran the deep entries says about them, and about the deep ref once it is verified. */
 function renderDeepRun(report: GateReport): string[] {
   if (!report.deep.ran) return [];
-  const short = report.commit?.slice(0, 12) ?? '';
-  const { red = [], accept = [] } = report.deep;
-  const held =
-    red.length > 0
-      ? `${red.join(', ')} did not pass; the next landing gate runs the deep entries again`
-      : `${accept.join(', ')} stand${accept.length === 1 ? 's' : ''} on a deep entry and ${accept.length === 1 ? 'is' : 'are'} not recorded; after "fireforge gate accept", "fireforge gate --deep" takes this run`;
   return [
-    report.deep.why === undefined
-      ? 'This was a deep run: the deep entries are among the entries above.'
-      : `This gate ran the deep entries too: ${report.deep.why}.`,
-    ...(red.length + accept.length === 0
-      ? []
-      : [
-          `${short} is ${report.outcome === 'verified' ? 'verified' : 'judged'} on its landing entries alone, and the deep run is still owed: ${held}.`,
-        ]),
+    'This was a deep run: the deep entries are among the entries above.',
     ...(report.outcome !== 'verified'
       ? []
       : [
           report.deep.commit === report.commit
-            ? `${DEEP_REF} is now at ${short}.`
+            ? `${DEEP_REF} is now at ${report.commit?.slice(0, 12) ?? ''}.`
             : `${DEEP_REF} was not moved.`,
         ]),
   ];
@@ -243,10 +267,12 @@ function renderNotRunAgain(report: GateReport, carried: number): string[] {
  */
 export function renderGate(report: GateReport, budgetMinutes?: number): string[] {
   // A carried control ran nothing here; the controls are many, so they get one line together.
-  const shown = report.entries.filter((entry) => entry.carried === undefined);
-  const carried = report.entries.length - shown.length;
+  const ran = report.entries.filter((entry) => entry.carried === undefined);
+  const carried = report.entries.length - ran.length;
+  const skipped = skippedControls(ran);
+  const shown = ran.filter((entry) => !skipped.includes(entry));
   const width = Math.max(...shown.map((entry) => entry.id.length), 5);
-  const lines = shown.map((entry) => {
+  const lines = shown.flatMap((entry) => {
     const waited = entry.waitedMs ?? 0;
     const time =
       entry.status === 'skipped' || entry.stood !== undefined
@@ -278,8 +304,13 @@ export function renderGate(report: GateReport, budgetMinutes?: number): string[]
         : [renderLoad(entry.load)]),
     ];
     const detail = notes.length === 0 ? entry.detail : `${entry.detail} [${notes.join('; ')}]`;
-    return `${entry.id.padEnd(width)}  ${status.padEnd(7)}  ${time.padStart(6)}  ${detail}`.trimEnd();
+    const line = `${entry.id.padEnd(width)}  ${status.padEnd(7)}  ${time.padStart(6)}  ${detail}`;
+    return [line.trimEnd(), ...(entry.findings ?? []).map((finding) => `  ${finding}`)];
   });
+  for (const detail of new Set(skipped.map((entry) => entry.detail))) {
+    const count = skipped.filter((entry) => entry.detail === detail).length;
+    lines.push(`${count} control(s) skipped: ${detail}`);
+  }
   lines.push(...renderLeftOut(report, width));
   for (const entry of report.entries) {
     if (entry.blocked !== undefined && entry.hint !== undefined) {
@@ -306,7 +337,9 @@ export function renderGate(report: GateReport, budgetMinutes?: number): string[]
     lines.push(
       report.basis === 'already-verified'
         ? `${VERIFIED_REF} is already at ${short}.`
-        : `Gate passed: ${VERIFIED_REF} is now at ${short}.`
+        : report.deep.alone === true
+          ? `Gate passed for ${short}, which was verified before.`
+          : `Gate passed: ${VERIFIED_REF} is now at ${short}.`
     );
     lines.push(...renderReached(report.runningElsewhere ?? [], report.commit ?? ''));
   } else if (report.outcome === 'pending') {
@@ -387,9 +420,13 @@ export function gateVerdict(
     rerun: named(picked(report, (entry) => entry.rerun !== undefined)),
     accept: report.pending.length === 0 ? undefined : report.pending.join(','),
     'ref-moved': report.refMoved?.ref,
+    'controls-skipped': skippedControls(report.entries).length || undefined,
     ...leftOutFields(report),
     ...scenesChanged(report),
-    'controls-owed': named(report.owed.map((entry) => entry.id)),
+    'controls-owed': named(
+      report.owed.filter((entry) => entry.deferred !== true).map((entry) => entry.id)
+    ),
+    'controls-deferred': report.owed.filter((entry) => entry.deferred === true).length || undefined,
     'duration-ms': budgetMinutes === undefined ? undefined : report.durationMs,
   };
 }
@@ -397,22 +434,14 @@ export function gateVerdict(
 /**
  * The verdict line's keys for what a gate left out and for a deep run:
  * `not-owed` (the lanes the change did not owe), and `deep=ran` or
- * `deep-left` (how many deep entries a landing gate left out). A gate that
- * ran the deep entries for the grace and passed without them has
- * `deep=failed` with `deep-red`, or `deep=pending` with `deep-accept`.
+ * `deep-left` (how many deep entries a landing gate left out).
  */
 function leftOutFields(report: GateReport): Record<string, string | number | undefined> {
   const lanes = report.notRun.filter((entry) => entry.state === 'not-owed');
   const deep = report.notRun.filter((entry) => entry.state === 'deep').length;
-  const { red = [], accept = [] } = report.deep;
-  const ran = {
-    deep: red.length > 0 ? 'failed' : accept.length > 0 ? 'pending' : 'ran',
-    'deep-red': named(red),
-    'deep-accept': accept.join(',') || undefined,
-  };
   return {
     'not-owed': named(lanes.map((entry) => entry.id)),
-    ...(report.deep.ran ? ran : deep === 0 ? {} : { 'deep-left': deep }),
+    ...(report.deep.ran ? { deep: 'ran' } : deep === 0 ? {} : { 'deep-left': deep }),
   };
 }
 
@@ -460,13 +489,9 @@ export function renderDeep(deep: DeepStatus): string[] {
           : `HEAD is ${deep.ahead} commit(s) ahead of ${DEEP_REF} (${short}${age}).`;
   const lines = [where];
   if (deep.owed) {
-    lines.push(`A deep run is owed since ${deep.owedSince ?? ''}:`);
+    lines.push('A deep run is owed:');
     for (const entry of deep.reasons) lines.push(`  ${entry.reason}: ${entry.detail}`);
-    lines.push(
-      deep.forced
-        ? 'The next "fireforge gate" runs the deep entries itself: gate.deep.grace has passed.'
-        : 'Run it with: fireforge gate --deep'
-    );
+    lines.push('Run it with: fireforge gate --deep');
   } else if (!deep.scheduled) {
     lines.push(
       'No gate.deep is declared: a deep run is never owed; "fireforge gate --deep" runs one.'

@@ -207,13 +207,19 @@ export function supportEntries(
       ? []
       : section.keys.flatMap((key) =>
           keys.some((wanted) => wanted === key.name)
-            ? key.items.map(({ value, line }) => ({
-                key: key.name as SupportEntry['key'],
-                entry: value,
-                line,
-                text: (manifest.lines[line]?.text ?? '').trim(),
-                test,
-              }))
+            ? key.items.flatMap(({ value, line }) =>
+                // One string may name several files, as `head = "head.js ../shared/head.js"` does.
+                value
+                  .split(/\s+/)
+                  .filter((entry) => entry !== '')
+                  .map((entry) => ({
+                    key: key.name as SupportEntry['key'],
+                    entry,
+                    line,
+                    text: (manifest.lines[line]?.text ?? '').trim(),
+                    test,
+                  }))
+              )
             : []
         );
   });

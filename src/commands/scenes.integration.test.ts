@@ -831,16 +831,13 @@ describe('scenes in the gate', () => {
     );
   }, 120_000);
 
-  it('stores the scenes of a deep lane only with the deep pass, in a gate that runs it for the grace', async () => {
-    // Owed from the start with no grace: the first landing gate runs the deep lane itself.
-    const at = await project(BASE, { lanes: [{ ...LANE, deep: true }], deep: { grace: 0 } });
+  it('stores the scenes of a deep lane only with the deep pass', async () => {
+    const at = await project(BASE, { lanes: [{ ...LANE, deep: true }] });
     const first = await head(at);
-    const landing = await cli(at, 'gate');
-    expect(verdict(landing)).toBe(
-      `FIREFORGE-VERDICT: PASS result=verified commit=${first} deep=pending deep-accept=visual`
-    );
+    const pending = await cli(at, 'gate', '--deep');
+    expect(verdict(pending)).toContain(`result=pending commit=${first} accept=visual`);
     // Nobody accepted what the deep lane showed: it is no baseline for the commits after this one.
-    expect(landing.stderr).not.toContain('scenes: stored');
+    expect(pending.stderr).not.toContain('scenes: stored');
     expect(await stored()).toEqual([]);
 
     expect((await cli(at, 'gate', 'accept', 'visual', '--note', 'seen')).exitCode).toBe(0);

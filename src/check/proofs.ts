@@ -67,6 +67,7 @@ import {
   add,
   type CausedChange,
   type Context,
+  type InputCause,
   type InputChange,
   type Inputs,
   inRepository,
@@ -108,6 +109,13 @@ export interface OwedControl {
   inputCount?: number;
   /** Whether the control is declared `deep: true` (settled by `fireforge gate --deep`). */
   deep?: boolean;
+  /**
+   * Set when what changed since a run that caught it is neither its diff, its
+   * declaration, its test nor a file it patches, but something it shares with
+   * other controls: a landing gate leaves it to the deep run. A control never
+   * caught, or one whose inputs are unknown, is not deferred.
+   */
+  deferred?: true;
 }
 
 /** A proof that stands for the tree it was asked about. */
@@ -127,6 +135,21 @@ export interface ControlStanding {
   proof?: StandingProof;
   owed?: OwedControl;
 }
+
+/**
+ * The inputs whose change affects a control directly: its diff, its tests and
+ * the files it patches. In a patch-mode project any patch can be the one that
+ * holds a patched file, and in a place that could not be read any path can be
+ * the test, so both count.
+ */
+const DIRECT: ReadonlySet<InputCause> = new Set([
+  'diff',
+  'test',
+  'test-directory',
+  'patched',
+  'patch-queue',
+  'fallback:unread-place',
+]);
 
 /** Input paths a detail names before it counts the rest. */
 const NAMED_PATHS = 3;
@@ -247,7 +270,15 @@ function inputsOf(
         root.directory !== `${componentsDir(project)}/shared` &&
         (path.startsWith(`${root.directory}/`) || path.startsWith(`${root.engine}/`))
     );
-    for (const root of own) inputs.components.add(at(root.directory));
+    for (const root of own) {
+      inputs.components.add(at(root.directory));
+      // The source of the file itself, whichever of its two names the diff gives it.
+      const rest = [root.directory, root.engine].find((top) => path.startsWith(`${top}/`));
+      if (rest !== undefined) {
+        add(inputs.files, at(`${root.directory}/${path.slice(rest.length + 1)}`), 'patched');
+      }
+    }
+    if (path.startsWith(`${componentsDir(project)}/`)) add(inputs.files, at(path), 'patched');
     deployed ||= own.length > 0;
     // A registration file, a Fluent file, or a path under the components directory that is no one
     // component's (a shared fragment): which components it serves is not one directory.
@@ -572,6 +603,7 @@ async function refusal(
         .join(', ')}` + (rest > 0 ? ` and ${rest} more` : ''),
     inputs: counted.slice(0, LISTED_INPUTS).map(({ path }) => ({ path })),
     inputCount: counted.length,
+    ...(counted.some(({ cause }) => DIRECT.has(cause)) ? {} : { deferred: true }),
   };
 }
 
@@ -584,9 +616,12 @@ function failed(run: ControlRun): Omit<OwedControl, 'id'> {
     return {
       reason: 'wrong-red',
       detail:
-        run.unexpected.length > 0
-          ? `the last run was red beyond the expected assertions: ${quoted(run.unexpected)}`
-          : `the last run was not red at exactly the expected assertions${run.why === undefined ? '' : ` (${run.why})`}`,
+        `the last run was red, but not as expected` +
+        (run.why !== undefined
+          ? ` (${run.why})`
+          : run.unexpected.length > 0
+            ? `: red at ${quoted(run.unexpected)}`
+            : ''),
     };
   }
   return { reason: 'not-caught', detail: `the last run ended ${run.outcome}` };
@@ -622,9 +657,11 @@ async function standingOf(
   runs: readonly ControlRun[],
   shared: readonly ControlProof[]
 ): Promise<ControlStanding> {
+  // Whether some proof of it is older only than changes that do not affect it directly.
+  let deferred = false;
   const owed = (found: Omit<OwedControl, 'id'>): ControlStanding => ({
     id: control.id,
-    owed: { id: control.id, ...found },
+    owed: { id: control.id, ...found, ...(deferred ? { deferred: true } : {}) },
   });
   const own = runsOf(runs, control);
   const last = own.at(-1);
@@ -644,12 +681,13 @@ async function standingOf(
       run.diff.hash === identity &&
       fromLocal(run, control, way).declared
   );
-  const candidates = [
+  const caught = [
     ...shared.map((proof) => fromShared(proof, control, way)),
     ...own.filter((run) => run.outcome === 'caught').map((run) => fromLocal(run, control, way)),
-  ]
-    .filter((candidate) => failing === undefined || candidate.at > failing.at)
-    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  ].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  const candidates = caught.filter(
+    (candidate) => failing === undefined || candidate.at > failing.at
+  );
   let first: Omit<OwedControl, 'id'> | undefined;
   let informative: Omit<OwedControl, 'id'> | undefined;
   for (const candidate of candidates) {
@@ -665,10 +703,23 @@ async function standingOf(
         },
       };
     }
+    deferred ||= why.deferred === true;
     first ??= why;
     informative ??= await informativeRefusal(context, candidate, first, why);
   }
-  if (failing !== undefined) return owed(failed(failing));
+  // A later run of the same diff and declaration that did catch it has settled the one that did not.
+  const settled = candidates.some(({ declared, diff }) => declared && diff === identity);
+  if (failing !== undefined && !settled) {
+    // A run that did not catch it says nothing new about what this change affects: a proof from before it does.
+    // On a tree that is not committed nothing says what changed, so it is not deferred.
+    for (const candidate of context.head === undefined ? [] : caught) {
+      if (deferred) break;
+      if (candidates.includes(candidate)) continue;
+      const why = await refusal(context, candidate, identity, bytes, control);
+      deferred = why === undefined || why.deferred === true;
+    }
+    return owed(failed(failing));
+  }
   if (informative !== undefined) return owed(informative);
   if (first !== undefined) return owed(first);
   // Only runs that were not caught, of the control as it was declared before.
@@ -821,15 +872,19 @@ export async function controlStandings(
   const runs = await readControlRuns(project);
   const { repository } = context;
   const proofs = repository === undefined ? {} : await readControlProofs(repository);
+  const evidence = new Set(
+    (project.config.gate?.acceptance ?? []).flatMap((entry) => entry.evidence ?? [])
+  );
   const standings: ControlStanding[] = [];
   for (const control of declared) {
     const shared = Object.hasOwn(proofs, control.id) ? proofs[control.id] : undefined;
     const standing = await standingOf(context, control, runs, shared ?? []);
-    standings.push(
-      control.deep && standing.owed !== undefined
-        ? { ...standing, owed: { ...standing.owed, deep: true } }
-        : standing
-    );
+    if (standing.owed !== undefined) {
+      if (control.deep) standing.owed.deep = true;
+      // A person is to look at what this run of it produces, so a landing gate runs it.
+      else if (evidence.has(`control:${control.id}`)) delete standing.owed.deferred;
+    }
+    standings.push(standing);
   }
   return standings;
 }

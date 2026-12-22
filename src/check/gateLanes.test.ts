@@ -71,6 +71,17 @@ describe('entryStates with deepControlsOnChange', () => {
         },
       },
       {
+        id: 'shared',
+        owed: {
+          id: 'shared',
+          reason: 'tree-changed',
+          detail: '1 input changed',
+          inputs: [{ path: 'src/head.js' }],
+          inputCount: 1,
+          deferred: true,
+        },
+      },
+      {
         id: 'unreadable',
         owed: { id: 'unreadable', reason: 'tree-changed', detail: 'tree changed' },
       },
@@ -105,6 +116,7 @@ describe('entryStates with deepControlsOnChange', () => {
         deepControl('diff'),
         deepControl('decl'),
         deepControl('input'),
+        deepControl('shared'),
         deepControl('unreadable'),
         deepControl('tool'),
         deepControl('pin'),
@@ -118,6 +130,7 @@ describe('entryStates with deepControlsOnChange', () => {
       ['control:diff', 'owed'],
       ['control:decl', 'owed'],
       ['control:input', 'owed'],
+      ['control:shared', 'deep'],
       ['control:unreadable', 'deep'],
       ['control:tool', 'deep'],
       ['control:pin', 'deep'],

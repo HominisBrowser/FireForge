@@ -11,6 +11,20 @@ FireForge enforces conventions for design tokens, build manifests, and chrome wi
 
 In source mode, declare an override record (`fireforge override <path> --classification registration`) before editing an upstream build manifest or chrome file ([source-workflow.md](source-workflow.md#declaring-an-upstream-file-override)).
 
+### Making the playbooks available to an agent
+
+Installing the package registers nothing. The playbooks are files under `node_modules/@hominis/fireforge/skills/`, and coding agents do not look for skills there. A project connects them in one of two ways:
+
+- **Refer to them** from a skill or an instruction file of the project (`.claude/skills/<name>/SKILL.md`, `CLAUDE.md`), by path. The project's own skill then decides when it applies and adds its own rules, and the playbook supplies the mechanics. Prefer this where the project has rules of its own on the subject.
+- **Link them** into the directory the agent reads, which makes each a skill of its own that the agent finds by its description, and that a person can call by name (`/fireforge-register-and-wire` in Claude Code):
+
+  ```sh
+  mkdir -p .claude/skills
+  ln -s ../../node_modules/@hominis/fireforge/skills/fireforge-register-and-wire .claude/skills/
+  ```
+
+Either way the text follows the installed version. Do not link a playbook that a skill of the project already refers to: the agent would find two skills for one task.
+
 ## Design tokens: `token`
 
 A design token is a CSS custom property the project declares in one token file and uses everywhere else. The token commands read two keys of `furnace.json`:

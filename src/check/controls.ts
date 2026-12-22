@@ -266,8 +266,8 @@ export async function lightChange(
  * The declared controls that are owed a run, each with why: never run; the
  * diff, the declaration, FireForge or the pinned Firefox changed since the
  * last run; an input of the control changed since it was last caught; or the
- * last run stayed green, went red beyond the expected assertions, or was
- * otherwise not caught. A control with a standing proof is not listed
+ * last run stayed green, missed an expected assertion, or was otherwise not
+ * caught. A control with a standing proof is not listed
  * ({@link controlStandings}).
  *
  * @param project - The project

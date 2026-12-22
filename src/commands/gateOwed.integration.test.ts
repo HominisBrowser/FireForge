@@ -2,10 +2,9 @@
 /**
  * `gate` through the CLI over the stand-in mach, for what a gate leaves out:
  * a lane whose paths the change does not match, and the entries declared
- * deep, with the deep ref, the times kept for it and the grace after which a
- * landing gate runs them itself.
+ * deep, with the deep ref and what makes a deep run owed.
  */
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -438,8 +437,6 @@ describe('fireforge gate and the deep run', () => {
     ageDays: number | null;
     owed: boolean;
     reasons: { reason: string; detail: string }[];
-    owedSince: string | null;
-    forced: boolean;
   };
   const deepOf = async (project: Project): Promise<Deep> =>
     json(await cli(project, 'gate', 'status', '--json'))['deep'] as Deep;
@@ -467,7 +464,7 @@ describe('fireforge gate and the deep run', () => {
     expect(landing.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(landing)).toMatchObject({
       outcome: 'verified',
-      deep: { ran: false, why: null, commit: null },
+      deep: { ran: false, commit: null },
     });
     expect(ids(landing)).toEqual(['check', 'build', 'lane:a']);
     expect(notRun(landing)).toMatchObject([
@@ -486,8 +483,6 @@ describe('fireforge gate and the deep run', () => {
       ahead: null,
       owed: false,
       reasons: [],
-      owedSince: null,
-      forced: false,
     });
     const status = await cli(project, 'gate', 'status');
     expect(status.stdout).toContain('No deep run has passed yet.');
@@ -501,7 +496,7 @@ describe('fireforge gate and the deep run', () => {
       outcome: 'verified',
       basis: 'run',
       notRun: [],
-      deep: { ran: true, why: null, commit: head },
+      deep: { ran: true, commit: head },
       resume: { reused: ['lane:a'] },
     });
     expect(ids(deep)).toEqual(['check', 'build', 'lane:a', 'lane:slow', 'control:guard']);
@@ -575,7 +570,7 @@ describe('fireforge gate and the deep run', () => {
     expect(await refAt(project, DEEP)).toBe(side);
   }, 300_000);
 
-  it('finds a deep run owed by each thing gate.deep declares, and keeps since when', async () => {
+  it('finds a deep run owed by each thing gate.deep declares', async () => {
     const project = await deepProject({ deep: { paths: ['tools/deep/**'], commits: 2, days: 30 } });
     const first = await commit(project, {
       'package.json': JSON.stringify({ devDependencies: { [await packageName()]: '1.0.0' } }),
@@ -583,12 +578,10 @@ describe('fireforge gate and the deep run', () => {
 
     // With gate.deep declared, a repository whose deep entries never ran owes a deep run.
     const never = await deepOf(project);
-    expect(never).toMatchObject({ scheduled: true, commit: null, owed: true, forced: false });
+    expect(never).toMatchObject({ scheduled: true, commit: null, owed: true });
     expect(never.reasons).toEqual([{ reason: 'never-run', detail: 'no deep run has passed yet' }]);
-    expect(Date.parse(never.owedSince ?? '')).toBeGreaterThan(Date.now() - 60_000);
-    expect((await deepOf(project)).owedSince).toBe(never.owedSince);
     const human = await cli(project, 'gate', 'status');
-    expect(human.stdout).toContain(`A deep run is owed since ${never.owedSince ?? ''}:`);
+    expect(human.stdout).toContain('A deep run is owed:');
     expect(human.stdout).toContain('  never-run: no deep run has passed yet');
     expect(human.stdout).toContain('Run it with: fireforge gate --deep');
 
@@ -598,7 +591,6 @@ describe('fireforge gate and the deep run', () => {
       ahead: 0,
       owed: false,
       reasons: [],
-      owedSince: null,
     });
 
     // A path gate.deep names.
@@ -647,243 +639,6 @@ describe('fireforge gate and the deep run', () => {
       config['firefox'] = { ...(config['firefox'] as object), version: '999.0esr' };
     });
     expect(await reasons(project)).toEqual(['pin', 'fireforge']);
-  }, 400_000);
-
-  it('runs the deep entries in a landing gate once a deep run was owed for the grace, and says why', async () => {
-    const project = await deepProject({ deep: { commits: 0, grace: 2 } });
-    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
-    const passed = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
-
-    // Owed from the first commit on, and within the grace a landing gate still leaves the entries out.
-    const second = await commit(project, { 'tools/one.mjs': 'export {};\n' });
-    const [within, withinRan] = await ranBy(project, () => cli(project, 'gate', '--json'));
-    expect(json(within)).toMatchObject({
-      outcome: 'verified',
-      deep: { ran: false, commit: passed },
-    });
-    expect(withinRan).toEqual([A]);
-    const owed = await deepOf(project);
-    expect(owed).toMatchObject({ owed: true, forced: false, commit: passed });
-    expect(owed.owedSince).not.toBeNull();
-
-    // Three days later.
-    await keepState(project, {
-      passed: { commit: passed, at: new Date(Date.now() - 4 * DAY_MS).toISOString() },
-      owed: { since: new Date(Date.now() - 3 * DAY_MS).toISOString(), deep: passed },
-    });
-    expect(await deepOf(project)).toMatchObject({ owed: true, forced: true });
-    expect((await cli(project, 'gate', 'status')).stdout).toContain(
-      'The next "fireforge gate" runs the deep entries itself: gate.deep.grace has passed.'
-    );
-    // A commit that is already verified has no gate left to run them in.
-    expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ basis: 'already-verified' });
-    expect(second).toBe(await refAt(project, VERIFIED));
-
-    const third = await commit(project, { 'tools/two.mjs': 'export {};\n' });
-    const [forced, forcedRan] = await ranBy(project, () => cli(project, 'gate', '--json'));
-    expect(forced.exitCode).toBe(ExitCode.SUCCESS);
-    expect(forced.stderr).toContain(
-      'This gate runs the deep entries too: a deep run has been owed since'
-    );
-    expect(json(forced)).toMatchObject({
-      outcome: 'verified',
-      notRun: [],
-      deep: { ran: true, commit: third },
-    });
-    expect((json(forced)['deep'] as { why: string }).why).toContain('gate.deep.grace');
-    expect(ids(forced)).toContain('lane:slow');
-    expect(forcedRan).toContain(B);
-    expect(await refAt(project, DEEP)).toBe(third);
-    expect(await deepOf(project)).toMatchObject({ owed: false, owedSince: null, forced: false });
-
-    // The record of a time that was owed against an earlier pass counts for nothing.
-    await commit(project, { 'tools/three.mjs': 'export {};\n' });
-    await keepState(project, {
-      owed: { since: new Date(Date.now() - 30 * DAY_MS).toISOString(), deep: passed },
-    });
-    expect(await deepOf(project)).toMatchObject({ owed: true, forced: false });
-  }, 400_000);
-
-  /** A project whose deep run passed on its first commit and has been owed for longer than the grace. */
-  async function overdueProject(
-    gate: Record<string, unknown> = {},
-    files: Readonly<Record<string, string>> = {}
-  ): Promise<{ project: Project; passed: string; since: string }> {
-    const project = await patchProject({
-      lanes: [LANE_A, SLOW],
-      deep: { commits: 0, grace: 2 },
-      ...gate,
-    });
-    await commit(project, { 'tools/.keep': '', ...files });
-    const first = await cli(project, 'gate', '--deep', '--json');
-    for (const id of json(first)['pending'] as string[]) {
-      await cli(project, 'gate', 'accept', id, '--note', 'seen');
-    }
-    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
-    const passed = await refAt(project, DEEP);
-    const since = new Date(Date.now() - 3 * DAY_MS).toISOString();
-    await commit(project, { 'tools/one.mjs': 'export {};\n' });
-    await keepState(project, {
-      passed: { commit: passed, at: new Date(Date.now() - 4 * DAY_MS).toISOString() },
-      owed: { since, deep: passed },
-    });
-    return { project, passed, since };
-  }
-
-  /** An overdue project whose deep lane is red while the file `flag`, outside the repository, exists. */
-  async function flaggedProject(): Promise<
-    Awaited<ReturnType<typeof overdueProject>> & { flag: string }
-  > {
-    const flag = join(dir(), 'deep-lane-is-red');
-    const made = await overdueProject(
-      { lanes: [LANE_A, { ...SLOW, validate: { command: ['node', 'tools/judge.mjs'] } }] },
-      {
-        'tools/judge.mjs': `import { existsSync } from 'node:fs';\nprocess.exit(existsSync(${JSON.stringify(flag)}) ? 1 : 0);\n`,
-      }
-    );
-    return { ...made, flag };
-  }
-
-  it('takes the landing passes of a gate that verified with a red deep entry in the deep run of the commit', async () => {
-    const { project, passed, flag } = await flaggedProject();
-    const head = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
-    await writeFile(flag, '');
-    expect(verdict(await cli(project, 'gate'))).toBe(
-      `FIREFORGE-VERDICT: PASS result=verified commit=${head} deep=failed deep-red=lane:slow`
-    );
-    expect(await refAt(project, DEEP)).toBe(passed);
-
-    // The deep lane is fixed outside the commit: its deep run runs that lane and nothing else.
-    await rm(flag);
-    const [deep, deepRan] = await ranBy(project, () => cli(project, 'gate', '--deep', '--json'));
-    expect(deep.exitCode).toBe(ExitCode.SUCCESS);
-    expect(deep.stderr).toContain('which passed on its landing entries: 1 entry that passed in it');
-    expect(json(deep)).toMatchObject({
-      outcome: 'verified',
-      basis: 'run',
-      resume: { reused: ['lane:a'] },
-      deep: { ran: true, red: [], commit: head },
-    });
-    expect(deepRan).toEqual([B]);
-    expect(await refAt(project, DEEP)).toBe(head);
-    expect(await deepOf(project)).toMatchObject({ owed: false, owedSince: null });
-  }, 300_000);
-
-  it('verifies a commit on its landing entries when a deep entry is red in a gate that runs them for the grace', async () => {
-    const { project, passed, since, flag } = await flaggedProject();
-    const first = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
-    const owedBefore = await deepOf(project);
-    expect(owedBefore).toMatchObject({ owed: true, owedSince: since, forced: true });
-    await writeFile(flag, '');
-
-    const [forced, forcedRan] = await ranBy(project, () => cli(project, 'gate'));
-    expect(forced.exitCode).toBe(ExitCode.SUCCESS);
-    expect(forcedRan).toEqual([A, B]);
-    expect(forced.stdout).toMatch(/^lane:slow +fail /m);
-    expect(forced.stdout).toContain(
-      `${first.slice(0, 12)} is verified on its landing entries alone, and the deep run is still owed: lane:slow did not pass`
-    );
-    expect(forced.stdout).toContain(`${DEEP} was not moved.`);
-    expect(verdict(forced)).toBe(
-      `FIREFORGE-VERDICT: PASS result=verified commit=${first} deep=failed deep-red=lane:slow`
-    );
-    expect(await refAt(project, VERIFIED)).toBe(first);
-    expect(await refAt(project, DEEP)).toBe(passed);
-
-    // The status: verified, and the deep run owed since the same time for the same reason.
-    const status = json(await cli(project, 'gate', 'status', '--json'));
-    expect(status).toMatchObject({ relation: 'verified', result: { pass: true } });
-    expect(status['deep']).toMatchObject({
-      commit: passed,
-      owed: true,
-      owedSince: since,
-      forced: true,
-      reasons: owedBefore.reasons,
-    });
-    expect((await cli(project, 'gate', 'status')).stdout).toContain(
-      `A deep run is owed since ${since}:`
-    );
-
-    // The recorded result is no deep pass: a plain gate has nothing to do, and a deep run of the
-    // commit that resumes runs the deep entry that did not pass, and is red on it as any deep run is.
-    expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ basis: 'already-verified' });
-    expect(await refAt(project, DEEP)).toBe(passed);
-    const [asked, askedRan] = await ranBy(project, () =>
-      cli(project, 'gate', '--deep', '--resume', '--json')
-    );
-    expect(asked.exitCode).toBe(ExitCode.BUILD_ERROR);
-    expect(asked.stderr).toContain('a deep entry did not pass in it');
-    expect(json(asked)).toMatchObject({
-      outcome: 'failed',
-      resume: { reused: ['lane:a'] },
-      deep: { ran: true, red: [], commit: passed },
-    });
-    expect(askedRan).toEqual([B]);
-
-    // A deep run that was asked for is red on the next commit too, and verifies nothing.
-    const second = await commit(project, { 'tools/two.mjs': 'export {};\n' });
-    const deep = await cli(project, 'gate', '--deep');
-    expect(deep.exitCode).toBe(ExitCode.BUILD_ERROR);
-    expect(verdict(deep)).toContain('result=failed reason=gate-failed failed=lane:slow');
-    expect(await refAt(project, VERIFIED)).toBe(first);
-
-    // The next landing gate runs the deep entries again, and the grace is where it was.
-    const [next, nextRan] = await ranBy(project, () => cli(project, 'gate', '--json'));
-    expect(next.exitCode).toBe(ExitCode.SUCCESS);
-    expect(json(next)).toMatchObject({
-      outcome: 'verified',
-      pass: true,
-      deep: { ran: true, red: ['lane:slow'], accept: [], commit: passed },
-    });
-    expect(nextRan).toEqual([A, B]);
-    expect(await refAt(project, VERIFIED)).toBe(second);
-    expect(await deepOf(project)).toMatchObject({ owed: true, owedSince: since, forced: true });
-
-    // Once the deep entries pass, such a gate moves both refs.
-    await rm(flag);
-    const third = await commit(project, { 'tools/three.mjs': 'export {};\n' });
-    const green = await cli(project, 'gate');
-    expect(verdict(green)).toBe(`FIREFORGE-VERDICT: PASS result=verified commit=${third} deep=ran`);
-    expect(await refAt(project, VERIFIED)).toBe(third);
-    expect(await refAt(project, DEEP)).toBe(third);
-    expect(await deepOf(project)).toMatchObject({ owed: false, owedSince: null, forced: false });
-  }, 400_000);
-
-  it('owes an acceptance that stands on a deep entry to the deep ref alone in a gate that runs them for the grace', async () => {
-    const { project, passed } = await overdueProject({
-      acceptance: [
-        { id: 'budget', reason: 'A person reads the numbers.', evidence: ['lane:slow'] },
-        { id: 'look', reason: 'A person looks at the product.' },
-      ],
-    });
-    const head = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
-
-    // The landing acceptance is owed for the verified ref as in any landing gate.
-    const pending = await cli(project, 'gate');
-    expect(verdict(pending)).toBe(
-      `FIREFORGE-VERDICT: PASS result=pending commit=${head} accept=look deep=pending deep-accept=budget`
-    );
-    expect(await refAt(project, VERIFIED)).toBe(passed);
-    await cli(project, 'gate', 'accept', 'look', '--note', 'seen');
-
-    // The recorded pass stands, and the acceptance on the deep lane keeps only the deep ref.
-    const [landed, landedRan] = await ranBy(project, () => cli(project, 'gate', '--json'));
-    expect(json(landed)).toMatchObject({
-      outcome: 'verified',
-      basis: 'recorded',
-      pending: [],
-      deep: { ran: true, red: [], accept: ['budget'], commit: passed },
-    });
-    expect(landedRan).toEqual([]);
-    expect(await refAt(project, VERIFIED)).toBe(head);
-    expect(await refAt(project, DEEP)).toBe(passed);
-
-    // Recorded, the deep run of the commit takes the same run and moves the deep ref.
-    await cli(project, 'gate', 'accept', 'budget', '--note', 'within budget');
-    const [deep, deepRan] = await ranBy(project, () => cli(project, 'gate', '--deep', '--json'));
-    expect(json(deep)).toMatchObject({ outcome: 'verified', basis: 'recorded' });
-    expect(deepRan).toEqual([]);
-    expect(await refAt(project, DEEP)).toBe(head);
   }, 400_000);
 
   it('judges the paths of a deep lane against the last deep pass, not the verified commit', async () => {
@@ -1054,74 +809,23 @@ describe('fireforge gate and the deep run', () => {
     expect(await refAt(project, DEEP)).toBe(later);
   }, 400_000);
 
-  it('keeps since when a deep run is owed for a pass, and lets only a new pass drop it', async () => {
-    const project = await deepProject({ deep: { commits: 0, grace: 2 } });
+  it('lands beside a record of the deep run that cannot be read, which the status names and a deep pass repairs', async () => {
+    const project = await deepProject({ deep: { commits: 0 } });
     expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
-    const passed = await refAt(project, DEEP);
-    const main = (await git(project.root, ['branch', '--show-current'])).trim();
-    const since = new Date(Date.now() - 3 * DAY_MS).toISOString();
-    await commit(project, { 'tools/one.mjs': 'export {};\n' });
-    await keepState(project, {
-      passed: { commit: passed, at: new Date(Date.now() - 4 * DAY_MS).toISOString() },
-      owed: { since, deep: passed },
-    });
-
-    // A checkout that sits at the last deep pass owes nothing, and leaves the time alone.
-    await git(project.root, ['checkout', '--quiet', passed]);
-    const quiet = await deepOf(project);
-    expect(quiet).toMatchObject({ owed: false, owedSince: null, forced: false });
-    await git(project.root, ['checkout', '--quiet', main]);
-    expect(await deepOf(project)).toMatchObject({ owed: true, owedSince: since, forced: true });
-  }, 300_000);
-
-  it('stops a gate, and says so in gate status, while the record of the deep run cannot be read', async () => {
-    const project = await deepProject({ deep: { commits: 0, grace: 2 } });
-    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
-    await commit(project, { 'tools/one.mjs': 'export {};\n' });
+    const head = await commit(project, { 'tools/one.mjs': 'export {};\n' });
     const blob = (await gitBytes(project.root, ['hash-object', '-w', '--stdin'], 'not a record'))
       .toString('utf8')
       .trim();
     await git(project.root, ['update-ref', STATE, blob]);
-    const verifiedBefore = await refAt(project, VERIFIED);
 
-    const [stopped, ran] = await ranBy(project, () => cli(project, 'gate', '--json'));
-    expect(stopped.exitCode).toBe(ExitCode.GIT_ERROR);
-    expect(stopped.stderr).toContain('error[gate-deep-state-unreadable]');
-    expect(ran).toEqual([]);
-    expect(await refAt(project, VERIFIED)).toBe(verifiedBefore);
+    expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await refAt(project, VERIFIED)).toBe(head);
+    expect((await deepOf(project)) as unknown).toMatchObject({
+      error: expect.stringContaining('The record of the deep run') as string,
+    });
     expect(await refAt(project, STATE)).toBe(blob);
-
-    const status = await cli(project, 'gate', 'status', '--json');
-    expect((json(status)['deep'] as { error: string }).error).toContain(
-      'The record of the deep run'
-    );
-    expect(await refAt(project, STATE)).toBe(blob);
-  }, 300_000);
-
-  it('writes the time a deep run became owed once, and not from a checkout off the pass', async () => {
-    const project = await deepProject({ deep: { commits: 0, grace: 2 } });
-    const start = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
-    await commit(project, { 'tools/main.mjs': 'export {};\n' });
     expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
-    const main = (await git(project.root, ['branch', '--show-current'])).trim();
-    const stateBefore = await refAt(project, STATE);
-
-    // A commit the last deep pass is not an ancestor of owes a run for itself and records nothing.
-    await git(project.root, ['checkout', '--quiet', '-b', 'side', start]);
-    await commit(project, { 'tools/side.mjs': 'export {};\n' });
-    const side = await deepOf(project);
-    expect(side).toMatchObject({ owed: true, ahead: null });
-    expect(side.reasons.map((entry) => entry.reason)).toEqual(['diverged']);
-    expect(await refAt(project, STATE)).toBe(stateBefore);
-
-    // The first checkout that descends from the pass writes it, and the next one keeps it.
-    await git(project.root, ['checkout', '--quiet', main]);
-    await commit(project, { 'tools/two.mjs': 'export {};\n' });
-    const first = await deepOf(project);
-    expect(first).toMatchObject({ owed: true });
-    expect(await refAt(project, STATE)).not.toBe(stateBefore);
-    await commit(project, { 'tools/three.mjs': 'export {};\n' });
-    expect((await deepOf(project)).owedSince).toBe(first.owedSince);
+    expect(await deepOf(project)).toMatchObject({ owed: false, commit: head, error: null });
   }, 300_000);
 
   /** Removes the loose object of a commit's tree, so that a comparison with the commit cannot be read. */
@@ -1130,14 +834,13 @@ describe('fireforge gate and the deep run', () => {
     await rm(join(project.root, '.git', 'objects', tree.slice(0, 2), tree.slice(2)));
   }
 
-  it('stops a gate that cannot read where the deep run stands, and shows the error in the status', async () => {
-    const project = await deepProject({ deep: { commits: 0, grace: 2 } });
+  it('shows in the status that where the deep run stands cannot be read', async () => {
+    const project = await deepProject({ deep: { commits: 0 } });
     expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
     const passed = await refAt(project, DEEP);
     // The verified ref is past the last deep pass, so only the deep run's comparison needs its tree.
     await commit(project, { 'tools/one.mjs': 'export {};\n' });
     expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
-    const verified = await refAt(project, VERIFIED);
     await commit(project, { 'tools/two.mjs': 'export {};\n' });
     await loseTreeOf(project, passed);
 
@@ -1146,10 +849,5 @@ describe('fireforge gate and the deep run', () => {
     expect((await cli(project, 'gate', 'status')).stdout).toContain(
       'Where the deep run stands could not be read:'
     );
-    const [stopped, ran] = await ranBy(project, () => cli(project, 'gate', '--json'));
-    expect(stopped.exitCode).not.toBe(ExitCode.SUCCESS);
-    expect(stopped.stdout).not.toContain('"outcome"');
-    expect(ran).toEqual([]);
-    expect(await refAt(project, VERIFIED)).toBe(verified);
   }, 300_000);
 });

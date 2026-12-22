@@ -5,8 +5,10 @@
  *
  * A full run holds one workspace and does, in order: `check`, component
  * deployment, the build, then every declared lane, stress run, negative
- * control and smoke start. A red entry does not stop the ones after it, so
- * one run reports everything; after a red build nothing else can mean
+ * control and smoke start. A red entry does not stop the lanes and stress
+ * runs beside and after it, so one run names every red of theirs; the
+ * controls, which are many and prove nothing for a commit that does not
+ * land, are not started after one. After a red build nothing else can mean
  * anything and the rest is skipped. The run's logs and outputs go under
  * `.fireforge/gate/<commit>/` with the result.
  *
@@ -19,17 +21,15 @@
  * alone; one that also changes the diff file of a declared control, or
  * `gate.controls`, needs `check`, the build and the controls that changed.
  *
- * A full run leaves two kinds of declared entries out, and neither counts
+ * A full run leaves declared entries out, and none of them counts
  * against the commit: a lane whose `paths` no change since the verified
  * commit matches (`gateLanes.ts`), and the entries marked `deep`, which only
- * a deep run runs. A deep run is one that was asked for, or a landing gate
- * of a commit for which a deep run has been owed longer than the project
- * allows; when it ends verified, `refs/fireforge/deep` moves to the commit
- * as well (`gateDeep.ts`). In the second kind the deep entries are judged as
- * a deep run of the commit judges them: one that is not a pass, or an
- * acceptance that stands on one and is not recorded, keeps the deep ref where
- * it is and the deep run owed, and the landing entries alone decide the
- * verified ref.
+ * a deep run runs. A landing gate also leaves out the controls that are owed
+ * a run but that the change does not affect directly (`gateCarry.ts`): they
+ * stay owed, and the deep run runs them. When a deep run ends verified,
+ * `refs/fireforge/deep` moves to the commit as well (`gateDeep.ts`). A deep
+ * run of the commit the verified ref is at gives way to landing gates and
+ * goes on after them ({@link deepBesideLandings}).
  *
  * An entry that could not judge the commit (a lock that did not come free,
  * an engine that changed under it, a volume with too little free space) is
@@ -57,9 +57,9 @@
 import { withHostAwake } from '../engine/hostLocks.js';
 import { updateRef } from '../git/refs.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
-import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { withLockPriority } from '../kernel/lock.js';
-import { info, verbose } from '../kernel/log.js';
+import { info } from '../kernel/log.js';
 import { withWorkspace } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
 import type { ControlRun } from '../test/controlRecord.js';
@@ -67,8 +67,8 @@ import { type CheckReport, runCheck } from './check.js';
 import type { OwedControl } from './controls.js';
 import { acceptanceState, type NotOwed } from './gateAccept.js';
 import { carriedControls, preflightEntries, staleControls } from './gateCarry.js';
-import { type DeepStatus, deepStatus, recordDeepPass } from './gateDeep.js';
-import { type Declared, declaredEntries, deepEntryIds, judgedBeforeWait } from './gateEntries.js';
+import { recordDeepPass } from './gateDeep.js';
+import { type Declared, declaredEntries, judgedBeforeWait } from './gateEntries.js';
 import { owedFor, requireDisk, runFeedbackGate, sharePassingControlRuns } from './gateFeedback.js';
 import { cleanHead, type Head, requireConsumed, requireUnmoved } from './gateHead.js';
 import { inputsHash } from './gateInputs.js';
@@ -95,6 +95,7 @@ import {
   storeVerifiedScenes,
 } from './gateScenes.js';
 import {
+  type GateRef,
   type ReachedGate,
   reachedGates,
   type RefMove,
@@ -102,6 +103,7 @@ import {
   watchRefs,
   withGateTurn,
 } from './gateTurn.js';
+import { landingAtWork, waitForHostCapacity, waitForRunningTests } from './hostBackpressure.js';
 import { sampleLoad } from './hostLoad.js';
 import { decide } from './hostWatch.js';
 import {
@@ -217,13 +219,14 @@ export interface GateReport {
   notRun: NotRun[];
   /**
    * The deep run: whether the deep entries were part of what the entries
-   * report, why when nobody asked for them, and where `refs/fireforge/deep`
-   * is now. In a gate that ran them only for the grace and passed on its
-   * landing entries, what keeps the deep ref where it was: `red`, the deep
-   * entries that did not pass, and `accept`, the acceptances that stand on a
-   * deep entry and are not recorded.
+   * report, and where `refs/fireforge/deep` is now.
    */
-  deep: { ran: boolean; why?: string; commit?: string; red?: string[]; accept?: string[] };
+  deep: {
+    ran: boolean;
+    commit?: string;
+    /** Set for a deep run of a commit that was verified before: the verified ref is not this gate's to move. */
+    alone?: boolean;
+  };
   /** When this gate moved the verified ref: the gates of the other worktrees still running or waiting then. */
   runningElsewhere?: ReachedGate[];
   /**
@@ -244,16 +247,6 @@ type Ran = Pick<
   /** Whether the deep entries were part of the run. */
   deepRan?: boolean;
 };
-
-/**
- * The entries that decide the verified ref. In a gate that runs the deep
- * entries only because `gate.deep.grace` has run out, those are judged as a
- * deep run of the commit judges them, and count for the deep ref alone.
- */
-function counted(project: Project, entries: readonly GateEntry[], grace: boolean): GateEntry[] {
-  const apart = new Set(grace ? deepEntryIds(project) : []);
-  return entries.filter((entry) => !apart.has(entry.id));
-}
 
 /** The declared controls a commit's change makes run again, or undefined when it needs more than that. */
 async function lightRun(
@@ -303,8 +296,6 @@ async function reusedEntries(
  * stand, and what to tell the report. Asked with `--resume`, the passes of
  * any matching run stand. Unasked, only a run that judged nothing red is
  * continued: one that was killed, or whose every failed entry was blocked.
- * So is a run that passed with a red deep entry, which a gate that ran the
- * deep entries for the grace records: its red was not held against the commit.
  */
 async function planResume(
   project: Project,
@@ -325,7 +316,7 @@ async function planResume(
   const judgedRed = found.entries.some(
     (entry) => entry.status === 'fail' && entry.blocked === undefined
   );
-  if (!asked && judgedRed && !found.passed) return none;
+  if (!asked && judgedRed) return none;
   const reuse = await reusedEntries(
     project,
     head.commit,
@@ -334,17 +325,17 @@ async function planResume(
     options.allControls === true
   );
   if (!asked && reuse.size === 0) return none;
-  const ended = found.entries.every((entry) => entry.status === 'pass') ? 'finished' : 'blocked';
+  const stopped = found.entries.some((entry) => entry.status === 'fail') ? 'blocked' : 'unfinished';
+  const ended = found.entries.every((entry) => entry.status === 'pass') ? 'finished' : stopped;
   const kept = `${reuse.size} entr${reuse.size === 1 ? 'y' : 'ies'} that passed in it ${reuse.size === 1 ? 'is' : 'are'} not run again; check, the build and the rest run`;
   if (reuse.size === 0) {
     info(`Nothing passed in the ${found.how} run of ${found.at}; every entry runs.`);
   } else if (asked) {
     info(`Resuming the ${found.how} run of ${found.at}: ${kept}.`);
   } else {
-    const what = judgedRed
-      ? `run of ${found.at}, which passed on its landing entries`
-      : `${found.how === 'finished' ? ended : 'interrupted'} run of ${found.at}, which judged nothing red`;
-    info(`Continuing the ${what}: ${kept}. "fireforge gate --fresh" runs everything.`);
+    info(
+      `Continuing the ${found.how === 'finished' ? ended : 'interrupted'} run of ${found.at}, which judged nothing red: ${kept}. "fireforge gate --fresh" runs everything.`
+    );
   }
   return { reuse, resume: { reused: [...reuse.keys()] } };
 }
@@ -370,8 +361,8 @@ interface RunPlanned {
   notRun?: readonly NotRun[];
   /** Whether the deep entries are part of the run. */
   deep?: boolean;
-  /** Whether they are only because the grace has run out: see {@link counted}. */
-  grace?: boolean;
+  /** Whether tests may start beside the run ({@link deepBesideLandings}), so it does not wait for those at work. */
+  beside?: boolean;
   /** The refs the gate may move: no entry starts once one has left the commit behind. */
   watch?: RefWatch;
 }
@@ -390,6 +381,7 @@ async function executeRun(
   // Before anything of an earlier run is removed, and before a workspace is leased.
   await preflightEntries(judgedBeforeWait(project));
   await requireDisk(project);
+  if (planned.beside !== true) await waitForRunningTests(project, { waitMs: options.waitMs });
   const dir = await prepareGateDir(project, commit, {
     keep: reuse.size > 0,
     spare: standingSources(project, standing),
@@ -422,7 +414,8 @@ async function executeRun(
     try {
       await check();
     } catch (error: unknown) {
-      await recorder.close();
+      // Nothing has run yet. A record that holds the passes of an earlier run stays, for the next one to go on from.
+      if (reuse.size === 0) await recorder.close();
       throw error;
     }
   };
@@ -479,7 +472,7 @@ async function executeRun(
     await writeResult(project, {
       commit,
       tree,
-      pass: counted(project, all, planned.grace === true).every((e) => e.status === 'pass'),
+      pass: all.every((entry) => entry.status === 'pass'),
       entries: all,
       declaration,
       durationMs,
@@ -556,7 +549,9 @@ async function checkAlone(
  * A pass stands whenever it was recorded. A result that did not pass answers
  * only a gate that waited for the run that wrote it: that run judged the
  * commit while this gate stood by, and repeating it would say the same after
- * the same hours. `--resume` and `--fresh` ask for a run and get one.
+ * the same hours. One without a failed entry is of a run that ended early
+ * and judged nothing red: it is gone on from. `--resume` and `--fresh` ask
+ * for a run and get one.
  *
  * @param found - The result recorded for the commit's tree by this FireForge version
  * @param declaration - The gate as declared, with the files it reads as they are
@@ -577,7 +572,8 @@ function standingResult(
   }
   const waited = found.finishedAt > askedAt;
   if (found.pass) return { ...found, waited };
-  return waited && options.resume !== true && options.fresh !== true
+  const failed = found.entries.some((entry) => entry.status === 'fail');
+  return waited && failed && options.resume !== true && options.fresh !== true
     ? { ...found, waited }
     : undefined;
 }
@@ -586,8 +582,6 @@ function standingResult(
 interface Asked extends RunScope {
   /** Run every control in the gate's scope. */
   allControls: boolean;
-  /** Whether the deep entries run only because `gate.deep.grace` has run out. */
-  grace: boolean;
 }
 
 /**
@@ -597,9 +591,7 @@ interface Asked extends RunScope {
  * each such proof still stands. A lane it left out as not owed must still be
  * not owed. Asked for every control or every lane, a result in which one did
  * not run answers nothing, and neither does one without the deep entries
- * when this gate runs them. A pass in which a deep entry did not pass is one
- * of a gate that ran the deep entries for the grace, and answers only such a
- * gate.
+ * when this gate runs them.
  */
 async function staleResult(
   project: Project,
@@ -621,9 +613,6 @@ async function staleResult(
   if (asked.deep && found.deep !== true) {
     return 'the deep entries did not run in it, and this gate runs them';
   }
-  if (found.pass && !asked.grace && found.entries.some((entry) => entry.status !== 'pass')) {
-    return 'a deep entry did not pass in it, which only a gate that runs the deep entries for gate.deep.grace leaves to the deep run';
-  }
   if (!found.pass) return undefined;
   if (left.length > 0) {
     const now = await entryStates(project, head, declared, { ...asked, deep: found.deep === true });
@@ -635,9 +624,17 @@ async function staleResult(
     }
   }
   const carried = controls.filter((entry) => entry.carried !== undefined);
-  if (carried.length === 0) return undefined;
-  const standing = await carriedControls(project, head, declared, false, { quiet: true });
-  const lost = carried.filter((entry) => !standing.has(entry.id)).map((entry) => entry.id);
+  const deferred = (found.notRun ?? []).filter((entry) => entry.state === 'deferred');
+  if (deferred.length > 0 && asked.deep) {
+    return 'it left controls to the deep run';
+  }
+  if (carried.length + deferred.length === 0) return undefined;
+  const defer = !asked.deep;
+  const now = await carriedControls(project, head, declared, false, { quiet: true, defer });
+  // One this gate would now leave to the deep run would not run in it either.
+  const lost = [...carried, ...deferred]
+    .map((entry) => entry.id)
+    .filter((id) => !now.carried.has(id) && !now.deferred.has(id));
   return lost.length === 0
     ? undefined
     : `${lost.join(', ')} ${lost.length === 1 ? 'was' : 'were'} not run in it, and ${lost.length === 1 ? 'its proof no longer stands' : 'their proofs no longer stand'}`;
@@ -652,8 +649,7 @@ async function staleResult(
 async function requireDeepFastForward(
   head: Head,
   deepRef: string | undefined,
-  options: GateOptions,
-  forced: boolean
+  options: GateOptions
 ): Promise<void> {
   if (
     deepRef === undefined ||
@@ -664,40 +660,12 @@ async function requireDeepFastForward(
   }
   throw new FireForgeError(
     'gate-deep-not-fast-forward',
-    `${DEEP_REF} is at ${deepRef}, which is not an ancestor of ${head.commit}` +
-      (forced ? ', and a deep run has been owed for longer than gate.deep.grace allows.' : '.'),
+    `${DEEP_REF} is at ${deepRef}, which is not an ancestor of ${head.commit}.`,
     {
       exitCode: ExitCode.GIT_ERROR,
       hint: `Gate a descendant of the commit of the last deep pass; --allow-rewrite moves ${DEEP_REF} here anyway.`,
     }
   );
-}
-
-/**
- * Whether this gate runs the deep entries: asked for, or a landing gate of a
- * commit for which a deep run has been owed for the project's grace or
- * longer; `status` is where the deep run stands for the commit, when that
- * could be read.
- *
- * @throws `gate-deep-not-fast-forward` (exit code 4) when the deep entries
- *   would run and the last deep pass is not an ancestor of the commit
- */
-async function deepScope(
-  head: Head,
-  deepRef: string | undefined,
-  options: GateOptions,
-  status: DeepStatus | undefined
-): Promise<{ deep: boolean; why?: string }> {
-  const forced = options.deep !== true && status?.forced === true;
-  if (options.deep !== true && !forced) return { deep: false };
-  await requireDeepFastForward(head, deepRef, options, forced);
-  if (!forced) return { deep: true };
-  const why =
-    `a deep run has been owed since ${status.owedSince ?? ''} ` +
-    `(${status.reasons.map((entry) => entry.detail).join('; ')}), ` +
-    `which is the ${status.grace ?? 0} day(s) of gate.deep.grace or longer`;
-  info(`This gate runs the deep entries too: ${why}.`);
-  return { deep: true, why };
 }
 
 /** Refuses a commit the verified commit is not an ancestor of, unless a rewrite was allowed. */
@@ -770,6 +738,7 @@ interface Running {
   asked: Asked;
   declaration: string;
   watch: RefWatch;
+  beside: boolean;
 }
 
 /**
@@ -821,12 +790,15 @@ async function partialRun(
 /** The full run: everything declared but what the commit does not owe and what a proof stands for. */
 async function fullRun(project: Project, head: Head, running: Running): Promise<Ran> {
   const { declared, options, asked, declaration } = running;
-  const notRun = leftOut(await entryStates(project, head, declared, asked));
-  announceLeftOut(notRun);
-  const out = new Set(notRun.map((entry) => entry.id));
+  const states = leftOut(await entryStates(project, head, declared, asked));
+  announceLeftOut(states);
+  const out = new Set(states.map((entry) => entry.id));
   const owed = declared.filter((entry) => !out.has(entry.id));
-  const carried = await carriedControls(project, head, owed, asked.allControls);
-  const entries = owed.filter((entry) => !carried.has(entry.id));
+  const { carried, deferred } = await carriedControls(project, head, owed, asked.allControls, {
+    defer: !asked.deep,
+  });
+  const notRun = [...states, ...deferred.values()];
+  const entries = owed.filter((entry) => !carried.has(entry.id) && !deferred.has(entry.id));
   const scope = { ...asked, fresh: options.fresh === true };
   const standing = await standingPasses(project, head, entries, scope);
   // Drop any same-commit feedback pass that predates a newer non-blocked failure recorded for this commit.
@@ -858,7 +830,7 @@ async function fullRun(project: Project, head: Head, running: Running): Promise<
     order: declared.map((entry) => entry.id),
     notRun,
     deep: asked.deep,
-    grace: asked.grace,
+    beside: running.beside,
     watch: running.watch,
   });
   return planned.resume === undefined ? report : { ...report, resume: planned.resume };
@@ -889,8 +861,8 @@ async function alreadyVerified(
 interface Turns {
   /** A deep run of the commit the verified ref was at: it moves the deep ref alone. */
   deepOnly: boolean;
-  /** It holds the turn of the deep ref, so it may run the deep entries. */
-  deepTurn: boolean;
+  /** Asked at each entry boundary: a reason to start no further entry for now. */
+  giveWay?: (() => Promise<string | undefined>) | undefined;
 }
 
 /**
@@ -925,37 +897,32 @@ async function judge(
   const read = await resolveRevision(repository, VERIFIED_REF, 'commit');
   const verified = turns.deepOnly ? await stillVerified(head, read) : read;
   const deepRef = await resolveRevision(repository, DEEP_REF, 'commit');
-  // Every gate that judges a commit keeps the time a deep run is first found owed for it. With
-  // gate.deep declared, a gate that cannot tell where the deep run stands stops: the grace is not
-  // something to switch off by an unreadable record.
-  const due = await deepStatus(project, head, { record: true }).catch((error: unknown) => {
-    if (project.config.gate?.deep !== undefined) throw error;
-    verbose(`Whether a deep run is owed was not read: ${toError(error).message}`);
-    return undefined;
-  });
   // A deep run of a verified commit still has the deep entries to run, until the deep ref is there too.
   if (verified === commit && (options.deep !== true || deepRef === commit)) {
     return alreadyVerified(project, head, deepRef);
   }
   await requireFastForward(head, verified, options);
-  // A grace that ran out after this gate chose its turns waits for the next gate, which holds the deep turn.
-  const graced = turns.deepTurn || due === undefined ? due : { ...due, forced: false };
-  const scoped = await deepScope(head, deepRef, options, graced);
+  const deep = options.deep === true;
+  if (deep) await requireDeepFastForward(head, deepRef, options);
   const asked: Asked = {
     verified,
     deepRef,
-    deep: scoped.deep,
+    deep,
     allLanes: options.allLanes === true,
     allControls: options.allControls === true,
-    grace: scoped.why !== undefined,
   };
   const declaration = await inputsHash(project);
-  const watch = watchRefs(head, { verified, deep: deepRef }, scoped.deep, turns.deepOnly);
-  const running = { declared, options, asked, declaration, watch };
+  const refs = watchRefs(head, { verified, deep: deepRef }, deep, turns.deepOnly);
+  const { giveWay } = turns;
+  const watch: RefWatch =
+    giveWay === undefined
+      ? refs
+      : { ...refs, check: async () => (await refs.check()) ?? (await giveWay()) };
+  const running = { declared, options, asked, declaration, watch, beside: turns.deepOnly };
   let report = await recordedRun(project, head, declared, { declaration, askedAt, options, asked });
   // A recorded result that ran the deep entries moves the deep ref like a run would: the same guard.
   if (report?.deepRan === true && report.entries.every((entry) => entry.status === 'pass')) {
-    await requireDeepFastForward(head, deepRef, options, false);
+    await requireDeepFastForward(head, deepRef, options);
   }
   if (report === undefined) {
     // Every control or lane, or the deep entries, were asked for: no shorter run that leaves some out.
@@ -967,12 +934,7 @@ async function judge(
         ? await fullRun(project, head, running)
         : await partialRun(project, head, running, light);
   }
-  return conclude(
-    project,
-    head,
-    { verified, deepRef, why: scoped.why, watch, deepOnly: turns.deepOnly },
-    report
-  );
+  return conclude(project, head, { verified, deepRef, watch, deepOnly: turns.deepOnly }, report);
 }
 
 /** Says, before a run, which declared entries it leaves out. */
@@ -1011,9 +973,7 @@ async function unsavedScenes(
 /**
  * What follows the move of the verified ref. What the lanes of the commit
  * showed is what later commits are compared with, and the deep ref moves when
- * the deep entries passed as well. In a gate that ran them for the grace and
- * leaves the deep run owed, the scenes of the deep lanes are not stored: they
- * become a baseline only with the deep pass that accepts them.
+ * the deep entries passed as well.
  *
  * @returns The commit the deep ref is at
  */
@@ -1021,14 +981,11 @@ async function settle(
   project: Project,
   head: Head,
   deepRef: string | undefined,
-  ran: { entries: readonly GateEntry[]; full: boolean; grace: boolean; deepPass: boolean }
+  ran: { entries: readonly GateEntry[]; full: boolean; deepRan: boolean }
 ): Promise<string | undefined> {
-  if (ran.full) {
-    const stored = counted(project, ran.entries, ran.grace && !ran.deepPass);
-    await storeVerifiedScenes(project, head.commit, stored);
-  }
+  if (ran.full) await storeVerifiedScenes(project, head.commit, ran.entries);
   // Only after the verified ref: the deep ref never names a commit that is not verified.
-  return ran.deepPass && (await recordDeepPass(head, deepRef)) ? head.commit : deepRef;
+  return ran.deepRan && (await recordDeepPass(head, deepRef)) ? head.commit : deepRef;
 }
 
 /**
@@ -1056,9 +1013,7 @@ async function leftBehind(
  * What the entries come to: `failed` when one is not a pass, `pending` while
  * an acceptance the commit owes is not recorded, and otherwise `verified`
  * once the ref has moved to the commit. A verified gate that ran the deep
- * entries then moves the deep ref as well. In a gate that ran them only for
- * the grace (`refs.why`), the landing entries and acceptances decide all of
- * that, and the deep ref moves when the deep ones passed and are recorded too.
+ * entries then moves the deep ref as well.
  */
 async function conclude(
   project: Project,
@@ -1066,7 +1021,6 @@ async function conclude(
   refs: {
     verified: string | undefined;
     deepRef: string | undefined;
-    why: string | undefined;
     watch: RefWatch;
     /** A deep run of a verified commit: it moves the deep ref alone. */
     deepOnly: boolean;
@@ -1077,22 +1031,17 @@ async function conclude(
   const moved = await leftBehind(watch, report.entries);
   const identity = { commit: head.commit, tree: head.tree };
   const owed = await owedFor(project);
-  const grace = refs.why !== undefined;
-  const pass = counted(project, report.entries, grace).every((entry) => entry.status === 'pass');
-  // In a gate that passed, only a deep entry it judged apart can be anything else.
-  const red = pass ? report.entries.filter((e) => e.status !== 'pass').map((e) => e.id) : [];
+  const pass = report.entries.every((entry) => entry.status === 'pass');
   // A lane's comparison made earlier names the baseline that applied then; the one that applies now decides.
   const full = report.basis === 'run' || report.basis === 'recorded';
   const refreshed = pass && full ? await refreshScenes(project, head, report.entries) : undefined;
   const entries = refreshed?.entries ?? report.entries;
   const lostScenes = refreshed === undefined ? [] : await unsavedScenes(project, head, refreshed);
   const { notRun = [], deepRan = false, ...ran } = { ...report, entries };
-  const deepAt = (commit: string | undefined, accept: string[] = []): GateReport['deep'] => ({
+  const deepAt = (commit: string | undefined): GateReport['deep'] => ({
     ran: deepRan,
-    ...(deepRan && refs.why !== undefined ? { why: refs.why } : {}),
     ...(commit === undefined ? {} : { commit }),
-    ...(red.length === 0 ? {} : { red }),
-    ...(accept.length === 0 ? {} : { accept }),
+    ...(refs.deepOnly ? { alone: true } : {}),
   });
   const base = { pass, ...identity, owed, notRun, ...ran };
   if (!pass) {
@@ -1106,9 +1055,9 @@ async function conclude(
     };
   }
   // A commit whose product code is the verified commit's shows a person nothing the verified commit did not.
-  const { notOwed, reopened, unsaved, ...state } =
+  const { pending, notOwed, reopened, unsaved } =
     report.basis === 'documents' || report.basis === 'controls'
-      ? { pending: [], notOwed: [], reopened: [], unsaved: [], onDeep: [] }
+      ? { pending: [], notOwed: [], reopened: [], unsaved: [] }
       : await acceptanceState(project, head, verified ?? null, {
           deep: deepRan,
           deepRef: deepRef ?? null,
@@ -1119,11 +1068,8 @@ async function conclude(
     info(`Acceptance "${entry.id}" was recorded for this tree and is owed again: ${entry.why}.`);
   }
   for (const entry of unsaved) info(`Acceptance "${entry.id}" is owed: ${entry.why}.`);
-  // For the grace, an acceptance that stands on a deep entry is owed for the deep ref, as in a deep run.
-  const accept = grace ? state.onDeep : [];
-  const pending = state.pending.filter((id) => !accept.includes(id));
   if (pending.length > 0) {
-    return { outcome: 'pending', pending, notOwed, deep: deepAt(deepRef, accept), ...base };
+    return { outcome: 'pending', pending, notOwed, deep: deepAt(deepRef), ...base };
   }
   // The one place the verified ref moves: compare-and-swap against what it held when the gate
   // started, or the ancestor of the commit it advanced to since.
@@ -1135,14 +1081,8 @@ async function conclude(
       { exitCode: ExitCode.GIT_ERROR, hint: 'Run "fireforge gate" again.' }
     );
   }
-  const deepPass = deepRan && red.length === 0 && accept.length === 0;
-  const deepNow = await settle(project, head, watch.expected(DEEP_REF), {
-    entries,
-    full,
-    grace,
-    deepPass,
-  });
-  return { outcome: 'verified', pending, notOwed, deep: deepAt(deepNow, accept), ...base };
+  const deepNow = await settle(project, head, watch.expected(DEEP_REF), { entries, full, deepRan });
+  return { outcome: 'verified', pending, notOwed, deep: deepAt(deepNow), ...base };
 }
 
 /** How often the verified ref is swapped when it advanced on the way to the commit in between. */
@@ -1166,16 +1106,47 @@ async function swapVerified(head: Head, watch: RefWatch): Promise<boolean> {
 }
 
 /**
- * Whether a gate that holds the verified turn may run the deep entries, and
- * so takes the deep turn as well: asked for, or the grace has run out. A
- * state that cannot be read takes the turn.
+ * A deep run of the commit the verified ref is at, which holds up nobody:
+ * where `yieldToGate` of `host.json` is on, it starts no further entry once a
+ * landing gate of the repository is at work, gives its workspaces and its
+ * turn back, and goes on with what is left when that gate has ended. What it
+ * passed until then stands, as after any run that judged nothing red. Asked
+ * to run everything anew (`--fresh`, `--all-controls`) it does not give way:
+ * going on would take the earlier passes it was asked not to take.
+ *
+ * @param project - The project
+ * @param commit - The gated commit
+ * @param options - Of the gate
+ * @param askedAt - When the gate was started (ISO)
+ * @param run - One stretch of the run, under the turn of the deep ref, and
+ *   since when a recorded result answers it
+ * @throws `gate-tree-moved` (exit code 14) when the checkout moved while it waited
  */
-async function runsDeep(project: Project, head: Head, options: GateOptions): Promise<boolean> {
-  if (options.deep === true) return true;
-  return deepStatus(project, head).then(
-    (status) => status.forced,
-    () => true
-  );
+async function deepBesideLandings(
+  project: Project,
+  commit: string,
+  options: GateOptions,
+  askedAt: string,
+  run: (since: string, giveWay?: Turns['giveWay']) => Promise<GateReport>
+): Promise<GateReport> {
+  if (options.fresh === true || options.allControls === true) return run(askedAt);
+  let since = askedAt;
+  for (;;) {
+    await waitForHostCapacity(project, { waitMs: options.waitMs, label: 'deep run' });
+    // Before anything the last stretch recorded is touched.
+    await requireUnmoved(project, commit);
+    const landing = { seen: false };
+    const report = await run(since, async () => {
+      landing.seen ||= await landingAtWork(project);
+      return landing.seen ? 'a landing gate is at work' : undefined;
+    });
+    // What this stretch records is gone on from, not reported as another gate's result.
+    since = new Date().toISOString();
+    const has = (status: GateEntry['status']): boolean =>
+      report.entries.some((entry) => entry.status === status);
+    if (!landing.seen || !has('skipped') || has('fail')) return report;
+    info('The deep run gives way to a landing gate, and goes on once that gate has ended.');
+  }
 }
 
 /**
@@ -1227,16 +1198,13 @@ export async function runGate(project: Project, options: GateOptions = {}): Prom
     return withLockPriority('high', () =>
       withGateRun(project, head.commit, options.waitMs, async () => {
         const verified = await resolveRevision(head.repository, VERIFIED_REF, 'commit');
-        // A gate of the verified commit that runs no deep entry moves nothing and waits for no turn.
-        if (verified === head.commit && options.deep !== true) {
-          return alreadyVerified(
-            project,
-            head,
-            await resolveRevision(head.repository, DEEP_REF, 'commit')
-          );
+        const deepRef = await resolveRevision(head.repository, DEEP_REF, 'commit');
+        // A gate with no ref to move waits for no turn.
+        if (verified === head.commit && (options.deep !== true || deepRef === head.commit)) {
+          return alreadyVerified(project, head, deepRef);
         }
-        const judged = async (turns: Turns): Promise<GateReport> => {
-          const report = await judge(project, head, declared, options, { askedAt, turns });
+        const judged = async (turns: Turns, since = askedAt): Promise<GateReport> => {
+          const report = await judge(project, head, declared, options, { askedAt: since, turns });
           if (report.outcome !== 'verified' || report.basis === 'already-verified') return report;
           if (turns.deepOnly) return report;
           const reached = await reachedGates(project, head, options.env);
@@ -1244,18 +1212,15 @@ export async function runGate(project: Project, options: GateOptions = {}): Prom
         };
         // The refs are read once the turns are held, so a move by a gate waited for is judged.
         if (options.deep === true && verified === head.commit) {
-          return withGateTurn(project, head, [DEEP_REF], turn, () =>
-            judged({ deepOnly: true, deepTurn: true })
+          return deepBesideLandings(project, head.commit, options, askedAt, (since, giveWay) =>
+            withGateTurn(project, head, [DEEP_REF], turn, () =>
+              judged({ deepOnly: true, giveWay }, since)
+            )
           );
         }
-        return withGateTurn(project, head, [VERIFIED_REF], turn, async () => {
-          if (!(await runsDeep(project, head, options))) {
-            return judged({ deepOnly: false, deepTurn: false });
-          }
-          return withGateTurn(project, head, [DEEP_REF], turn, () =>
-            judged({ deepOnly: false, deepTurn: true })
-          );
-        });
+        const refs: readonly GateRef[] =
+          options.deep === true ? [VERIFIED_REF, DEEP_REF] : [VERIFIED_REF];
+        return withGateTurn(project, head, refs, turn, () => judged({ deepOnly: false }));
       })
     );
   });

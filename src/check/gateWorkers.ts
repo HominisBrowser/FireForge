@@ -78,6 +78,8 @@ export interface ControlRun extends SpareRun {
     session: ControlSession,
     waveBatch?: ControlWaveBatch
   ) => Promise<GateEntry>;
+  /** Why the run starts nothing further, or undefined while it does. */
+  halted?: () => Promise<string | undefined>;
   /** Commits provisional passing entries of a verified overlay wave as one batch. */
   commitWave?: (entries: readonly GateEntry[]) => Promise<void>;
   /** Persists a rewritten control entry when post-wave verification invalidates an earlier pass. */
@@ -311,7 +313,8 @@ async function prove(worker: Worker, options: ControlRun): Promise<void> {
       worker.workspace,
       plans,
       worker.session,
-      waitMs === undefined ? {} : { waitMs }
+      waitMs === undefined ? {} : { waitMs },
+      options.halted
     );
   } catch (error: unknown) {
     // An interrupt ends the gate: no control is applied after it.

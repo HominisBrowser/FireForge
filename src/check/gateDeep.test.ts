@@ -16,11 +16,9 @@ import { DEEP_REF } from './record.js';
 const STATE_REF = 'refs/fireforge/deep-state';
 
 const hook = vi.hoisted(() => ({
-  beforeTransaction: undefined as (() => Promise<void>) | undefined,
   blobsFail: false,
 }));
 
-// A seam between a status's write of the blob and the transaction that points the ref at it.
 vi.mock('../git/objects.js', async (original) => {
   const real = await original<typeof import('../git/objects.js')>();
   return {
@@ -30,29 +28,15 @@ vi.mock('../git/objects.js', async (original) => {
   };
 });
 
-vi.mock('../git/refs.js', async (original) => {
-  const real = await original<typeof import('../git/refs.js')>();
-  return {
-    ...real,
-    updateRefs: async (...args: Parameters<typeof real.updateRefs>) => {
-      const run = hook.beforeTransaction;
-      hook.beforeTransaction = undefined;
-      await run?.();
-      return real.updateRefs(...args);
-    },
-  };
-});
-
 const dir = useTempDir();
 
 beforeEach(() => {
-  hook.beforeTransaction = undefined;
   hook.blobsFail = false;
 });
 
 const project = (repo: string): Project =>
   ({
-    config: { gate: { deep: { grace: 7 } } },
+    config: { gate: { deep: { commits: 0 } } },
     paths: { config: join(repo, 'fireforge.json') },
   }) as unknown as Project;
 
@@ -79,24 +63,10 @@ async function stateRef(repo: string, content: string): Promise<string> {
 }
 
 describe('the record of the deep run', () => {
-  it('starts one where none exists, and keeps the time a run was first found owed', async () => {
-    const { repo, head } = await setup();
-    const first = await deepStatus(project(repo), head, { record: true });
-    expect(first).toMatchObject({ owed: true, forced: false });
-    const blob = await resolveRevision(repo, STATE_REF);
-    expect(blob).toBeDefined();
-    const again = await deepStatus(project(repo), head, { record: true });
-    expect(again.owedSince).toBe(first.owedSince);
-  });
-
   it.each([
     ['is not JSON', () => 'not json'],
     ['is of another version', () => JSON.stringify({ version: 2 })],
-    ['has the wrong shape', () => JSON.stringify({ version: 1, owed: { since: 5 } })],
-    [
-      'holds a time that is not a date',
-      () => JSON.stringify({ version: 1, owed: { since: 'yesterday', deep: null } }),
-    ],
+    ['has the wrong shape', () => JSON.stringify({ version: 1, passed: { at: 5 } })],
     [
       'holds a pass time that is not a date',
       () => JSON.stringify({ version: 1, passed: { commit: 'a'.repeat(40), at: 'never' } }),
@@ -104,7 +74,7 @@ describe('the record of the deep run', () => {
   ])('is an error, and is left as it is, when the record %s', async (_why, content) => {
     const { repo, head } = await setup();
     const blob = await stateRef(repo, content());
-    await expect(deepStatus(project(repo), head, { record: true })).rejects.toMatchObject({
+    await expect(deepStatus(project(repo), head)).rejects.toMatchObject({
       code: 'gate-deep-state-unreadable',
     });
     expect(await resolveRevision(repo, STATE_REF)).toBe(blob);
@@ -114,38 +84,26 @@ describe('the record of the deep run', () => {
     const { repo, head } = await setup();
     const blob = await stateRef(repo, JSON.stringify({ version: 1 }));
     await rm(join(repo, '.git', 'objects', blob.slice(0, 2), blob.slice(2)));
-    await expect(deepStatus(project(repo), head, { record: true })).rejects.toMatchObject({
+    await expect(deepStatus(project(repo), head)).rejects.toMatchObject({
       code: 'gate-deep-state-unreadable',
     });
+  });
+
+  it('is read with keys it does not know', async () => {
+    const { repo, head } = await setup();
+    await updateRef(repo, DEEP_REF, head.commit);
+    const passed = { commit: head.commit, at: '2026-01-02T03:04:05.000Z' };
+    await stateRef(repo, JSON.stringify({ version: 1, passed, owed: { since: 'x' } }));
+    expect(await deepStatus(project(repo), head)).toMatchObject({ passedAt: passed.at });
   });
 
   it('is replaced by a deep pass, which is how an unreadable one is repaired', async () => {
     const { repo, head } = await setup();
     await stateRef(repo, 'not json');
     expect(await recordDeepPass(head, undefined)).toBe(true);
-    const status = await deepStatus(project(repo), head, { record: true });
+    const status = await deepStatus(project(repo), head);
     expect(status).toMatchObject({ commit: head.commit, owed: false });
   });
-
-  it('is not written for a deep commit the deep ref has left since the time was computed', async () => {
-    const { repo, head } = await setup();
-    // Another pass moves the deep ref between this status computing the time and writing it.
-    hook.beforeTransaction = async () => {
-      await updateRef(repo, DEEP_REF, head.commit, { expect: null });
-    };
-    const status = await deepStatus(project(repo), head, { record: true });
-    expect(status.owed).toBe(true);
-    expect(await resolveRevision(repo, STATE_REF)).toBeUndefined();
-  });
-
-  it('is an error, with a grace, when the time a run was first found owed cannot be kept', async () => {
-    const { repo, head } = await setup();
-    await mkdir(join(repo, '.git', 'refs', 'fireforge'), { recursive: true });
-    await writeFile(join(repo, '.git', 'refs', 'fireforge', 'deep-state.lock'), '');
-    await expect(deepStatus(project(repo), head, { record: true })).rejects.toMatchObject({
-      code: 'git-failed',
-    });
-  }, 20_000);
 });
 
 describe('recordDeepPass', () => {

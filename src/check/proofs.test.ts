@@ -54,9 +54,12 @@ const FURNACE = JSON.stringify({
 });
 
 /** A committed source-mode project declaring two controls: one on an owned file, one on a component. */
-async function fixture(controls: readonly object[] = [CONTROL, CHIP]): Promise<SourceFixture> {
+async function fixture(
+  controls: readonly object[] = [CONTROL, CHIP],
+  gate: object = {}
+): Promise<SourceFixture> {
   const made = await createSourceFixture(dir(), {
-    config: { gate: { documents: ['docs/**'], controls } },
+    config: { gate: { documents: ['docs/**'], controls, ...gate } },
   });
   await made.write({
     'furnace.json': FURNACE,
@@ -189,6 +192,44 @@ describe('controlStandings', () => {
     expect(await owedIds(f)).toEqual(['chip:tree-changed']);
   });
 
+  it('defers a control owed only for what it shares, and none whose own diff, test or patched file changed', async () => {
+    const f = await fixture();
+    const deferred = async (): Promise<string[]> =>
+      (await owedControls(await f.load(), await head(f.root))).map(
+        (entry) => `${entry.id}:${entry.reason}${entry.deferred === true ? ':deferred' : ''}`
+      );
+    // Never caught: there is no proof the change could leave untouched.
+    expect(await deferred()).toEqual(['manifest:never-run', 'chip:never-run']);
+    await ran(await f.load(), CONTROL);
+    await ran(await f.load(), CHIP);
+    const change = async (files: Record<string, string>): Promise<string[]> => {
+      await f.write(files);
+      await f.commit(Object.keys(files).join(', '));
+      return deferred();
+    };
+    const headOnly = await change({ 'src/browser/test/head.js': '// head, edited\n' });
+    expect(headOnly).toEqual(['manifest:tree-changed:deferred']);
+    // A deep run that does not catch it leaves it owed, and still not to a landing.
+    await ran(await f.load(), CONTROL, 'missed');
+    expect(await deferred()).toEqual(['manifest:missed:deferred']);
+    // Once its own test changes as well, the change affects it directly, the miss included.
+    const own = await change({ 'src/browser/test/browser_manifest.js': '// test, edited\n' });
+    expect(own).toEqual(['manifest:missed']);
+    await ran(await f.load(), CONTROL);
+    expect(await change({ 'src/browser/manifest.txt': 'first\nsecond\nthird\n' })).toEqual([
+      'manifest:tree-changed',
+    ]);
+    await ran(await f.load(), CONTROL);
+    // The file of a component a diff patches is as direct as one under the source root.
+    expect(await change({ 'components/custom/moz-chip/moz-chip.css': 'a\nmore\n' })).toEqual([
+      'chip:tree-changed',
+    ]);
+    await ran(await f.load(), CHIP);
+    expect(await change({ 'components/custom/moz-chip/moz-chip.mjs': '// new\n' })).toEqual([
+      'chip:tree-changed:deferred',
+    ]);
+  });
+
   it('owes a control whose diff or declaration changed, whatever proof there is', async () => {
     const f = await fixture();
     await ran(await f.load(), CONTROL);
@@ -233,6 +274,7 @@ describe('controlStandings', () => {
           'its inputs changed since it was last seen caught: components/custom/moz-chip/moz-chip.ftl',
         inputs: [{ path: 'components/custom/moz-chip/moz-chip.ftl' }],
         inputCount: 1,
+        deferred: true,
       },
     ]);
     await ran(await f.load(), CHIP);
@@ -440,6 +482,7 @@ describe('controlStandings', () => {
           'its inputs changed since it was last seen caught: components/custom/moz-chip/moz-chip.css',
         inputs: [{ path: 'components/custom/moz-chip/moz-chip.css' }],
         inputCount: 1,
+        deferred: true,
       },
     ]);
   });
@@ -632,12 +675,33 @@ describe('controlStandings', () => {
     expect(recorded.runs.at(-1)?.against).toEqual({ engine: 'engine-tree' });
   });
 
+  it('defers no control an acceptance names as evidence, unless it is a deep one', async () => {
+    const f = await fixture([CONTROL, { ...CONTROL, id: 'nightly', deep: true }], {
+      acceptance: [
+        { id: 'look', reason: 'Look at it', evidence: ['control:manifest', 'control:nightly'] },
+      ],
+    });
+    await ran(await f.load(), CONTROL);
+    await ran(await f.load(), { ...CONTROL, id: 'nightly' });
+    await f.write({ 'src/browser/test/head.js': '// head, edited\n' });
+    await f.commit('a support file of the test');
+    const owed = await owedControls(await f.load(), await head(f.root));
+    expect(owed.map(({ id, deferred }) => [id, deferred])).toEqual([
+      ['manifest', undefined],
+      ['nightly', true],
+    ]);
+  });
+
   it('lets a newer run here that was not caught outweigh an older proof', async () => {
     const f = await fixture();
     await ran(await f.load(), CONTROL);
     await ran(await f.load(), CHIP);
     await ran(await f.load(), CONTROL, 'missed');
     expect(await owedIds(f)).toEqual(['manifest:missed']);
+    // Without a committed tree to compare with, nothing says the miss is not of the change at hand.
+    const [uncommitted] = await owedControls(await f.load(), undefined);
+    expect(uncommitted).toMatchObject({ id: 'manifest', reason: 'missed' });
+    expect(uncommitted).not.toHaveProperty('deferred');
     await ran(await f.load(), CONTROL);
     expect(await owedIds(f)).toEqual([]);
   });
@@ -1002,6 +1066,7 @@ describe('controlStandings and the directory of the test', () => {
         detail: `its inputs changed since it was last seen caught: ${path}`,
         inputs: [{ path }],
         inputCount: 1,
+        deferred: true,
       },
       {
         id: 'beside',
@@ -1009,6 +1074,7 @@ describe('controlStandings and the directory of the test', () => {
         detail: `its inputs changed since it was last seen caught: ${path}`,
         inputs: [{ path }],
         inputCount: 1,
+        deferred: true,
       },
     ]);
     await proveAgain(f);

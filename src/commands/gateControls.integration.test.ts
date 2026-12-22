@@ -244,16 +244,19 @@ describe('fireforge gate and the baseline of a control', () => {
     const red = await cli(project, 'gate', '--json');
     expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
     expect(entry(red, 'lane:a')).toMatchObject({ status: 'fail' });
-    // The control ran the file itself, found it red without the mutation, and applied nothing.
-    expect(entry(red, 'control:one')).toMatchObject({
+    expect(entry(red, 'control:one')).toMatchObject({ status: 'skipped' });
+    const run = join(project.root, '.fireforge', 'gate', String(json(red)['commit']));
+    expect(await exists(join(run, 'lane-a', 'green.json'))).toBe(false);
+    expect(await exists(join(run, 'lane-b', 'green.json'))).toBe(true);
+
+    // Asked for on its own, the control runs the file itself, finds it red without the mutation, and applies nothing.
+    const alone = await cli(project, 'gate', '--lane', 'control:one', '--json');
+    expect(alone.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(entry(alone, 'control:one')).toMatchObject({
       status: 'fail',
       control: 'baseline-red',
       baseline: 'run',
     });
-    expect(entry(red, 'control:two')).toMatchObject({ control: 'caught', baseline: 'lane:b' });
-    const run = join(project.root, '.fireforge', 'gate', String(json(red)['commit']));
-    expect(await exists(join(run, 'lane-a', 'green.json'))).toBe(false);
-    expect(await exists(join(run, 'lane-b', 'green.json'))).toBe(true);
     expect(
       await readFile(join(project.engine, SYNTHETIC_FIREFOX_PATHS.browserScript), 'utf8')
     ).toBe(BASELINE);

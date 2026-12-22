@@ -62,6 +62,13 @@ describe('control labels', () => {
     expect(matchesLabel(mochitest, 'the guard')).toBe(false);
   });
 
+  it('matches a message by its first line when the details follow on the next ones', () => {
+    const listed = { ...browserTask, message: 'every label fits its tile\n  menu: 12px over\n' };
+    expect(matchesLabel(listed, 'every label fits its tile')).toBe(true);
+    expect(matchesLabel(listed, 'every label')).toBe(false);
+    expect(matchesLabel(listed, 'menu: 12px over')).toBe(false);
+  });
+
   it('matches a browser red by its test function or by its assertion message', () => {
     expect(matchesLabel(browserTask, 'test_the_overlay_reaches_the_edges')).toBe(true);
     expect(matchesLabel(browserTask, 'the overlay reaches all three inner edges')).toBe(true);
@@ -88,7 +95,7 @@ describe('control labels', () => {
     ).toBe(true);
     expect(
       judgeLabels(['the overlay reaches all three inner edges'], [browserTask, second])
-    ).toMatchObject({ matched: false, unrelated: [second] });
+    ).toMatchObject({ matched: true, unrelated: [second] });
   });
 
   it('names the reds of each file, and says why a later xpcshell label cannot go red', () => {
@@ -131,10 +138,10 @@ describe('control labels', () => {
     );
   });
 
-  it('needs every label met and every red named', () => {
+  it('needs every label met, and lists the reds no label names', () => {
     expect(judgeLabels(['the stream settled'], [xpcshell]).matched).toBe(true);
     expect(judgeLabels(['the stream settled'], [xpcshell, mochitest])).toMatchObject({
-      matched: false,
+      matched: true,
       unrelated: [mochitest],
     });
     expect(judgeLabels(['elsewhere'], [xpcshell])).toMatchObject({
@@ -144,7 +151,7 @@ describe('control labels', () => {
     expect(judgeLabels([], []).matched).toBe(false);
   });
 
-  it('accepts a red an allowed label names, and requires none of the allowed labels', () => {
+  it('leaves a red an allowed label names out of the unrelated ones, and requires none of them', () => {
     // The second red is named by an allowed label: nothing is unrelated.
     expect(judgeLabels(['the stream settled'], [xpcshell, mochitest], ['the guard holds'])).toEqual(
       { matched: true, missing: [], unrelated: [] }
@@ -160,14 +167,17 @@ describe('control labels', () => {
     });
     // Allowed labels alone prove nothing.
     expect(judgeLabels([], [xpcshell], ['the stream settled']).matched).toBe(false);
-    // A red no list names is still held against the control.
+    // A red no list names is reported and refuses nothing.
     expect(
       judgeLabels(['the stream settled'], [xpcshell, mochitest, browserTask], ['the guard holds'])
-    ).toMatchObject({ matched: false, unrelated: [browserTask] });
+    ).toMatchObject({ matched: true, unrelated: [browserTask] });
     expect(
       labelRefusal(['the stream settled'], run([xpcshell, browserTask]), ['the guard holds'])
+    ).toBeUndefined();
+    expect(
+      labelRefusal(['the stream closed'], run([xpcshell, browserTask]), ['the guard holds'])
     ).toBe(
-      'expected "the stream settled" (allowed besides: "the guard holds"); the run was red at ' +
+      'expected "the stream closed" (allowed besides: "the guard holds"); the run was red at ' +
         '"test_wire_three_streams" (assertion "the stream settled - false == true"), ' +
         '"test_the_overlay_reaches_the_edges" (assertion "the overlay reaches all three inner edges - Got 2, expected 3")'
     );
@@ -217,11 +227,11 @@ describe('control labels', () => {
     });
     // Bare "*" or whitespace-only prefix "*" does not match arbitrary failures.
     expect(judgeLabels(['the stream settled'], [xpcshell, tripwire], ['*'])).toMatchObject({
-      matched: false,
+      matched: true,
       unrelated: [tripwire],
     });
     expect(judgeLabels(['the stream settled'], [xpcshell, tripwire], ['  *'])).toMatchObject({
-      matched: false,
+      matched: true,
       unrelated: [tripwire],
     });
   });
@@ -300,7 +310,7 @@ describe('what a mutated run holds beyond its failing assertions', () => {
     expect(labelRefusal(['the guard holds'], run)).toBeUndefined();
     expect(labelRefusal(['the guard holds'], run, ['a later red'])).toBeUndefined();
     expect(unaccounted(['the guard holds'], run)).toBe(
-      'expected "the guard holds" and nothing else; besides its failing assertions the run had a/browser_crash.js ended CRASH'
+      'expected "the guard holds" to go red in a run that ends; besides its failing assertions the run had a/browser_crash.js ended CRASH'
     );
   });
 
@@ -308,7 +318,7 @@ describe('what a mutated run holds beyond its failing assertions', () => {
     const timeout = { assertion: 'the wait', status: 'TIMEOUT', expected: 'PASS' };
     const run = mutatedRun([{ ...failing, expected: 'OK', failures: [mochitest, timeout] }]);
     expect(unaccounted(['the guard holds'], run)).toBe(
-      'expected "the guard holds" and nothing else; besides its failing assertions the run had a/browser_focus.js with "the wait" ending TIMEOUT'
+      'expected "the guard holds" to go red in a run that ends; besides its failing assertions the run had a/browser_focus.js with "the wait" ending TIMEOUT'
     );
   });
 
@@ -380,7 +390,7 @@ describe('what a mutated run holds beyond its failing assertions', () => {
       failures: [],
     };
     expect(unaccounted(['x'], mutatedRun([hung], 'crash'))).toBe(
-      'expected "x" and nothing else; besides its failing assertions the run had a/browser_hang.js timed out'
+      'expected "x" to go red in a run that ends; besides its failing assertions the run had a/browser_hang.js timed out'
     );
   });
 

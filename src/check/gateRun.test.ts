@@ -468,7 +468,8 @@ describe('checkAndRun: the check beside the build and the entries', () => {
   /** Runs `entries` with the gate's check, in `w1` alone. */
   const run = (
     entries: readonly Declared[],
-    recorder: RunRecorder
+    recorder: RunRecorder,
+    more: Partial<Pick<RunContext, 'source'>> = {}
   ): ReturnType<typeof checkAndRun> => {
     const where = {
       ...project,
@@ -482,6 +483,7 @@ describe('checkAndRun: the check beside the build and the entries', () => {
         waitMs: undefined,
         source: 'feedback',
         recorder,
+        ...more,
       },
       dir()
     );
@@ -580,17 +582,68 @@ describe('checkAndRun: the check beside the build and the entries', () => {
     expect(seen.indexOf('end check')).toBeLessThan(seen.indexOf('begin control:c'));
   });
 
-  it('runs every entry under a red check, which is the check`s red alone', async () => {
+  it('runs every lane under a red check, and starts no control of a gate', async () => {
     state.check = () => Promise.resolve(red);
     const started: string[] = [];
     const ran = await run(
-      [entry('lane:a', started), entry('control:c', started)],
-      recording().recorder
+      [entry('lane:a', started), entry('control:c', started), entry('run:smoke', started)],
+      recording().recorder,
+      { source: 'gate' }
     );
     expect(ran.checked).toMatchObject({ id: 'check', status: 'fail', detail: 'failed: lint' });
     expect(ran.check).toMatchObject({ pass: false });
-    expect(ran.entries.map((ended) => ended.status)).toEqual(['pass', 'pass', 'pass']);
-    expect(started).toEqual(['lane:a', 'control:c']);
+    expect(ran.entries.map((ended) => [ended.id, ended.status])).toEqual([
+      ['build', 'pass'],
+      ['lane:a', 'pass'],
+      ['control:c', 'skipped'],
+      ['run:smoke', 'pass'],
+    ]);
+    expect(result(ran.entries, 'control:c')?.detail).toBe('not started: check is red');
+    expect(started).toEqual(['lane:a', 'run:smoke']);
+  });
+
+  it('starts no control of a gate after a red lane, and names every red one', async () => {
+    const fails = (more: Partial<Judged> = {}): Partial<Declared> => ({
+      run: () => Promise.resolve({ pass: false, detail: 'red', tree: 'tree', ...more }),
+    });
+    state.check = () => Promise.resolve(green);
+    const lines: string[] = [];
+    configureLog({ write: (text) => lines.push(text) });
+    const started: string[] = [];
+    const entries = [
+      entry('lane:a', started, fails()),
+      entry('lane:b', started),
+      entry('lane:c', started, fails()),
+      entry('control:c', started),
+    ];
+    const ran = await run(entries, recording().recorder, { source: 'gate' });
+    expect(result(ran.entries, 'control:c')).toMatchObject({
+      status: 'skipped',
+      detail: 'not started: lane:a, lane:c are red',
+    });
+    expect(lines.join('')).toContain('Gate: the controls are not started: lane:a, lane:c are red.');
+    expect(started).toEqual(['lane:b']);
+
+    // An entry that could not judge the commit does not stop them.
+    started.length = 0;
+    const blocked = entry('lane:a', started, fails({ blocked: 'inconclusive' }));
+    await run([blocked, entry('control:c', started)], recording().recorder, { source: 'gate' });
+    expect(started).toEqual(['control:c']);
+    // A feedback run does what it was asked to do.
+    started.length = 0;
+    await run(entries, recording().recorder);
+    expect(started).toEqual(['lane:b', 'control:c']);
+  });
+
+  it('starts no control of a gate whose check threw', async () => {
+    state.check = () => Promise.reject(new Error('the check could not run'));
+    const started: string[] = [];
+    await expect(
+      run([entry('lane:a', started), entry('control:c', started)], recording().recorder, {
+        source: 'gate',
+      })
+    ).rejects.toThrow('the check could not run');
+    expect(started).toEqual(['lane:a']);
   });
 
   it('throws what the check threw only once the entries at work have ended', async () => {

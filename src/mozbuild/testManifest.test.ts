@@ -132,6 +132,9 @@ describe('queries', () => {
   });
 
   it('ignores every other key', () => {
+    expect(
+      supportEntries(MANIFEST, 'head = "head.js ../shared/head.js"').map((e) => e.entry)
+    ).toEqual(['head.js', '../shared/head.js']);
     expect(supportEntries(MANIFEST, 'generated-files = ["x"]\nskip-if = ["y"]')).toEqual([]);
   });
 
@@ -232,7 +235,7 @@ describe('installedPaths', () => {
       )
     ).toEqual({ paths: ['head.js', 'data/*'], unread: false });
     expect(installedPaths(MANIFEST, lines('support-files = []', 'head = ""'))).toEqual({
-      paths: [''],
+      paths: [],
       unread: false,
     });
   });

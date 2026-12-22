@@ -861,7 +861,7 @@ describe('fireforge gate and negative controls', () => {
     expect(lanes.stderr).toContain('The gate declares no "lane:*"');
   }, 120_000);
 
-  it('accepts a red a declared control allows, and holds the same red against a control that does not', async () => {
+  it('catches a control whose mutation reddens more than it expects, and reports the red it did not name', async () => {
     const both = {
       diff: 'tools/both.diff',
       test: TEST_PATHS.browserDir,
@@ -882,27 +882,18 @@ describe('fireforge gate and negative controls', () => {
     await commitAll(project.root, 'a mutation that reddens two files');
 
     const ran = await cli(project, 'gate', '--lane', 'control:*', '--json');
-    expect(ran.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(ran.exitCode).toBe(ExitCode.SUCCESS);
     expect(entry(ran, 'control:lenient')).toMatchObject({ status: 'pass', control: 'caught' });
-    expect(entry(ran, 'control:strict')).toMatchObject({
-      status: 'fail',
-      control: 'wrong-red',
-      detail: expect.stringContaining('expected "one holds"; the run was red at') as string,
-    });
+    expect(entry(ran, 'control:strict')).toMatchObject({ status: 'pass', control: 'caught' });
     const recorded = JSON.parse(
       await readFile(join(project.root, '.fireforge', 'gate', 'controls.json'), 'utf8')
     ) as { runs: Record<string, unknown>[] };
     expect(recorded.runs).toMatchObject([
       { id: 'lenient', outcome: 'caught', allow: ['two holds', 'never red'], unexpected: [] },
-      { id: 'strict', outcome: 'wrong-red', unexpected: ['two holds'] },
+      { id: 'strict', outcome: 'caught', unexpected: ['two holds'] },
     ]);
     expect(recorded.runs[1]).not.toHaveProperty('allow');
-    // Only the control that was caught has a standing proof.
-    const owed = json(await cli(project, 'gate', 'status', '--json'))['controls'] as {
-      id: string;
-      reason: string;
-    }[];
-    expect(owed.map((control) => `${control.id}:${control.reason}`)).toEqual(['strict:wrong-red']);
+    expect(json(await cli(project, 'gate', 'status', '--json'))['controls']).toEqual([]);
   }, 180_000);
 
   it('does not run a caught control again while its inputs are unchanged, and runs every one when asked', async () => {
@@ -971,7 +962,16 @@ describe('fireforge gate and negative controls', () => {
     // The document's keys are the ones docs/machine-output.md lists.
     expect(Object.keys(json(await cli(project, 'gate', 'status', '--json'))).sort()).toEqual(
       [
-        ...['schemaVersion', 'head', 'clean', 'verified', 'relation', 'ahead', 'accepted'],
+        ...[
+          'schemaVersion',
+          'head',
+          'clean',
+          'verified',
+          'relation',
+          'starting',
+          'ahead',
+          'accepted',
+        ],
         ...['pending', 'reopened', 'notOwed', 'controls', 'scenes', 'lanes', 'deep', 'running'],
         ...['runningElsewhere', 'waitedMs', 'died', 'feedback', 'result'],
       ].sort()
@@ -1000,7 +1000,7 @@ describe('fireforge gate and negative controls', () => {
     expect(await exists(join(feedback, 'control-one'))).toBe(true);
     expect(await exists(join(feedback, 'lane-a'))).toBe(true);
 
-    // Green with the mutation (missed), and red beyond the expectation (wrong-red).
+    // Green with the mutation (missed), and red elsewhere than expected (wrong-red).
     await writeControl(project, 'tools/three.diff', harness(), undefined);
     await writeControl(project, 'tools/one.diff', harness({ [A]: 'something else' }), 'one');
     await commitAll(project.root, 'two controls that do not hold');
@@ -1150,6 +1150,35 @@ describe('fireforge gate that outlives its caller', () => {
     'writeFileSync(ready, "ready");\n' +
     'const until = Date.now() + 90000;\n' +
     'while (!existsSync(go) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));\n';
+
+  it('ends a wait at the first red of the gate of HEAD, and names it while the gate runs', async () => {
+    const hold = {
+      ...LANE_B,
+      validate: { command: ['node', 'tools/hold.mjs', '{artifacts}/ready', '{artifacts}/go'] },
+    };
+    const project = await patchProject(
+      { lanes: [LANE_A, hold] },
+      {},
+      harness({ [A]: 'the guard holds' })
+    );
+    await writeTree(project.root, { 'tools/hold.mjs': HOLD });
+    const commit = await commitAll(project.root, 'a red lane before one that waits');
+    const lane = join(project.root, '.fireforge', 'gate', commit, 'lane-b');
+    const running = cli(project, 'gate', '--json');
+    const progress = join(project.root, '.fireforge', 'gate', commit, 'progress.json');
+    await waitUntil(() => exists(progress), 'the gate to record its progress');
+    const waited = await cli(project, 'gate', 'status', '--wait', '--json');
+    expect(json(waited)).toMatchObject({
+      result: null,
+      running: [{ onHead: true, reds: [{ id: 'lane:a', status: 'fail' }] }],
+    });
+    const human = await cli(project, 'gate', 'status');
+    expect(human.stdout).toContain('red already: lane:a  1 test file(s), reason=test-failures');
+    expect(human.stdout).toContain('It will not verify the commit');
+    await waitUntil(() => exists(join(lane, 'ready')), 'the second lane to be at work');
+    await writeFile(join(lane, 'go'), '');
+    expect((await running).exitCode).toBe(ExitCode.BUILD_ERROR);
+  }, 120_000);
 
   it('shows the running gate, its entry, and makes a second gate on the commit wait instead of duplicating', async () => {
     const hold = {
@@ -1513,13 +1542,15 @@ describe('fireforge gate --resume', () => {
     const resumed = await cli(project, 'gate', '--resume', '--json');
     expect(resumed.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(resumed)).toMatchObject({ resume: { reused: ['lane:b'] } });
-    const control = entryOf(resumed, 'control:guard');
-    expect(control).toMatchObject({ status: 'pass', control: 'caught' });
-    expect(control).not.toHaveProperty('carried');
-    expect(control).not.toHaveProperty('reused');
+    // Nothing it covers changed, so the landing leaves it to the deep run, and says that its last run failed.
+    expect(entryOf(resumed, 'control:guard')).toBeUndefined();
+    expect(json(resumed)['notRun']).toMatchObject([{ id: 'control:guard', state: 'deferred' }]);
+    const status = await cli(project, 'gate', 'status');
+    expect(status.stdout).toContain('the last run of 1 did not catch the mutation');
+    expect(status.stdout).toContain('control:guard  missed:');
   }, 180_000);
 
-  it('lets a recorded pass stand only while the controls it carried still have their proof', async () => {
+  it('lets a recorded pass stand when another gate would leave the control it carried to the deep run', async () => {
     const project = await carryingProject({
       acceptance: [{ id: 'visual', reason: 'Look at lane b', evidence: ['lane:b'] }],
     });
@@ -1533,8 +1564,25 @@ describe('fireforge gate --resume', () => {
 
     await recordMissed(project, 'guard');
     const again = await cli(project, 'gate', '--json');
+    expect(again.stderr).not.toContain('does not answer this gate');
+    expect(json(again)).toMatchObject({ outcome: 'verified', basis: 'recorded' });
+    expect(json(again)['owed']).toMatchObject([{ id: 'guard', reason: 'missed', deferred: true }]);
+  }, 180_000);
+
+  it('takes no recorded pass for a deep run once a control it carried has lost its proof', async () => {
+    const project = await carryingProject({
+      acceptance: [{ id: 'visual', reason: 'Look at lane b', evidence: ['lane:b'] }],
+    });
+    await mend(project, 'a');
+    const pending = await cli(project, 'gate', '--deep', '--json');
+    expect(json(pending)).toMatchObject({ outcome: 'pending' });
+    expect(entryOf(pending, 'control:guard')).toHaveProperty('carried');
+    await cli(project, 'gate', 'accept', 'visual', '--note', 'ok');
+
+    await recordMissed(project, 'guard');
+    const again = await cli(project, 'gate', '--deep', '--json');
     expect(again.stderr).toContain('does not answer this gate: control:guard was not run in it');
-    expect(json(again)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(json(again)).toMatchObject({ outcome: 'verified', basis: 'run', owed: [] });
     expect(entryOf(again, 'control:guard')).toMatchObject({ status: 'pass', control: 'caught' });
     expect(entryOf(again, 'control:guard')).not.toHaveProperty('carried');
   }, 180_000);

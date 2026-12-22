@@ -405,13 +405,13 @@ const controlObject = s.object({
   assertions: s
     .array(text)
     .describe(
-      'Labels of the reds it must produce, every one, and no other but those in allowed (required unless expectCrash is true)'
+      'Labels of the reds it must produce, every one; further reds are reported and not held against it (required unless expectCrash is true)'
     )
     .optional(),
   allowed: s
-    .array(text, { min: 1 })
+    .array(text)
     .describe(
-      'Labels of reds it may also produce and need not: a red they name is not held against it'
+      'Labels of further reds it is known to produce: left out of the unexpected reds, and one that names a timeout accounts for it'
     )
     .optional(),
   expectCrash: s
@@ -514,12 +514,6 @@ const deepSchema = s.object({
   days: s
     .number({ min: 0 })
     .describe('A deep run is owed when the last deep pass is older than this many days')
-    .optional(),
-  grace: s
-    .number({ min: 0 })
-    .describe(
-      'Days a deep run may stay owed: after them a landing gate runs the deep entries itself'
-    )
     .optional(),
 });
 

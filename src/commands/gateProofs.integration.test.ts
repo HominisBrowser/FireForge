@@ -133,28 +133,43 @@ describe('fireforge gate and what a control stands on in the directory of its te
         detail: `its inputs changed since it was last seen caught: src/${C}`,
         inputs: [{ path: `src/${C}` }],
         inputCount: 1,
+        deferred: true,
       },
     ]);
     const human = await cli(project, 'gate', 'status');
     expect(human.stdout).toContain(
-      `control:two  tree-changed: its inputs changed since it was last seen caught: src/${C}`
+      '1 more control(s) are owed a run for a change that does not affect them directly'
     );
     expect(human.stdout).not.toContain('control:one');
 
     const ranBefore = (await tests(project.engine)).length;
     const second = await cli(project, 'gate', '--json');
     expect(second.exitCode).toBe(ExitCode.SUCCESS);
-    expect(json(second)).toMatchObject({ outcome: 'verified', basis: 'run', owed: [] });
+    // The change touches neither the diff, the test nor the patched file of b's control: it is left to the deep run.
+    expect(json(second)).toMatchObject({
+      outcome: 'verified',
+      basis: 'run',
+      owed: [{ id: 'two', deferred: true }],
+      notRun: [{ id: 'control:two', state: 'deferred' }],
+    });
     expect(entry(second, 'control:one')).toMatchObject({
       status: 'pass',
       control: 'caught',
       carried: { source: 'shared' },
     });
-    expect(entry(second, 'control:two')).toMatchObject({ status: 'pass', control: 'caught' });
-    expect(entry(second, 'control:two')).not.toHaveProperty('carried');
+    expect(entry(second, 'control:two')).toBeUndefined();
+    expect((await tests(project.engine)).slice(ranBefore)).not.toContain(B);
+    // What a landing gate runs is all "control:owed" selects; --deep adds the rest.
+    const none = await cli(project, 'gate', '--lane', 'control:owed');
+    expect(none.exitCode).toBe(ExitCode.SUCCESS);
+    expect(none.stderr).toContain('Skipping 1 owed control(s)');
+    const everything = await cli(project, 'gate', '--lane', 'control:owed', '--deep', '--json');
+    expect(everything.exitCode).toBe(ExitCode.SUCCESS);
+    expect(entry(everything, 'control:two')).toMatchObject({ status: 'pass', control: 'caught' });
     // Only the file of the control that ran was run.
     expect((await tests(project.engine)).slice(ranBefore)).not.toContain(A);
     expect((await tests(project.engine)).slice(ranBefore)).toContain(B);
+    expect(await owed(project)).toEqual([]);
 
     // The head of the directory counts for every control of it; another test added to the manifest, and a head
     // no test loads, count for none.
@@ -175,13 +190,16 @@ describe('fireforge gate and what a control stands on in the directory of its te
         detail,
         inputs: inputs.map((path) => ({ path })),
         inputCount: 1,
+        deferred: true,
       }))
     );
     const third = await cli(project, 'gate');
     expect(third.exitCode).toBe(ExitCode.SUCCESS);
     expect(verdict(third)).not.toContain('carried=');
-    expect(third.stdout).toMatch(/control:one\s+pass/);
-    expect(third.stdout).toMatch(/control:two\s+pass/);
+    expect(verdict(third)).toContain('controls-deferred=2');
+    // A person who wants every control gets every one.
+    const every = await cli(project, 'gate', '--fresh', '--all-controls');
+    expect(every.stdout).toContain('already at');
   }, 400_000);
 
   it('counts the controls it carries against the controls it would run, the deep ones left to the deep run', async () => {

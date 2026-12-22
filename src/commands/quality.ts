@@ -4,13 +4,14 @@ import { dirname, resolve } from 'node:path';
 
 import { checkJson, renderCheckSummary, runCheck } from '../check/check.js';
 import { diffScenes, renderScenes } from '../check/gateScenes.js';
+import { waitForQuietLanes } from '../check/hostBackpressure.js';
 import { VERIFIED_REF } from '../check/record.js';
 import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '../cli/command.js';
 import { resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { info, isVerbose } from '../kernel/log.js';
 import { lintReportJson, lintVerdict, renderLintReport } from '../lint/report.js';
-import { runLint } from '../lint/run.js';
+import { runLint, under } from '../lint/run.js';
 import { lintSubject, typeCacheDir } from '../mode/changes.js';
 import { status as readStatus, verify as verifyStorage, verifyOutcome } from '../mode/report.js';
 import {
@@ -19,7 +20,7 @@ import {
   withOwnedRead,
   withWorkspace,
 } from '../mode/workspace.js';
-import { loadProject, loadProjectIfAny } from '../project/project.js';
+import { engineRelative, loadProject, loadProjectIfAny } from '../project/project.js';
 import { exportStoredScenes } from '../scenes/store.js';
 import {
   renderTypecheckReport,
@@ -90,7 +91,11 @@ export const lint = defineCommand({
     "FireForge's own rules: ESLint, Firefox's mach lint and any other tool a project runs " +
     'as a check.extraSteps entry are not run by lint, only by "fireforge check" and the gate.',
   group: 'Daily',
-  args: { paths: arg.list('Engine-relative files or directories to report on') },
+  args: {
+    paths: arg.list(
+      'Files or directories to report on: engine-relative, or with the source root before them'
+    ),
+  },
   options: {
     maxWarnings: opt.integer('Fail when more warnings than this remain', { min: 0 }),
     perPatch: opt.flag(
@@ -99,10 +104,23 @@ export const lint = defineCommand({
     ...lockOptions,
   },
   json: true,
-  run: async (ctx, { paths }, { maxWarnings, perPatch, waitLock }) => {
+  run: async (ctx, args, { maxWarnings, perPatch, waitLock }) => {
     const project = await loadProject(ctx.cwd, ctx.env);
+    const named = engineRelative(project, args.paths);
+    // The source root itself holds every owned file.
+    const root = project.mode === 'source' ? project.config.source.root : '';
+    const inside = named.filter((path) => path !== '' && path !== root);
+    const paths = inside.length < named.length ? [] : named;
     await withOwnedRead(project, { command: 'lint', waitMs: lockWaitMs(waitLock) }, async () => {
       const subject = await lintSubject(project, { scope: perPatch ? 'queue' : 'engine' });
+      const owned = subject.changes.net().map((change) => change.path);
+      const unowned = inside.filter((path) => !owned.some(under([path])));
+      if (unowned.length > 0) {
+        throw usageError(
+          `No owned change is at ${unowned.join(', ')}, so lint has nothing to judge there`,
+          'Name owned files or the directories holding them; "fireforge status --json" lists the owned paths.'
+        );
+      }
       const report = await runLint(subject.changes, subject.engine, project.config, {
         projectRoot: project.root,
         sequential: subject.sequential,
@@ -136,7 +154,8 @@ export const typecheck = defineCommand({
   description:
     'Checks each typecheck.projects jsconfig whole, with the Firefox-globals shim, and the ' +
     "owned files with lint's strict checkJs pass. Any error fails the run. The typing files " +
-    'Furnace generates must be current ("fireforge furnace types").',
+    'Furnace generates must be current ("fireforge furnace types"). With yieldToGate in ' +
+    'host.json it waits while a landing gate runs its quiet lanes.',
   group: 'Daily',
   options: {
     project: opt.list('Check this project instead of typecheck.projects; repeat for several', {
@@ -149,6 +168,7 @@ export const typecheck = defineCommand({
     const project = await loadProject(ctx.cwd, ctx.env);
     await requireCurrentTyping(project);
     const waitMs = lockWaitMs(waitLock);
+    await waitForQuietLanes(project, { waitMs, label: 'the type check' });
     const lease = { command: 'typecheck', workspace, waitMs, needs: 'source' as const };
     await withWorkspace(project, lease, async (leased) => {
       if (project.mode === 'patches') await deployComponents(leased, { waitMs });
@@ -213,7 +233,8 @@ export const check = defineCommand({
     'Runs status, verify, lint, typecheck, furnace-validate, token-coverage, token-lint, controls and the ' +
     "project's check.extraSteps, side by side where they do not depend on each other, and ends " +
     'with one verdict line. A step with nothing to run is skipped. The steps that work in an ' +
-    'engine share one workspace.',
+    'engine share one workspace. With yieldToGate in host.json the check waits while a landing ' +
+    'gate runs its quiet lanes.',
   group: 'Daily',
   options: {
     only: opt.list('Run only this step; repeat for several', { valueName: 'step' }),
@@ -225,11 +246,13 @@ export const check = defineCommand({
   verdict: true,
   run: async (ctx, _args, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
+    const waitMs = lockWaitMs(opts.waitLock);
+    await waitForQuietLanes(project, { waitMs, label: 'the check' });
     const report = await runCheck(project, {
       only: opts.only,
       skip: opts.skip,
       workspace: opts.workspace,
-      waitMs: lockWaitMs(opts.waitLock),
+      waitMs,
       verbose: isVerbose(),
       // Each row is written as its step ends: a log read while the check runs shows how far it is.
       onStep: (lines) => {

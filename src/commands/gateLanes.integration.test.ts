@@ -629,7 +629,8 @@ describe('fireforge gate and lanes in several workspaces', () => {
         files: {
           'tools/judge.mjs':
             'import { basename } from "node:path";\n' +
-            'console.log(`judged ${basename(process.argv[2])}`);\nprocess.exit(2);\n',
+            'console.log(`judged ${basename(process.argv[2])}`);\n' +
+            'console.log("red  menu.png is blank");\nprocess.exit(2);\n',
         },
       }
     );
@@ -646,7 +647,11 @@ describe('fireforge gate and lanes in several workspaces', () => {
     // Its tests ran to their end, so its validator judged what they wrote: the lane names both reds.
     expect(entry(ran, 'lane:a')).toMatchObject({
       detail: '1 test file(s), reason=test-failures; its validator exited 2',
+      findings: ['red  menu.png is blank'],
     });
+    expect((await cli(project, 'gate', 'status')).stdout).toContain(
+      '  lane:a\n    red  menu.png is blank\n'
+    );
     expect(ran.stderr).toContain('judged lane-a');
     expect(
       JSON.parse(

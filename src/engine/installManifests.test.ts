@@ -270,4 +270,71 @@ describe('installTestSymlinks', () => {
     ).toBe(true);
     expect(await readFile(linkDest, 'utf8')).toBe('// overlay helper\n');
   });
+
+  it('installs the files of other folders the manifests of the planned tests load, and no others', async () => {
+    const engineDir = join(dir(), 'engine-shared');
+    const objDir = join(engineDir, 'obj-fireforge');
+    const suite = 'browser/test/own';
+    const other = 'browser/test/tiles';
+    const files = [`${suite}/browser_a.js`, `${suite}/browser_b.js`];
+    const shared = [
+      'head.js',
+      'data/one.html',
+      'glob/two.html',
+      'pages/three.html',
+      'head_xpc.js',
+      'unused.js',
+    ];
+    await writeTree(engineDir, {
+      ...Object.fromEntries(files.map((file) => [file, '// test\n'])),
+      [`${suite}/rooted.js`]: '// rooted\n',
+      ...Object.fromEntries(shared.map((name) => [`${other}/${name}`, `// ${name}\n`])),
+      [`${suite}/browser.toml`]:
+        `[DEFAULT]\nhead = "head_own.js ../tiles/head_xpc.js"\nsupport-files = ["!/${other}/head.js", "!/${other}/data/**", "!/${other}/pages/*.html", "/shared/rooted.js"]\n\n` +
+        `["browser_a.js"]\nsupport-files = ["!/${other}/glob/two.html"]\n`,
+      // The manifest of a test that is not planned asks for nothing.
+      [`${suite}/later.toml`]: `[DEFAULT]\nsupport-files = ["!/${other}/unused.js"]\n\n["browser_b.js"]\n`,
+    });
+    const root = 'testing/mochitest/browser';
+    const link = (path: string): string =>
+      ['1', `${root}/${path}`, join(engineDir, path)].join(SEPARATOR);
+    await writeTree(objDir, {
+      '_build_manifests/install/_test_files': [
+        '5',
+        ...files.map(link),
+        ...['head.js', 'data/one.html', 'head_xpc.js', 'unused.js'].map((name) =>
+          link(`${other}/${name}`)
+        ),
+        ['5', `${root}/${other}`, join(engineDir, other), 'glob/*.html', `${root}/${other}`].join(
+          SEPARATOR
+        ),
+        ['5', `${root}/${other}`, join(engineDir, other), 'pages/*.html', `${root}/${other}`].join(
+          SEPARATOR
+        ),
+        ['1', 'testing/mochitest/shared/rooted.js', join(engineDir, suite, 'rooted.js')].join(
+          SEPARATOR
+        ),
+        // A copy in the folder of the shared files that no planned test asks for is not missed.
+        ['2', `${root}/${other}/copied.txt`, join(engineDir, other, 'copied.txt')].join(SEPARATOR),
+        '',
+      ].join('\n'),
+    });
+    expect(
+      await installTestSymlinks(engineDir, objDir, [`${suite}/browser_a.js`], 'mochitest')
+    ).toBe(true);
+    const installed = join(objDir, '_tests', root, other);
+    for (const name of [
+      'head.js',
+      'data/one.html',
+      'glob/two.html',
+      'pages/three.html',
+      'head_xpc.js',
+    ]) {
+      expect(await readFile(join(installed, name), 'utf8')).toBe(`// ${name}\n`);
+    }
+    expect(await readFile(join(objDir, '_tests/testing/mochitest/shared/rooted.js'), 'utf8')).toBe(
+      '// rooted\n'
+    );
+    await expect(readFile(join(installed, 'unused.js'), 'utf8')).rejects.toThrow('ENOENT');
+  });
 });

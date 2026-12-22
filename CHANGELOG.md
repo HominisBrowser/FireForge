@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.73.0
+
+Shortens the way to a verdict: a gate stops spending time on a commit that is already red, a landing runs only the negative controls its change can affect directly, and the deep run is separate from landings altogether.
+
+**When upgrading**: remove `gate.deep.grace` from `fireforge.json`; the key no longer exists and is refused. A landing gate never runs the deep entries, so start `fireforge gate --deep` yourself, and have a release ask for it ([gate.md](docs/gate.md#before-a-release)).
+
+### Gate
+
+- **No controls after a red**: A full gate whose check, lane, stress run or native test entry is red starts none of its negative controls. Each is recorded `skipped` with the reds that stopped it, counted in one summary line and as `controls-skipped=<n>` on the verdict line. The lanes still all run, so one gate names every red lane. Blocked entries do not stop the controls.
+- **`gate status --wait` ends at the first red**: The wait returns as soon as the gate of the checked-out commit has a red entry, instead of when the gate ends. `running[].reds` in `--json` (and the human output) names the red entries of a gate that is still running.
+- **Landing gates leave indirectly affected controls to the deep run**: An owed control runs in a landing gate only when it is new, or its diff, declaration, test or a patched file changed since it was last caught (or FireForge or the pinned Firefox did). A control owed only for something it shares (a head, a support file, a manifest, another component) is `deferred`: it stays owed, is listed in `notRun` and counted as `controls-deferred=<n>`. `gate.deepControlsOnChange` follows the same rule.
+- **`gate.deep.grace` is removed**: No landing gate runs the deep entries by itself any more. A deep run that is owed is reported, and a release asks for it. Gone with it: `deep=failed`, `deep-red` and `deep-accept` on the verdict line, `why`, `red` and `accept` of `deep` in `gate --json`, and `owedSince`, `grace` and `forced` of `deep` in `gate status --json`.
+- **The deep run gives way to landings**: `fireforge gate --deep` on the verified commit runs beside the work of the day. With `yieldToGate` it starts no further entry while a landing gate is at work, gives its workspaces and its turn back, and goes on by itself afterwards; stopped and started again, it goes on where it was. `fireforge test` and feedback runs wait for landing gates only, no longer for such a deep run.
+- **The deep run takes the deferred controls**: `gate --deep` runs every owed control and shares the proofs. `gate --lane control:owed --deep` runs only the controls; without `--deep`, `control:owed` selects what a landing gate would run. Entries of `owed` and of `controls` in `gate status --json` carry `deferred`.
+- **`gate status` tells a stopped run from a red one**: A recorded run that ended early with nothing red is said to have stopped early, not to have failed.
+- **A checkout that changes while a continued run waits loses nothing**: The passes of the earlier run stay for the next one.
+- **A damaged deep-run record stops no landing**: Only `gate status` reports `gate-deep-state-unreadable`, and the next deep pass replaces the record.
+- **Gates wait for running tests**: With `yieldToGate`, a full gate that has taken its turn waits up to 15 minutes for the `fireforge test` runs already holding a workspace, holding none itself, and then goes ahead.
+- **A landing gate is seen from every clone**: `fireforge test`, feedback runs and deep runs give way to a landing gate anywhere on the host, no longer only to one of the same git repository. The line that says so names the gate (checkout, commit, PID and the entries it is on) and is repeated every minute.
+- **`check` and `typecheck` leave the quiet lanes alone**: With `yieldToGate`, both wait while a landing gate runs its quiet lanes, and only then.
+- **`gate status --wait` waits for a detached gate that has yet to start**: One that is held back by the host is named, also as `starting` in `--json`, instead of the wait ending at once.
+- **What a validator found is shown with the entry**: A lane or a smoke start its validator rejected lists the validator's red lines below it, in the report, in `gate status`, and as `findings` (`validateFindings` in `results.json`).
+- **`gate accept` on a red run says so**: It names the red entries (`failed` in `--json`) instead of asking for another gate, and `--verify` runs none.
+
+### Negative Controls
+
+- **Extra reds no longer fail a control**: A control is `caught` when every expected assertion goes red, in every repetition. Reds no label names are reported (`Also red with the mutation: ...`, `unexpected`) and judge nothing. `wrong-red` is left for an expected label that stayed green and for a run that crashed, timed out or did not finish. `allowed` stays valid, to keep known reds out of the report and to account for a file a mutation leaves to its timeout.
+- **Stale `missed` and `wrong-red` reasons**: A control caught after a run that missed it, and owed again for a later change, now names that change as the reason instead of the settled miss.
+- **Labels match a message by its first line**: An expected label also names a message whose details follow on the next lines, not only one that goes on with `-`.
+- **`"allowed": []` is accepted** in a declared control.
+- **Controls are one-time proofs by default**: The negative-control skill and `docs/testing.md` say to prove a new guard once with `fireforge test --control`, and to declare a permanent control only for security, people's data, or a regression that already happened.
+
+### Lint & Tests
+
+- **`fireforge lint` takes repository paths**: `src/browser/...` works like `browser/...`, and a path that holds no owned file is refused instead of passing clean.
+- **Shared test files of other folders are installed**: A run that starts the harness directly also installs what a manifest names as `!/path` under `support-files`, and a `head` or `tail` of another folder, so the first run in a fresh workspace finds them.
+
+### Documentation
+
+- `docs/authoring.md` says how a project makes the shipped skills available to its coding agent.
+
+### Dependencies
+
+- `acorn` 8.19.2; for development `knip` 6.56.0, `prettier` 3.10.3, `dpdm` 5.0.0 and the minor updates of the lock file, with fixed versions of `glob` and `minimatch` (no advisory is left in `npm audit`); `github/codeql-action` 4.39.6 in CI.
+
 ## 0.72.0
 
 Unlocks higher multi-workspace and multi-browser gate throughput on headless quiet lanes and long single-lane waves while enforcing strict host `browserSlots` bounds.

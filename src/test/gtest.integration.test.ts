@@ -238,6 +238,9 @@ describe('runGtest', () => {
     const report = gtestControlReport(result);
     expect(report.pass).toBe(true);
     expect(report.fields).toMatchObject({ control: 'caught', targets: 1 });
+    expect(report.lines.join('\n')).not.toContain('Also red');
+    const more = gtestControlReport({ ...result, unexpected: ['Layers.Radius'] });
+    expect(more.lines).toContain('  Also red with the mutation: Layers.Radius.');
     // Restored script passes again.
     expect((await runGtest(ws, { filters: ['Layers.*'] })).pass).toBe(true);
   });

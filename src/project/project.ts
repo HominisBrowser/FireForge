@@ -10,7 +10,7 @@ import { CONFIG_FILE, loadConfig } from '../config/load.js';
 import type { FireForgeConfig } from '../config/schema/index.js';
 import type { SourceConfig } from '../config/schema/sections.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
-import { exists, pathInfo, readTextIfExists, realPath } from '../kernel/fs.js';
+import { exists, pathInfo, readTextIfExists, realPath, toPosixPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import type { Transaction } from '../kernel/journal.js';
 
@@ -185,6 +185,20 @@ export async function loadProject(cwd: string, env: Environment = process.env): 
       sourceMetadata: join(root, source.metadataRoot),
     },
   };
+}
+
+/**
+ * Paths a person named, as engine-relative ones: in source mode a leading
+ * `<source.root>/` is dropped, so repository paths work beside engine paths.
+ *
+ * @param project - The project
+ * @param paths - The paths as named
+ */
+export function engineRelative(project: Project, paths: readonly string[]): string[] {
+  const clean = paths.map((path) => toPosixPath(path).replace(/^(?:\.\/)+/, ''));
+  if (project.mode !== 'source') return clean;
+  const prefix = `${project.config.source.root}/`;
+  return clean.map((path) => (path.startsWith(prefix) ? path.slice(prefix.length) : path));
 }
 
 /**

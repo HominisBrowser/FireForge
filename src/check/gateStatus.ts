@@ -2,10 +2,9 @@
 /**
  * `gate status`: where the verified ref is relative to HEAD, what the last
  * gate on HEAD recorded, which lanes a gate of HEAD would run, and where the
- * deep run stands. It changes nothing but the time a deep run was first
- * found owed for the last deep pass, and can wait for a running gate of HEAD's commit and
- * for the feedback runs of the checkout to end without taking a lock a gate needs or starting
- * any work.
+ * deep run stands. It changes nothing, and can wait for a running gate of
+ * HEAD's commit and for the feedback runs of the checkout to end without
+ * taking a lock a gate needs or starting any work.
  *
  * Also here: starting a gate detached, since the caller is told about it as
  * the status tells about any running gate.
@@ -40,9 +39,13 @@ import { headScenes } from './gateScenes.js';
 import {
   type Acceptance,
   describeRunning,
+  detachedLock,
+  detachedPidFile,
   type EndedRun,
   type FeedbackEnd,
+  forgetDetached,
   type GateEntry,
+  parseDetachedPid,
   queuedRuns,
   readAcceptances,
   readEndedRun,
@@ -103,6 +106,8 @@ export interface GateStatus {
   deep: DeepStatus;
   /** Gates running in this checkout right now, with its top directory; `onHead` marks the one judging HEAD. */
   running: (RunningGate & { onHead: boolean; checkout: string })[];
+  /** The gate started detached here that has yet to start, when there is one. */
+  starting?: StartingGate;
   /**
    * Gates running from the other worktrees of the repository, each with its
    * checkout: those waiting for a turn of the repository's refs included.
@@ -134,8 +139,6 @@ const WAIT_POLL_MS = 500;
 const DETACHED_OUTPUT = 'detached.log';
 /** The previous detached gate log kept beside {@link DETACHED_OUTPUT} on rotation. */
 const DETACHED_PREV_OUTPUT = 'detached.prev.log';
-/** The PID of the most recently launched detached gate (guards rotation during its startup window). */
-const DETACHED_PID_FILE = 'detached.pid';
 /** How long the start of a detached gate is watched for the gate taking its run slot. */
 const DETACHED_SETTLE_MS = 15_000;
 
@@ -150,18 +153,6 @@ export interface DetachedGate {
    * another gate.
    */
   state: 'running' | 'ended' | 'starting';
-}
-
-/** Parses a `detached.pid` file (`<pid> <start>` or legacy `<pid>`). */
-function parseDetachedPid(text: string): { pid: number; start?: string } | undefined {
-  const trimmed = text.trim();
-  if (trimmed === '') return undefined;
-  const space = trimmed.indexOf(' ');
-  const pidText = space < 0 ? trimmed : trimmed.slice(0, space);
-  const start = space < 0 ? undefined : trimmed.slice(space + 1).trim() || undefined;
-  const pid = Number(pidText);
-  if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  return start === undefined ? { pid } : { pid, start };
 }
 
 /**
@@ -183,10 +174,10 @@ export async function detachGate(
   const [program = '', ...args] = command;
   const gateStateDir = join(project.paths.stateDir, 'gate');
   const output = join(gateStateDir, DETACHED_OUTPUT);
-  const detachedPidPath = join(gateStateDir, DETACHED_PID_FILE);
+  const detachedPidPath = detachedPidFile(project);
   await ensureDir(gateStateDir);
   const pid = await withLock(
-    join(gateStateDir, 'detached.lock'),
+    detachedLock(project),
     {
       label: 'detached gate log',
       waitMs: 5_000,
@@ -214,11 +205,11 @@ export async function detachGate(
   for (;;) {
     const running = await readRunningGates(project).catch(() => []);
     if (running.some((gate) => gate.pid === pid)) {
-      await remove(detachedPidPath).catch(() => undefined);
+      await forgetDetached(project, pid);
       return { pid, output, state: 'running' };
     }
     if (!isProcessAlive(pid)) {
-      await remove(detachedPidPath).catch(() => undefined);
+      await forgetDetached(project, pid);
       return { pid, output, state: 'ended' };
     }
     if (Date.now() >= until) return { pid, output, state: 'starting' };
@@ -226,10 +217,30 @@ export async function detachGate(
   }
 }
 
+/** A detached gate of this checkout that holds no run slot yet, as one that waits for the host does. */
+export interface StartingGate {
+  pid: number;
+  /** The file its output is appended to, which says what it waits for. */
+  output: string;
+}
+
+/** The last gate started detached here, while it is alive. Read it before the running gates: one that is among them has started. */
+async function startingGate(project: Project): Promise<StartingGate | undefined> {
+  const dir = join(project.paths.stateDir, 'gate');
+  const text = await readTextIfExists(detachedPidFile(project));
+  const last = text === undefined ? undefined : parseDetachedPid(text);
+  return last === undefined || (await processHasExited(last))
+    ? undefined
+    : { pid: last.pid, output: join(dir, DETACHED_OUTPUT) };
+}
+
 /**
  * Waits while a full gate of `commit` or a feedback run runs in this
- * checkout, or a gate waits in line for the run slot of `commit`, which then
- * runs or reports what the one before it recorded. It reads the run's lock,
+ * checkout, a gate started detached here has yet to take its run slot, or a
+ * gate waits in line for the run slot of `commit`, which then
+ * runs or reports what the one before it recorded. It ends early once the
+ * gate of `commit` has an entry that is red for its verdict: that commit does
+ * not land, whatever the rest of the run says. It reads the run's lock,
  * its line and its record; it holds nothing a gate waits for.
  *
  * @returns How long it waited, in milliseconds
@@ -241,15 +252,20 @@ async function waitForGate(project: Project, commit: string, waitMs: number): Pr
   for (;;) {
     // The line is read first: a gate leaves it only once it holds the slot, so none falls between the two reads.
     const queued = await queuedRuns(project, commit).catch(() => 0);
-    const running = (await readRunningGates(project).catch(() => [])).find(
-      (gate) => gate.kind === 'feedback' || gate.commit === commit
-    );
+    const detached = await startingGate(project).catch(() => undefined);
+    const gates = await readRunningGates(project).catch(() => []);
+    const running = gates.find((gate) => gate.kind === 'feedback' || gate.commit === commit);
+    const red = gates.some((gate) => gate.commit === commit && gate.reds.length > 0);
+    const starting = gates.some((gate) => gate.pid === detached?.pid) ? undefined : detached;
     const waited = Date.now() - startedAt;
-    if ((running === undefined && queued === 0) || isShuttingDown()) return waited;
+    const idle = running === undefined && queued === 0 && starting === undefined;
+    if (red || idle || isShuttingDown()) return waited;
     const what = running?.kind === 'feedback' ? 'feedback run' : `gate of ${commit.slice(0, 12)}`;
     const where =
       running === undefined
-        ? `${what} waiting in line for its run slot`
+        ? queued === 0 && starting !== undefined
+          ? `detached gate (PID ${starting.pid}) to start and end; ${starting.output} says what it waits for`
+          : `${what} waiting in line for its run slot`
         : `running ${what} (${describeRunning(running.pid, running.since, running.entries)})`;
     if (waited >= waitMs) {
       throw new FireForgeError(
@@ -282,9 +298,6 @@ const NO_DEEP: DeepStatus = {
   ageDays: null,
   owed: false,
   reasons: [],
-  owedSince: null,
-  grace: null,
-  forced: false,
 };
 
 /** The declared lanes and stress runs with whether a landing gate of HEAD runs each. */
@@ -304,7 +317,7 @@ async function laneStates(
   }
   // A commit that needs only part of the gate runs no lane at all.
   const light =
-    verified !== undefined && descends && verified !== head.commit && !deep.forced
+    verified !== undefined && descends && verified !== head.commit
       ? await shortRun(project, verified, head.commit).catch(() => undefined)
       : undefined;
   if (light !== undefined) {
@@ -313,7 +326,7 @@ async function laneStates(
       : 'only documents, control diffs and gate.controls changed since the verified commit';
     return lanes.map((entry) => ({ id: entry.id, state: 'not-owed', why }));
   }
-  const scope = { verified, deepRef: deep.commit ?? undefined, deep: deep.forced, allLanes: false };
+  const scope = { verified, deepRef: deep.commit ?? undefined, deep: false, allLanes: false };
   const states = await entryStates(project, head, lanes, scope);
   // What a plain gate of HEAD would not run again: the owed entries an earlier pass stands for.
   const owed = new Set(states.filter((entry) => entry.state === 'owed').map((entry) => entry.id));
@@ -381,7 +394,7 @@ export async function stopGate(
       ...(entry.commit === undefined ? {} : { commit: entry.commit }),
       ...(entry.start === undefined ? {} : { start: entry.start }),
     }));
-  const detachedPidPath = join(project.paths.stateDir, 'gate', DETACHED_PID_FILE);
+  const detachedPidPath = detachedPidFile(project);
   const lastPidText = await readTextIfExists(detachedPidPath);
   const last = lastPidText === undefined ? undefined : parseDetachedPid(lastPidText);
   if (
@@ -477,13 +490,12 @@ export async function stopGate(
 
 /**
  * Reads where the verified ref is relative to HEAD and what the last gate on
- * HEAD recorded. It changes nothing but the time a deep run was first found
- * owed.
+ * HEAD recorded. It changes nothing.
  *
  * @param project - The project
  * @param options - `wait` first waits while a gate of HEAD's commit or a
- *   feedback run runs in this checkout, `waitMs` at most (default as long as
- *   a run takes); it does not wait for the gates of other worktrees, which
+ *   feedback run runs in this checkout, or until that gate has a red entry,
+ *   `waitMs` at most (default as long as a run takes); it does not wait for the gates of other worktrees, which
  *   are listed. `env`, the environment the project was loaded with
  * @throws `gate-no-commit` (exit code 4); `lock-timeout` (exit code 15) when
  *   a run that was waited for still runs after `waitMs`
@@ -517,19 +529,19 @@ export async function gateStatus(
   const acceptances = await acceptanceState(project, checkedOut, verified ?? null, {
     deep: result?.deep === true,
   });
-  const deep = await deepStatus(project, checkedOut, { record: true }).catch(
-    (error: unknown): DeepStatus =>
-      // Without gate.deep nothing is ever owed; with it, a status that cannot tell says so.
-      project.config.gate?.deep === undefined
-        ? NO_DEEP
-        : {
-            ...NO_DEEP,
-            scheduled: true,
-            entries: deepEntryIds(project),
-            grace: project.config.gate.deep.grace ?? null,
-            error: toError(error).message,
-          }
+  const deep = await deepStatus(project, checkedOut).catch((error: unknown): DeepStatus =>
+    // Without gate.deep nothing is ever owed; with it, a status that cannot tell says so.
+    project.config.gate?.deep === undefined
+      ? NO_DEEP
+      : {
+          ...NO_DEEP,
+          scheduled: true,
+          entries: deepEntryIds(project),
+          error: toError(error).message,
+        }
   );
+  const starting = await startingGate(project).catch(() => undefined);
+  const running = await readRunningGates(project).catch(() => []);
   return {
     head,
     clean,
@@ -581,7 +593,10 @@ export async function gateStatus(
     ),
     lanes: await laneStates(project, checkedOut, { verified, descends, deep }),
     deep,
-    running: (await readRunningGates(project).catch(() => [])).map((gate) => ({
+    ...(starting === undefined || running.some((gate) => gate.pid === starting.pid)
+      ? {}
+      : { starting }),
+    running: running.map((gate) => ({
       ...gate,
       onHead: gate.commit === head,
       checkout: repository,

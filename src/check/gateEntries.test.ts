@@ -36,6 +36,8 @@ const state = vi.hoisted(() => ({
   load: undefined as { load: number; cpus: number } | undefined,
   /** Affected test paths returned by affectedTests. */
   affected: [] as string[],
+  /** How consecutive validator runs end; each exits 3 and prints nothing when empty. */
+  validators: [] as { exitCode: number; line?: string }[],
   /** Resolved ref map for resolveRevision (ref -> commit). */
   refs: new Map<string, string>(),
   /** Merge-base override returned by mergeBase. */
@@ -50,9 +52,15 @@ vi.mock('../git/repo.js', async (original) => ({
 
 vi.mock('../kernel/process/spawn.js', async (original) => ({
   ...(await original<typeof import('../kernel/process/spawn.js')>()),
-  run: (program: string, args: string[], options: { env: Record<string, string> }) => {
+  run: (
+    program: string,
+    args: string[],
+    options: { env: Record<string, string>; onLine?: (line: string) => void }
+  ) => {
     state.events.push(`${program} ${args.join(' ')} OUT=${options.env['OUT'] ?? ''}`);
-    return Promise.resolve({ exitCode: 3 });
+    const { exitCode, line } = state.validators.shift() ?? { exitCode: 3 };
+    if (line !== undefined) options.onLine?.(line);
+    return Promise.resolve({ exitCode });
   },
 }));
 
@@ -539,6 +547,36 @@ describe('high-load isolated flake recovery', () => {
       cpus: 8,
     });
   });
+
+  it.each([
+    ['accepted', { exitCode: 0 }],
+    ['found something else', { exitCode: 1, line: 'red a.png is missing' }],
+  ])(
+    'names what the validator found after the isolated rerun, when it first %s',
+    async (_, first) => {
+      const hostRoot = join(dir(), 'host');
+      const artifacts = join(dir(), 'lane-flake');
+      await ensureDir(hostRoot);
+      await ensureDir(artifacts);
+      state.refs = new Map([['refs/fireforge/verified', 'a'.repeat(40)]]);
+      state.mergeBaseCommit = 'a'.repeat(40);
+      state.load = { load: 24, cpus: 8 };
+      state.dispatches = [failedDispatch('browser/untouched_flake.js')];
+      state.reasons = ['test-failures', undefined];
+      state.validators = [first, { exitCode: 2, line: 'red a.png is blank' }];
+      const project = makeLaneProject(hostRoot);
+      const [lane] = project.config.gate?.lanes ?? [];
+      Object.assign(lane ?? {}, {
+        validate: { command: ['node', 'judge.mjs'] },
+        ...(first.exitCode === 0 ? {} : { scenes: {} }),
+      });
+      expect(await runFullLane(project, artifacts)).toMatchObject({
+        pass: false,
+        detail: expect.stringContaining('its validator exited 2') as unknown,
+        findings: ['red a.png is blank'],
+      });
+    }
+  );
 
   it('does not rerun when the failing file is affected, load is normal, or flakeRerunOnLoad is false', async () => {
     const hostRoot = join(dir(), 'host-no');

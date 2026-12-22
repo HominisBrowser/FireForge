@@ -78,8 +78,12 @@ export interface LintOptions {
   readonly components?: readonly string[];
 }
 
-/** Whether a path is one of `paths` or lies under one. */
-function under(paths: readonly string[]): (path: string) => boolean {
+/**
+ * Whether a path is one of `paths` or lies under one.
+ *
+ * @param paths - Engine-relative files or directories
+ */
+export function under(paths: readonly string[]): (path: string) => boolean {
   const prefixes = paths.map((path) => path.replace(/\/+$/, ''));
   return (path) => prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 }

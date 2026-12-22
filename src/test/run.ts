@@ -183,6 +183,8 @@ export interface ChunkResult {
   log: string;
   /** The exit status of the chunk's validator, when it ran. */
   validateExit?: number;
+  /** What that validator found, when it rejected. */
+  validateFindings?: string[];
 }
 
 /** How a test run ended. */
@@ -210,6 +212,8 @@ export interface TestRunResult {
   marionettePort?: number;
   /** The validator's exit status, when one ran; of several, the first that is not 0. */
   validateExit?: number;
+  /** What the validators that rejected found, each chunk's and the run's. */
+  validateFindings?: string[];
   /** Path to `unstarted.txt` when any planned test files never started. */
   unstartedFile?: string;
   /** Executing workspace for each chunk that ran on a helper workspace (in-memory only). */
@@ -1064,7 +1068,7 @@ async function judgeChunks(
   for (const { workspace, part, dispatches, log } of outcomes) {
     if (part.chunk === undefined || log === undefined) continue;
     const dispatched = worstReason(dispatches.map((entry) => dispatchReason(entry.verdict)));
-    const validateExit = validate
+    const validated = validate
       ? await runValidator(
           workspace,
           part.validate,
@@ -1072,14 +1076,17 @@ async function judgeChunks(
           `the harness output of chunk ${part.chunk}`
         )
       : undefined;
-    const reason = dispatched ?? ((validateExit ?? 0) === 0 ? undefined : 'validate');
+    const reason = dispatched ?? ((validated?.exit ?? 0) === 0 ? undefined : 'validate');
     chunks.push({
       index: part.chunk,
       pass: reason === undefined,
       ...(reason === undefined ? {} : { reason }),
       tests: part.tests,
       log,
-      ...(validateExit === undefined ? {} : { validateExit }),
+      ...(validated === undefined ? {} : { validateExit: validated.exit }),
+      ...(validated === undefined || validated.findings.length === 0
+        ? {}
+        : { validateFindings: validated.findings }),
     });
   }
   return chunks;
@@ -1090,19 +1097,33 @@ async function judgeChunks(
  * own, every one of them so that each chunk has its verdict, and then the
  * plan's, which judges the run as a whole, when no chunk was rejected.
  *
- * @returns The chunks as judged, and the first exit status that is not 0, else 0 when a validator ran
+ * @returns The chunks as judged, the first exit status that is not 0, else 0 when a validator ran, and what those that rejected found
  */
 async function validateRun(
   workspace: Workspace,
   plan: TestPlan,
   outcomes: readonly PartOutcome[]
-): Promise<{ chunks: ChunkResult[]; validateExit: number | undefined }> {
+): Promise<{ chunks: ChunkResult[] } & Pick<TestRunResult, 'validateExit' | 'validateFindings'>> {
   const chunks = await judgeChunks(outcomes, true);
   const exits = chunks.map((chunk) => chunk.validateExit);
   const rejected = exits.find((exit) => exit !== undefined && exit !== 0);
-  if (rejected !== undefined) return { chunks, validateExit: rejected };
+  if (rejected !== undefined) {
+    const validateFindings = chunks.flatMap((chunk) => chunk.validateFindings ?? []);
+    return {
+      chunks,
+      validateExit: rejected,
+      ...(validateFindings.length === 0 ? {} : { validateFindings }),
+    };
+  }
   const whole = await runValidator(workspace, plan.validate, plan.env ?? {}, 'the harness output');
-  return { chunks, validateExit: whole ?? exits.find((exit) => exit !== undefined) };
+  const validateExit = whole?.exit ?? exits.find((exit) => exit !== undefined);
+  return {
+    chunks,
+    ...(validateExit === undefined ? {} : { validateExit }),
+    ...(whole === undefined || whole.findings.length === 0
+      ? {}
+      : { validateFindings: whole.findings }),
+  };
 }
 
 /**
@@ -1181,10 +1202,10 @@ export async function runTests(
       .map((o) => harnessStartupOf(o.dispatches, o.marionette))
       .find((entry) => entry !== undefined);
     const validating: InTurn = options.validating ?? ((body) => body());
-    const { chunks, validateExit } =
+    const { chunks, validateExit, validateFindings } =
       reason === undefined
         ? await validating(() => validateRun(workspace, plan, outcomes))
-        : { chunks: await judgeChunks(outcomes, false), validateExit: undefined };
+        : { chunks: await judgeChunks(outcomes, false) };
     if (validateExit !== undefined && validateExit !== 0) reason = 'validate';
     if (reason === undefined && options.app === undefined) {
       const allPrimary = outcomes.every((o) => o.workspace === workspace);
@@ -1218,6 +1239,7 @@ export async function runTests(
         harnessStartup: startup,
         marionettePort: marionette,
         validateExit,
+        validateFindings,
         unstartedFile,
         helperChunks: helperChunks.size === 0 ? undefined : helperChunks,
       }),

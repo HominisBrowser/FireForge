@@ -9,6 +9,7 @@ import { acquireLock } from '../kernel/lock.js';
 import { runCli } from '../testing/cli.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir } from '../testing/temp.js';
+import { runningTests } from './hostBackpressure.js';
 import { otherRuns, renderOther } from './load.js';
 
 const dir = useTempDir();
@@ -50,6 +51,32 @@ describe('otherRuns', () => {
       await lease.release();
     }
     expect(await otherRuns(project.host, 1)).toEqual([]);
+  });
+
+  it('tells the test runs that hold a workspace from every other command', async () => {
+    const project = await makeEngineProject(dir(), { source: true });
+    await seedPristine(project.host);
+    for (const name of ['w2', 'w3']) {
+      await runCli(['workspace', 'add', name], {
+        cwd: project.root,
+        env: { FIREFORGE_HOME: project.host.root },
+      });
+    }
+    const lease = (name: string, command: string): ReturnType<typeof acquireLock> =>
+      acquireLock(workspaceLockPath(project.host, name), {
+        info: { checkout: '/work/other', command },
+      });
+    const gate = await lease('w2', 'gate');
+    const test = await lease('w3', 'test');
+    try {
+      expect(await runningTests(project.host)).toEqual([]);
+      expect(await runningTests(project.host, 1)).toEqual([
+        { pid: process.pid, command: 'test', workspace: 'w3', checkout: '/work/other' },
+      ]);
+    } finally {
+      await gate.release();
+      await test.release();
+    }
   });
 
   it('names every workspace a gate holds for its lanes or its controls', async () => {

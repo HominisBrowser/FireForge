@@ -60,6 +60,10 @@ describe('the unmutated tests run before the first mutation', () => {
     const runs = await count(ws, 'mochitest');
 
     const session = controlSession();
+    await proveBaselines(ws, [planA, planB], session, {}, () =>
+      Promise.resolve('a gate is at work')
+    );
+    expect(await count(ws, 'mochitest')).toBe(runs);
     await proveBaselines(ws, [planA, planB], session);
     expect(await count(ws, 'mochitest')).toBe(runs + 2);
     expect([...session.green.values()]).toMatchObject([{ from: 'run', result: { pass: true } }]);
@@ -221,7 +225,7 @@ describe('what a control reports and when it holds back', () => {
     expect(controlReport({ ...wrong, outcome: 'caught' }).fields['control-red']).toBeUndefined();
   });
 
-  it('accepts a red an allowed label names, requires none, and still fails on a red nobody named', async () => {
+  it('is caught with a red nobody named, which it reports, and leaves an allowed one out of the report', async () => {
     const ws = await makeTestWorkspace(dir());
     await scriptMach(ws.engineDir, 'mochitest', harnessScript([A, B]));
     const diff = join(dir(), 'control.diff');
@@ -233,7 +237,8 @@ describe('what a control reports and when it holds back', () => {
     );
     const plan = await planTests(ws.engineDir, { paths: [A, B], dispatch: 'one-browser' });
     const alone = await runControl(ws, plan, { diff, expect: ['the guard holds'] });
-    expect(alone).toMatchObject({ outcome: 'wrong-red', unexpected: ['a later red'] });
+    expect(alone).toMatchObject({ outcome: 'caught', unexpected: ['a later red'] });
+    expect(controlReport(alone).lines).toContain('Also red with the mutation: a later red.');
 
     const allowed = await runControl(ws, plan, {
       diff,

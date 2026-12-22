@@ -6,8 +6,13 @@
  * (`proofs.ts` holds the rule). Such a control is in the report as a pass
  * that was carried, with the tree and time it was caught.
  *
- * A control whose output an acceptance names as evidence is never carried: a
- * person is to look at what this run of it produced.
+ * A landing gate runs an owed control only when the change affects it
+ * directly: it is new, or its diff, its declaration, its test or a file it
+ * patches changed since it was last caught. The others it leaves to the deep
+ * run (`fireforge gate --deep`) as `deferred`.
+ *
+ * A control whose output an acceptance names as evidence is never carried or
+ * deferred: a person is to look at what this run of it produced.
  */
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { info, verbose } from '../kernel/log.js';
@@ -16,30 +21,41 @@ import type { Project } from '../project/project.js';
 import { CONTROLS_AT_ONCE } from './controls.js';
 import type { Declared } from './gateEntries.js';
 import { controlStandings } from './proofs.js';
-import type { GateEntry } from './record.js';
+import type { GateEntry, NotRun } from './record.js';
+
+/** The controls a gate does not run: those that stand as caught, and those it leaves to the deep run. */
+export interface ControlsLeft {
+  /** By entry ID, as the entries the report shows for them. */
+  carried: Map<string, GateEntry>;
+  /** By entry ID, as what the run left out. */
+  deferred: Map<string, NotRun>;
+}
 
 /**
- * The controls of `declared` that stand as caught for `head`, as the entries
- * the report shows for them, by entry ID.
+ * The controls of `declared` that stand as caught for `head`, and with
+ * `defer` those owed a run that the change does not affect directly.
  *
  * @param project - The project
  * @param head - The gated tree
  * @param declared - The entries this gate would otherwise run: what a full run runs, less what it leaves out
- * @param all - Carry nothing: every declared control runs
- * @param options - `quiet` leaves out the line that says how many stand
+ * @param all - Carry and defer nothing: every declared control runs
+ * @param options - `quiet` leaves out the lines that say how many stand and are deferred; `defer`
+ *   is set by a gate that leaves the controls its change does not affect directly to the deep run
  */
 export async function carriedControls(
   project: Project,
   head: { tree: string; commit: string },
   declared: readonly Declared[],
   all: boolean,
-  options: { quiet?: boolean } = {}
-): Promise<Map<string, GateEntry>> {
+  options: { quiet?: boolean; defer?: boolean } = {}
+): Promise<ControlsLeft> {
   const carried = new Map<string, GateEntry>();
+  const deferred = new Map<string, NotRun>();
+  const left = { carried, deferred };
   const controls = new Set(
     declared.filter((entry) => entry.id.startsWith('control:')).map((entry) => entry.id)
   );
-  if (all || controls.size === 0) return carried;
+  if (all || controls.size === 0) return left;
   const evidence = new Set(
     (project.config.gate?.acceptance ?? []).flatMap((entry) => entry.evidence ?? [])
   );
@@ -49,10 +65,21 @@ export async function carriedControls(
   } catch (error: unknown) {
     // Without the proofs nothing is known to stand, so everything runs.
     verbose(`The control proofs were not read: ${toError(error).message}`);
-    return carried;
+    return left;
   }
-  for (const { id, proof } of standings) {
+  // A deep control in the scope of a gate that defers is there because its own change put it there.
+  const deep = new Set(declared.filter((entry) => entry.deep).map((entry) => entry.id));
+  for (const { id, proof, owed } of standings) {
     const entry = `control:${id}`;
+    if (
+      options.defer === true &&
+      owed?.deferred === true &&
+      controls.has(entry) &&
+      !deep.has(entry)
+    ) {
+      deferred.set(entry, { id: entry, state: 'deferred', why: owed.detail });
+      continue;
+    }
     // Only a control this gate would run is carried: one left out, a deep control on a landing gate, is not its to report.
     if (proof?.tree === undefined || !controls.has(entry) || evidence.has(entry)) continue;
     carried.set(entry, {
@@ -78,7 +105,12 @@ export async function carriedControls(
       `${carried.size} of ${controls.size} declared control(s) stand as caught, their inputs unchanged, and are not run again; "fireforge gate --all-controls" runs every one.`
     );
   }
-  return carried;
+  if (deferred.size > 0 && options.quiet !== true) {
+    info(
+      `${deferred.size} control(s) are owed a run for a change of something they share, not of their diff, test or patched files, and are left to "fireforge gate --deep".`
+    );
+  }
+  return left;
 }
 
 /**

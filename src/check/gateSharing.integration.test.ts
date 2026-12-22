@@ -5,6 +5,7 @@
  * reports its result, a lane that keeps compiles off the host, a disk about
  * to fill up, acceptances owed by path, and the user's own ignore file.
  */
+import { spawn } from 'node:child_process';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -14,6 +15,7 @@ import { diskReader } from '../kernel/disk.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
+import { processIdentity } from '../kernel/process/identity.js';
 import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
@@ -107,6 +109,37 @@ const queued = (project: { root: string }, commit: string, count: number): Promi
       ).waiting >= count,
     `${count} commands to wait for the run slot`
   );
+
+describe('fireforge gate status beside a detached gate that has yet to start', () => {
+  it('names it, and with --wait goes on waiting until it has ended', async () => {
+    const project = await patchProject({ lanes: [LANE_A] });
+    const waiting = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+    try {
+      const pid = waiting.pid ?? 0;
+      const { start = '' } = (await processIdentity(pid)) ?? {};
+      await writeTree(project.root, { '.fireforge/gate/detached.pid': `${pid} ${start}\n` });
+
+      expect(json(await cli(project, 'gate', 'status', '--json'))).toMatchObject({
+        running: [],
+        starting: { pid, output: expect.stringContaining('detached.log') as unknown },
+      });
+      expect((await cli(project, 'gate', 'status')).stdout).toContain(
+        `A detached gate (PID ${pid}) has yet to start in this checkout`
+      );
+      const impatient = await cli(project, 'gate', 'status', '--wait', '--wait-lock', '0');
+      expect(impatient.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+      expect(impatient.stderr).toContain(`detached gate (PID ${pid}) to start and end`);
+
+      const waiter = cli(project, 'gate', 'status', '--wait', '--json');
+      setTimeout(() => waiting.kill('SIGKILL'), 1_500);
+      const waited = json(await waiter);
+      expect(waited).toMatchObject({ running: [], starting: null });
+      expect(waited['waitedMs']).toBeGreaterThan(1_000);
+    } finally {
+      waiting.kill('SIGKILL');
+    }
+  }, 60_000);
+});
 
 describe('fireforge gate beside a running gate of its commit', () => {
   it('waits without starting anything, and reports the red the other gate recorded instead of repeating it', async () => {
@@ -430,6 +463,34 @@ describe('fireforge gate and an acceptance owed by path', () => {
       ExitCode.SUCCESS
     );
     expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+  }, 180_000);
+
+  it('records a decision on a red run without calling the commit ready', async () => {
+    const project = await patchProject(
+      { lanes: [LANE_A], acceptance: [{ id: 'visual', reason: 'A person looks.' }] },
+      harness({ [A]: 'boom' })
+    );
+    expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.BUILD_ERROR);
+    const accepted = await cli(project, 'gate', 'accept', 'visual', '--note', 'looked');
+    expect(accepted.exitCode).toBe(ExitCode.SUCCESS);
+    expect(accepted.stdout).toContain(
+      'The gate of this commit is red, so it is not verified: lane:a.'
+    );
+    expect(accepted.stdout).not.toContain('to move the verified ref');
+    // --verify runs no second gate over a red whose cause nobody has read.
+    const verified = await cli(
+      project,
+      'gate',
+      'accept',
+      'visual',
+      '--note',
+      'x',
+      '--verify',
+      '--json'
+    );
+    expect(verified.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(verified.stdout).toContain('"failed":["lane:a"]');
+    expect(await tests(project.engine)).toEqual([A]);
   }, 180_000);
 
   it('owes an acceptance whose ID is also the name of an object property', async () => {

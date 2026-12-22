@@ -51,7 +51,7 @@ import { refusal } from './plan.js';
 import type { AssertionFailure } from './rawLog.js';
 import { type FailureReason, type RunOptions } from './run.js';
 import { logSink, openRunDirectory } from './runDirectory.js';
-import type { TestReport, VerdictFields } from './verdict.js';
+import { furtherReds, type TestReport, type VerdictFields } from './verdict.js';
 
 /** How long one gtest process may run before it is ended, unless the caller says otherwise. */
 export const DEFAULT_GTEST_TIMEOUT_MS = 20 * 60_000;
@@ -509,7 +509,7 @@ function gtestAssertionFailures(result: GtestResult, repetition?: number): Asser
   return failures;
 }
 
-/** Judges a mutated gtest run against expected and allowed labels. */
+/** Judges a mutated gtest run against the expected labels: every one of them red. */
 function judgeGtestMutated(
   control: GtestControlRequest,
   mutated: GtestResult,
@@ -674,6 +674,7 @@ export function gtestControlReport(
     `${pass ? 'PASS' : 'FAIL'} gtest control=${result.outcome} targets=${result.targets.join(',')}`,
   ];
   if (result.why !== undefined) lines.push(`  ${result.why}`);
+  lines.push(...furtherReds(result).map((line) => `  ${line}`));
   if (result.restoreBuild === 'failed') {
     lines.push('  Warning: rebuilding the restored engine failed.');
   }

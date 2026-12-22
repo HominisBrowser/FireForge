@@ -33,6 +33,7 @@ import {
   RUN_MARKER,
   startTurn,
   sweepRun,
+  validatorFindings,
 } from './host.js';
 
 vi.mock('../kernel/process/identity.js', async (importOriginal) => {
@@ -631,5 +632,26 @@ describe('openRunPorts', () => {
     } finally {
       await ports.release();
     }
+  });
+});
+
+describe('validatorFindings', () => {
+  it('picks the lines that name a finding out of the notes', () => {
+    expect(
+      validatorFindings([
+        'note 12 scenes',
+        '  red  a.png: blank',
+        'Failed: b.png',
+        'reduced motion on',
+      ])
+    ).toEqual(['red  a.png: blank', 'Failed: b.png']);
+  });
+
+  it('takes the last lines when none is marked, and counts what it leaves out', () => {
+    const plain = Array.from({ length: 14 }, (_, i) => `line ${i}`);
+    expect(validatorFindings([...plain, ''])).toEqual(plain.slice(4));
+    const many = Array.from({ length: 23 }, (_, i) => `error ${i}`);
+    expect(validatorFindings(many)).toEqual([...many.slice(0, 20), 'and 3 more']);
+    expect(validatorFindings([`red ${'x'.repeat(500)}`])[0]).toHaveLength(401);
   });
 });

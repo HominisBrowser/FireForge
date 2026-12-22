@@ -33,6 +33,7 @@ import {
 } from '../kernel/fs.js';
 import { globToRegExp } from '../kernel/glob.js';
 import { info } from '../kernel/log.js';
+import { type PathMatcher, resolveManifestPath } from '../mozbuild/paths.js';
 import { listTests, supportEntries } from '../mozbuild/testManifest.js';
 import { runMach } from './mach.js';
 import type { Workspace } from './workspace.js';
@@ -485,9 +486,68 @@ async function ensurePatternInstalled(
   return ready;
 }
 
+/** Files a manifest names outside the folder its tests are installed in. */
+interface SharedFiles extends PathMatcher {
+  /** What their paths begin with: the whole path, or what is before its first wildcard. */
+  prefix: string;
+}
+
+/** What `written` names outside its manifest's installed folder, or undefined. */
+function sharedEntry(manifest: string, key: string, written: string): SharedFiles | undefined {
+  // `/path` installs the file of that name beside the manifest at `path` of the install root.
+  const rooted = key === 'support-files' && written.startsWith('/');
+  // The manifest installs its other support files beside its own tests.
+  if (key === 'support-files' && !rooted && !written.startsWith('!/')) return undefined;
+  const from = rooted ? posix.basename(written) : written;
+  const matcher = resolveManifestPath(manifest, from, { directories: true });
+  if (matcher === undefined) return undefined;
+  return { ...matcher, prefix: matcher.exact ?? from.replace(/^!\/+/, '').replace(/[*?].*$/, '') };
+}
+
+/**
+ * The files the manifests of planned tests load from elsewhere: a
+ * `support-files` entry written `!/path`, which the manifest that owns the
+ * file installs, one written `/path`, and a `head` or `tail`, which may be
+ * outside the manifest's own folder.
+ */
+async function sharedFiles(
+  engineDir: string,
+  tests: readonly string[],
+  dirs: ReadonlySet<string>
+): Promise<SharedFiles[]> {
+  const planned = new Set(tests);
+  const found = new Map<string, SharedFiles>();
+  for (const dir of dirs) {
+    for (const entry of await listDir(join(engineDir, dir))) {
+      if (entry.kind !== 'file' || !isTestManifestName(entry.name)) continue;
+      const manifest = `${dir}/${entry.name}`;
+      const text = await readTextIfExists(join(engineDir, manifest));
+      if (text === undefined) continue;
+      if (!listTests(manifest, text).some((listed) => planned.has(listed))) continue;
+      for (const { key, entry: written } of supportEntries(manifest, text)) {
+        const shared = sharedEntry(manifest, key, written);
+        if (shared !== undefined) found.set(`${dir}\0${written}`, shared);
+      }
+    }
+  }
+  return [...found.values()];
+}
+
+/** Whether a pattern entry may install files `shared` names. */
+const patternShares = (
+  { base, pattern }: PatternInstall,
+  { exact, prefix }: SharedFiles
+): boolean =>
+  exact === undefined
+    ? `${base}/`.startsWith(prefix) || prefix.startsWith(`${base}/`)
+    : base === exact ||
+      base.startsWith(`${exact}/`) ||
+      (exact.startsWith(`${base}/`) && pattern.test(exact.slice(base.length + 1)));
+
 /**
  * Ensures every symlink entry in `_build_manifests/install/_test_files` whose
- * destination lies inside the planned tests' installed directories exists on
+ * destination lies inside the planned tests' installed directories, and each
+ * one for a file of another folder their manifests load, exists on
  * disk. Direct Python harness runs bypass `mach test`'s `install_tests` step,
  * so a newly added `support-files` entry (or a spare workspace that never ran
  * `mach test` for that folder) would otherwise be missing at runtime.
@@ -510,18 +570,28 @@ export async function installTestSymlinks(
     if (dir !== '.' && dir !== '') dirs.add(dir);
   }
   if (dirs.size === 0) return true;
-  const prefixes = [...dirs].flatMap((dir) => [
+  const roots = [
     ...(suite === 'xpcshell'
       ? []
-      : [`${toPosixPath(join(objDir, '_tests', 'testing', 'mochitest', 'browser', dir))}/`]),
-    ...(suite === 'mochitest' ? [] : [`${toPosixPath(join(objDir, '_tests', 'xpcshell', dir))}/`]),
-  ]);
-  const inScope = (destPosix: string): boolean =>
-    prefixes.some((prefix) => destPosix.startsWith(prefix) || `${destPosix}/` === prefix);
+      : [toPosixPath(join(objDir, '_tests', 'testing', 'mochitest', 'browser'))]),
+    ...(suite === 'mochitest' ? [] : [toPosixPath(join(objDir, '_tests', 'xpcshell'))]),
+  ];
+  // `/path` is relative to the root of the harness, not to that of its browser tests.
+  const suiteRoots = roots.map((root) => root.replace(/\/browser$/, ''));
+  const prefixes = roots.flatMap((root) => [...dirs].map((dir) => `${root}/${dir}/`));
+  const shared = await sharedFiles(engineDir, paths, dirs);
+  const inScope = (destination: string, named: (matcher: SharedFiles) => boolean): boolean => {
+    const dest = toPosixPath(destination);
+    return (
+      prefixes.some((prefix) => dest.startsWith(prefix) || `${dest}/` === prefix) ||
+      (suiteRoots.some((root) => dest.startsWith(`${root}/`)) && shared.some(named))
+    );
+  };
   let allReady = true;
   for (const [sourceRel, installs] of loaded.index.files) {
     for (const install of installs) {
-      if (install.destination === undefined || !inScope(toPosixPath(install.destination))) continue;
+      if (install.destination === undefined) continue;
+      if (!inScope(install.destination, (matcher) => matcher.matches(sourceRel))) continue;
       if (!install.symlink) {
         if (!(await exists(install.destination))) allReady = false;
         continue;
@@ -532,7 +602,8 @@ export async function installTestSymlinks(
     }
   }
   for (const pattern of loaded.index.patterns) {
-    if (pattern.destination === undefined || !inScope(toPosixPath(pattern.destination))) continue;
+    if (pattern.destination === undefined) continue;
+    if (!inScope(pattern.destination, (matcher) => patternShares(pattern, matcher))) continue;
     if (!(await ensurePatternInstalled(engineDir, pattern))) allReady = false;
   }
   return allReady;

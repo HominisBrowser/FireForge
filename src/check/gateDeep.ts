@@ -13,16 +13,10 @@
  * owed while none has passed, or while the last pass is not an ancestor of
  * HEAD. Without `gate.deep` none is ever owed.
  *
- * Two times are kept for the repository, as one JSON blob the ref
- * `refs/fireforge/deep-state` points at, which every worktree reads: when
- * the last deep pass was made, and since when a deep run has been owed for
- * it. The second is what `gate.deep.grace` counts from: once a deep run has
- * been owed that many days, a landing gate runs the deep entries itself, and
- * is verified on its landing entries whatever the deep ones come to. It
- * is written once per deep pass, by the first checkout that descends from
- * the pass (or finds none) and sees a deep run owed, and only a new pass
- * (`recordDeepPass`) clears it. A checkout that owes nothing, or does not
- * descend from the pass, reports its own state and writes nothing.
+ * Being owed runs nothing by itself: `gate status` reports it, and a release
+ * asks for it. When the last deep pass was made is kept for the repository,
+ * as a JSON blob the ref `refs/fireforge/deep-state` points at, which every
+ * worktree reads and only a new pass writes (`recordDeepPass`).
  */
 import { posix as posixPath } from 'node:path';
 
@@ -33,7 +27,7 @@ import { git } from '../git/run.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { matchesAnyGlob, matchesGlob } from '../kernel/glob.js';
 import { parseJson, stringifyJson } from '../kernel/json.js';
-import { verbose, warn } from '../kernel/log.js';
+import { warn } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { Project } from '../project/project.js';
 import { isGlob, normalizeRequest } from '../test/plan.js';
@@ -52,8 +46,6 @@ const stateSchema = s.object(
     version: s.int(),
     /** The last deep pass: the commit the deep ref was moved to, and when. */
     passed: s.object({ commit: s.string({ min: 1 }), at: s.string() }).optional(),
-    /** Since when a deep run has been owed, and the deep pass it has been owed since (null: none). */
-    owed: s.object({ since: s.string(), deep: s.union(s.string(), s.literal(null)) }).optional(),
   },
   { unknownKeys: 'keep' }
 );
@@ -80,12 +72,6 @@ export interface DeepStatus {
   owed: boolean;
   /** Why it is owed; empty when it is not. */
   reasons: { reason: DeepReason; detail: string }[];
-  /** Since when it has been owed (ISO). */
-  owedSince: string | null;
-  /** `gate.deep.grace` in days. */
-  grace: number | null;
-  /** Whether a landing gate of the commit runs the deep entries itself: owed for the grace or longer. */
-  forced: boolean;
   /** Why where the deep run stands could not be read; every other field is then unknown. */
   error?: string;
 }
@@ -97,22 +83,20 @@ function unreadableState(why: string, cause?: unknown): FireForgeError {
     `The record of the deep run (${STATE_REF}) cannot be read: ${why}.`,
     {
       exitCode: ExitCode.GIT_ERROR,
-      hint: `Without it the time a deep run has been owed would start anew at every gate. If the record is lost, "git update-ref -d ${STATE_REF}" removes it and the next gate starts a new record.`,
+      hint: `The next deep pass replaces it. Until then "git update-ref -d ${STATE_REF}" removes it, and the last deep pass counts as old as its commit.`,
       ...(cause === undefined ? {} : { cause }),
     }
   );
 }
 
 /**
- * The kept times. An absent ref is no record; a ref whose blob is missing,
+ * The kept time. An absent ref is no record; a ref whose blob is missing,
  * malformed, of another version or holds a time that is not a date is an
- * error, so that an unreadable record does not restart the grace period.
+ * error.
  */
-async function readState(
-  repository: string
-): Promise<{ blob: string | undefined; state: DeepState }> {
+async function readState(repository: string): Promise<DeepState> {
   const blob = await resolveRevision(repository, STATE_REF);
-  if (blob === undefined) return { blob, state: { version: STATE_VERSION } };
+  if (blob === undefined) return { version: STATE_VERSION };
   let state: DeepState;
   try {
     const content = (await readBlobs(repository, [blob])).get(blob);
@@ -126,36 +110,11 @@ async function readState(
   if (state.version !== STATE_VERSION) {
     throw unreadableState(`it is of version ${state.version}, not ${STATE_VERSION}`);
   }
-  for (const [name, at] of [
-    ['passed.at', state.passed?.at],
-    ['owed.since', state.owed?.since],
-  ] as const) {
-    if (at !== undefined && Number.isNaN(Date.parse(at))) {
-      throw unreadableState(`${name} is "${at}", which is not a date`);
-    }
+  const at = state.passed?.at;
+  if (at !== undefined && Number.isNaN(Date.parse(at))) {
+    throw unreadableState(`passed.at is "${at}", which is not a date`);
   }
-  return { blob, state };
-}
-
-/**
- * Replaces the kept times, unless another writer got there first (the ref
- * holds another blob than the one read) or the deep ref is not at `deep`
- * any more, in one transaction: a time computed for a deep commit never lands
- * after a later pass moved the ref.
- */
-async function writeState(
-  repository: string,
-  previous: string | undefined,
-  state: DeepState,
-  deep: string | null
-): Promise<void> {
-  const [next] = await writeBlobs(repository, [Buffer.from(stringifyJson(state))]);
-  if (next === undefined || next === previous) return;
-  await updateRefs(
-    repository,
-    [{ ref: STATE_REF, value: next, expect: previous ?? null }],
-    [{ ref: DEEP_REF, expect: deep }]
-  );
+  return state;
 }
 
 const days = (value: number): string => `${Number(value.toFixed(1))} day(s)`;
@@ -311,55 +270,20 @@ async function lastPass(head: Head, state: DeepState, now: number): Promise<Last
  *
  * @param project - The project
  * @param head - The commit
- * @param options - `record` keeps the time a deep run is first found owed for the last deep pass
- * @throws What git throws when the refs cannot be read, and with `gate.deep.grace`
- *   when the time a deep run is first found owed cannot be kept
+ * @throws What git throws when the refs cannot be read
  */
-export async function deepStatus(
-  project: Project,
-  head: Head,
-  options: { record?: boolean } = {}
-): Promise<DeepStatus> {
-  const { repository } = head;
-  const { blob, state } = await readState(repository);
-  const now = Date.now();
-  const last = await lastPass(head, state, now);
-  const commit = last.commit ?? null;
+export async function deepStatus(project: Project, head: Head): Promise<DeepStatus> {
+  const last = await lastPass(head, await readState(head.repository), Date.now());
   const reasons = await owedReasons(project, head, last);
-  const owed = reasons.length > 0;
-  // The time counts for the deep pass it was found owed against: a later pass starts anew.
-  const kept = state.owed?.deep === commit ? state.owed.since : undefined;
-  const owedSince = owed ? (kept ?? new Date(now).toISOString()) : null;
-  // Written once per pass, by the first checkout that descends from it (or when none passed) and finds
-  // a run owed. Nothing else writes it and only a new pass clears it: a checkout that owes nothing or
-  // does not descend from the pass reports its own state and leaves the record.
-  const descends = last.commit === undefined || last.descends;
-  const grace = project.config.gate?.deep?.grace ?? null;
-  if (options.record === true && owed && descends && kept === undefined && owedSince !== null) {
-    const next = {
-      version: STATE_VERSION,
-      ...(state.passed === undefined ? {} : { passed: state.passed }),
-      owed: { since: owedSince, deep: commit },
-    };
-    await writeState(repository, blob, next, last.commit ?? null).catch((error: unknown) => {
-      // The grace counts from this time: one that is not kept would start anew at every gate.
-      if (grace !== null) throw error;
-      verbose(`The time a deep run became owed was not kept: ${toError(error).message}`);
-    });
-  }
-  const owedFor = owedSince === null ? Number.NaN : now - Date.parse(owedSince);
   return {
     scheduled: project.config.gate?.deep !== undefined,
     entries: deepEntryIds(project),
-    commit,
+    commit: last.commit ?? null,
     ahead: last.ahead,
     passedAt: last.passedAt,
     ageDays: last.ageDays,
-    owed,
+    owed: reasons.length > 0,
     reasons,
-    owedSince,
-    grace,
-    forced: owed && grace !== null && owedFor >= grace * DAY_MS,
   };
 }
 
@@ -369,10 +293,9 @@ const WRITE_ATTEMPTS = 5;
 /**
  * Moves the deep ref to a commit whose gate ran the deep entries and ended
  * verified, by compare-and-swap against the value it had when the gate
- * started, and keeps when. The deep ref and the record of the times move in
+ * started, and keeps when. The deep ref and the record of the time move in
  * one ref transaction, so a pass that lost the race leaves the record of the
- * pass that won, and a time kept for the deep commit this pass replaces is
- * cleared with it. A ref another gate moved meanwhile is left where that gate
+ * pass that won. A ref another gate moved meanwhile is left where that gate
  * put it. The record is replaced whatever it holds: a new pass is how an
  * unreadable one is repaired.
  *

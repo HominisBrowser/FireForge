@@ -400,9 +400,25 @@ describe('runTests', () => {
     expect(runReport(repeated).fields).toMatchObject({ runs: '2/2' });
     const rejected = await runRequest(ws, {
       paths: [X],
-      validate: { command: [process.execPath, '-e', 'process.exit(3)'], cwd: ws.project.root },
+      validate: {
+        command: [
+          process.execPath,
+          '-e',
+          'console.log("note seen\\nred   menu.png is blank"); process.exit(3)',
+        ],
+        cwd: ws.project.root,
+      },
     });
-    expect(rejected).toMatchObject({ pass: false, reason: 'validate', validateExit: 3 });
+    expect(rejected).toMatchObject({
+      pass: false,
+      reason: 'validate',
+      validateExit: 3,
+      validateFindings: ['red   menu.png is blank'],
+    });
+    const report = runReport(rejected);
+    expect(report.document).toMatchObject({ validateFindings: ['red   menu.png is blank'] });
+    expect(report.lines).toContain('  red   menu.png is blank');
+    expect(report.lines.join('\n')).not.toContain('note seen');
     // A validator is told where the project and the engine it judges are.
     const told =
       'process.exit(process.env.FIREFORGE_ENGINE === process.argv[1] && process.env.FIREFORGE_PROJECT_ROOT === process.argv[2] ? 0 : 4)';
@@ -414,6 +430,7 @@ describe('runTests', () => {
       },
     });
     expect(accepted).toMatchObject({ pass: true, validateExit: 0 });
+    expect(accepted).not.toHaveProperty('validateFindings');
   });
 
   it('runs the validator inside the turn the caller gives it', async () => {
@@ -734,7 +751,7 @@ describe('holdsPortsExclusively', () => {
 });
 
 describe('runControl', () => {
-  it('catches a mutation red at exactly the expected assertion, then restores the engine', async () => {
+  it('catches a mutation red at the expected assertion, then restores the engine', async () => {
     const ws = await makeTestWorkspace(dir());
     await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
     const original = await readFile(join(ws.engineDir, SCRIPT), 'utf8');

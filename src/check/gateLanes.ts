@@ -44,7 +44,7 @@ import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { type RangeChange, rangeChange } from './gateRange.js';
 import { namedChange, namedFiles, testTakes } from './gateTakes.js';
-import { controlStandings } from './proofs.js';
+import { controlStandings, type OwedControl } from './proofs.js';
 import type { NotRun } from './record.js';
 import { isTestFile } from './testDirectory.js';
 
@@ -305,12 +305,9 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
   };
 }
 
-/** Whether an owed control is owed because its own diff, declaration or inputs changed (not a tool/pin bump or unreadable history). */
-function isOwnControlChange(owed: {
-  reason: string;
-  cause?: 'diff' | 'declaration' | 'tool' | 'pin' | undefined;
-  inputs?: readonly unknown[] | undefined;
-}): boolean {
+/** Whether an owed control is owed because its own diff, declaration, test or patched files changed (not something it shares, a tool/pin bump or unreadable history). */
+function isOwnControlChange(owed: OwedControl): boolean {
+  if (owed.deferred === true) return false;
   if (owed.reason === 'tree-changed') return (owed.inputs?.length ?? 0) > 0;
   return owed.reason === 'changed' && (owed.cause === 'diff' || owed.cause === 'declaration');
 }

@@ -12,12 +12,12 @@
  * before any work.
  *
  * Which turns a gate takes follows what it can move: a landing gate, a
- * documents-only and a controls-only one take the verified turn; one that
- * runs the deep entries, asked for or for the grace, takes both; a deep run
- * of the commit the verified ref is at moves only the deep ref and takes only
- * its turn. Such a run depends on the verified ref only in that its commit
- * stays in the ref's history: a landing gate may advance the ref past it
- * while it runs. A gate of the verified commit that runs no deep entry moves
+ * documents-only and a controls-only one take the verified turn; a deep run
+ * takes both, but one of the commit the verified ref is at moves only the
+ * deep ref and takes only its turn. Such a run depends on the verified ref
+ * only in that its commit stays in the ref's history: a landing gate may
+ * advance the ref past it while it runs. A gate of the verified commit that
+ * runs no deep entry moves
  * nothing and takes no turn.
  *
  * A running gate also watches the refs it may move, at each entry boundary.
@@ -25,6 +25,11 @@
  * gate goes on and its compare-and-swap expects the newer value. A ref that
  * moved anywhere else stops the gate from starting further entries; the
  * entries that ended stay recorded, and the gate ends `gate-ref-moved`.
+ *
+ * A gate that has the verified ref's turn also holds a mark on the host,
+ * shared with the landing gates of other clones and projects: the runs that
+ * give way to a landing gate see it wherever it runs from
+ * ({@link landingGates}). The mark orders nothing.
  *
  * Who runs where is read from each worktree's own gate locks and records, as
  * `worktree list` reads them ({@link gatesElsewhere}); the turn only orders.
@@ -42,9 +47,10 @@ import {
   tryAcquireLock,
 } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
-import type { Project } from '../project/project.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
+import { loadProject, type Project } from '../project/project.js';
 import type { Head } from './gateHead.js';
-import { DEEP_REF, describeRunning, VERIFIED_REF } from './record.js';
+import { DEEP_REF, describeRunning, readRunningGates, VERIFIED_REF } from './record.js';
 import { gatesElsewhere, type WorktreeGate } from './worktrees.js';
 
 type Environment = Readonly<Record<string, string | undefined>>;
@@ -68,47 +74,99 @@ function turnPath(project: Project, ref: GateRef): string {
 /** Environment variable holding the PID of an ancestor gate process so child commands (e.g. `check.extraSteps`) never yield to themselves. */
 const ACTIVE_GATE_PID_ENV = 'FIREFORGE_ACTIVE_GATE_PID';
 
-/** Whether another process currently holds the repository's landing or deep gate turn. */
-export async function hasActiveFullGate(project: Project): Promise<boolean> {
-  if (project.checkout.commonDir === undefined) return false;
-  const ancestorGatePid = Number(process.env[ACTIVE_GATE_PID_ENV]);
-  for (const ref of [VERIFIED_REF, DEEP_REF] as const) {
-    try {
-      const status = await readLockStatus(turnPath(project, ref));
-      if (
-        status.unidentified > 0 ||
-        status.holders.some(
-          (holder) => holder.pid !== process.pid && holder.pid !== ancestorGatePid
-        )
-      ) {
-        return true;
-      }
-    } catch {
-      // Unreadable turn state never blocks a feedback run.
-    }
+/** The mark every landing gate of the host holds, shared, while it has its turn. */
+const landingPath = (project: Project): string => join(project.host.locks, 'landing');
+
+/** Whether this process is a command that a gate at work started. */
+function insideGate(): boolean {
+  const gate = Number(process.env[ACTIVE_GATE_PID_ENV]);
+  return Number.isInteger(gate) && gate > 0 && gate !== process.pid && isProcessAlive(gate);
+}
+
+/**
+ * The gates holding a lock that this process may give way to. A command of a
+ * gate gives way to none: that gate holds turns and workspaces another gate
+ * may be waiting for. Unreadable state holds nobody up.
+ */
+async function otherHolders(
+  path: string
+): Promise<{ holders: LockHolder[]; unidentified: number }> {
+  const status = insideGate() ? undefined : await readLockStatus(path).catch(() => undefined);
+  return {
+    holders: (status?.holders ?? []).filter((holder) => holder.pid !== process.pid),
+    unidentified: status?.unidentified ?? 0,
+  };
+}
+
+/**
+ * The landing gates at work on the host, of any clone and project, without
+ * this process; none for a command that a gate started.
+ *
+ * @param project - The project, for the host it is on
+ */
+export async function landingGates(project: Project): Promise<LockHolder[]> {
+  return (await otherHolders(landingPath(project))).holders;
+}
+
+/**
+ * Whether another process holds a gate turn of the repository, or, where the
+ * verified ref's counts, a landing gate runs anywhere on the host.
+ *
+ * @param project - The project
+ * @param refs - Whose turns count: the verified ref's alone names the gates that can land a commit
+ */
+export async function hasActiveFullGate(
+  project: Project,
+  refs: readonly GateRef[] = [VERIFIED_REF, DEEP_REF]
+): Promise<boolean> {
+  const paths = [
+    ...(project.checkout.commonDir === undefined ? [] : refs.map((ref) => turnPath(project, ref))),
+    ...(refs.includes(VERIFIED_REF) ? [landingPath(project)] : []),
+  ];
+  for (const path of paths) {
+    const { holders, unidentified } = await otherHolders(path);
+    if (holders.length > 0 || unidentified > 0) return true;
   }
   return false;
 }
 
-/** How the gate holding the turn reads in a line: where it runs from, its commit, its process and what it is at. */
-async function describeHolder(
-  project: Project,
-  ref: GateRef,
-  holder: LockHolder | undefined,
-  env: Environment
+/**
+ * Where a gate runs from, its commit, its process and the entries it is on,
+ * read from the checkout the lock names, which may be one of another clone.
+ *
+ * @param holder - What the gate wrote into the lock it holds
+ * @param env - The environment the project was loaded with
+ */
+export async function describeGate(
+  holder: LockHolder,
+  env: Environment = process.env
 ): Promise<string> {
-  if (holder === undefined) return 'A gate that cannot be identified holds the turn';
-  const checkout = holder.info['checkout'];
-  const commit = holder.info['commit'];
-  const found = (await gatesElsewhere(project, env).catch(() => [])).find(
-    (gate) => gate.pid === holder.pid && gate.checkout === checkout && gate.commit === commit
-  );
+  const { checkout, commit, project: root } = holder.info;
+  const from = root ?? checkout;
+  const running =
+    from === undefined
+      ? []
+      : await loadProject(from, env)
+          .then(readRunningGates)
+          .catch(() => []);
+  const found = running.find((gate) => gate.pid === holder.pid && gate.commit === commit);
   const where = describeRunning(
     holder.pid,
     found?.since ?? holder.requestedAt,
     found?.entries ?? []
   );
-  return `A gate that can move ${ref} is running from ${checkout ?? 'another checkout'}: commit ${short(commit)}, ${where}`;
+  return `${checkout ?? 'another checkout'}: commit ${short(commit)}, ${where}`;
+}
+
+/** How the gate holding the turn reads in a line. */
+async function describeHolder(
+  ref: GateRef,
+  holder: LockHolder | undefined,
+  env: Environment
+): Promise<string> {
+  return holder === undefined
+    ? 'A gate that cannot be identified holds the turn'
+    : `A gate that can move ${ref} is running from ${await describeGate(holder, env)}`;
 }
 
 /**
@@ -140,11 +198,20 @@ export async function withGateTurn<T>(
 ): Promise<T> {
   const order: readonly GateRef[] = [VERIFIED_REF, DEEP_REF];
   const ordered = order.filter((ref) => refs.includes(ref));
+  // The path as the other worktrees' listing gives it, so the holder is found there.
+  const top = project.checkout.worktree ?? project.root;
+  const lockInfo = {
+    command: 'gate',
+    checkout: await realPath(top).catch(() => top),
+    project: project.root,
+    commit: head.commit,
+  };
+  // At work only with every turn in hand: nobody gives way to a gate that waits in line.
   const nest = (index: number): Promise<T> => {
     const ref = ordered[index];
     return ref === undefined
-      ? body()
-      : withOneTurn(project, head, ref, options, () => nest(index + 1));
+      ? atWork(project, ordered.includes(VERIFIED_REF), lockInfo, body)
+      : withOneTurn(project, ref, lockInfo, options, () => nest(index + 1));
   };
   return nest(0);
 }
@@ -152,8 +219,8 @@ export async function withGateTurn<T>(
 /** Runs `body` holding the turn of one ref; see {@link withGateTurn}. */
 async function withOneTurn<T>(
   project: Project,
-  head: Head,
   ref: GateRef,
+  lockInfo: Readonly<Record<string, string>>,
   options: {
     waitMs?: number | undefined;
     concurrent?: boolean | undefined;
@@ -164,19 +231,12 @@ async function withOneTurn<T>(
   const path = turnPath(project, ref);
   const label = turnLabel(ref);
   const env = options.env ?? process.env;
-  // The path as the other worktrees' listing gives it, so the holder is found there.
-  const top = project.checkout.worktree ?? project.root;
-  const lockInfo = {
-    command: 'gate',
-    checkout: await realPath(top).catch(() => top),
-    commit: head.commit,
-  };
   if (options.concurrent === true) {
     const taken = await tryAcquireLock(path, { label, info: lockInfo });
     if (taken === undefined) {
       const status = await readLockStatus(path).catch(() => undefined);
       info(
-        `${await describeHolder(project, ref, status?.holders[0], env)}. --allow-concurrent: this gate ` +
+        `${await describeHolder(ref, status?.holders[0], env)}. --allow-concurrent: this gate ` +
           'goes ahead beside it, and starts no further entry once a ref it would move leaves its commit behind.'
       );
     }
@@ -191,7 +251,7 @@ async function withOneTurn<T>(
     const queue =
       status.waiting > 0 ? `, behind ${status.waiting} other waiting gate(s) in arrival order` : '';
     info(
-      `${await describeHolder(project, ref, status.holders[0], env)}. This gate waits for it to end${queue}, ` +
+      `${await describeHolder(ref, status.holders[0], env)}. This gate waits for it to end${queue}, ` +
         `then judges again whether its commit descends from ${ref}; --allow-concurrent goes ahead at once.`
     );
   }
@@ -200,14 +260,35 @@ async function withOneTurn<T>(
     waitMs: options.waitMs ?? COMMAND_WAIT_MS,
     info: lockInfo,
   });
-  const prevGatePid = process.env['FIREFORGE_ACTIVE_GATE_PID'];
-  process.env['FIREFORGE_ACTIVE_GATE_PID'] = String(process.pid);
   try {
     return await body();
   } finally {
-    if (prevGatePid === undefined) delete process.env['FIREFORGE_ACTIVE_GATE_PID'];
-    else process.env['FIREFORGE_ACTIVE_GATE_PID'] = prevGatePid;
     await lock.release();
+  }
+}
+
+/** Runs `body` as a gate at work: its child commands know it, and a landing gate is marked on the host. */
+async function atWork<T>(
+  project: Project,
+  landing: boolean,
+  lockInfo: Readonly<Record<string, string>>,
+  body: () => Promise<T>
+): Promise<T> {
+  const mark = landing
+    ? await acquireLock(landingPath(project), {
+        mode: 'shared',
+        label: 'landing gate',
+        info: lockInfo,
+      })
+    : undefined;
+  const outer = process.env[ACTIVE_GATE_PID_ENV];
+  process.env[ACTIVE_GATE_PID_ENV] = String(process.pid);
+  try {
+    return await body();
+  } finally {
+    if (outer === undefined) delete process.env['FIREFORGE_ACTIVE_GATE_PID'];
+    else process.env[ACTIVE_GATE_PID_ENV] = outer;
+    await mark?.release();
   }
 }
 

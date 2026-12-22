@@ -9,6 +9,7 @@ import {
   gateFailure,
   gateVerdict,
   owedJson,
+  redFailure,
   renderDeep,
   renderGate,
   renderLanes,
@@ -16,7 +17,7 @@ import {
 } from '../check/gateReport.js';
 import { detachGate, type GateStatus, gateStatus, stopGate } from '../check/gateStatus.js';
 import type { RefMove } from '../check/gateTurn.js';
-import { DEEP_REF, runningEntryJson, VERIFIED_REF } from '../check/record.js';
+import { DEEP_REF, type GateEntry, runningEntryJson, VERIFIED_REF } from '../check/record.js';
 import { clearAfterGate, clearingJson, renderClearing } from '../check/worktreeClear.js';
 import type { WorktreeGate } from '../check/worktrees.js';
 import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '../cli/command.js';
@@ -43,7 +44,8 @@ const accept = defineCommand({
       valueName: 'name',
     }),
     verify: opt.flag(
-      'Immediately run "fireforge gate" after recording if no acceptances remain pending'
+      'Immediately run "fireforge gate" after recording if no acceptances remain pending and the ' +
+        'recorded run of the commit has no red entry'
     ),
     ...lockOptions,
   },
@@ -54,7 +56,7 @@ const accept = defineCommand({
     ctx.out.line(
       `Recorded "${id}" by ${result.acceptance.by} for commit ${result.commit.slice(0, 12)}.`
     );
-    if (opts.verify && result.pending.length === 0) {
+    if (opts.verify && result.pending.length === 0 && result.failed.length === 0) {
       const report = await runGate(project, {
         env: ctx.env,
         waitMs: lockWaitMs(opts.waitLock),
@@ -70,12 +72,21 @@ const accept = defineCommand({
       if (failure !== undefined) throw failure;
       return;
     }
-    ctx.out.line(
-      result.pending.length === 0
-        ? 'Every acceptance is recorded; run "fireforge gate" to move the verified ref.'
-        : `Still outstanding: ${result.pending.join(', ')}.`
-    );
+    if (result.pending.length > 0) {
+      ctx.out.line(`Still outstanding: ${result.pending.join(', ')}.`);
+    }
+    if (result.failed.length > 0) {
+      ctx.out.line(
+        `The gate of this commit is red, so it is not verified: ${result.failed.join(', ')}. ` +
+          'Find out why first; "fireforge gate --resume" then runs what did not pass.'
+      );
+    } else if (result.pending.length === 0) {
+      ctx.out.line('Every acceptance is recorded; run "fireforge gate" to move the verified ref.');
+    }
     ctx.out.json({ ...result });
+    if (opts.verify && result.failed.length > 0) {
+      throw redFailure(result.failed);
+    }
   },
 });
 
@@ -115,6 +126,10 @@ function runningAt(running: GateStatus['running'][number] | WorktreeGate): strin
   return `PID ${running.pid}, since ${running.since}${on === '' ? '' : `, on ${on}`}`;
 }
 
+/** What the validator of a red entry found, one indented line each. */
+const findingLines = (entry: Pick<GateEntry, 'findings'>, indent: string): string[] =>
+  (entry.findings ?? []).map((finding) => `${indent}${finding}`);
+
 /** The gates `gate status` found running, in this checkout and then from the other worktrees, as lines. */
 function renderRunning(report: GateStatus): string[] {
   const short = (commit: string | undefined): string =>
@@ -126,10 +141,24 @@ function renderRunning(report: GateStatus): string[] {
         ? `A gate of HEAD (${short(report.head)})`
         : `A gate of ${short(running.commit)}`;
   return [
-    ...report.running.map(
-      (running) =>
-        `${what(running, running.onHead)} is running in this checkout: ${runningAt(running)}.`
-    ),
+    ...report.running.flatMap((running) => [
+      `${what(running, running.onHead)} is running in this checkout: ${runningAt(running)}.`,
+      ...running.reds.flatMap((entry) => [
+        `  red already: ${entry.id}  ${entry.detail}`,
+        ...findingLines(entry, '    '),
+      ]),
+      ...(running.kind === 'full' && running.reds.length > 0
+        ? [
+            '  It will not verify the commit, and goes on only to name further reds; ' +
+              '"fireforge gate stop" ends it now.',
+          ]
+        : []),
+    ]),
+    ...(report.starting === undefined
+      ? []
+      : [
+          `A detached gate (PID ${report.starting.pid}) has yet to start in this checkout; ${report.starting.output} says what it waits for.`,
+        ]),
     ...report.runningElsewhere.map(
       (running) =>
         `${what(running, false)} is running from ${running.checkout}: ${runningAt(running)}.`
@@ -178,6 +207,24 @@ function renderFeedback(run: GateStatus['feedback'][number]): string {
   );
 }
 
+/** What the gate recorded for HEAD, as lines: how it ended, its reds, and what their validators found. */
+function renderResult(result: GateStatus['result']): string[] {
+  if (result === undefined) return ['No gate result is recorded for HEAD in this checkout.'];
+  const { pass, entries, finishedAt } = result;
+  // One without a failed entry ended early, as a deep run does that gives way.
+  const failed = entries.some((entry) => entry.status === 'fail');
+  return [
+    pass || failed
+      ? `The gate ${pass ? 'passed' : 'failed'} on HEAD at ${finishedAt}` + reds(entries)
+      : `The gate of HEAD stopped early at ${finishedAt} with nothing red: ` +
+        `${entries.filter((entry) => entry.status === 'skipped').length} entries were not started. ` +
+        'The same command goes on where it was.',
+    ...entries.flatMap((entry) =>
+      entry.findings === undefined ? [] : [`  ${entry.id}`, ...findingLines(entry, '    ')]
+    ),
+  ];
+}
+
 const status = defineCommand({
   name: 'status',
   summary: 'Show where the verified ref is and what the gate recorded for HEAD',
@@ -187,16 +234,16 @@ const status = defineCommand({
     'for HEAD, the acceptances (beside a pending one that a scene comparison decides: how many ' +
     'scenes differ, and the page that shows them; beside a recorded one the gate owes again: why), the controls owed, which lanes a gate of HEAD ' +
     'would run, and the deep run: the commit of the last deep pass, how far HEAD is ahead of it, ' +
-    'its age, and whether a deep run is owed and why. It changes nothing but the time a deep run ' +
-    'was first found owed. ' +
+    'its age, and whether a deep run is owed and why. It changes nothing. ' +
     '--wait first waits while a gate of the checked-out commit or a "gate --lane" feedback run ' +
-    'runs in this checkout, then reports: it takes no lock a gate needs and never starts a ' +
+    'runs in this checkout, or the last detached gate there has yet to start, then reports; it ends as soon as that gate has a red entry, which the ' +
+    'report names while the gate still runs. It takes no lock a gate needs and never starts a ' +
     'gate, so it is the way to wait for a running gate and read its result; it does not wait ' +
     'for the gates of other worktrees, which it lists. The last feedback ' +
     'run of the checkout is reported with how it ended; it is the result of no commit.',
   options: {
     wait: opt.flag(
-      'Wait while a gate of the checked-out commit or a feedback run runs in this checkout, or a gate waits in line for that commit, then report; starts nothing'
+      'Wait while a gate of the checked-out commit or a feedback run runs in this checkout, or a gate waits in line for that commit, then report; ends at the first red entry of that gate; starts nothing'
     ),
     ...lockOptions,
   },
@@ -226,14 +273,7 @@ const status = defineCommand({
           `${ended} of ${total} entries had ended. "fireforge gate --resume" runs what did not pass.`
       );
     }
-    if (report.result === undefined) {
-      ctx.out.line('No gate result is recorded for HEAD in this checkout.');
-    } else {
-      ctx.out.line(
-        `The gate ${report.result.pass ? 'passed' : 'failed'} on HEAD at ${report.result.finishedAt}` +
-          reds(report.result.entries)
-      );
-    }
+    for (const line of renderResult(report.result)) ctx.out.line(line);
     for (const line of report.feedback.map(renderFeedback)) ctx.out.line(line);
     for (const line of renderAcceptances(report)) ctx.out.line(line);
     for (const line of renderOwed(report.controls)) ctx.out.line(line);
@@ -252,6 +292,7 @@ const status = defineCommand({
       notOwed: report.notOwed.map((entry) => ({ ...entry })),
       reopened: report.reopened.map((entry) => ({ ...entry })),
       waitedMs: report.waitedMs ?? null,
+      starting: report.starting === undefined ? null : { ...report.starting },
       controls: [
         ...owedJson(report.controls),
         ...unjudged.map((id) => ({
@@ -275,6 +316,7 @@ const status = defineCommand({
         onHead: entry.onHead,
         entry: entry.entry === undefined ? null : { ...entry.entry },
         entries: entry.entries.map(runningEntryJson),
+        reds: entry.reds.map((red) => ({ ...red })),
         checkout: entry.checkout,
       })),
       runningElsewhere: report.runningElsewhere.map(elsewhereJson),
@@ -410,13 +452,13 @@ export const gate = defineCommand({
   summary: 'Check, build and test the committed tree; on a pass, mark the commit verified',
   description:
     'On a clean committed tree: check, the build (gate.build), then every declared lane, stress ' +
-    'run, negative control and smoke start. One run reports every entry. A lane that declares ' +
+    'run, negative control and smoke start. One run names every red lane; after a red one no ' +
+    'control is started. A lane that declares ' +
     'paths runs only when a path changed since the verified commit matches one, and is listed ' +
     'as not-owed otherwise; --all-lanes runs every lane. An entry declared deep is left out and ' +
     `listed as deep; --deep runs those too, and a deep run that ends verified also moves ${DEEP_REF}. ` +
-    'With gate.deep.grace, a landing gate runs the deep entries itself once a deep run has been ' +
-    'owed that long; such a gate is verified on its landing entries, and a deep entry that is ' +
-    `red in it keeps only ${DEEP_REF} where it was (deep=failed on the verdict line). ` +
+    'A deep run of the verified commit holds up no landing gate and no test: with yieldToGate in ' +
+    'host.json it starts no further entry while a landing gate is at work, and goes on after it. ' +
     'The controls run in the workspace of the gate and, up to gate.controlWorkers, ' +
     'in further built workspaces that are free; with gate.laneWorkers above 1 the lanes, stress ' +
     'runs and native test entries do too, and the controls start once the last of them has ended. ' +
@@ -431,7 +473,9 @@ export const gate = defineCommand({
     'controls. --lane is feedback only: it runs the named entries plus the build on the working ' +
     'tree as it is, committed or not, runs no check, records no gate verdict and never moves ' +
     `${VERIFIED_REF} (passing control proofs on a clean committed tree are still shared). ` +
-    'Use --lane control:owed to run only the controls currently owed a run. Several controls give one verdict each. --resume takes ' +
+    'Use --lane control:owed to run only the owed controls a landing gate would run, and with ' +
+    '--deep every owed one: a landing gate leaves an owed control whose diff, test and patched ' +
+    'files the change does not touch to the deep run. Several controls give one verdict each. --resume takes ' +
     'the passes of the last full run of this commit, tree, FireForge version and gate ' +
     'declaration instead of running those entries again. A run that was killed, or that ended ' +
     'with nothing red but blocked entries, is continued that way without --resume; --fresh ' +
@@ -483,7 +527,7 @@ export const gate = defineCommand({
         'it takes the full run also for a commit that would need only part of the gate'
     ),
     deep: opt.flag(
-      `Run the entries declared deep as well; a deep run that ends verified also moves ${DEEP_REF}`
+      `Run the entries declared deep and every owed control as well; a deep run that ends verified also moves ${DEEP_REF}`
     ),
     waitWorkers: opt.flag(
       'Wait, in arrival order and for --wait-lock at most, for the further built workspaces ' +
@@ -567,10 +611,7 @@ export const gate = defineCommand({
       notRun: report.notRun.map((entry) => ({ ...entry })),
       deep: {
         ran: report.deep.ran,
-        why: report.deep.why ?? null,
         commit: report.deep.commit ?? null,
-        red: report.deep.red ?? [],
-        accept: report.deep.accept ?? [],
       },
       resume:
         report.resume === undefined

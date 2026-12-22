@@ -793,9 +793,43 @@ async function guardStart(
   }
 }
 
+/** How a validator judged: its exit status, and on one that is not 0 the lines that say why. */
+export interface Validated {
+  exit: number;
+  /** See {@link validatorFindings}; empty when it accepted. */
+  findings: string[];
+}
+
+/** Most lines of a validator a result keeps, the last lines it keeps when none is marked as a finding, and the longest one. */
+const FINDINGS_LIMIT = 20;
+const LAST_LINES = 10;
+const FINDING_TEXT = 400;
+
+/** How a line that names a finding begins, among the notes a validator prints. */
+const FINDING = /^\s*(?:red|fail(?:ed|ure)?|error|not ok)\b/i;
+
+/**
+ * The lines of a rejecting validator's output that say what it found: those
+ * that begin with `red`, `fail`, `error` or `not ok`, or its last lines when
+ * none does.
+ *
+ * @param lines - Everything it printed
+ */
+export function validatorFindings(lines: readonly string[]): string[] {
+  const marked = lines.filter((line) => FINDING.test(line));
+  const picked =
+    marked.length > 0 ? marked : lines.filter((line) => line.trim() !== '').slice(-LAST_LINES);
+  const shown = picked
+    .slice(0, FINDINGS_LIMIT)
+    .map((line) => line.trim())
+    .map((line) => (line.length <= FINDING_TEXT ? line : `${line.slice(0, FINDING_TEXT)}…`));
+  const rest = picked.length - shown.length;
+  return rest > 0 ? [...shown, `and ${rest} more`] : shown;
+}
+
 /**
  * Runs a validator command against a workspace's harness output, optionally
- * serialized through `validating`, and returns its exit status.
+ * serialized through `validating`, and returns how it judged.
  *
  * @param workspace - The workspace (project root and engine directory)
  * @param validate - The validator command and working directory
@@ -809,11 +843,12 @@ export async function runValidator(
   env: Readonly<Record<string, string>>,
   what: string,
   validating?: InTurn
-): Promise<number | undefined> {
+): Promise<Validated | undefined> {
   if (validate === undefined) return undefined;
   const [program, ...args] = validate.command;
   if (program === undefined) return undefined;
   info(`Validating ${what}: ${validate.command.join(' ')}`);
+  const printed: string[] = [];
   const execute = (): Promise<{ exitCode: number }> =>
     run(program, args, {
       cwd: validate.cwd,
@@ -823,9 +858,10 @@ export async function runValidator(
         FIREFORGE_ENGINE: workspace.engineDir,
       },
       onLine: (line) => {
+        printed.push(line);
         info(line);
       },
     });
-  const result = await (validating === undefined ? execute() : validating(execute));
-  return result.exitCode;
+  const { exitCode } = await (validating === undefined ? execute() : validating(execute));
+  return { exit: exitCode, findings: exitCode === 0 ? [] : validatorFindings(printed) };
 }

@@ -18,8 +18,8 @@ import { readHostConfig } from '../engine/hostLocks.js';
 import { readBlobs, writeBlobs } from '../git/objects.js';
 import { updateRef } from '../git/refs.js';
 import { resolveRevision } from '../git/repo.js';
-import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { listDir, pathInfo, remove } from '../kernel/fs.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { listDir, pathInfo, readTextIfExists, remove } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { parseJson, readJsonIfExists, stringifyJson, writeJson } from '../kernel/json.js';
 import {
@@ -28,6 +28,7 @@ import {
   type HeldLock,
   readLockStatus,
   tryAcquireLock,
+  withLock,
 } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import { isProcessAlive } from '../kernel/process/identity.js';
@@ -131,6 +132,8 @@ const entrySchema = s.object({
   blocked: s.enum(BLOCKED).optional(),
   /** What to do next, when the error carried it. */
   hint: s.string().optional(),
+  /** What the entry's validator found, when it rejected what the run produced. */
+  findings: s.array(s.string()).optional(),
   /** How a negative control came out. */
   control: s.enum(['caught', 'missed', 'wrong-red', 'baseline-red', 'inconclusive']).optional(),
   /**
@@ -229,8 +232,10 @@ const notRunSchema = s.object({
   /**
    * `not-owed`: a lane whose `paths` no change since the commit that proved
    * it matches. `deep`: an entry a landing gate leaves to a deep run.
+   * `deferred`: a control owed a run that the change does not affect
+   * directly, which a landing gate leaves to the deep run.
    */
-  state: s.enum(['not-owed', 'deep']),
+  state: s.enum(['not-owed', 'deep', 'deferred']),
   why: s.string(),
 });
 
@@ -595,13 +600,25 @@ export async function readRunPositions(
   commit: string,
   pid: number
 ): Promise<RunningEntry[]> {
+  return (await readRunState(project, commit, pid)).entries;
+}
+
+/** The entries a running gate is at work on, and those that ended red so far. */
+async function readRunState(
+  project: Project,
+  commit: string,
+  pid: number
+): Promise<{ entries: RunningEntry[]; reds: GateEntry[] }> {
   const record = await readJsonIfExists(runRecordPath(project, commit), runSchema).catch(
     () => undefined
   );
-  if (record?.pid !== pid || record.commit !== commit) return [];
+  if (record?.pid !== pid || record.commit !== commit) return { entries: [], reds: [] };
   // A record that names only the entry it is on names one entry.
   const running = record.running ?? (record.current === undefined ? [] : [record.current]);
-  return running.map((entry) => ({ ...entry, total: record.total }));
+  return {
+    entries: running.map((entry) => ({ ...entry, total: record.total })),
+    reds: record.entries.filter((entry) => entry.status === 'fail' && entry.blocked === undefined),
+  };
 }
 
 /** A run that ended without a result: its process is gone and its record is left. */
@@ -654,8 +671,6 @@ export interface Resumable {
   how: 'finished' | 'interrupted';
   /** When it ended (finished) or started (interrupted). */
   at: string;
-  /** Whether it finished as a pass of the commit; a deep entry may still be red in one that ran them for the grace. */
-  passed: boolean;
 }
 
 /**
@@ -698,8 +713,7 @@ export async function readResumable(
   if (source.declaration !== declaration) {
     return { why: 'the gate declaration changed since the recorded run' };
   }
-  const passed = source.how === 'finished' && source.pass;
-  return { entries: source.entries, how: source.how, at: source.at, passed };
+  return { entries: source.entries, how: source.how, at: source.at };
 }
 
 /** Whether a commit's directory still holds the output an entry names. */
@@ -731,6 +745,46 @@ const FEEDBACK_SLOTS = 4;
 const feedbackName = (slot: number): string => (slot === 0 ? 'feedback' : `feedback-${slot}`);
 
 const gateRoot = (project: Project): string => join(project.paths.stateDir, 'gate');
+
+/** Where the last gate started detached in the checkout is named until it holds its run slot. */
+export const detachedPidFile = (project: Project): string =>
+  join(gateRoot(project), 'detached.pid');
+
+/** The lock over the start of a detached gate: its log and {@link detachedPidFile}. */
+export const detachedLock = (project: Project): string => join(gateRoot(project), 'detached.lock');
+
+/** Parses a `detached.pid` file (`<pid> <start>` or legacy `<pid>`). */
+export function parseDetachedPid(text: string): { pid: number; start?: string } | undefined {
+  const trimmed = text.trim();
+  if (trimmed === '') return undefined;
+  const space = trimmed.indexOf(' ');
+  const pidText = space < 0 ? trimmed : trimmed.slice(0, space);
+  const start = space < 0 ? undefined : trimmed.slice(space + 1).trim() || undefined;
+  const pid = Number(pidText);
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  return start === undefined ? { pid } : { pid, start };
+}
+
+/** Takes the gate `pid` out of {@link detachedPidFile} once it has started or ended; one started after it stays named. */
+export async function forgetDetached(project: Project, pid: number): Promise<void> {
+  const path = detachedPidFile(project);
+  const names = async (): Promise<boolean> => {
+    const text = await readTextIfExists(path);
+    return text !== undefined && parseDetachedPid(text)?.pid === pid;
+  };
+  try {
+    if (!(await names())) return;
+    await withLock(
+      detachedLock(project),
+      { label: 'detached gate log', waitMs: 5_000 },
+      async () => {
+        if (await names()) await remove(path);
+      }
+    );
+  } catch (error: unknown) {
+    verbose(`${path} still names a gate that has started: ${toError(error).message}`);
+  }
+}
 
 /** The slot a commit's runs hold: a run of any commit with the same two leading characters shares it. */
 const commitLock = (project: Project, commit: string): string =>
@@ -780,6 +834,7 @@ export async function withGateRun<T>(
     info: { command: 'gate', commit },
   });
   try {
+    await forgetDetached(project, process.pid);
     return await body();
   } finally {
     await lock.release();
@@ -818,6 +873,8 @@ export interface RunningGate {
   entry?: RunPosition;
   /** Every entry it is at work on, in the order they started; empty when it recorded none. */
   entries: RunningEntry[];
+  /** The entries that have ended red for its verdict so far, in the order they ended; a blocked one is not red. */
+  reds: GateEntry[];
 }
 
 /**
@@ -856,7 +913,10 @@ export async function readRunningGateIdentities(project: Project): Promise<Runni
       const feedback = slot.name.startsWith(`${GATE_LOCK_PREFIX}feedback`);
       // A feedback run keeps its record in its directory of outputs, which is named as its lock is.
       const run = feedback ? slot.name.slice(GATE_LOCK_PREFIX.length) : commit;
-      const entries = run === undefined ? [] : await readRunPositions(project, run, holder.pid);
+      const { entries, reds } =
+        run === undefined
+          ? { entries: [], reds: [] }
+          : await readRunState(project, run, holder.pid);
       const [first] = entries;
       const entry =
         first === undefined
@@ -870,6 +930,7 @@ export async function readRunningGateIdentities(project: Project): Promise<Runni
         ...(commit === undefined ? {} : { commit }),
         ...(entry === undefined ? {} : { entry }),
         entries,
+        reds,
       });
     }
   }
@@ -926,6 +987,7 @@ export async function withFeedbackDir<T>(
     slot: 0,
   };
   try {
+    await forgetDetached(project, process.pid);
     return await body(join(gateRoot(project), feedbackName(held.slot)));
   } finally {
     await held.lock.release();

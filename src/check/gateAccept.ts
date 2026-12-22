@@ -27,9 +27,7 @@
  * the deep entries: a landing gate produced nothing of it to look at. Its
  * `paths` are matched against what changed since the last deep pass, not the
  * verified commit, because that is what the deep run is the first to show; with
- * no deep pass, or one that is not an ancestor, it is owed. A landing gate that
- * runs the deep entries because the grace has run out owes it for the deep ref
- * and not for the verified one (`onDeep`).
+ * no deep pass, or one that is not an ancestor, it is owed.
  */
 import { userInfo } from 'node:os';
 
@@ -108,8 +106,6 @@ function decidedByScenes(
 export interface AcceptanceState {
   /** Declared acceptances that are owed and that nobody has recorded for the tree, by ID. */
   pending: string[];
-  /** The pending ones that stand on a deep entry. */
-  onDeep: string[];
   /** Declared acceptances nobody recorded and that the change does not owe. */
   notOwed: NotOwed[];
   /** Pending acceptances that a person recorded for other scenes than the comparison in force shows, with how they differ. */
@@ -285,7 +281,6 @@ export async function acceptanceState(
   const declared = project.config.gate?.acceptance ?? [];
   const state: AcceptanceState = {
     pending: [],
-    onDeep: [],
     notOwed: [],
     reopened: [],
     unsaved: [],
@@ -317,16 +312,12 @@ export async function acceptanceState(
   for (const entry of declared) {
     const stands = standsOn(project, entry);
     const onDeep = stands.some((id) => deepIds.has(id));
-    const pend = (): void => {
-      state.pending.push(entry.id);
-      if (onDeep) state.onDeep.push(entry.id);
-    };
     // A comparison that could not be saved cannot be looked at, whatever it shows.
     const lost = (options.unsaved ?? []).filter((item) =>
       lanes.some((lane) => lane.id === item.lane && lane.scenes.acceptance === entry.id)
     );
     if (lost.length > 0) {
-      pend();
+      state.pending.push(entry.id);
       state.unsaved.push({
         id: entry.id,
         why: lost
@@ -342,7 +333,7 @@ export async function acceptanceState(
       kept === undefined ? undefined : await reopenedBecause(project, entry.id, kept, scenes);
     if (kept !== undefined && reopen === undefined) continue;
     const owe = (): void => {
-      pend();
+      state.pending.push(entry.id);
       if (reopen !== undefined) state.reopened.push({ id: entry.id, why: reopen });
     };
     const unseen = stands.filter((id) => left.has(id));
@@ -432,6 +423,8 @@ export interface AcceptResult {
   acceptance: Acceptance;
   /** Acceptances the tree still needs. */
   pending: string[];
+  /** The entries that were red in the run recorded for the commit, which no acceptance makes good. */
+  failed: string[];
 }
 
 /**
@@ -516,5 +509,8 @@ export async function acceptGate(
     acceptance,
     pending: (await acceptanceState(project, head, undefined, { deep: ran?.deep === true }))
       .pending,
+    failed: (ran?.entries ?? [])
+      .filter((entry) => entry.status === 'fail' && entry.blocked === undefined)
+      .map((entry) => entry.id),
   };
 }

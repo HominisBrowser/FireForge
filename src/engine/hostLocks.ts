@@ -78,7 +78,7 @@ const HostConfigShape = {
   yieldToGate: s
     .boolean()
     .describe(
-      'When true, standalone test and feedback gate --lane runs wait for an active landing or deep gate to finish before starting'
+      'When true, standalone test and feedback gate --lane runs wait for an active landing gate to finish before starting, and check and typecheck for its quiet lanes'
     )
     .default(false),
   maxLoadFactor: s

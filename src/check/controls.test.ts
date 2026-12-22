@@ -299,7 +299,7 @@ describe('owedControls', () => {
     expect(run?.diff.hash).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('reads the last run: green is missed, red beyond the expectation is wrong-red', async () => {
+  it('reads the last run: green is missed, red without the expected assertion is wrong-red', async () => {
     const f = await fixture();
     const now = await head(f.root);
     await ran(f, CONTROL_A, 'missed');

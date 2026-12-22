@@ -548,6 +548,7 @@ describe('gate', () => {
             headed: true,
             lane: 'tiles',
           },
+          { id: 'plain', diff: 'p.diff', test: 'a/b.js', assertions: ['x'], allowed: [] },
         ],
         runs: [{ id: 'smoke', smokeExit: 30, consoleAllowFile: 'tools/allow.txt' }],
         acceptance: [
@@ -582,10 +583,6 @@ describe('gate', () => {
     [
       { controls: [{ id: 'g', diff: 'g.diff', gtest: 'S.*', headed: true, assertions: ['x'] }] },
       'gate.controls[0]: a gtest control cannot set headed or lane',
-    ],
-    [
-      { controls: [{ id: 'g', diff: 'g.diff', test: 'a/b.js', assertions: ['x'], allowed: [] }] },
-      'gate.controls[0].allowed: must have a length of at least 1 (got 0)',
     ],
     [
       {
@@ -744,7 +741,6 @@ describe('gate', () => {
     [{ deep: { paths: [] } }, 'gate.deep.paths: must have a length of at least 1 (got 0)'],
     [{ deep: { commits: 2.5 } }, 'gate.deep.commits: must be an integer'],
     [{ deep: { days: -1 } }, 'gate.deep.days: must be'],
-    [{ deep: { grace: '7' } }, 'gate.deep.grace: must be'],
     [{ deep: { every: 'week' } }, 'gate.deep.every: is not a known key.'],
     [
       {
@@ -832,7 +828,7 @@ describe('gate', () => {
       ],
       controlWorkers: 3,
       laneWorkers: 2,
-      deep: { paths: ['browser/tiles/**'], commits: 20, days: 7, grace: 2.5 },
+      deep: { paths: ['browser/tiles/**'], commits: 20, days: 7 },
     };
     expect(gate(fields)).toEqual([]);
     const parsed = configSchema.parse({ ...MINIMAL, gate: fields }).gate;

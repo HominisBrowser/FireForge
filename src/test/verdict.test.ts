@@ -325,7 +325,7 @@ describe('controlReport', () => {
     expect(report.fields['reason']).toBeUndefined();
     expect(report.lines).toContain('With the mutation:');
     expect(report.lines.at(-1)).toBe(
-      'Negative control caught: the tests went red at exactly the expected assertions.'
+      'Negative control caught: the tests went red at every expected assertion.'
     );
     expect(report.document).toMatchObject({ verdict: 'pass', pass: true, control: 'caught' });
   });
@@ -367,7 +367,7 @@ describe('controlReport', () => {
     expect(wrongRed.failure).toMatchObject({
       code: 'control-wrong-red',
       exitCode: ExitCode.BUILD_ERROR,
-      message: `The negative control went red, but not at exactly the expected assertions: ${why}.`,
+      message: `The negative control went red, but not at every expected assertion of a run that ended: ${why}.`,
     });
     expect(wrongRed.lines.at(-1)).toBe(
       `Negative control FAILED, red at the wrong assertions: ${why}`

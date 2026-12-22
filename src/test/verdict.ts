@@ -313,6 +313,7 @@ function resultsDocument(result: TestRunResult): JsonObject {
       : { harnessStartup: { ...result.harnessStartup } }),
     ...(result.marionettePort === undefined ? {} : { marionettePort: result.marionettePort }),
     ...(result.validateExit === undefined ? {} : { validateExit: result.validateExit }),
+    ...(result.validateFindings === undefined ? {} : { validateFindings: result.validateFindings }),
     ...(result.unstartedFile === undefined ? {} : { unstartedFile: result.unstartedFile }),
   };
 }
@@ -559,6 +560,7 @@ function renderRun(result: TestRunResult): string[] {
   if (result.validateExit !== undefined && result.validateExit !== 0 && !byChunk) {
     lines.push(`The validator rejected what the harness produced (exit ${result.validateExit}).`);
   }
+  lines.push(...(result.validateFindings ?? []).map((finding) => `  ${finding}`));
   if (result.unstartedFile !== undefined) {
     const unstarted = [
       ...new Set(
@@ -581,7 +583,7 @@ const CONTROL_OUTCOMES: Readonly<
   >
 > = {
   caught: {
-    line: () => 'Negative control caught: the tests went red at exactly the expected assertions.',
+    line: () => 'Negative control caught: the tests went red at every expected assertion.',
   },
   missed: {
     line: () => 'Negative control MISSED: the tests stayed green with the mutation applied.',
@@ -592,8 +594,9 @@ const CONTROL_OUTCOMES: Readonly<
   'wrong-red': {
     line: (why) => `Negative control FAILED, red at the wrong assertions: ${why}`,
     exitCode: ExitCode.BUILD_ERROR,
-    message: 'The negative control went red, but not at exactly the expected assertions',
-    hint: 'Correct --expect when the mutation breaks what the run shows, name a further red the mutation may cause with --allow, or narrow the mutation or the tests until only the expected assertions fail.',
+    message:
+      'The negative control went red, but not at every expected assertion of a run that ended',
+    hint: 'Correct --expect when the mutation breaks what the run shows, or narrow the mutation or the tests until the expected assertions fail without a crash or a timeout.',
   },
   'baseline-red': {
     line: (why) => `Negative control FAILED, red without the mutation: ${why}`,
@@ -633,6 +636,22 @@ function controlOutcomeInfo(control: ControlResult): {
 }
 
 /**
+ * The line that names the reds of a caught control no label names. They say
+ * something about the mutation, not that the tests missed it.
+ *
+ * @param control - The result of the control
+ */
+export function furtherReds(control: {
+  outcome: ControlResult['outcome'];
+  unexpected?: readonly string[] | undefined;
+}): string[] {
+  const { outcome, unexpected = [] } = control;
+  return outcome === 'caught' && unexpected.length > 0
+    ? [`Also red with the mutation: ${unexpected.join(', ')}.`]
+    : [];
+}
+
+/**
  * The lines a person reads about a negative control.
  *
  * @param control - The control
@@ -654,7 +673,7 @@ function renderControl(control: ControlResult): string[] {
       ? []
       : [`The control ran in the engine: ${control.overlay}.`]),
   ];
-  return [...runs, controlOutcomeInfo(control).line(control.why ?? '')];
+  return [...runs, ...furtherReds(control), controlOutcomeInfo(control).line(control.why ?? '')];
 }
 
 /** Everything a command reports about a finished run or control. */

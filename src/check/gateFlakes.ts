@@ -16,6 +16,7 @@ import { appendText, ensureDir } from '../kernel/fs.js';
 import { warn } from '../kernel/log.js';
 import type { InTurn } from '../kernel/turns.js';
 import type { Project } from '../project/project.js';
+import type { Validated } from '../test/host.js';
 import { planTests, type TestPlan, type TestRequest } from '../test/plan.js';
 import { holdsPortsExclusively, runTests, type TestRunResult } from '../test/run.js';
 import { affectedTests } from './affected.js';
@@ -181,7 +182,8 @@ function isFlakeEligible(
 /**
  * High-load isolated single-file flake recovery for a failing full-gate lane.
  * Returns `{ flaky, flakeNote }` when every untouched failing file passes in
- * isolation (and any lane validator passes once afterwards).
+ * isolation (and any lane validator passes once afterwards); `rejected` is
+ * the judgement of that validator when it did not.
  */
 export async function recoverFlakyLane(params: {
   project: Project;
@@ -201,8 +203,8 @@ export async function recoverFlakyLane(params: {
     lane: GateLane,
     artifacts: string
   ) => Promise<Pick<TestRequest, 'env' | 'machArgs' | 'uploadDir' | 'validate'>>;
-  validateOnce: () => Promise<number | undefined>;
-}): Promise<{ flaky?: string[]; flakeNote: string }> {
+  validateOnce: () => Promise<Validated | undefined>;
+}): Promise<{ flaky?: string[]; flakeNote: string; rejected?: Validated }> {
   const { project, id, declared, result, source, workspace, artifacts, head, peakLoad } = params;
   if (!isFlakeEligible(project, id, declared, source, result)) return { flakeNote: '' };
   const failedFiles = isolatedFlakeCandidates(result);
@@ -246,10 +248,11 @@ export async function recoverFlakyLane(params: {
     params.plan.validate !== undefined ||
     params.plan.chunks?.some((chunk) => chunk.validate !== undefined) === true;
   if (hasValidators) {
-    const validateExit = await params.validateOnce();
-    if (validateExit !== undefined && validateExit !== 0) {
+    const rejected = await params.validateOnce();
+    if (rejected !== undefined && rejected.exit !== 0) {
       return {
-        flakeNote: `; isolated rerun also failed (validator exited ${validateExit})`,
+        rejected,
+        flakeNote: `; isolated rerun also failed (validator exited ${rejected.exit})`,
       };
     }
   }

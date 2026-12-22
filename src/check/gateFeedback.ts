@@ -60,7 +60,7 @@ export async function requireDisk(project: Project): Promise<void> {
   if (slow !== undefined) throw slow;
 }
 
-/** What `--lane` values name: `control:owed` selects owed controls (landing-only unless `includeDeep`), a glob over `kind:id` stands for those it matches, anything else for itself. */
+/** What `--lane` values name: `control:owed` selects owed controls (those a landing gate runs, or with `includeDeep` every one), a glob over `kind:id` stands for those it matches, anything else for itself. */
 async function resolveLaneNames(
   project: Project,
   declared: readonly Declared[],
@@ -70,27 +70,20 @@ async function resolveLaneNames(
   const ids: string[] = [];
   let hadOwed = false;
   let owedIds: string[] | undefined;
-  const deepControls = includeDeep
-    ? undefined
-    : new Set(
-        declared.filter((entry) => entry.deep && entry.id.startsWith('control:')).map((e) => e.id)
-      );
   for (const name of names) {
     if (name === 'control:owed' && !declared.some((entry) => entry.id === 'control:owed')) {
       hadOwed = true;
       if (owedIds === undefined) {
         const head = await cleanHead(project).catch(() => undefined);
-        const allOwed = (await owedControls(project, head)).map((entry) => `control:${entry.id}`);
-        if (deepControls !== undefined) {
-          const skippedDeep = allOwed.filter((id) => deepControls.has(id));
-          owedIds = allOwed.filter((id) => !deepControls.has(id));
-          if (skippedDeep.length > 0) {
-            info(
-              `Skipping ${skippedDeep.length} deep owed control(s) (${skippedDeep.slice(0, 3).join(', ')}${skippedDeep.length > 3 ? `, +${skippedDeep.length - 3}` : ''}); pass --deep to include them.`
-            );
-          }
-        } else {
-          owedIds = allOwed;
+        const allOwed = await owedControls(project, head);
+        const landing = (entry: OwedControl): boolean =>
+          includeDeep || (entry.deep !== true && entry.deferred !== true);
+        const skipped = allOwed.filter((entry) => !landing(entry)).map(({ id }) => `control:${id}`);
+        owedIds = allOwed.filter(landing).map(({ id }) => `control:${id}`);
+        if (skipped.length > 0) {
+          info(
+            `Skipping ${skipped.length} owed control(s) a landing gate leaves out, deep or not directly affected (${skipped.slice(0, 3).join(', ')}${skipped.length > 3 ? `, +${skipped.length - 3}` : ''}); pass --deep to include them.`
+          );
         }
       }
       ids.push(...owedIds);

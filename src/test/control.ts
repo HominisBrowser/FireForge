@@ -2,8 +2,9 @@
 /**
  * Negative controls: proof that tests catch what they claim to. A control
  * applies a reviewed mutation to the engine, builds what the mutation needs,
- * runs the tests, and requires them to go red exactly at the expected
- * assertions. Then every byte is put back.
+ * runs the tests, and requires every expected assertion to go red. Reds at
+ * other assertions are reported and judge nothing. Then every byte is put
+ * back.
  *
  * A control means something only if the same tests are green without the
  * mutation, so the unmutated tests run first, unless the workspace recorded
@@ -67,9 +68,10 @@ import {
 } from './run.js';
 
 /**
- * How a control came out: `caught` (red at exactly the expected assertions),
+ * How a control came out: `caught` (red at every expected assertion),
  * `missed` (green with the mutation), `wrong-red` (red with the mutation, but
- * not at exactly the expected assertions), `baseline-red` (red without the
+ * an expected assertion stayed green, or the run failed some other way than by
+ * failing assertions), `baseline-red` (red without the
  * mutation), or `inconclusive` (one of its runs could not judge the tests, or
  * the mutation was not applied because the engine could not have been put
  * back).
@@ -161,7 +163,7 @@ export interface ControlResult {
   diff?: string;
   /** The assertions that went red with the mutation. */
   red?: string[];
-  /** The reds no expected label names. */
+  /** The reds no expected or allowed label names; reported, never held against the control. */
   unexpected?: string[];
   /** Every red of the mutated run, by file, test function and message. */
   seen?: SeenRed[];
@@ -280,7 +282,8 @@ const UNCAUGHT = 'Uncaught exception in test - ';
  * Whether a control's label names a red: the name the harness reports it
  * under (the test function it failed in, or the assertion's message where
  * the harness reports no function), the assertion's message, or that message
- * without the ` - <details>` a harness or `Assert` adds. An uncaught
+ * without the ` - <details>` a harness or `Assert` adds or the lines that
+ * follow its first. An uncaught
  * exception's red (a timed-out `waitForCondition`) is also named by its
  * details: the exception's own message, with or without what follows it.
  *
@@ -289,7 +292,8 @@ const UNCAUGHT = 'Uncaught exception in test - ';
  */
 export function matchesLabel(entry: AssertionFailure, label: string): boolean {
   if (entry.assertion === label) return true;
-  const names = (text: string): boolean => text === label || text.startsWith(`${label} - `);
+  const names = (text: string): boolean =>
+    text === label || text.startsWith(`${label} - `) || text.startsWith(`${label}\n`);
   if (entry.message === undefined) return false;
   const uncaught = entry.message.startsWith(UNCAUGHT) ? entry.message.slice(UNCAUGHT.length) : '';
   return names(entry.message) || (uncaught !== '' && names(uncaught));
@@ -316,12 +320,12 @@ function matchesAllowed(entry: AssertionFailure, label: string): boolean {
 }
 
 /**
- * Judges a control's labels against the reds it produced: every expected
- * label met, and every red named by an expected or an allowed label.
+ * Judges a control's labels against the reds it produced: it matches when
+ * every expected label went red. `unrelated` lists the reds no label names.
  *
  * @param expected - The labels that must go red
  * @param failures - The failing assertions
- * @param allowed - Labels a red may also carry (exact or trailing `*` prefix); none of them has to go red
+ * @param allowed - Labels of further reds the control knows of (exact or trailing `*` prefix); none of them has to go red
  */
 export function judgeLabels(
   expected: readonly string[],
@@ -335,7 +339,7 @@ export function judgeLabels(
       !allowed.some((label) => matchesAllowed(entry, label))
   );
   return {
-    matched: expected.length > 0 && missing.length === 0 && unrelated.length === 0,
+    matched: expected.length > 0 && missing.length === 0,
     missing,
     unrelated,
   };
@@ -390,8 +394,7 @@ function xpcshellNote(
 
 /**
  * Why a mutated run does not prove the labels, or undefined when it does:
- * every expected label met and no red unnamed, over the run and in each
- * repetition.
+ * every expected label met, over the run and in each repetition.
  *
  * @param expected - The labels that must go red
  * @param run - The mutated run
@@ -424,8 +427,8 @@ export function labelRefusal(
 const ENDED = new Set(['OK', 'PASS', 'FAIL', 'ERROR', 'SKIP']);
 
 /**
- * What a mutated run holds beyond its failing assertions, or undefined when
- * they are all of it: a dispatch that did not end as plain test failures, a
+ * How a mutated run failed other than by failing assertions, or undefined
+ * when it did not: a dispatch that did not end as plain test failures, a
  * file that never started or never finished, one that crashed or timed out
  * or held a subtest that did, and one that ended red with no failing
  * assertion to show for it. A label
@@ -482,7 +485,7 @@ export function unaccounted(
   const shown = [...new Set(found)];
   const rest = shown.length - 5;
   return (
-    `expected ${wanted} and nothing else; besides its failing assertions the run had ` +
+    `expected ${wanted} to go red in a run that ends; besides its failing assertions the run had ` +
     `${shown.slice(0, 5).join('; ')}${rest > 0 ? ` and ${rest} more` : ''}`
   );
 }
@@ -561,7 +564,7 @@ function validateControlRequest(request: ControlRequest): readonly string[] {
 
 /**
  * Runs a negative control: the tests green without the mutation, then red
- * exactly at the expected assertions with it. Call it while holding the
+ * at every expected assertion with it. Call it while holding the
  * workspace.
  *
  * With a `session`, the build of the restored engine is left to whoever
@@ -1019,13 +1022,15 @@ export function judgeMutated(
  * @param plans - The plans of the controls about to run
  * @param session - The session those controls run through
  * @param options - As for `runTests`
+ * @param halted - Asked before each run: a reason to start no further one
  * @throws What `runTests` throws, such as `build-stale`; the controls then run their own baselines
  */
 export async function proveBaselines(
   workspace: Workspace,
   plans: readonly TestPlan[],
   session: ControlSession,
-  options: RunOptions = {}
+  options: RunOptions = {},
+  halted?: () => Promise<string | undefined>
 ): Promise<void> {
   const engine = session.engineTree ?? (await captureWorktree(workspace.engineDir));
   // The tree above still stands for the engine until a run of tests has been made.
@@ -1038,6 +1043,7 @@ export async function proveBaselines(
       session.green.set(key, { engine, from: 'recorded' });
       continue;
     }
+    if ((await halted?.()) !== undefined) break;
     info('Running the tests of a control without its mutation first.');
     ran = true;
     const result = await runTests(workspace, plan, options);

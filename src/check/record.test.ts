@@ -10,6 +10,8 @@ import { makeEngineProject } from '../testing/engine.js';
 import { useTempDir } from '../testing/temp.js';
 import {
   declarationHash,
+  detachedPidFile,
+  forgetDetached,
   gateDir,
   type GateEntry,
   openFeedbackRecord,
@@ -127,7 +129,53 @@ describe('what a running gate keeps', () => {
   });
 });
 
+describe('the name of a detached gate', () => {
+  it('goes once that gate holds its run slot, and one started after it stays named', async () => {
+    const project = await makeEngineProject(dir());
+    const file = detachedPidFile(project);
+    const name = async (text: string): Promise<void> => {
+      await mkdir(join(project.paths.stateDir, 'gate'), { recursive: true });
+      await writeFile(file, text);
+    };
+    await name(`${process.pid} some start\n`);
+    await withGateRun(project, commit('aa'), 0, async () => {
+      expect(await exists(file)).toBe(false);
+    });
+    await name(`${process.pid} some start\n`);
+    await withFeedbackDir(project, 0, async () => {
+      expect(await exists(file)).toBe(false);
+    });
+    await name('123456 another\n');
+    await withGateRun(project, commit('aa'), 0, () => Promise.resolve());
+    await forgetDetached(project, process.pid);
+    expect(await exists(file)).toBe(true);
+  });
+});
+
 const passed = (id: string): GateEntry => ({ id, status: 'pass', detail: 'ok', durationMs: 1 });
+
+describe('the reds of a running gate', () => {
+  it('are the entries that failed and were not blocked', async () => {
+    const project = await makeEngineProject(dir());
+    const sha = commit('cd');
+    const red = (id: string): GateEntry => ({ ...passed(id), status: 'fail' });
+    await withGateRun(project, sha, 0, async () => {
+      const recorder = await openRunRecord(project, {
+        commit: sha,
+        tree: commit('ee'),
+        declaration: 'd',
+        full: true,
+        order: ['check', 'lane:a', 'lane:b'],
+        carried: [],
+      });
+      await recorder.complete({ ...red('lane:b'), blocked: 'host' });
+      expect((await readRunningGates(project))[0]?.reds).toEqual([]);
+      await recorder.complete(red('lane:a'));
+      expect((await readRunningGates(project))[0]?.reds).toMatchObject([{ id: 'lane:a' }]);
+      await recorder.close();
+    });
+  });
+});
 
 describe('a gate that outlives its caller', () => {
   it('makes a second gate on the commit wait for the first and read what it recorded', async () => {
@@ -199,6 +247,7 @@ describe('a gate that outlives its caller', () => {
       expect(await readRunPositions(project, sha, process.pid)).toMatchObject([
         { id: 'lane:a', workspace: 'w2' },
       ]);
+      expect((await readRunningGates(project))[0]?.reds).toEqual([]);
       await recorder.complete(passed('lane:a'));
       expect(await readRunPositions(project, sha, process.pid)).toEqual([]);
       await recorder.close();

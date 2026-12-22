@@ -8,8 +8,13 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import type { Head } from '../check/gateHead.js';
+import { withGateTurn } from '../check/gateTurn.js';
+import { VERIFIED_REF } from '../check/record.js';
+import { withQuiet } from '../engine/hostLocks.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type CliResult, runCli } from '../testing/cli.js';
+import { loadProject } from '../project/project.js';
+import { type CliResult, runCli, spawnCli } from '../testing/cli.js';
 import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
 import { SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -86,6 +91,23 @@ describe('fireforge lint', () => {
       warnings: 1,
       findings: [{ rule: 'large-patch-files' }],
     });
+  }, 60_000);
+
+  it('takes repository paths, and refuses a path that holds no owned file', async () => {
+    const project = await makeSourceProject(dir(), {
+      config: { license: 'EUPL-1.2' },
+      files: {
+        'src/browser/a.mjs': `${HEADER}import "./b.mjs";\n`,
+        'src/toolkit/b.mjs': `${HEADER}export {};\n`,
+      },
+    });
+    for (const path of ['src/browser/a.mjs', './browser/a.mjs', 'src/browser', 'src', './src/']) {
+      expect((await cli(project.root, 'lint', path)).stdout).toContain('relative-import');
+    }
+    expect((await cli(project.root, 'lint', 'src/toolkit')).exitCode).toBe(ExitCode.SUCCESS);
+    const missed = await cli(project.root, 'lint', 'src/', 'src/browser/gone.mjs');
+    expect(missed.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(missed.stderr).toContain('No owned change is at browser/gone.mjs');
   }, 60_000);
 });
 
@@ -245,5 +267,35 @@ describe('fireforge typecheck', () => {
       '[engine/browser/modules/mine/jsconfig.json] engine/browser/modules/mine/a.js:2:'
     );
     expect(failed.stdout).toContain('TS2345');
+  }, 120_000);
+});
+
+describe('the static checks beside a landing gate', () => {
+  it('wait while its quiet lanes run, and only then', async () => {
+    const home = join(dir(), 'home');
+    await writeTree(home, { 'host.json': JSON.stringify({ yieldToGate: true }) });
+    const made = await makeSourceProject(dir(), {
+      config: { license: 'EUPL-1.2' },
+      files: { 'src/browser/a.mjs': `${HEADER}export {};\n` },
+    });
+    const project = await loadProject(made.root, { FIREFORGE_HOME: home });
+    // Processes of their own, which no gate started: this one plays the gate.
+    const run = (...args: string[]): Promise<CliResult> =>
+      spawnCli([...args, '--wait-lock', '0'], {
+        cwd: made.root,
+        env: { FIREFORGE_HOME: home, FIREFORGE_ACTIVE_GATE_PID: '' },
+      });
+    const head = { commit: 'a'.repeat(40) } as unknown as Head;
+    await withGateTurn(project, head, [VERIFIED_REF], { env: {} }, async () => {
+      expect((await run('check', '--only', 'lint')).exitCode).toBe(ExitCode.SUCCESS);
+      await withQuiet(project.host, { mode: 'exclusive' }, async () => {
+        for (const args of [['check', '--only', 'lint'], ['typecheck']]) {
+          const held = await run(...args);
+          expect(held.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+          expect(held.stderr).toContain('Waiting for the quiet lanes of a landing gate');
+          expect(held.stderr).toContain(`commit ${'a'.repeat(12)}, PID ${process.pid}`);
+        }
+      });
+    });
   }, 120_000);
 });

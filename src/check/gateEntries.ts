@@ -35,7 +35,7 @@ import {
   runGtest,
   runGtestControl,
 } from '../test/gtest.js';
-import { runValidator } from '../test/host.js';
+import { runValidator, type Validated } from '../test/host.js';
 import { type PlannedDispatch, planTests, type TestPlan, type TestRequest } from '../test/plan.js';
 import { describeLostPref, lostPrefs } from '../test/prefPins.js';
 import {
@@ -104,11 +104,12 @@ export interface RunContext {
   turns: Turns;
   /**
    * In a gate whose check runs beside its entries: waits for that check to
-   * end, saying that `who` does when it has not. What must not run beside
+   * end, saying that `who` does when it has not, and gives its entry
+   * (undefined when the check threw). What must not run beside
    * the check asks: a control changes the engine the check reads, and a
    * quiet entry measures a host the check keeps busy.
    */
-  afterCheck?: ((who: string) => Promise<void>) | undefined;
+  afterCheck?: ((who: string) => Promise<GateEntry | undefined>) | undefined;
   /**
    * In a workspace other than the gate's own: the engine tree the gate's own
    * workspace holds after its build, which a control must have run against.
@@ -142,6 +143,8 @@ export interface Judged {
   scenes?: GateEntry['scenes'];
   /** Untouched test files that failed under high host load (> 2x CPUs) and passed in isolation. */
   flaky?: readonly string[] | undefined;
+  /** What a validator that rejected the run's output found. */
+  findings?: readonly string[] | undefined;
   /** The engine tree the run tested, which a run in a further workspace is judged against. */
   tree?: string | undefined;
   /** On a red whose run says so: the test files that failed and when the last of them ended. */
@@ -363,13 +366,13 @@ async function lanePlan(
  * Runs the validators of a lane whose tests ran to their end red, so both
  * reds are found in one run: each chunk's own and the lane's.
  *
- * @returns The first exit status that is not 0, else 0; undefined when the lane has no validator
+ * @returns The first exit status that is not 0, else 0, with what those that rejected found; undefined when the lane has no validator
  */
 async function validateRed(
   context: Pick<RunContext, 'workspace' | 'turns'>,
   plan: TestPlan,
   helperChunks?: ReadonlyMap<number, Workspace>
-): Promise<number | undefined> {
+): Promise<Validated | undefined> {
   const validators = [
     ...(plan.chunks ?? []).map((chunk) => ({
       workspace: helperChunks?.get(chunk.index) ?? context.workspace,
@@ -378,20 +381,32 @@ async function validateRed(
     })),
     { workspace: context.workspace, validate: plan.validate, env: plan.env },
   ];
-  let exit: number | undefined;
+  let all: Validated | undefined;
   for (const { workspace, validate, env } of validators) {
     if (validate === undefined) continue;
-    const status = await runValidator(
+    const judged = await runValidator(
       workspace,
       validate,
       env ?? {},
       'the harness output',
       context.turns.validator
     );
-    if (status === undefined) continue;
-    exit = exit === undefined || exit === 0 ? status : exit;
+    if (judged === undefined) continue;
+    all = {
+      exit: all === undefined || all.exit === 0 ? judged.exit : all.exit,
+      findings: [...(all?.findings ?? []), ...judged.findings],
+    };
   }
-  return exit;
+  return all;
+}
+
+/** A red run with its validator's judgement beside the tests'. */
+function withValidated(result: TestRunResult, judged: Validated | undefined): TestRunResult {
+  if (judged === undefined) return result;
+  const both: TestRunResult = { ...result, validateExit: judged.exit };
+  delete both.validateFindings;
+  if (judged.findings.length > 0) both.validateFindings = judged.findings;
+  return both;
 }
 
 /**
@@ -553,6 +568,7 @@ function judgeLaneResult(params: {
     ...(inconclusive ? { blocked: 'inconclusive' as const } : {}),
     ...(flaky === undefined ? {} : { flaky }),
     ...(scenes === undefined ? {} : { scenes }),
+    ...(passed ? {} : { findings: result.validateFindings }),
     tree: result.tree,
     failed: passed ? undefined : lastFailure(result),
   };
@@ -631,13 +647,15 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
     let result = await runOne();
     // Tests that ran to their end and were red leave what the validator judges: both reds are found in one run.
     if (result.reason === 'test-failures') {
-      const validateExit = await validateRed({ workspace, turns }, plan, result.helperChunks);
-      if (validateExit !== undefined) result = { ...result, validateExit };
+      result = withValidated(
+        result,
+        await validateRed({ workspace, turns }, plan, result.helperChunks)
+      );
     }
     let redChunks = await keepChunkLogs(result, artifacts);
     await writeResults(join(artifacts, 'results.json'), runReport(result).document);
     // Recover isolated high-load flakes before comparing scenes so regenerated captures are included.
-    let { flaky, flakeNote } = await recoverFlakyLane({
+    const recovery = await recoverFlakyLane({
       project,
       id,
       declared,
@@ -654,6 +672,12 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
       dispatchOf,
       validateOnce: () => validateRed({ workspace, turns }, plan, result.helperChunks),
     });
+    let { flaky, flakeNote } = recovery;
+    // What the validator said once the flaked files had run again stands for what it said before.
+    if (recovery.rejected !== undefined) {
+      result = withValidated(result, recovery.rejected);
+      await writeResults(join(artifacts, 'results.json'), runReport(result).document);
+    }
     // Only a full gate compares for its commit; a feedback run compares the working tree.
     let scenes: GateEntry['scenes'];
     if (declared.scenes !== undefined) {
@@ -679,8 +703,10 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
         flaky = undefined;
         flakeNote = '';
         if (result.reason === 'test-failures') {
-          const validateExit = await validateRed({ workspace, turns }, plan, result.helperChunks);
-          if (validateExit !== undefined) result = { ...result, validateExit };
+          result = withValidated(
+            result,
+            await validateRed({ workspace, turns }, plan, result.helperChunks)
+          );
         }
         redChunks = await keepChunkLogs(result, artifacts);
         await writeResults(join(artifacts, 'results.json'), runReport(result).document);
@@ -911,16 +937,20 @@ function smoke(
     });
     const started = `smoke start of ${declared.smokeExit}s`;
     if (declared.validate === undefined) return { pass: true, detail: started };
-    const exit = await runValidator(
+    const judged = await runValidator(
       workspace,
       validator(project, declared.validate, artifacts),
       {},
       'the smoke output',
       turns.validator
     );
-    return exit === 0 || exit === undefined
+    return judged === undefined || judged.exit === 0
       ? { pass: true, detail: started }
-      : { pass: false, detail: `${started}; its validator exited ${exit}` };
+      : {
+          pass: false,
+          detail: `${started}; its validator exited ${judged.exit}`,
+          findings: judged.findings,
+        };
   };
 }
 

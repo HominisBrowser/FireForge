@@ -15,7 +15,7 @@ npx fireforge lint --per-patch
 
 `lint` runs every rule over the owned changes, applies the waivers, and prints one report. Findings have a severity: `error` fails the run, `warning` fails it only past `--max-warnings`, `notice` never fails it.
 
-- Paths limit which files' findings are reported. The rules and the waivers still judge the whole change set, so a ceiling outside the paths is judged as it is without them; only `checkjs-type-error` checks the selected files alone. Findings about a whole group (size, policy) are always reported.
+- Paths limit which files' findings are reported. They are engine paths (`browser/...`) or, in source mode, repository paths (`src/browser/...`), and a path that holds no owned file is refused (`invalid-argument`, exit 8). The rules and the waivers still judge the whole change set, so a ceiling outside the paths is judged as it is without them; only `checkjs-type-error` checks the selected files alone. Findings about a whole group (size, policy) are always reported.
 - `--per-patch` (patch mode) judges the stored queue patch by patch instead of what `engine/` holds. CI should use it: it sees exactly what is committed. A file outside the queue that a rule reads beside a patch (a `jar.mn` a registration names, say) is still read from `engine/`.
 - `lint` takes no workspace. In source mode it reads `src/` and the pristine repository.
 - `lint` runs FireForge's own rules, the same set as the `lint` step of `check` and so of the gate. It does not run ESLint or Firefox's `mach lint`: neither FireForge nor `check` runs them unless the project declares them as `check.extraSteps` ([below](#extra-steps)), and a step declared there runs under `check` and the gate only. A clean `lint` therefore predicts the `lint` step, and none of the extra ones; `npx fireforge check --only <step>` runs one of them alone.
@@ -183,6 +183,8 @@ A call is not an import: `ChromeUtils.importESModule("resource:///modules/x/X.sy
 
 `--project <path>` checks other projects instead of `typecheck.projects`; repeat it for several.
 
+With `yieldToGate` in `~/.fireforge/host.json` `typecheck` waits while a landing gate runs its quiet lanes ([gate.md](gate.md#quiet-lanes)).
+
 The typing files Furnace generates must be current; `typecheck` refuses until `fireforge furnace types` has written them. The owned pass caches its results by the digest of every file a program read, so an unchanged program is not checked again. The cache is disposable: one that cannot be read, written or pruned is a miss, with one warning, and the check goes on.
 
 ## `check`
@@ -211,6 +213,8 @@ The `controls` step judges each `gate.controls` entry as the gate and `fireforge
 A step's row (and, for a red one, its output) is written to stdout when the step ends, whether stdout is a terminal or a file, so the rows come in the order the steps finish and the closing summary line comes last; the `--json` document is written once, at the end. Steps run side by side unless one is ordered after another. The steps that need an engine (typecheck, component validation, extra steps declaring `engine`) share one workspace, leased when the first of them starts. A step with nothing to run is reported as skipped; `check.failOnSkipped` makes that a failure.
 
 A failed or inconclusive step's whole output is written to `<step>.log` in a directory of the run, `check/runs/<id>/` in the project's state directory (`.fireforge/` in patch mode), the first time a step needs it, so a passing check leaves nothing. The row of the step ends with `whole output: <path>`, and the verdict line names the log of the first red step as `log=` (`logs=` names the directory when several have one). This matters for an extra step, whose report keeps its last 30 lines. A check keeps the runs of the last `keepRunsHours` hours and, beyond that, its newest `keepTestRuns`, the settings that keep test runs ([configuration.md](configuration.md#host-configuration)), counted over the runs of one project; a log that cannot be written is reported once and the step keeps its result.
+
+With `yieldToGate` in `~/.fireforge/host.json` `check` waits while a landing gate runs its quiet lanes ([gate.md](gate.md#quiet-lanes)).
 
 `--only <step>` runs only the named steps and `--skip <step>` leaves steps out; both repeat. `check.skip` leaves built-in steps out for good.
 

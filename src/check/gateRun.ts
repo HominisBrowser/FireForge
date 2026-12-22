@@ -12,6 +12,11 @@
  * every entry of it has ended in every workspace, so no control compiles
  * beside a lane.
  *
+ * In a full gate a red check, lane, stress run or native test entry keeps the
+ * controls from starting ({@link controlsStopped}): the commit does not land,
+ * so what they would prove is proven by the gate of the next one. The other
+ * entries of the block still run, so one gate names every red of its lanes.
+ *
  * An entry that throws is red, unless what it threw says nothing about the
  * commit: a lock that did not come free, an engine that changed, a workspace
  * that could not be set up, or a volume with too little free space, which is
@@ -135,6 +140,9 @@ function finish(
     ...(artifacts === undefined ? {} : { artifacts }),
     ...(outcome.blocked === undefined ? {} : { blocked: outcome.blocked }),
     ...(hint === undefined ? {} : { hint }),
+    ...(outcome.findings === undefined || outcome.findings.length === 0
+      ? {}
+      : { findings: [...outcome.findings] }),
     ...(outcome.control === undefined ? {} : { control: outcome.control }),
     ...(outcome.baseline === undefined ? {} : { baseline: outcome.baseline }),
     ...(outcome.via === undefined ? {} : { via: outcome.via }),
@@ -449,12 +457,13 @@ export function createGateRecorder(params: {
   };
 }
 
-/** Builds the `commitWave` and `amend` callbacks shared by `runControls` inside `buildAndRun`. */
+/** Builds the callbacks of `runControls` inside `buildAndRun` that go through the recorder. */
 function controlPersistence(
   dir: string,
   recorder: RunRecorder | undefined
-): Pick<ControlRun, 'commitWave' | 'amend'> {
+): Pick<ControlRun, 'commitWave' | 'amend' | 'halted'> {
   return {
+    halted: async () => recorder?.halted?.(),
     commitWave: async (completedEntries) => {
       if (completedEntries.length === 0) return;
       if (recorder?.completeMany !== undefined) {
@@ -476,6 +485,41 @@ function controlPersistence(
       await recorder?.complete(amended);
     },
   };
+}
+
+const notStarted = (id: string, detail: string): GateEntry => ({
+  id,
+  status: 'skipped',
+  detail,
+  durationMs: 0,
+});
+
+/**
+ * Why the controls of a full gate are not started, or undefined when they
+ * are: the check threw, which ends the gate without a result, an entry that
+ * ended before them is red for the commit, or the recorder says the run
+ * halted. One that could
+ * not run or judge (`blocked`) says nothing about the commit. A feedback run
+ * always runs what it named.
+ */
+async function controlsStopped(
+  context: Pick<RunContext, 'source' | 'afterCheck' | 'recorder'>,
+  results: readonly GateEntry[]
+): Promise<string | undefined> {
+  const checked = await context.afterCheck?.('the controls');
+  if (context.source !== 'gate') return undefined;
+  if (context.afterCheck !== undefined && checked === undefined) {
+    return 'not started: the check could not run';
+  }
+  const reds = [...(checked === undefined ? [] : [checked]), ...results]
+    .filter(({ status, blocked }) => status === 'fail' && blocked === undefined)
+    .map(({ id }) => id);
+  if (reds.length === 0) {
+    // Asked before further workspaces are leased for them.
+    const halted = await context.recorder?.halted?.();
+    return halted === undefined ? undefined : `not started: ${halted}`;
+  }
+  return `not started: ${reds.join(', ')} ${reds.length === 1 ? 'is' : 'are'} red`;
 }
 
 /** How many spares to hoist across lanes and controls, or 0 when hoisting is not needed. */
@@ -512,7 +556,7 @@ function hoistedSparesCount(
 /**
  * Builds the workspace and runs the declared entries of a gate or feedback
  * run. Any entry in `context.reuse` is taken as it stands; after a red build
- * the rest is skipped.
+ * the rest is skipped, and in a full gate so are the controls after any red.
  */
 export async function buildAndRun(
   project: Project,
@@ -562,7 +606,14 @@ export async function buildAndRun(
         continue;
       }
       if (built.status === 'pass' && isControl(entry)) {
-        await context.afterCheck?.('the controls');
+        const stopped = await controlsStopped(context, results);
+        if (stopped !== undefined) {
+          index = await runBlock(index, isControl, (owed) => {
+            if (owed.length > 0) info(`Gate: the controls are ${stopped}.`);
+            return Promise.resolve(new Map(owed.map(({ id }) => [id, notStarted(id, stopped)])));
+          });
+          continue;
+        }
         const reused = reuse === undefined ? undefined : new Set(reuse.keys());
         index = await runBlock(index, isControl, async (owed) => {
           const controlSpares = Math.max(
@@ -596,7 +647,7 @@ export async function buildAndRun(
             : built.blocked === undefined
               ? 'the build failed'
               : 'the build could not run';
-        results.push({ id: entry.id, status: 'skipped', detail, durationMs: 0 });
+        results.push(notStarted(entry.id, detail));
         continue;
       }
       results.push(await runEntry(entry, undefined));
@@ -684,7 +735,7 @@ export async function withLoadNote(
 /**
  * Runs the check in the held workspace and records its entry. On a volume
  * with too little free space the check is not started and its entry is
- * blocked.
+ * blocked; once the recorder says the run halted, it is skipped.
  *
  * @param project - The project
  * @param workspace - The held workspace
@@ -698,6 +749,12 @@ async function checkInRun(
   waitMs: number | undefined,
   recorder: RunRecorder
 ): Promise<{ check: CheckReport | undefined; checked: GateEntry }> {
+  const halted = await recorder.halted?.();
+  if (halted !== undefined) {
+    const skipped = notStarted('check', `not started: ${halted}`);
+    await recorder.complete(skipped);
+    return { check: undefined, checked: skipped };
+  }
   step('Gate: check');
   await recorder.begin('check');
   const startedAt = Date.now();
@@ -737,7 +794,7 @@ async function checkInRun(
  * Runs the check and, beside it, component deployment, the build and
  * `entries` ({@link buildAndRun}). The check's lines are held back and
  * written as one block when it ends, apart from those of the build and the
- * lanes. A red check stops nothing, as a red entry stops none after it; a
+ * lanes. A red check stops no lane; a
  * check that throws (it could not run, or an interrupt) is thrown once the
  * build and the entries at work have ended.
  *
@@ -758,17 +815,18 @@ export async function checkAndRun(
   const checking = logWhole(() => checkInRun(project, workspace, waitMs, recorder));
   let ended = false;
   const settled = checking.then(
-    () => {
+    ({ checked }) => {
       ended = true;
+      return checked;
     },
     () => {
       ended = true;
+      return undefined;
     }
   );
-  const afterCheck = async (who: string): Promise<void> => {
-    if (ended) return;
-    info(`Gate: ${who} held until the check has ended.`);
-    await settled;
+  const afterCheck = (who: string): Promise<GateEntry | undefined> => {
+    if (!ended) info(`Gate: ${who} held until the check has ended.`);
+    return settled;
   };
   const [checked, ran] = await Promise.allSettled([
     checking,

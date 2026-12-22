@@ -15,7 +15,7 @@ import { withHostAwake } from '../engine/hostLocks.js';
 import { buildStaleness } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { pathInfo, readTextIfExists, toPosixPath } from '../kernel/fs.js';
+import { pathInfo, readTextIfExists } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import { checkoutEngine, checkoutLacks, mutationRoots } from '../mode/changes.js';
 import {
@@ -24,7 +24,7 @@ import {
   pendingCheckoutOverlay,
   withWorkspace,
 } from '../mode/workspace.js';
-import { loadProject, type Project } from '../project/project.js';
+import { engineRelative, loadProject, type Project } from '../project/project.js';
 import { runControl, runHeld } from '../test/control.js';
 import { preflightControl } from '../test/controlDiff.js';
 import { cleanCheckout, recordControlRun } from '../test/controlRecord.js';
@@ -60,16 +60,6 @@ import { workspaceOptions } from './workspace.js';
 /** The files a change affects, as the paths a run takes. */
 const affectedPaths = (found: Affected | undefined): string[] =>
   found === undefined ? [] : found.tests.map((test) => test.path);
-
-/** Strips a leading `<source.root>/` prefix in source mode so repository paths work beside engine-relative ones. */
-function stripSourceRoot(project: Project, rawPaths: readonly string[]): string[] {
-  if (project.mode !== 'source') return [...rawPaths];
-  const prefix = `${project.config.source.root}/`;
-  return rawPaths.map((path) => {
-    const clean = toPosixPath(path).replace(/^\.\//, '');
-    return clean.startsWith(prefix) ? clean.slice(prefix.length) : path;
-  });
-}
 
 /** The report of a run that starts no harness: the listing of what is affected, or a change that affects nothing. */
 function idleReport(
@@ -613,9 +603,9 @@ export const test = defineCommand({
     'one verdict line. With --gtest it runs the native googletest cases a filter selects ' +
     'instead, one verdict per test. A crash, a hang, a file that never started or finished, or an engine that ' +
     'changed under the harness never reads as a pass. With --control, runs a negative control: the ' +
-    'tests must be green without the diff and red at exactly the --expect labels with it, each an ' +
-    'assertion message or the name of the test function that fails; --allow names a red the ' +
-    'mutation may also produce. With --control and --expect-green the tests must stay green with ' +
+    'tests must be green without the diff and red at every --expect label with it, each an ' +
+    'assertion message or the name of the test function that fails; reds at other ' +
+    'assertions are reported and judge nothing, and --allow names those already known. With --control and --expect-green the tests must stay green with ' +
     'the diff applied instead. ' +
     'With --affected it also runs the test files that what differs between --since (default: the ' +
     'merge base of HEAD and the verified commit) and the working tree can affect, found without a ' +
@@ -694,7 +684,7 @@ export const test = defineCommand({
       { valueName: 'label' }
     ),
     allow: opt.list(
-      'An assertion message or test function name the control may also redden and need not; repeat for each',
+      'An assertion message or test function name the control is known to redden as well, or the timeout it leaves a file to; repeat for each',
       { valueName: 'label' }
     ),
     expectGreen: opt.flag(
@@ -798,7 +788,7 @@ export const test = defineCommand({
     validateTestArgs(paths, opts);
     try {
       const project = await loadProject(ctx.cwd, ctx.env);
-      const normalizedPaths = stripSourceRoot(project, paths);
+      const normalizedPaths = engineRelative(project, paths);
       // What the change affects, found from the repository alone, before any wait for a workspace.
       if (opts.affected) {
         found = await announceAffected(

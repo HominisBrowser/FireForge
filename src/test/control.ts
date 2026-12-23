@@ -4,7 +4,8 @@
  * applies a reviewed mutation to the engine, builds what the mutation needs,
  * runs the tests, and requires every expected assertion to go red. Reds at
  * other assertions are reported and judge nothing. Then every byte is put
- * back.
+ * back. Since later reds judge nothing, the mutated run of a control over one
+ * browser test file ends at the last expected one.
  *
  * A control means something only if the same tests are green without the
  * mutation, so the unmutated tests run first, unless the workspace recorded
@@ -173,6 +174,8 @@ export interface ControlResult {
    * engine and says nothing.
    */
   via?: ControlVia;
+  /** The mutated run was judged once every expected label had gone red, and the rest of its test file was not run. */
+  stopped?: true;
   /**
    * For a control that asked for a clone and was judged in the engine: why
    * the mutation was not laid over a clone, or what the clone's run read.
@@ -435,6 +438,9 @@ const ENDED = new Set(['OK', 'PASS', 'FAIL', 'ERROR', 'SKIP']);
  * that matched does not account for any of these, so a control that has one
  * is not caught, whatever else went red as expected.
  *
+ * A file the run itself ended at the expected reds (`stoppedAtReds`) is
+ * accounted for: what it would have done after them was not asked.
+ *
  * A file that ended `TIMEOUT` is accounted for when an allowed label is what
  * the harness said of that end (`Test timed out`): a task that hangs after
  * its expected red leaves the file to its timeout.
@@ -460,6 +466,7 @@ export function unaccounted(
     for (const file of dispatch.files) {
       const red = file.failures.some(isAssertionFailure);
       const cut = file.failures.find((entry) => !ENDED.has(entry.status));
+      if (file.stoppedAtReds === true) continue;
       if (!file.started) found.push(`${file.test} never started`);
       else if (!file.finished) found.push(`${file.test} never finished`);
       else if (
@@ -563,6 +570,21 @@ function validateControlRequest(request: ControlRequest): readonly string[] {
 }
 
 /**
+ * What ends the mutated run of a control at its expected reds: it is caught by
+ * those and by no later one. One that expects a crash waits for the crash.
+ */
+function stopOptions(request: ControlRequest): Pick<RunOptions, 'stopAtReds'> {
+  if (request.expectCrash === true) return {};
+  return {
+    stopAtReds: (reds) => judgeLabels(request.expect, reds.filter(isAssertionFailure)).matched,
+  };
+}
+
+/** Whether a mutated run was ended at the reds its control expected. */
+const stoppedAtReds = (run: TestRunResult): boolean =>
+  run.dispatches.some((dispatch) => dispatch.files.some((file) => file.stoppedAtReds === true));
+
+/**
  * Runs a negative control: the tests green without the mutation, then red
  * at every expected assertion with it. Call it while holding the
  * workspace.
@@ -608,6 +630,7 @@ export async function runControl(
   if (session !== undefined && session.green.get(key)?.engine !== engine) {
     session.green.set(key, { engine, from: unmutated.from });
   }
+  const judged = { ...options, ...stopOptions(request) };
   const judge = (run: MutatedRun, via: ControlVia): ControlResult => {
     const failures = assertionFailures(run.mutated);
     const base = {
@@ -626,6 +649,7 @@ export async function runControl(
       ],
       ...(request.expectCrash === true ? { expectCrash: true } : {}),
       ...(request.overlay === 'on' ? { via } : {}),
+      ...(stoppedAtReds(run.mutated) ? { stopped: true as const } : {}),
       ...(run.restoreBuild === undefined ? {} : { restoreBuild: run.restoreBuild }),
     };
     return judgeMutated(
@@ -638,7 +662,7 @@ export async function runControl(
   if (request.overlay === 'on') {
     const overlaid = await runOverlaid(workspace, plan, targets, {
       engine,
-      options,
+      options: judged,
       session,
       request,
     });
@@ -655,7 +679,7 @@ export async function runControl(
     }
   }
   const turn: InTurn = session?.engineTurn ?? ((body) => body());
-  const mutated = await turn(() => runMutated(workspace, plan, targets, options, session));
+  const mutated = await turn(() => runMutated(workspace, plan, targets, judged, session));
   return { ...judge(mutated, 'engine'), ...(overlay === undefined ? {} : { overlay }) };
 }
 

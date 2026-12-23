@@ -86,6 +86,7 @@ import {
   writeUnstartedList,
 } from './runDirectory.js';
 import { type SideBySide, sideBySide, under } from './sideBySide.js';
+import { redsShown, sameTest, type StopAtReds, stoppedVerdict } from './stopAtReds.js';
 import { appPathArguments, repairStaleInstallLink, withRunTempDir } from './xpcshell.js';
 
 /** Retries of a dispatch the harness itself failed. */
@@ -149,6 +150,8 @@ export interface FileResult {
   message?: string;
   /** The harness reported the application timed out while this file ran, and the browser's process tree was ended at once. */
   timedOut?: true;
+  /** The file had shown the reds the caller waited for (`stopAtReds`), and nothing after them is judged: the browser was ended there, or had just died. */
+  stoppedAtReds?: true;
 }
 
 /** One mach invocation and its verdict. */
@@ -258,6 +261,14 @@ export interface RunOptions {
   skipPostTreeCheck?: boolean;
   /** Skip `buildStaleness`/`ensureBuilt` when the caller already verified the build matches `knownEngineTree`. */
   buildVerified?: boolean;
+  /**
+   * Ends the harness of a browser test as soon as the reds its file has shown
+   * satisfy this, for a caller that needs those reds and nothing after them.
+   * Only an invocation of one browser test file is ended that way; every other
+   * one runs to its end. The harnesses get a temporary folder of their own,
+   * since one that is ended leaves its profile there.
+   */
+  stopAtReds?: StopAtReds;
   /** Optional multi-workspace chunk pool so idle wave workspaces can help run chunks of a split lane. */
   chunkWorkspaces?: ChunkWorkspacePool;
 }
@@ -290,10 +301,9 @@ function fileResults(
   raw: RawTestLog | undefined,
   streamedStarts: readonly string[],
   where: { run: number; dispatch: number },
-  timeout?: Attempt['timeout']
+  { timeout, stoppedAtReds }: Pick<Attempt, 'timeout' | 'stoppedAtReds'> = {}
 ): FileResult[] {
-  const same = (id: string, path: string): boolean =>
-    id === path || id.endsWith(`/${path}`) || path.endsWith(`/${id}`);
+  const same = sameTest;
   const results = raw?.results ?? [];
   const files: FileResult[] = paths.map((path) => {
     const result = results.find((entry) => same(entry.test, path));
@@ -337,6 +347,14 @@ function fileResults(
       failures: result.failures,
       ...(result.message === undefined ? {} : { message: result.message }),
     });
+  }
+  if (stoppedAtReds === true) {
+    for (const file of files) {
+      const open = raw?.unfinished.find((id) => same(id, file.test));
+      if (open === undefined) continue;
+      file.failures = [...(raw?.openFailures.get(open) ?? [])];
+      file.stoppedAtReds = true;
+    }
   }
   if (timeout !== undefined) {
     // The file the harness names, else the one that was running: started and not ended.
@@ -434,6 +452,7 @@ interface RunContext {
   temp: string | undefined;
   /** The application the harnesses start in place of the built one. */
   app: RunApp | undefined;
+  stopAtReds: RunOptions['stopAtReds'];
   failurePatterns: RegExp[];
   reaped: number;
 }
@@ -524,6 +543,8 @@ interface Attempt {
   launches: number;
   /** The harness's report that the application timed out, when it gave one. */
   timeout?: { seconds: number; test: string | undefined; line: string };
+  /** The file had shown the reds `stopAtReds` waits for, and the harness was ended there or ended itself without ending the file. */
+  stoppedAtReds?: true;
 }
 
 /** One attempt of one dispatch: direct Python runner when available (with mach fallback), else mach. */
@@ -554,6 +575,7 @@ async function attemptDispatch(
     );
     const output: string[] = [];
     const markers = createMarkerTracker();
+    const shown = redsShown(context.stopAtReds, dispatch, rawLog);
     let timeout: Attempt['timeout'];
     const privatePorts =
       launch !== undefined &&
@@ -576,6 +598,7 @@ async function attemptDispatch(
           timeout = { ...reported, line: line.trim() };
           return true;
         },
+        ...(shown === undefined ? {} : { stopOnce: shown }),
         onLine: (line) => {
           output.push(line);
           markers.line(line);
@@ -587,12 +610,15 @@ async function attemptDispatch(
         },
       });
       context.reaped += result.outlived;
+      // A browser that died of the mutation before the next look had shown its reds all the same.
+      const atReds = timeout === undefined && (result.stopped || (await shown?.()) === true);
       return {
         exitCode: result.exitCode,
         output: output.join('\n'),
         markers: markers.markers(),
         launches: 1,
         ...(timeout === undefined || !result.stopped ? {} : { timeout }),
+        ...(atReds ? { stoppedAtReds: true as const } : {}),
       };
     } finally {
       started?.();
@@ -645,11 +671,14 @@ async function runDispatch(
     const outcome = await attemptDispatch(context, dispatch, rawLog);
     launches += outcome.launches;
     const raw = await readRawTestLog(rawLog);
-    const verdict = judgeDispatch(outcome.exitCode, outcome.output, dispatch.paths, {
-      raw,
-      streamed: outcome.markers,
-      failurePatterns: context.failurePatterns,
-    });
+    const verdict =
+      outcome.stoppedAtReds === true
+        ? stoppedVerdict(raw)
+        : judgeDispatch(outcome.exitCode, outcome.output, dispatch.paths, {
+            raw,
+            streamed: outcome.markers,
+            failurePatterns: context.failurePatterns,
+          });
     // A crash after a test started is a result of the tests: it is not tried again.
     const before =
       verdict.kind === 'crash' &&
@@ -670,7 +699,7 @@ async function runDispatch(
           raw,
           outcome.markers.started,
           { run: where.run, dispatch: where.index },
-          outcome.timeout
+          outcome
         ),
       };
     }
@@ -902,6 +931,7 @@ interface RunShared {
   failurePatterns: RegExp[];
   harnessPorts: RunOptions['harnessPorts'];
   app: RunApp | undefined;
+  stopAtReds: RunOptions['stopAtReds'];
 }
 
 /**
@@ -959,6 +989,7 @@ async function runPart(shared: RunShared, part: Part): Promise<PartOutcome> {
       ports: undefined,
       temp,
       app: shared.app,
+      stopAtReds: shared.stopAtReds,
       failurePatterns: shared.failurePatterns,
       reaped: 0,
     };
@@ -1162,7 +1193,9 @@ export async function runTests(
       dir,
       id,
       line: sink.line,
-      apart: plan.chunks !== undefined || options.beside === true,
+      apart:
+        plan.chunks !== undefined || options.beside === true || options.stopAtReds !== undefined,
+      stopAtReds: options.stopAtReds,
       waitMs: options.waitMs ?? 0,
       hostWaitMs: options.waitMs,
       windowed: plan.headed && plan.dispatches.some((entry) => entry.suite !== 'xpcshell'),

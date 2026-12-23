@@ -869,7 +869,7 @@ A run that caught a declared control on a clean committed tree is also shared wi
 | `changed`      | Its diff, its declaration, FireForge or the pinned Firefox changed since it was last caught                                                                                                                                      |
 | `tree-changed` | An input changed since it was last seen caught (the detail names the inputs); or it was caught on a tree that was not committed or is not in the repository; or its diff or its `test` cannot be read, so its inputs are unknown |
 | `missed`       | Its last run stayed green with the mutation applied                                                                                                                                                                              |
-| `wrong-red`    | Its last run was red, but an expected label stayed green, or the run crashed or hung                                                                                                                                             |
+| `wrong-red`    | Its last run was red, but an expected label stayed green, or the run crashed or hung before it could be judged                                                                                                                   |
 | `not-caught`   | Its last run ended `baseline-red` or `inconclusive`                                                                                                                                                                              |
 
 A `tree-changed` detail names the first three inputs that changed and counts the rest. An input is named by its path. In JSON the same is `inputs` ([machine-output.md](machine-output.md#gate)).

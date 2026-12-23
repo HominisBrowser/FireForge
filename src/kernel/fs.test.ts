@@ -34,6 +34,7 @@ import {
   remove,
   resolveContained,
   resolveInside,
+  supportsClone,
   TEMP_PATH_PATTERN,
   tempPathFor,
   toPosixPath,
@@ -278,6 +279,15 @@ describe('copying', () => {
     await writeFile(join(dir(), 'clone/a.txt'), 'changed');
     expect(await readText(join(dir(), 'src/a.txt'))).toBe('a');
   });
+
+  it.runIf(process.platform === 'darwin')(
+    'knows APFS by its name, and every other filesystem as one that makes no clones',
+    async () => {
+      expect(await supportsClone(dir())).toBe(true);
+      expect(await supportsClone('/dev')).toBe(false);
+      expect(await supportsClone(join(dir(), 'missing'))).toBe(false);
+    }
+  );
 
   it('reads a symlink as stored and replaces one in place', async () => {
     await writeTree(dir(), { 'a.txt': 'a', 'b.txt': 'b' });

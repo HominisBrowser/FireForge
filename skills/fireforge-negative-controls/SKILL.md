@@ -51,6 +51,7 @@ Keep the diff of a one-time control outside the repository, for example in a tem
 
 - **`--expect` / `assertions` are strictly exact** (either the `add_task` function name or the full assertion message up to ` - <details>` or up to its first line break). Include any dynamic loop prefix verbatim, and keep the `Error: ` prefix when a browser test throws `new Error("...")` (e.g. a timed-out `waitForCondition`). On `wrong-red`, `control-red-msg=` on the verdict line shows a compact preview (truncated at 160 chars); read the full refusal summary for the exact label.
 - **`--allow` / `allowed` supports a trailing `*` prefix wildcard** (with a non-whitespace prefix, e.g. `"no unprefixed token:*"`) for known collateral reds; `--expect` never treats `*` as a wildcard. Extra reds never fail a control, so `allowed` is needed only to account for a file the mutation leaves to its timeout (`"Test timed out"`) or to keep known reds out of the unexpected ones.
+- **The mutated run of one browser test file ends at the last expected red**: nothing after it is run, judged or listed. To see every red a mutation causes, run the test file itself with the mutation applied.
 - **Shared CSS fragments (`components/shared/*.css`)**: a single control diff may mutate multiple shared fragments included by the same widget stylesheet and FireForge composes them into that deployed stylesheet once.
 
 ## 3. Declare a permanent control

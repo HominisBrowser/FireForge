@@ -24,7 +24,6 @@ import {
   rename,
   rm,
   stat,
-  statfs,
   symlink,
   utimes,
 } from 'node:fs/promises';
@@ -601,19 +600,31 @@ export async function cloneTree(
   return 'copy';
 }
 
-/** The filesystem type `statfs` reports for APFS, the one macOS filesystem that clones. */
-const APFS_TYPE = 0x1a;
+/**
+ * Whether a macOS directory lies on APFS, the one filesystem there that
+ * clones. The system is asked for the name: the number `statfs` gives a
+ * filesystem is dealt out when it is registered and differs between machines,
+ * Node cannot make a clone or fail there, and `cp -c` copies without a word
+ * where it cannot clone.
+ */
+async function onApfs(directory: string): Promise<boolean> {
+  const listed = await run('df', ['-P', directory]);
+  const [device] = listed.stdout.trim().split('\n').at(-1)?.split(' ') ?? [];
+  if (listed.exitCode !== 0 || device === undefined || device === '') return false;
+  const mounts = await run('mount', ['-t', 'apfs']);
+  return mounts.stdout.split('\n').some((line) => line.startsWith(`${device} on `));
+}
 
 /**
  * Whether the filesystem holding a directory makes copy-on-write clones, so
  * {@link cloneTree} there costs no space. macOS says so by the filesystem's
- * type; Linux by cloning a probe file. Other platforms do not.
+ * name; Linux by cloning a probe file. Other platforms do not.
  *
  * @param directory - An existing directory on the filesystem
  */
 export async function supportsClone(directory: string): Promise<boolean> {
   try {
-    if (process.platform === 'darwin') return (await statfs(directory)).type === APFS_TYPE;
+    if (process.platform === 'darwin') return await onApfs(directory);
     if (process.platform !== 'linux') return false;
   } catch {
     return false;

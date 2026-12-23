@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.74.0
+
+Ends a negative control as soon as it is decided, and recognises macOS file systems that clone on every Mac.
+
+### Negative Controls
+
+- **A control ends at its last expected red**: The mutated run of a control over one browser test file ends once every expected assertion has gone red. The rest of the file, the waits the mutation leaves to their timeout and the shutdown of the browser are not run. A control with an expected assertion that stays green, one over xpcshell or native tests or several files, and one that expects a crash run to their end as before. A crash or a hang after the expected reds therefore no longer makes a control `wrong-red`, and reds after them are not listed ([testing.md](docs/testing.md#the-end-of-the-run)). The results document and the control record of such a run carry `stopped: true`.
+
+### Workspaces & Clones
+
+- **Copy-on-write clones on every Mac**: Whether a volume is APFS was read from a number that macOS assigns at run time, so on some machines FireForge took APFS for a file system without clones: controls ran in the engine instead of over a clone of the application, and no workspace was made automatically. The volume is now recognised by the name of its file system. This also was the cause of the failing macOS test job in CI.
+
+### Dependencies
+
+- `magic-string` 1.5.0; for development the minor updates of the lock file; `github/codeql-action` 4.39.7 in CI.
+
 ## 0.73.0
 
 Shortens the way to a verdict: a gate stops spending time on a commit that is already red, a landing runs only the negative controls its change can affect directly, and the deep run is separate from landings altogether.

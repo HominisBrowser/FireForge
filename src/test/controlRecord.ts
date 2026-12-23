@@ -93,6 +93,8 @@ const runSchema = s.object({
   via: s.enum(['overlay', 'engine']).optional(),
   /** For a control that asked for a clone of the application and was judged in the engine: why. */
   overlay: s.string().optional(),
+  /** The mutated run was judged once every expected label had gone red, and the rest of its test file was not run. */
+  stopped: s.boolean().optional(),
   /** Whether the mutated run had a window. */
   headed: s.boolean().optional(),
   /**
@@ -390,6 +392,7 @@ function resultExtras(
     if (result.baselineFrom !== undefined) extras.baseline = result.baselineFrom;
     if (result.via !== undefined) extras.via = result.via;
     if (result.overlay !== undefined) extras.overlay = result.overlay;
+    if (result.stopped !== undefined) extras.stopped = result.stopped;
   }
   const plan =
     result.mutated?.plan ?? result.baseline?.plan ?? ('plan' in result ? result.plan : undefined);

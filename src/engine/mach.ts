@@ -56,6 +56,12 @@ export interface MachOptions {
    * group (Windows).
    */
   stopWhen?: (line: string) => boolean;
+  /**
+   * Ends the process tree as `stopWhen` does, for a caller that judges by
+   * something other than the output: asked every {@link STOP_POLL_MS} while the
+   * command runs, never twice at once. One that throws counts as false.
+   */
+  stopOnce?: () => Promise<boolean>;
   /** Print the known remedy for a recognised failure (default true). */
   hints?: boolean;
   /** Run mach, and everything it starts, at background priority. */
@@ -77,6 +83,37 @@ async function realPathIfExists(path: string): Promise<string> {
   return (await exists(path)) ? realPath(path) : path;
 }
 
+/** How often `stopOnce` of {@link MachOptions} is asked. */
+const STOP_POLL_MS = 200;
+
+/**
+ * Asks `ready` again and again until it says yes, then calls `stop`.
+ *
+ * @returns What ends the asking, once an answer under way has come
+ */
+function pollStop(ready: () => Promise<boolean>, stop: () => void): () => Promise<void> {
+  let ended = false;
+  let timer: NodeJS.Timeout | undefined;
+  let asking: Promise<void> = Promise.resolve();
+  const ask = async (): Promise<void> => {
+    const yes = await ready().catch(() => false);
+    if (ended) return;
+    if (yes) stop();
+    else arm();
+  };
+  const arm = (): void => {
+    timer = setTimeout(() => {
+      asking = ask();
+    }, STOP_POLL_MS);
+  };
+  arm();
+  return async () => {
+    ended = true;
+    clearTimeout(timer);
+    await asking;
+  };
+}
+
 /** How a `mach` command ended. A non-zero exit is a result, not an exception. */
 export interface MachResult {
   exitCode: number;
@@ -87,7 +124,7 @@ export interface MachResult {
   timedOut: boolean;
   /** How many processes mach left running that were terminated after it. */
   outlived: number;
-  /** `stopWhen` accepted a line and the tree was ended for it. */
+  /** `stopWhen` accepted a line, or `stopOnce` said yes, and the tree was ended for it. */
   stopped: boolean;
 }
 
@@ -138,6 +175,12 @@ export async function runMach(
     );
   }
   const group: { tree?: ProcessOwnership; stopped: boolean } = { stopped: false };
+  const stop = (): void => {
+    if (group.stopped || group.tree === undefined) return;
+    group.stopped = true;
+    group.tree.signal('SIGKILL');
+  };
+  const endPolling = options.stopOnce === undefined ? undefined : pollStop(options.stopOnce, stop);
   const result = await run(launch.command, launch.args, {
     cwd: engineDir,
     env: { ...guard, ...options.direct?.env, ...options.env },
@@ -147,10 +190,7 @@ export async function runMach(
     onLine: (line, stream) => {
       options.onLine?.(line, stream);
       passthrough(options.tag === undefined ? line : `${options.tag}${line}`);
-      if (!group.stopped && group.tree !== undefined && options.stopWhen?.(line) === true) {
-        group.stopped = true;
-        group.tree.signal('SIGKILL');
-      }
+      if (!group.stopped && group.tree !== undefined && options.stopWhen?.(line) === true) stop();
     },
     onProcessGroup: (owner) => {
       group.tree = owner;
@@ -158,7 +198,7 @@ export async function runMach(
     },
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(options.afterExit === undefined ? {} : { afterExit: options.afterExit }),
-  });
+  }).finally(() => endPolling?.());
   if (result.exitCode !== 0 && options.hints !== false) {
     // mach's wrapper writes a subcommand's errors to either stream.
     const mozconfig = await readTextIfExists(join(engineDir, 'mozconfig'));

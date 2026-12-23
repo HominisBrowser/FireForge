@@ -71,6 +71,8 @@ export interface RawTestLog {
   skipped: string[];
   /** Started tests that never ended: a crash or a cut-off run. */
   unfinished: string[];
+  /** The reds so far of the files in `unfinished`, by id. */
+  openFailures: ReadonlyMap<string, readonly AssertionFailure[]>;
   /** A suite started, a `suite_end` closed every `suite_start` in order, and no line before the last was anything but a record. */
   suiteCompleted: boolean;
   /**
@@ -363,6 +365,7 @@ export function parseRawTestLog(text: string): RawTestLog {
     started,
     skipped: results.filter((result) => result.status === 'SKIP').map((result) => result.test),
     unfinished: [...open],
+    openFailures: new Map([...open].map((test) => [test, redsOf(test)])),
     suiteCompleted: suites.completed(),
     roster: [...roster],
   };

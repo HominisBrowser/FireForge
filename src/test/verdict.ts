@@ -335,6 +335,7 @@ function controlDocument(control: ControlResult): JsonObject {
     ...(control.restoreBuild === undefined ? {} : { restoreBuild: control.restoreBuild }),
     ...(control.via === undefined ? {} : { via: control.via }),
     ...(control.overlay === undefined ? {} : { overlay: control.overlay }),
+    ...(control.stopped === undefined ? {} : { stopped: control.stopped }),
     ...(control.baselineFrom === undefined ? {} : { baselineFrom: control.baselineFrom }),
     ...(control.baseline === undefined ? {} : { baseline: resultsDocument(control.baseline) }),
     ...(control.mutated === undefined ? {} : { mutated: resultsDocument(control.mutated) }),
@@ -672,6 +673,11 @@ function renderControl(control: ControlResult): string[] {
     ...(control.overlay === undefined
       ? []
       : [`The control ran in the engine: ${control.overlay}.`]),
+    ...(control.stopped === true
+      ? [
+          'The mutated run was judged at the last expected red; the rest of the test file was not run.',
+        ]
+      : []),
   ];
   return [...runs, ...furtherReds(control), controlOutcomeInfo(control).line(control.why ?? '')];
 }

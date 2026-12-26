@@ -7,7 +7,7 @@
 import type { Command } from '../cli/command.js';
 import type { ProgramSpec } from '../cli/program.js';
 import { cliVersion, issuesUrl } from '../cli/version.js';
-import { build, packageCommand, run, watch } from './build.js';
+import { build, packageCommand, run } from './build.js';
 import { bootstrap, download, rebase } from './engine.js';
 import { furnace } from './furnace.js';
 import { gate } from './gate.js';
@@ -47,7 +47,6 @@ export const commands: readonly Command[] = [
   test,
   gate,
   scenes,
-  watch,
   packageCommand,
   exportCommand,
   // Patches

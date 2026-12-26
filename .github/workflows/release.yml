@@ -3,19 +3,13 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Version to release (e.g. 1.0.0, 0.10.0-beta.1). Leave empty to use the version already in package.json.'
-        required: false
-        type: string
       dry-run:
-        description: 'Dry run — validate everything but do not publish or push tags.'
+        description: 'Dry run — validate everything but do not publish or push the tag.'
         required: false
         type: boolean
         default: false
 
-# Read-only by default: the `verify` job runs the whole suite and every
-# dependency's code, and gets no more than that. The `publish` job names what
-# it needs.
+# Read-only by default. Each job names what else it needs.
 permissions:
   contents: read
 
@@ -27,12 +21,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The release gate: CI's static checks and the test suite with coverage on
-  # this commit, in parallel, before anything is published.
+  # The release gate is the CI run of the push that brought this commit to
+  # main, with every job of it: macOS and each Node version included.
   verify:
-    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
-    with:
-      smoke: false
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      # Reads the CI runs.
+      actions: read
+    steps:
+      # A step that fails, not a condition on the job: a skipped release would
+      # end green.
+      - name: Refuse any branch but main
+        if: ${{ github.ref != 'refs/heads/main' }}
+        run: |
+          echo "A release starts from main; this run is on ${GITHUB_REF}." >&2
+          exit 1
+
+      # The release may start seconds after the push, so the run gets five
+      # minutes to appear, and an hour to end. A question GitHub did not answer
+      # is asked again.
+      - name: Wait for the CI run of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for ATTEMPT in $(seq 120); do
+            RUN="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+              --json status,conclusion,url --jq '.[] | "\(.status) \(.conclusion) \(.url)"')" || RUN=unanswered
+            case "$RUN" in
+              'completed success '*)
+                echo "CI passed on ${GITHUB_SHA}: ${RUN##* }"
+                exit 0 ;;
+              completed*)
+                echo "The CI run of ${GITHUB_SHA} did not pass: ${RUN#completed }" >&2
+                echo "If it was cancelled or found no runner, rerun its jobs, then start the release again." >&2
+                exit 1 ;;
+              '')
+                if [ "$ATTEMPT" -ge 10 ]; then
+                  echo "No CI run for a push of ${GITHUB_SHA} to main." >&2
+                  exit 1
+                fi ;;
+            esac
+            sleep 30
+          done
+          echo "No passed CI run of ${GITHUB_SHA} within an hour. Start the release again once there is one." >&2
+          exit 1
 
   release:
     name: publish
@@ -40,15 +75,15 @@ jobs:
     runs-on: ubuntu-latest
     environment: npm
     permissions:
-      # Pushes the version commit and the tag.
+      # Pushes the tag.
       contents: write
       # Trusted publishing and provenance.
       id-token: write
-    # Builds, packs and publishes; the gate already ran in `verify`.
+    # Builds, packs and publishes; CI ran the gate.
     timeout-minutes: 20
     steps:
-      # The credentials stay in the checkout: the last step pushes the version
-      # commit and the tag with them.
+      # The credentials stay in the checkout: the last step pushes the tag
+      # with them.
       - uses: actions/checkout@v7.0.1 # zizmor: ignore[artipacked]
         with:
           fetch-depth: 0
@@ -71,43 +106,10 @@ jobs:
           npm install -g "npm@${NPM_VERSION}"
           npm --version
 
-      - run: npm ci
+      # No install script of a dependency runs in the job that may publish; the
+      # build needs none.
+      - run: npm ci --ignore-scripts
 
-      - name: Bump version (if specified)
-        if: inputs.version != ''
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        # `npm version` refuses to set the version package.json already has,
-        # which is the case when the input repeats the committed version.
-        run: |
-          CURRENT="$(node -p 'require("./package.json").version')"
-          if [ "$CURRENT" != "$INPUT_VERSION" ]; then
-            npm version "$INPUT_VERSION" --no-git-tag-version
-          fi
-
-      # The bump is committed BEFORE anything builds. `npm version
-      # --no-git-tag-version` leaves package.json/package-lock.json modified
-      # in the worktree, and prepack stamps dist/build-info.json from live
-      # git state, so a bump left uncommitted would publish a `.dirty` identity
-      # naming the pre-bump commit, with the tag on a commit that was never
-      # built. Committing first makes the tree clean at prepack, and makes the
-      # published `+g<sha>` the same commit the tag below points at. Runs on
-      # dry-run too (the runner is ephemeral, nothing is pushed), so a dry run
-      # validates the real identity.
-      - name: Commit version bump
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json package-lock.json
-          VERSION="$(node -p 'require("./package.json").version')"
-          git diff --cached --quiet || git commit -m "release: v$VERSION"
-
-      # `npm publish` (and `npm publish --dry-run`) fire `prepublishOnly`, the
-      # release gate. FIREFORGE_RELEASE_VERIFIED names the commit `verify`
-      # gated, so it is not run a second time when this tree differs from that
-      # commit only by the version bump above; anything else runs it again.
       - name: Determine version
         id: version
         run: echo "version=$(node -p 'require("./package.json").version')" >> "$GITHUB_OUTPUT"
@@ -141,10 +143,13 @@ jobs:
                exit 1 ;;
           esac
 
+      # `npm publish` (and `npm publish --dry-run`) fire `prepublishOnly`, the
+      # release gate. FIREFORGE_RELEASE_VERIFIED names the commit CI passed on,
+      # so the gate is not run again for that commit.
+      #
       # FIREFORGE_PACK_STRICT turns prepack's dirty-tree banner into a hard
-      # refusal, so the ordering above is self-enforcing: if anything dirties
-      # the worktree before publish, the release fails loudly instead of
-      # shipping an artifact no commit can reproduce.
+      # refusal: if anything dirties the worktree before the publish, the
+      # release fails instead of shipping an artifact no commit can reproduce.
       - name: Publish to npm
         if: inputs.dry-run != true && steps.registry.outputs.published != 'true'
         env:
@@ -161,8 +166,7 @@ jobs:
 
       # Tag last, and only when origin does not have it yet, so a run that
       # failed here is rerun as it is. A tag origin has on another commit
-      # fails the run. The version commit and the tag go in one atomic push:
-      # both reach origin or neither does.
+      # fails the run. Only the tag is pushed, so main may have moved on.
       - name: Tag and push
         if: inputs.dry-run != true
         env:
@@ -184,4 +188,4 @@ jobs:
             exit "$STATUS"
           fi
           git tag "v${VERSION}"
-          git push --atomic origin HEAD "refs/tags/v${VERSION}"
+          git push origin "refs/tags/v${VERSION}"

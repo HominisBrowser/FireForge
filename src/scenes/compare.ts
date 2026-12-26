@@ -1,38 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Comparing two sets of scenes: the PNG files directly in two directories,
- * each named after its file.
+ * Compares two sets of scenes: the PNG files directly in two directories, each named after its
+ * file. docs/gate.md explains each kind a scene can come out as.
  *
- * A scene present in both sets is the same, has changed, or was resized. Two
- * files with the same bytes, or the same image chunks, are the same without
- * being decoded. Otherwise the pixels decide: a pixel differs when one of its
- * channels differs by more than the tolerance, pixels inside a mask never
- * count, and the scene has changed when more than the tolerated share of its
- * pixels differ, or when the differing pixels are dense in one region
- * ({@link DENSE}): a reworded label is a small block of pixels in a large
- * picture, where antialiasing noise is spread thin over it. A scene with
- * differing pixels that is neither is `small`: listed so that the look can
- * rule it in or out, and never counted as differing. A file that cannot be
- * decoded is compared byte for byte. A scene named volatile is compared like
- * any other and listed apart; it never counts as differing.
+ * Files with the same bytes or the same image chunks are the same without being decoded. Otherwise
+ * the pixels outside the masks decide, by their share of the picture and by how dense they lie in
+ * one region ({@link DENSE}). A file that cannot be decoded is compared byte for byte. A `small`,
+ * `renamed` or volatile scene is listed and never counts as differing.
  *
- * A scene only one set has was added or removed, unless the settings rename
- * it ({@link SceneSettings.renames}) or a removed and an added file hold the
- * same bytes: the two are then one scene under two names,
- * `renamed`, which does not count as differing either. A removed scene pairs
- * with one added scene at most: of several with its bytes, the one whose name
- * shares the most leading or trailing characters with it, then the first by
- * name. A volatile scene pairs with none.
- *
- * A rename the settings declare compares the picture of the old name with
- * that of the new one, as one scene under its new name with the old name kept
- * in `from`: unchanged it is `renamed`, otherwise it is changed, small or
- * resized like any other. A rename that does not apply (the old name still
- * exists, or the baseline has none, or the new name was not written or already
- * exists in the baseline) is a finding and is left out.
- *
- * Scenes are read one at a time, a few in flight, so memory is bounded by the
- * largest pictures and not by the size of a set.
+ * A declared rename that does not apply is a finding and is left out. Few scenes are read at once,
+ * so memory does not grow with the size of a set.
  */
 import { join } from 'node:path';
 
@@ -150,17 +127,6 @@ export const scenesDocument = s.object({
   volatile: s.array(volatileScene),
   /** The page showing the scenes side by side, or null when none was written. */
   page: s.union(s.string(), s.literal(null)),
-  /** Differing scenes that also varied across stored runs, keyed by scene name. */
-  history: s
-    .record(
-      s.object({
-        /** Number of stored sets checked that contained this scene. */
-        sets: s.int({ min: 2 }),
-        /** Number of distinct file hashes seen across those stored sets. */
-        distinct: s.int({ min: 2 }),
-      })
-    )
-    .optional(),
   /** Why the comparison could not be made; the lists are then empty. */
   error: s.string().optional(),
 });

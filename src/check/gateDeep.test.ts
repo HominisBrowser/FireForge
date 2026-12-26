@@ -9,7 +9,14 @@ import { resolveRevision } from '../git/repo.js';
 import type { Project } from '../project/project.js';
 import { commitAll, git, gitBytes, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { deepStatus, recordDeepPass } from './gateDeep.js';
+import {
+  deepRedsSince,
+  deepStatus,
+  mergeDeepReds,
+  recordDeepFailure,
+  recordDeepPass,
+  redDeepRun,
+} from './gateDeep.js';
 import type { Head } from './gateHead.js';
 import { DEEP_REF } from './record.js';
 
@@ -130,13 +137,145 @@ describe('recordDeepPass', () => {
     await writeFile(join(repo, '.git', 'refs', 'fireforge', 'deep-state.lock'), '');
     await expect(recordDeepPass(head, undefined)).rejects.toMatchObject({ code: 'git-failed' });
     expect(await resolveRevision(repo, DEEP_REF)).toBeUndefined();
-  }, 20_000);
+  });
 
   it('moves neither ref when the blob of the record cannot be written', async () => {
     const { repo, head } = await setup();
     hook.blobsFail = true;
     await expect(recordDeepPass(head, undefined)).rejects.toThrow('no space');
     expect(await resolveRevision(repo, DEEP_REF)).toBeUndefined();
+  });
+});
+
+describe('a red deep run', () => {
+  it('is why a deep run is owed at its commit and after it, until one passes there', async () => {
+    const { repo, head } = await setup();
+    expect(await recordDeepPass(head, undefined)).toBe(true);
+    expect(await redDeepRun(head)).toBeUndefined();
+    await recordDeepFailure(head, ['control:one', 'lane:perf']);
+    // The deep ref stands at the very commit, and the run after its pass was red.
+    expect(await deepStatus(project(repo), head)).toMatchObject({
+      commit: head.commit,
+      ahead: 0,
+      owed: true,
+      reasons: [
+        { reason: 'failed', detail: expect.stringContaining('control:one, lane:perf') as string },
+      ],
+    });
+    expect(await recordDeepPass(head, head.commit)).toBe(true);
+    expect(await redDeepRun(head)).toBeUndefined();
+    expect(await deepStatus(project(repo), head)).toMatchObject({ owed: false, reasons: [] });
+  });
+
+  it('says nothing about a commit that does not hold its commit, and is not settled by a pass there', async () => {
+    const { repo, head } = await setup();
+    await git(repo, ['checkout', '-q', '-b', 'other']);
+    await writeTree(repo, { 'a.txt': 'other\n' });
+    const other = { ...head, commit: await commitAll(repo, 'another line of work') };
+    await recordDeepFailure(other, ['lane:perf']);
+    expect(await redDeepRun(head)).toBeUndefined();
+    expect(await recordDeepPass(head, undefined)).toBe(true);
+    expect(await redDeepRun(other)).toContain('was red: lane:perf');
+    // Nor does a red deep run of one line of work hide that of another.
+    await recordDeepFailure(head, ['gtest:pool']);
+    expect(await redDeepRun(other)).toContain('was red: gtest:pool');
+    await git(repo, ['checkout', '-q', head.commit]);
+    await writeTree(repo, { 'a.txt': 'third\n' });
+    const third = { ...head, commit: await commitAll(repo, 'a third line of work') };
+    await recordDeepFailure(third, ['run:start']);
+    expect(await redDeepRun(head)).toContain('was red: gtest:pool');
+    expect(await recordDeepPass(third, head.commit)).toBe(true);
+    expect(await redDeepRun(third)).toBeUndefined();
+    expect(await redDeepRun(other)).toContain('was red: lane:perf');
+  });
+
+  it('names to a deep run what it was red on, by the latest that counts for the commit', async () => {
+    const { repo, head } = await setup();
+    const red = (commit: string, minute: number, ...entries: string[]): object => ({
+      commit,
+      at: `2026-01-01T00:0${minute}:00.000Z`,
+      entries,
+    });
+    await git(repo, ['checkout', '-q', '-b', 'other']);
+    await writeTree(repo, { 'a.txt': 'other\n' });
+    const other = await commitAll(repo, 'another line of work');
+    await git(repo, ['checkout', '-q', '-']);
+    await writeTree(repo, { 'a.txt': 'later\n' });
+    const later = { ...head, commit: await commitAll(repo, 'later') };
+    const failed = [
+      {
+        ...red(head.commit, 1, 'gtest:pool', 'control:one', 'stress:tabs'),
+        unrecorded: ['stress:tabs'],
+      },
+      red(later.commit, 2, 'gtest:pool', 'lane:perf'),
+      red(other, 3, 'gtest:pool', 'run:start'),
+      red('a'.repeat(40), 4, 'gtest:pool'),
+    ];
+    await stateRef(repo, JSON.stringify({ version: 1, failed }));
+    const found = [...(await deepRedsSince(later, [], ''))].map(([id, { here }]) => [id, here]);
+    // The lane is the red store's, which knows every pass of it. It has no red of the stress run.
+    expect(found).toEqual([
+      ['gtest:pool', '2026-01-01T00:02:00.000Z'],
+      ['control:one', '2026-01-01T00:01:00.000Z'],
+      ['stress:tabs', '2026-01-01T00:01:00.000Z'],
+    ]);
+  });
+
+  it('is not forgotten for a later one of the commit that did not come to run the entry', async () => {
+    const { repo, head } = await setup();
+    const reds = async (): Promise<string[]> => [...(await deepRedsSince(head, [], '')).keys()];
+    await recordDeepFailure(head, ['control:one', 'gtest:pool']);
+    await recordDeepFailure(head, ['build']);
+    expect(await reds()).toEqual(['build', 'control:one', 'gtest:pool']);
+    // One of another machine, taken over twice.
+    const failed = [
+      { commit: head.commit, at: '2026-01-01T00:00:00.000Z', entries: ['run:start'] },
+    ];
+    expect(await mergeDeepReds(repo, { version: 1, failed })).toBe(true);
+    expect(await mergeDeepReds(repo, { version: 1, failed })).toBe(true);
+    expect(await reds()).toEqual(['build', 'control:one', 'gtest:pool', 'run:start']);
+    // One that names them all again takes the place of the earlier ones.
+    await recordDeepFailure(head, ['build', 'control:one', 'gtest:pool', 'run:start']);
+    const record = JSON.parse(await git(repo, ['cat-file', '-p', STATE_REF])) as object;
+    expect(record).toMatchObject({ failed: [{ commit: head.commit }] });
+  });
+
+  it('stays recorded while other lines of work add many newer ones', async () => {
+    const { repo, head } = await setup();
+    await recordDeepFailure(head, ['lane:perf']);
+    const failed = Array.from({ length: 100 }, (_, index) => ({
+      commit: String(index).padStart(40, '0'),
+      at: new Date(Date.now() + 60_000).toISOString(),
+      entries: ['lane:other'],
+    }));
+    expect(await mergeDeepReds(repo, { version: 1, failed })).toBe(true);
+    expect(await redDeepRun(head)).toContain('was red: lane:perf');
+  });
+
+  it('stays recorded when a pass made before it moves the ref after it', async () => {
+    const { repo, head } = await setup();
+    const passedAt = new Date(Date.now() - 60_000).toISOString();
+    await recordDeepFailure(head, ['control:one']);
+    // The recorded pass of another worktree, which waited for an acceptance.
+    expect(await recordDeepPass(head, undefined, passedAt)).toBe(true);
+    expect(await resolveRevision(repo, DEEP_REF)).toBe(head.commit);
+    expect(await redDeepRun(head)).toContain('was red: control:one');
+  });
+});
+
+describe('the age of the last deep pass', () => {
+  it('makes a deep run owed for a later commit, and not for the commit that passed', async () => {
+    const { repo, head } = await setup();
+    const aged = {
+      ...project(repo),
+      config: { gate: { deep: { days: 3 } } },
+    } as unknown as Project;
+    const at = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString();
+    expect(await recordDeepPass(head, undefined, at)).toBe(true);
+    expect(await deepStatus(aged, head)).toMatchObject({ owed: false });
+    await writeTree(repo, { 'a.txt': 'b\n' });
+    const later = { ...head, commit: await commitAll(repo, 'later') };
+    expect((await deepStatus(aged, later)).reasons.map(({ reason }) => reason)).toEqual(['days']);
   });
 });
 

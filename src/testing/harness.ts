@@ -4,11 +4,12 @@
  * make the stand-in `mach` play a test harness: the output a real suite
  * prints and the raw log it writes.
  */
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 
 import { build } from '../engine/build.js';
-import type { Workspace } from '../engine/workspace.js';
+import { OBJDIR_NAME, type Workspace } from '../engine/workspace.js';
+import { hash } from '../kernel/hash.js';
 import { makeEngineProject, makeProjectEngine } from './engine.js';
 import type { MachScript } from './firefox.js';
 import { type FileTree, writeTree } from './temp.js';
@@ -190,4 +191,146 @@ export function harnessScript(
       record('suite_end'),
     ],
   };
+}
+
+/**
+ * What the browser harness prints and logs when `hung` stops answering: the
+ * file is red twice, by its task and by its own end, the browser is closed in
+ * order and the files behind it never start. The files before it pass, but
+ * for those `reds` names.
+ *
+ * @param files - Engine-relative test files, in run order
+ * @param hung - The file that hangs
+ * @param reds - Failing assertion by file
+ */
+export function hungScript(
+  files: readonly string[],
+  hung: string,
+  reds: Readonly<Record<string, string>> = {}
+): MachScript {
+  const before = files.slice(0, files.indexOf(hung));
+  const { stdout = [], rawLog = [] } = harnessScript(before, reds);
+  const unexpected = before.filter((file) => reds[file] !== undefined).length + 2;
+  const ended = { status: 'FAIL', expected: 'PASS', message: 'Test timed out' };
+  return {
+    stdout: [
+      ...stdout.slice(0, stdout.indexOf(' 0:03.00 SUITE_END')),
+      ` 0:02.50 TEST_START: ${hung}`,
+      ` 0:47.50 TEST-UNEXPECTED-TIMEOUT | ${hung} | Test timed out`,
+      ' 0:47.60 SUITE_END',
+      `Ran ${files.length} checks (${files.length} subtests, 0 tests)`,
+      `Unexpected results: ${unexpected}`,
+      'FAILED',
+    ],
+    exit: 1,
+    rawLog: [
+      record('suite_start', { tests: { default: files } }),
+      ...rawLog.slice(1, -1),
+      record('test_start', { test: hung, time: 1500 }),
+      record('test_status', { ...ended, test: hung, subtest: 'test_that_hangs' }),
+      record('test_end', { ...ended, test: hung, status: 'TIMEOUT', time: 46500 }),
+      record('suite_end'),
+    ],
+  };
+}
+
+/** The engine files a harness started without mach reads, and one that only its search path names. */
+export const DIRECT_ENGINE_FILES: FileTree = {
+  'build/pgo/certs/cert9.db': '',
+  'testing/mozbase/mozlog/mozlog/__init__.py': '',
+  'testing/xpcshell/runxpcshelltests.py': '',
+  'tools/search/found.py': '',
+};
+
+/**
+ * A stand-in for the harness's Python: an `sh` script that says where it runs
+ * and with what, waits until a file exists, and then plays `script`. It waits
+ * no longer than its own file is there, so a failed test leaves none behind.
+ *
+ * @param script - What the harness prints and logs
+ * @param files - `says` takes its directory and its arguments, one per line; it goes on once `go` exists, at once without one
+ */
+export function directScript(
+  script: MachScript,
+  { says, go }: { says: string; go?: string }
+): string {
+  const lines = (script.rawLog ?? []).map((entry) => JSON.stringify(entry));
+  return [
+    '#!/bin/sh',
+    `{ pwd; printf '%s\\n' "$@"; } > "${says}"`,
+    ...(go === undefined ? [] : [`while [ ! -e "${go}" ] && [ -e "$0" ]; do sleep 0.05; done`]),
+    'for arg in "$@"; do case "$arg" in --log-raw=*) raw="${arg#--log-raw=}";; esac; done',
+    `cat > "$raw" <<'END'\n${lines.join('\n')}\nEND`,
+    `cat <<'END'\n${(script.stdout ?? []).join('\n')}\nEND`,
+    `exit ${script.exit ?? 0}`,
+    '',
+  ].join('\n');
+}
+
+/**
+ * Lays into a built object directory what a harness started without mach
+ * needs on macOS, as a build leaves it: the runners, the tests of
+ * {@link TEST_PATHS} as links into the engine, files that say where the
+ * engine is, and remains of earlier runs. mach's Python environments of the
+ * engine go beside them, in the state directory `useMachSandbox` made; the
+ * interpreter is the script `python`.
+ *
+ * @param engineDir - A built engine with {@link TEST_ENGINE_FILES} and {@link DIRECT_ENGINE_FILES}
+ * @param python - From {@link directScript}
+ * @returns The environment the harness runs in
+ */
+export async function layDirectHarness(engineDir: string, python: string): Promise<string> {
+  const objDir = join(engineDir, OBJDIR_NAME);
+  const real = await realpath(engineDir);
+  const environments = join(
+    process.env['MOZBUILD_STATE_PATH'] ?? '',
+    `srcdirs/${basename(real)}-${hash(real).slice(0, 12)}/_virtualenvs`
+  );
+  const packages = 'lib/python3.12/site-packages';
+  const contents = 'dist/Synthetic.app/Contents';
+  const place = `<string>${engineDir}</string>\n`;
+  await writeTree(environments, {
+    'common/bin/python3': python,
+    [`common/${packages}/mach.pth`]: [
+      `${engineDir}/testing`,
+      `${engineDir}/testing/mozbase/mozlog`,
+      `${engineDir}/tools/search`,
+      `${environments}/mach/${packages}`,
+      `import sys; sys.path.append('${environments}/common/${packages}')`,
+      '',
+    ].join('\n'),
+    [`mach/${packages}/psutil/__init__.py`]: '',
+  });
+  await writeTree(objDir, {
+    '_tests/testing/mochitest/runtests.py': '',
+    '_tests/testing/mochitest/tests/SimpleTest/SimpleTest.js': '',
+    '_tests/testing/mochitest/websock.log': 'of an earlier run',
+    '_tests/testing/mochitest/fireforge-tests-1.json': '[]',
+    '_tests/modules/Module.sys.mjs': '',
+    '_tests/xpcshell/xpcshell.toml': '',
+    'dist/bin/components/httpd.sys.mjs': '',
+    'dist/bin/elsewhere': 'not in the bundle',
+    'dist/xpi-stage/mochijar/api.js': '',
+    'dist/xpi-stage/webcompat/api.js': '',
+    [`${contents}/Info.plist`]: place,
+    [`${contents}/MacOS/helper.app/Contents/Info.plist`]: place,
+    [`${contents}/MacOS/xpcshell`]: '',
+    'mozinfo.json': JSON.stringify({ appname: 'firefox', topsrcdir: engineDir }),
+  });
+  await chmod(join(environments, 'common/bin/python3'), 0o755);
+  const links: [string, string][] = [
+    [`_tests/testing/mochitest/browser/${TEST_PATHS.browserA}`, TEST_PATHS.browserA],
+    [`_tests/xpcshell/${TEST_PATHS.xpcshellX}`, TEST_PATHS.xpcshellX],
+    [`_tests/xpcshell/${TEST_PATHS.xpcshellY}`, TEST_PATHS.xpcshellY],
+    [`${contents}/Resources/front.js`, 'browser/base/content/browser.js'],
+    [`${contents}/Resources/unbuilt`, 'nowhere'],
+  ];
+  for (const [path, source] of links) {
+    await mkdir(dirname(join(objDir, path)), { recursive: true });
+    await rm(join(objDir, path), { force: true });
+    await symlink(join(engineDir, source), join(objDir, path));
+  }
+  await rm(join(objDir, 'dist/bin/xpcshell'), { force: true });
+  await symlink(join(objDir, contents, 'MacOS/xpcshell'), join(objDir, 'dist/bin/xpcshell'));
+  return join(environments, 'common');
 }

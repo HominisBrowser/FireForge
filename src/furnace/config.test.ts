@@ -4,11 +4,11 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { ftlResourceDir, jarSourceDir, parseFurnaceConfig, tagProblem } from './config.js';
+import { componentHostFiles, jarSource, parseFurnaceConfig } from './config.js';
 
 const fixturePath = join(import.meta.dirname, '__fixtures__/realistic.furnace.json');
 
-const base = { version: 1, componentPrefix: 'moz-' };
+const base = { version: 1 };
 const custom = (entry: object): object => ({
   ...base,
   custom: {
@@ -105,6 +105,24 @@ describe('the furnace.json schema', () => {
   ])('refuses %j', (document, message) => {
     expect(refusal(document)).toMatch(message);
   });
+
+  it.each([
+    ['widgets/moz-b', false],
+    ['widgets/moz-a', true],
+    ['widgets/moz-a/', true],
+    ['widgets/Moz-A', true],
+  ])('refuses a second component in widgets/moz-a: %s, %s', (targetPath, refused) => {
+    const entry = {
+      description: '',
+      targetPath: 'widgets/moz-a',
+      register: true,
+      localized: false,
+    };
+    const custom = { 'moz-a': entry, 'moz-b': { ...entry, targetPath } };
+    const parse = (): unknown => parseFurnaceConfig({ ...base, custom }, 'f');
+    if (refused) expect(parse).toThrow(/custom "moz-a" and custom "moz-b" the same targetPath/);
+    else expect(parse).not.toThrow();
+  });
 });
 
 describe('names and paths', () => {
@@ -116,14 +134,21 @@ describe('names and paths', () => {
     ['moz-trailing-', false],
     ['Moz-upper', false],
   ])('%s is a tag: %s', (name, ok) => {
-    expect(tagProblem(name) === undefined).toBe(ok);
+    const parse = (): unknown => parseFurnaceConfig({ ...base, stock: [name] }, 'f');
+    if (ok) expect(parse).not.toThrow();
+    else expect(parse).toThrow(/custom element name/);
   });
 
-  it('derives the Fluent resource directory and the jar source directory', () => {
-    expect(ftlResourceDir(parseFurnaceConfig(base, 'f'))).toBe('toolkit/global');
-    expect(
-      ftlResourceDir(parseFurnaceConfig({ ...base, ftlBasePath: 'browser/x' }, 'f'))
-    ).toBeUndefined();
-    expect(jarSourceDir('toolkit/content/widgets/moz-x')).toBe('widgets/moz-x');
+  it('derives the jar source directory', () => {
+    expect(jarSource('toolkit/content/widgets/moz-x')).toBe('widgets/moz-x');
+  });
+
+  it.each(['widgets/moz-x', 'widgets/moz-x/'])('names the host files in %s', (targetPath) => {
+    const custom = { description: '', targetPath, register: true, localized: false };
+    const config = parseFurnaceConfig({ ...base, custom: { 'moz-x': custom } }, 'f');
+    expect(componentHostFiles(config)).toEqual([
+      'widgets/moz-x/moz-x.mjs',
+      'widgets/moz-x/moz-x.css',
+    ]);
   });
 });

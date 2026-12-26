@@ -15,26 +15,16 @@ import { describe, expect, it } from 'vitest';
 import { listWorkspaces } from '../engine/pool.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { cliJson as json, type CliResult } from '../testing/cli.js';
+import { makeSourceProject, seedPristine } from '../testing/engine.js';
 import type { MachScript } from '../testing/firefox.js';
+import { type Entry, entry, useGateHost } from '../testing/gate.js';
 import { TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
-import { useTempDir } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const { browserDir: FORK, browserA: A, browserB: B } = TEST_PATHS;
 const SCRIPT = '.mach-state/script-mochitest.json';
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-type Entry = Record<string, unknown> & { id: string };
-const entry = (result: CliResult, id: string): Entry | undefined =>
-  (json(result)['entries'] as Entry[]).find((candidate) => candidate.id === id);
 
 /** A committed source-mode project with the scripted harness, built in its one workspace. */
 async function sourceProject(
@@ -149,7 +139,7 @@ describe('fireforge gate with several browsers in a workspace', () => {
     const log = join(both, 'chunk-2', 'output.log');
     expect(entry(ran, 'lane:both')).toMatchObject({
       status: 'fail',
-      detail: `2 test file(s) in 2 browsers, reason=test-failures, red in chunk 2 (${log})`,
+      detail: `2 test file(s) in 2 browsers, reason=test-failures, red in chunk 2 (${log}); the red stands: ${B} was red when it ran again`,
     });
     expect(await readFile(log, 'utf8')).toContain(
       `TEST-UNEXPECTED-FAIL | ${B} | the tile keeps its size`

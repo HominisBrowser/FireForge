@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * Changing what the checkout owns: declaring the first touch of an upstream
- * file (`override`), giving one back (`restore`), and the one way helpers
- * that edit owned files (registration, wiring, tokens, components) write
- * them. Writers in one checkout take the source lock, so two FireForge
- * commands never interleave a read-check-write of the same file; editors
- * do not take it.
+ * file (`override`), giving one back (`restore`), and the one way the
+ * commands that generate owned files (the typing files) write them. Writers
+ * in one checkout take the source lock, so two FireForge commands never
+ * interleave a read-check-write of the same file; editors do not take it.
  */
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
+import { readConfigDocument, readFirefoxPin } from '../config/load.js';
 import type { Pristine } from '../engine/pristine.js';
 import { listTree } from '../git/objects.js';
 import { objectFormat, resolveRevision } from '../git/repo.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
-import { pathInfo, readBytesIfExists, readTextIfExists, writeFile } from '../kernel/fs.js';
-import { type Transaction, transaction } from '../kernel/journal.js';
-import { readJsonIfExists } from '../kernel/json.js';
+import { pathInfo, readBytesIfExists, readTextIfExists } from '../kernel/fs.js';
+import { recoverJournal, type Transaction, transaction } from '../kernel/journal.js';
+import { isRecord, readJsonIfExists } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
 import { JOURNALS, LOCKS, type Project, type SourceProject } from '../project/project.js';
 import { attributesFile, completedAttributes, installMergeDriver } from './merge.js';
@@ -30,7 +31,7 @@ import {
   type RegularMode,
   unownableReason,
 } from './records.js';
-import { layoutOf, recordFile } from './tree.js';
+import { layoutOf, recordFile, regularMode } from './tree.js';
 
 /**
  * The project as a source-mode project.
@@ -50,25 +51,51 @@ export function requireSourceMode(project: Project): SourceProject {
   );
 }
 
-/**
- * Serialises writers of owned files and records in one checkout.
- *
- * @param project - A source-mode project
- * @param waitMs - How long to wait for another writer (default: the lock's own)
- * @param body - The write
- */
-export function withSourceLock<T>(
-  project: SourceProject,
-  waitMs: number | undefined,
-  body: () => Promise<T>
-): Promise<T> {
-  const lock = join(project.paths.stateDir, LOCKS.sourceEdit);
-  return withLock(lock, { label: 'source', ...(waitMs === undefined ? {} : { waitMs }) }, body);
+/** Whether `fireforge.json` still names the Firefox the project was loaded with. */
+async function keepsPin(project: SourceProject): Promise<boolean> {
+  const { firefox, source } = project.config;
+  const { document } = await readConfigDocument(project.root);
+  const now = document['source'];
+  return (
+    isRecord(now) &&
+    now['pristineCommit'] === source.pristineCommit &&
+    isDeepStrictEqual(await readFirefoxPin(project.root), firefox)
+  );
 }
 
-/** The journal of changes to owned files and records in one checkout. */
-export function journalOf(project: SourceProject): string {
-  return join(project.paths.stateDir, JOURNALS.sourceEdit);
+/**
+ * Changes owned files and records of a checkout in one transaction, as its
+ * only writer. The transaction first undoes what a killed command left half
+ * done, so `body` itself reads the files it decides by.
+ *
+ * @param project - A source-mode project
+ * @param change - `label` names the change in messages; `waitMs` is how long to wait for another writer (default: the lock's own)
+ * @param body - Reads the files, decides, and writes through the transaction
+ * @throws `refresh-pin-mismatch` (exit code 2) when the project is not on the pin it was loaded
+ *   with: a rebase has ended meanwhile, or an interrupted one was undone here
+ */
+export function changeSource<T>(
+  project: SourceProject,
+  change: { label: string; waitMs?: number | undefined },
+  body: (tx: Transaction) => Promise<T>
+): Promise<T> {
+  const { stateDir } = project.paths;
+  const { label, waitMs } = change;
+  const lock = { label: 'source', ...(waitMs === undefined ? {} : { waitMs }) };
+  return withLock(join(stateDir, LOCKS.sourceEdit), lock, async () => {
+    // Nothing writes this journal, but one that is there names owned files too.
+    await recoverJournal(join(stateDir, JOURNALS.furnaceEdit));
+    return transaction(join(stateDir, JOURNALS.sourceEdit), label, async (tx) => {
+      if (!(await keepsPin(project))) {
+        throw new FireForgeError(
+          'refresh-pin-mismatch',
+          'fireforge.json names another Firefox than when this command started: a rebase has ended, or an interrupted one was undone.',
+          { exitCode: ExitCode.CONFIG_ERROR, hint: 'Run the command again.' }
+        );
+      }
+      return body(tx);
+    });
+  });
 }
 
 interface Located {
@@ -111,9 +138,8 @@ async function upstreamEntry(
     recursive: false,
   });
   if (entry === undefined) return undefined;
-  return entry.type === 'blob' && (entry.mode === '100644' || entry.mode === '100755')
-    ? { blob: entry.oid, mode: entry.mode }
-    : 'other';
+  const mode = regularMode(entry);
+  return mode === undefined ? 'other' : { blob: entry.oid, mode };
 }
 
 /** How {@link override} declares a touch. */
@@ -126,7 +152,7 @@ export interface OverrideOptions {
   readonly classification?: 'registration' | 'exception';
   /** Project-relative decision record; required for an exception. */
   readonly adr?: string;
-  /** Make the writes part of this transaction, which the caller commits. */
+  /** Make the writes part of this transaction, which the caller has from {@link changeSource}. */
   readonly tx?: Transaction;
   /** How long to wait for another writer of the checkout's owned files. */
   readonly waitMs?: number;
@@ -225,20 +251,23 @@ export async function override(
     (await readPristineBlobs(pristine, [upstream.blob])).get(upstream.blob),
     () => `the pristine blob of ${path} was read`
   );
-  await withSourceLock(project, options.waitMs, async () => {
+  const declare = async (tx: Transaction): Promise<void> => {
     const existing = await readRecordAt(located.record);
+    const current = await readBytesIfExists(located.file);
     if (existing !== undefined) {
-      if (encodeRecord(existing) === encodeRecord(record)) return;
+      const same = encodeRecord(existing) === encodeRecord(record);
+      if (same && (current !== undefined || record.kind === 'delete')) return;
       throw new FireForgeError(
         'source-override-exists',
-        `${path} already has an override record.`,
+        `${path} ${same ? 'has an override record but no owned file' : 'already has an override record'}.`,
         {
           exitCode: ExitCode.INVALID_ARGUMENT,
-          hint: `To change its component, classification or decision record, run "fireforge override ${path} --update" with the new values; "fireforge restore" removes it.`,
+          hint: same
+            ? `Restore the file, or run "fireforge restore ${path}" and declare it again.`
+            : `To change its component, classification or decision record, run "fireforge override ${path} --update" with the new values; "fireforge restore" removes it.`,
         }
       );
     }
-    const current = await readBytesIfExists(located.file);
     const untouched =
       current !== undefined &&
       options.delete !== true &&
@@ -257,18 +286,17 @@ export async function override(
       );
     }
     const attributes = completedAttributes(await readTextIfExists(attributesFile(project)));
-    const declare = async (tx: Transaction): Promise<void> => {
-      await tx.write(located.record, encodeRecord(record));
-      if (record.kind === 'override' && current === undefined) {
-        await tx.write(located.file, pristineBytes, {
-          mode: upstream.mode === '100755' ? 0o755 : 0o644,
-        });
-      }
-      if (attributes !== undefined) await tx.write(attributesFile(project), attributes);
-    };
-    if (options.tx !== undefined) await declare(options.tx);
-    else await transaction(journalOf(project), `the override of ${path}`, declare);
-  });
+    await tx.write(located.record, encodeRecord(record));
+    if (record.kind === 'override' && current === undefined) {
+      await tx.write(located.file, pristineBytes, {
+        mode: upstream.mode === '100755' ? 0o755 : 0o644,
+      });
+    }
+    if (attributes !== undefined) await tx.write(attributesFile(project), attributes);
+  };
+  const { tx, waitMs } = options;
+  if (tx !== undefined) await declare(tx);
+  else await changeSource(project, { label: `the override of ${path}`, waitMs }, declare);
   const driver = await installMergeDriver(project);
   return { record, driverInstalled: driver.changed };
 }
@@ -309,7 +337,8 @@ export async function updateOverride(
   options: UpdateOptions
 ): Promise<Updated> {
   const located = locate(project, path);
-  return withSourceLock(project, options.waitMs, async () => {
+  const change = { label: `the update of the override of ${path}`, waitMs: options.waitMs };
+  return changeSource(project, change, async (tx) => {
     const previous = await readRecordAt(located.record);
     if (previous === undefined) {
       throw new FireForgeError('source-not-overridden', `${path} has no override record.`, {
@@ -337,9 +366,7 @@ export async function updateOverride(
         }
       );
     }
-    await transaction(journalOf(project), `the update of the override of ${path}`, async (tx) => {
-      await tx.write(located.record, encodeRecord(record));
-    });
+    await tx.write(located.record, encodeRecord(record));
     return { previous, record };
   });
 }
@@ -370,11 +397,13 @@ export async function restore(
 ): Promise<Restored> {
   const located = locate(project, path);
   const layout = layoutOf(project);
-  return withSourceLock(project, options.waitMs, async () => {
+  const change = { label: `the restore of ${path}`, waitMs: options.waitMs };
+  return changeSource(project, change, async (tx) => {
     const record = await readRecordAt(located.record);
     if (record === undefined) {
       throw new FireForgeError('source-not-overridden', `${path} has no override record.`, {
         exitCode: ExitCode.INVALID_ARGUMENT,
+        hint: 'See "fireforge status --json" for the recorded paths.',
       });
     }
     const current = await readBytesIfExists(located.file);
@@ -393,21 +422,55 @@ export async function restore(
         );
       }
     }
-    await transaction(journalOf(project), `the restore of ${path}`, async (tx) => {
-      await tx.remove(located.file);
-      await tx.remove(located.record);
-    });
+    await tx.remove(located.file);
+    await tx.remove(located.record);
     return { path, wasDeletion: record.kind === 'delete', removedFile: current !== undefined };
   });
 }
 
 /**
- * Reads an engine path as the checkout would build it: the owned file, or
- * the pristine bytes when the path is not owned.
+ * Reads engine paths as the checkout would build them without its
+ * components: the owned file, or the pristine bytes of a path that is not
+ * owned.
  *
  * @param project - A source-mode project
  * @param pristine - The pinned pristine repository
- * @param path - The engine path
+ * @param paths - The engine paths
+ * @returns The bytes by path; one that is absent or deleted by a record is left out
+ */
+export async function readSourceFiles(
+  project: SourceProject,
+  pristine: Pristine,
+  paths: readonly string[]
+): Promise<Map<string, Buffer>> {
+  const found = new Map<string, Buffer>();
+  const unowned: string[] = [];
+  for (const path of new Set(paths)) {
+    const located = locate(project, path);
+    const owned = await readBytesIfExists(located.file);
+    if (owned !== undefined) found.set(path, owned);
+    else if ((await readRecordAt(located.record))?.kind !== 'delete') unowned.push(path);
+  }
+  if (unowned.length === 0) return found;
+  const entries = (
+    await listTree(pristine.repo, pristine.commit, { paths: unowned, recursive: false })
+  ).filter((entry) => regularMode(entry) !== undefined);
+  const blobs = await readPristineBlobs(
+    pristine,
+    entries.map((entry) => entry.oid)
+  );
+  for (const { path, oid } of entries) {
+    found.set(
+      path,
+      defined(blobs.get(oid), () => `the pristine blob of ${path} was read`)
+    );
+  }
+  return found;
+}
+
+/**
+ * {@link readSourceFiles} for one path.
+ *
  * @returns The bytes, or undefined when the path is absent or deleted by a record
  */
 export async function readSourceFile(
@@ -415,70 +478,46 @@ export async function readSourceFile(
   pristine: Pristine,
   path: string
 ): Promise<Buffer | undefined> {
-  const located = locate(project, path);
-  const owned = await readBytesIfExists(located.file);
-  if (owned !== undefined) return owned;
-  if ((await readRecordAt(located.record))?.kind === 'delete') return undefined;
-  const upstream = await upstreamEntry(pristine, path);
-  if (upstream === undefined || upstream === 'other') return undefined;
-  return (await readPristineBlobs(pristine, [upstream.blob])).get(upstream.blob);
+  return (await readSourceFiles(project, pristine, [path])).get(path);
 }
 
 /**
  * Writes an owned file for a helper that edits engine paths. An upstream
- * path must have a current override record first. With `expected`, the
- * write happens only if the file still holds those bytes (null: only if it
- * does not exist), so a helper never overwrites an edit made after it read.
+ * path must have a current override record first. An existing file keeps its
+ * mode; a new one takes upstream's, else a regular file's.
  *
  * @param project - A source-mode project
  * @param pristine - The pinned pristine repository
  * @param path - The engine path
  * @param content - The new bytes
- * @param options - `expected`; `mode` (default: the current mode, else upstream's, else
- *   regular); `tx` makes the write part of the caller's transaction
- * @throws `source-override-required`, `source-file-moved`
+ * @param tx - The transaction the write joins, from {@link changeSource}
+ * @throws `source-override-required`
  */
 export async function writeSourceFile(
   project: SourceProject,
   pristine: Pristine,
   path: string,
   content: Uint8Array,
-  options: { expected?: Uint8Array | null; mode?: RegularMode; tx?: Transaction } = {}
+  tx: Transaction
 ): Promise<void> {
   const located = locate(project, path);
   const upstream = await upstreamEntry(pristine, path);
-  const upstreamMode = upstream === undefined || upstream === 'other' ? undefined : upstream.mode;
-  await withSourceLock(project, undefined, async () => {
-    if (upstream !== undefined) {
-      const record = await readRecordAt(located.record);
-      const current =
-        upstream !== 'other' &&
-        record?.kind === 'override' &&
-        record.base.commit === pristine.commit &&
-        record.base.blob === upstream.blob;
-      if (!current) {
-        throw new FireForgeError(
-          'source-override-required',
-          `${path} is an upstream file without a current override record.`,
-          { exitCode: ExitCode.GENERAL_ERROR, hint: `Run "fireforge override ${path}" first.` }
-        );
-      }
-    }
-    const existing = await readBytesIfExists(located.file);
-    const { expected } = options;
-    const matches =
-      expected === undefined ||
-      (expected === null ? existing === undefined : existing?.equals(expected) === true);
-    if (!matches) {
+  if (upstream !== undefined) {
+    const record = await readRecordAt(located.record);
+    const current =
+      upstream !== 'other' &&
+      record?.kind === 'override' &&
+      record.base.commit === pristine.commit &&
+      record.base.blob === upstream.blob;
+    if (!current) {
       throw new FireForgeError(
-        'source-file-moved',
-        `${project.config.source.root}/${path} changed since it was read.`,
-        { hint: 'Run the command again.' }
+        'source-override-required',
+        `${path} is an upstream file without a current override record.`,
+        { exitCode: ExitCode.GENERAL_ERROR, hint: `Run "fireforge override ${path}" first.` }
       );
     }
-    const mode = options.mode ?? (existing === undefined ? (upstreamMode ?? '100644') : undefined);
-    const permissions = mode === undefined ? {} : { mode: mode === '100755' ? 0o755 : 0o644 };
-    if (options.tx === undefined) await writeFile(located.file, content, permissions);
-    else await options.tx.write(located.file, content, permissions);
-  });
+  }
+  const mode = upstream?.mode === '100755' ? 0o755 : 0o644;
+  const created = (await pathInfo(located.file)) === undefined;
+  await tx.write(located.file, content, created ? { mode } : {});
 }

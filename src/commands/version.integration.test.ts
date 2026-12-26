@@ -16,7 +16,7 @@ describe('fireforge', () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toMatch(/^\d+\.\d+\.\d+(\+g[0-9a-f]{12}(\.dirty(\.[0-9a-f]{8})?)?)?\n$/);
     expect(result.stderr).toBe('');
-  }, 30_000);
+  });
 
   it('answers a usage error with exit code 8 and, under --json, one failure document', async () => {
     const result = await spawnCli(['version', '--bogus', '--json'], { cwd: dir() });
@@ -27,7 +27,7 @@ describe('fireforge', () => {
       code: 'invalid-argument',
     });
     expect(result.stderr).toContain("unknown option '--bogus'");
-  }, 30_000);
+  });
 
   it('reports the same version from the version command, as text and as JSON', async () => {
     const flag = await runCli(['--version'], { cwd: dir() });

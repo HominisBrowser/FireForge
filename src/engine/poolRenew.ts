@@ -1,62 +1,22 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Renewing the pool after a project moved to another Firefox. The
- * workspaces on the Firefox it left stay on disk, each with a build of tens
- * of gigabytes, and no command of the project leases them again.
+ * Renewing the pool after a project moved to another Firefox: which workspaces are old for the
+ * project, and removing them with the pristine repositories only they used. docs/workspaces.md
+ * lists the conditions.
  *
- * A workspace is old for a project when all of these hold:
- *
- * - it holds another Firefox than the project's `fireforge.json` pins;
- * - it served this project's repository: the repository recorded at its
- *   last lease is this one, or, for a workspace without that record, the git
- *   directory of its last lessee's directory is this repository's (a
- *   repository cloned inside a checkout is another one). The pool belongs to
- *   the host, and another project may build on that Firefox;
- * - no checkout of the repository builds on that Firefox: every git worktree
- *   is asked through its own `fireforge.json`, and one whose pin cannot be
- *   read keeps every old workspace, since it may be on any of them;
- * - nobody uses it: no command leases it and no process runs from it.
- *
- * A removal also needs the workspace to hold nothing that is not
- * FireForge's: no unfinished change (a journal), no engine file changed
- * outside what FireForge's records account for (the materialization ledger
- * and the component deployment, see {@link explainEngineChangesWith}), and
- * nothing in the engine's repository that `git status` does not show: its
- * HEAD is the pristine commit the workspace records, nothing is staged
- * against that commit (FireForge never stages in an engine), no branch or
- * stash exists that the pristine repository did not give it. Those are what a
- * person would be told to save before a repair.
- *
- * Only a workspace that meets all of these is removed. One that meets the
- * first two and fails a later one is reported with the reason; one that
- * fails the second for lack of any record is reported too, and one another
- * repository is known to have used last is not this project's to judge and
- * is left out. The removal reads the workspace again under its exclusive
- * lease and removes it only if it is still the same workspace, still owned
- * by this repository and still eligible.
- *
- * A pristine repository goes with the workspaces of its Firefox when no
- * workspace left in the pool and no checkout of the repository is served by
- * it. A release's repository also serves a candidate pin of the same
- * archive (`pristine.ts`), so it is judged by the commit it holds and by
- * what serves each checkout's pin, never by its name alone. The judgement
- * and the removal run under the pool lock that every workspace creation
- * holds while it reads the pristine repository.
- *
- * A pristine repository no workspace of the pool and no checkout's pin
- * resolves to, whatever it once served (workspaces removed by hand, a pin
- * never built on), is an orphan. A repository records no project, and the
- * pool belongs to the host, so another project may have imported it for a
- * build it has not made yet: a renewal names orphans and removes them only
- * when asked to (`pruneOrphans`), unlike a workspace, whose record says which
- * repository it served.
+ * The pool belongs to the host, so a doubt keeps a thing: a checkout whose pin cannot be read, a
+ * workspace nothing ties to this repository, a change FireForge did not make. A workspace is
+ * removed only under its exclusive lease, after it was judged again there. A pristine repository is
+ * removed only under the pool lock, which every workspace creation holds while it reads one. It
+ * records no project, so one that served no removed workspace is only named unless `pruneOrphans`
+ * is set.
  */
 import { join, relative, sep } from 'node:path';
 
 import { readFirefoxPin } from '../config/load.js';
 import { listRefs } from '../git/refs.js';
 import { gitDir, listWorktrees, resolveRevision, stagedAgainst } from '../git/repo.js';
-import { status } from '../git/status.js';
+import { flaggedFiles, status } from '../git/status.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { exists, realPath } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
@@ -72,7 +32,7 @@ import {
   type UnreadableWorkspace,
   withPoolLock,
 } from './pool.js';
-import { listPristine, removePristine, servingPristine } from './pristine.js';
+import { findPristine, listPristine, removePristine } from './pristine.js';
 
 /**
  * Where an old workspace stands: `renewable`, or what keeps it: a lease, a
@@ -252,7 +212,9 @@ const NAMED_PATHS = 5;
  * reason; undefined when nothing: a HEAD that is not the pristine commit the
  * workspace records (a commit made in the engine, or a checkout of another),
  * anything staged against that commit (an edited version of a file staged
- * while the working tree was put back looks clean), a stash, and a branch
+ * while the working tree was put back looks clean), a file git was told not to
+ * look at (an edit of it goes unreported), a stash, another worktree
+ * (what is staged there lies in the engine's repository), and a branch
  * the pristine repository did not give the engine (its `origin` remote-tracking
  * branches are what it gave).
  */
@@ -269,8 +231,16 @@ async function hiddenWork(
   if (staged.length > 0) {
     return `its engine has changes staged against the pristine commit (${named(staged)})`;
   }
+  const flagged = await flaggedFiles(engineDir);
+  if (flagged.length > 0) {
+    return `its engine holds files whose edits git was told not to report (skip-worktree or assume-unchanged: ${named(flagged)})`;
+  }
   if ((await resolveRevision(engineDir, 'refs/stash')) !== undefined) {
     return 'its engine holds a stash';
+  }
+  const [, ...linked] = await listWorktrees(engineDir);
+  if (linked.length > 0) {
+    return `its engine's repository has another worktree (${named(linked.map(({ path }) => path))})`;
   }
   const given = new Map(
     (await listRefs(engineDir, 'refs/remotes/origin/')).map((entry) => [
@@ -338,8 +308,8 @@ async function unsavedWork(
 
 /**
  * The pool workspaces that are old for the project, each with whether a
- * renewal removes it (see the module comment). It reads the pool, the
- * repository's worktrees and the process list, and changes nothing.
+ * renewal removes it. It reads the pool, the repository's worktrees and the
+ * process list, and changes nothing.
  *
  * @param project - The project the command runs in
  * @param pool - The pool as already read, to judge that reading
@@ -408,18 +378,12 @@ async function unusedPristine(
   if (remaining.unreadable.length > 0) return none;
   const checkouts = await readCheckouts(project, options);
   if (checkouts.unread.length > 0) return none;
-  const live = new Set<string>();
-  for (const { pin } of checkouts.pins) {
-    live.add(join(project.host.pristine, pinKey(pin)));
-    const serving = await servingPristine(project.host, pin);
-    if (serving !== undefined) live.add(serving);
-  }
+  const live = new Set(checkouts.pins.map(({ pin }) => pinKey(pin)));
   const unused: UnusedPristine = { served: [], orphans: [] };
   for (const stored of await listPristine(project.host)) {
-    if (stored.commit === undefined || live.has(stored.repo)) continue;
+    if (stored.commit === undefined || live.has(stored.name)) continue;
     const served = (workspace: PoolWorkspace): boolean =>
-      workspace.commit === stored.commit &&
-      (workspace.pin === stored.name || workspace.pin.startsWith(`${stored.name}-`));
+      workspace.commit === stored.commit && workspace.pin === stored.name;
     const inUse = remaining.workspaces.some(
       (workspace) => workspace.commit === stored.commit || workspace.pin === stored.name
     );
@@ -636,7 +600,9 @@ function nameByPin(old: readonly OldWorkspace[]): string {
  * a full one whatever it takes, and the old workspaces of the repository are
  * in the way of it. With `workspace.renew` at `auto` they are removed first,
  * said in one line; with `manual` the line names the command that removes
- * them. Whatever goes wrong here leaves the lease to go on as it would have.
+ * them. A host without the project's Firefox cannot replace them, so nothing
+ * is removed, and the lease reports what is missing. Whatever goes wrong here
+ * leaves the lease to go on as it would have.
  *
  * @param project - The project about to lease
  */
@@ -647,7 +613,9 @@ export async function renewOnDemand(project: Project): Promise<void> {
     const hasBuild = workspaces.some(
       (workspace) => workspace.pin === key && workspace.static !== true && workspace.built
     );
-    if (hasBuild) return [];
+    if (hasBuild || (await findPristine(project.host, project.config.firefox)) === undefined) {
+      return [];
+    }
     return (await oldWorkspaces(project, workspaces)).filter((entry) => entry.renewable);
   };
   try {

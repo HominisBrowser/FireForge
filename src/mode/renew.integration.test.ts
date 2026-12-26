@@ -66,6 +66,15 @@ async function pool(project: Project): Promise<Record<string, unknown>[]> {
   >[];
 }
 
+/** The record of a pristine repository, with an archive nothing was checked against. */
+function unverified(record: string): string {
+  const document = JSON.parse(record) as { archive: object };
+  return JSON.stringify({
+    ...document,
+    archive: { ...document.archive, verification: 'unverified' },
+  });
+}
+
 const names = async (project: Project): Promise<string[]> =>
   (await pool(project)).map(
     (workspace) => `${String(workspace['name'])}@${String(workspace['pin'])}`
@@ -133,7 +142,7 @@ describe('fireforge workspace list after the project moved to another Firefox', 
       ]);
       const text = (await cli(project, 'workspace', 'list')).stdout;
       expect(text).toMatch(
-        /^s1 {2}firefox-esr-140\.9\.0esr {2}static {2}free .* {2}old: no checkout builds on its Firefox and nothing uses it; "fireforge workspace renew" replaces it$/m
+        /^s1 {2}firefox-esr-140\.9\.0esr {2}static {2}free .* {2}old: no checkout builds on its Firefox and nothing uses it; "fireforge workspace renew" removes it$/m
       );
       expect(text).toMatch(
         /^w1 {2}firefox-esr-140\.9\.0esr {2}built .* {2}old, kept: leased by PID \d+/m
@@ -144,7 +153,7 @@ describe('fireforge workspace list after the project moved to another Firefox', 
     } finally {
       await lease.release();
     }
-  }, 120_000);
+  });
 });
 
 describe('fireforge workspace renew and a pristine repository nothing uses', () => {
@@ -186,7 +195,7 @@ describe('fireforge workspace renew and a pristine repository nothing uses', () 
     // The Firefox the project builds on, and the workspace on it, stay.
     expect(await exists(pristine(project, TEST_PIN_KEY))).toBe(true);
     expect(await names(project)).toEqual([`w1@${TEST_PIN_KEY}`]);
-  }, 120_000);
+  });
 
   it('never takes a repository a checkout pins or a workspace still holds', async () => {
     const project = await moved();
@@ -205,14 +214,14 @@ describe('fireforge workspace renew and a pristine repository nothing uses', () 
     expect(await exists(pristine(project, TEST_PIN_KEY))).toBe(true);
     // The repository of the Firefox the project moved to is pinned by its checkout.
     expect(await exists(pristine(project, NEXT_KEY))).toBe(true);
-  }, 120_000);
+  });
 
   it('is left alone by the renewal a build runs by itself', async () => {
     const project = await moved();
     await seedPristine(project.host, ORPHAN_TREE, ORPHAN);
     expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
     expect(await exists(pristine(project, ORPHAN_KEY))).toBe(true);
-  }, 120_000);
+  });
 });
 
 describe('fireforge workspace renew', () => {
@@ -247,7 +256,7 @@ describe('fireforge workspace renew', () => {
     ]);
     expect(await names(project)).toEqual(before);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
-  }, 120_000);
+  });
 
   it('removes the old workspaces and their pristine repository, and builds a workspace for each built one', async () => {
     const project = await moved();
@@ -280,7 +289,7 @@ describe('fireforge workspace renew', () => {
       created: [],
       pristineRemoved: [],
     });
-  }, 120_000);
+  });
 
   it('creates the replacements without building them under --no-build, within maxWorkspaces', async () => {
     const project = await makeSourceProject(dir());
@@ -306,7 +315,23 @@ describe('fireforge workspace renew', () => {
     expect(await names(project)).toEqual([`w1@${NEXT_KEY}`]);
     const engine = join(project.host.workspaces, 'w1', 'engine');
     expect((await readMachLog(engine)).map((call) => call.args[0])).not.toContain('build');
-  }, 120_000);
+  });
+
+  it('names what is still to be created when a creation fails', async () => {
+    const project = await makeSourceProject(dir());
+    for (const name of ['w1', 'w2']) {
+      expect((await cli(project, 'workspace', 'add', name, '--build')).exitCode).toBe(0);
+    }
+    await moveToNext(project.root, await seedPristine(project.host, { 'NEXT.txt': '' }, NEXT));
+    // The record is there, and the repository it speaks of cannot be cloned.
+    await rm(join(project.host.pristine, NEXT_KEY, 'objects'), { recursive: true });
+    const renewed = await cli(project, 'workspace', 'renew');
+    expect(renewed.exitCode).toBe(ExitCode.GIT_ERROR);
+    expect(renewed.stdout).toContain('Removed workspace "w2"');
+    expect(renewed.stderr).toContain(
+      'Not created yet: w1, w2; add each with "fireforge workspace add <name> --build".'
+    );
+  });
 
   it('leaves a workspace a worktree still pins, and the pristine repository with it', async () => {
     const project = await moved();
@@ -349,7 +374,7 @@ describe('fireforge workspace renew', () => {
       ],
     });
     expect(await names(project)).toEqual([`s1@${TEST_PIN_KEY}`, `w1@${TEST_PIN_KEY}`]);
-  }, 120_000);
+  });
 
   it('leaves a leased workspace and one nothing records as this repository’s', async () => {
     const project = await moved();
@@ -374,7 +399,7 @@ describe('fireforge workspace renew', () => {
       await lease.release();
     }
     expect(await names(project)).toEqual([`stray@${TEST_PIN_KEY}`, `w1@${TEST_PIN_KEY}`]);
-  }, 120_000);
+  });
 
   it('does not touch the workspace of another repository on the Firefox this one left', async () => {
     const project = await moved();
@@ -390,40 +415,7 @@ describe('fireforge workspace renew', () => {
     expect(await names(project)).toEqual([`theirs@${TEST_PIN_KEY}`, `w1@${NEXT_KEY}`]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
     expect((await pool(project)).map((workspace) => workspace['old'])).toEqual([null, null]);
-  }, 120_000);
-
-  it('keeps a pristine repository that serves a candidate pin a worktree builds on', async () => {
-    const project = await moved();
-    // The release's repository, filed without a candidate, names the archive of build1.
-    const sha256 = 'a'.repeat(64);
-    const record = join(project.host.pristine, TEST_PIN_KEY, 'fireforge-pin.json');
-    const stored = JSON.parse(await readFile(record, 'utf8')) as {
-      firefox: object;
-      commit: string;
-    };
-    await writeFile(
-      record,
-      JSON.stringify({
-        ...stored,
-        firefox: { ...stored.firefox, candidate: 'build1', sha256 },
-        archive: { sha256 },
-      })
-    );
-    const candidate = join(dir(), 'project-candidate');
-    await git(project.root, ['worktree', 'add', '--quiet', candidate, '-b', 'candidate', 'HEAD~1']);
-    const path = join(candidate, 'fireforge.json');
-    const config = JSON.parse(await readFile(path, 'utf8')) as { firefox: object };
-    await writeFile(
-      path,
-      JSON.stringify({ ...config, firefox: { ...config.firefox, candidate: 'build1', sha256 } })
-    );
-    const renewed = await cli(project, 'workspace', 'renew', '--no-build', '--json');
-    expect(json(renewed)).toMatchObject({
-      removed: [{ name: 's1' }, { name: 'w1' }],
-      pristineRemoved: [],
-    });
-    expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
-  }, 120_000);
+  });
 
   it('refuses before removing anything when the new Firefox was never downloaded, and in patch mode', async () => {
     const project = await makeSourceProject(dir());
@@ -441,7 +433,7 @@ describe('fireforge workspace renew', () => {
     const patchMode = await cli(patches, 'workspace', 'renew', '--json');
     expect(patchMode.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(json(patchMode)).toMatchObject({ code: 'invalid-argument' });
-  }, 120_000);
+  });
 });
 
 describe('a command that needs a build after the project moved to another Firefox', () => {
@@ -465,7 +457,7 @@ describe('a command that needs a build after the project moved to another Firefo
     ]);
     expect(await pool(project)).toMatchObject([{ name: 'w2', pin: NEXT_KEY, built: true }]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(false);
-  }, 120_000);
+  });
 
   it('leaves them and names the command when workspace.renew is manual', async () => {
     const project = await moved({ workspace: { renew: 'manual' } });
@@ -479,7 +471,30 @@ describe('a command that needs a build after the project moved to another Firefo
       `w1@${TEST_PIN_KEY}`,
       `w2@${NEXT_KEY}`,
     ]);
-  }, 120_000);
+  });
+
+  it('removes nothing while the host lacks the new Firefox, and reports that', async () => {
+    const project = await moved();
+    const record = join(project.host.pristine, NEXT_KEY, 'fireforge-pin.json');
+    const wanted = await readFile(record, 'utf8');
+    // Never downloaded, and imported from an archive that is not the one the project pins.
+    const without = {
+      'pristine-missing': () => rm(record),
+      'pristine-unsatisfied': () => writeFile(record, unverified(wanted)),
+    };
+    for (const [code, lack] of Object.entries(without)) {
+      await lack();
+      const built = await cli(project, 'build', '--json');
+      expect(built.exitCode).toBe(ExitCode.DOWNLOAD_ERROR);
+      expect(json(built)).toMatchObject({ code });
+      expect(built.stderr).not.toContain('Removing the workspaces');
+      expect(await names(project)).toEqual([`s1@${TEST_PIN_KEY}`, `w1@${TEST_PIN_KEY}`]);
+      expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
+    }
+    await writeFile(record, wanted);
+    expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await names(project)).toEqual([`w1@${NEXT_KEY}`]);
+  });
 
   it('never removes a workspace a worktree still pins', async () => {
     const project = await moved();
@@ -493,7 +508,7 @@ describe('a command that needs a build after the project moved to another Firefo
       `w2@${NEXT_KEY}`,
     ]);
     expect(built.stderr).not.toContain('Removing the workspaces');
-  }, 120_000);
+  });
 
   it('never removes a workspace a command leases', async () => {
     const project = await moved();
@@ -512,7 +527,7 @@ describe('a command that needs a build after the project moved to another Firefo
     expect(await names(project)).toEqual([`w1@${TEST_PIN_KEY}`, `w2@${NEXT_KEY}`]);
     // The pristine repository of a Firefox a workspace still holds stays.
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
-  }, 120_000);
+  });
 });
 
 describe("fireforge workspace renew keeps what is not FireForge's to delete", () => {
@@ -524,7 +539,7 @@ describe("fireforge workspace renew keeps what is not FireForge's to delete", ()
     expect(await git(engine, ['status', '--porcelain'])).toContain('browser/OWNED.txt');
     const dry = json(await cli(project, 'workspace', 'renew', '--dry-run', '--json'));
     expect(dry).toMatchObject({ removed: [{ name: 's1' }, { name: 'w1' }], left: [] });
-  }, 120_000);
+  });
 
   it('keeps a workspace with a hand-edited engine file, or an unfinished change, in the dry run too', async () => {
     const project = await moved({}, { 'src/browser/OWNED.txt': 'owned\n' });
@@ -557,7 +572,7 @@ describe("fireforge workspace renew keeps what is not FireForge's to delete", ()
     }
     expect(await names(project)).toEqual([`s1@${TEST_PIN_KEY}`, `w1@${TEST_PIN_KEY}`]);
     expect(await readFile(join(engine, 'NOTES.txt'), 'utf8')).toBe('my notes\n');
-  }, 120_000);
+  });
 
   it('keeps a workspace holding work that git status does not show, in the dry run too', async () => {
     const project = await moved({}, { 'src/browser/OWNED.txt': 'owned\n' });
@@ -565,6 +580,7 @@ describe("fireforge workspace renew keeps what is not FireForge's to delete", ()
     const pristine = (await git(engine, ['rev-parse', 'HEAD'])).trim();
     const owned = join(engine, 'browser', 'OWNED.txt');
     const notes = join(engine, 'NOTES.txt');
+    const beside = join(dir(), 'beside');
     const detached = (
       await git(engine, ['commit-tree', `${pristine}^{tree}`, '-p', pristine, '-m', 'x'])
     ).trim();
@@ -605,6 +621,21 @@ describe("fireforge workspace renew keeps what is not FireForge's to delete", ()
         reason: /changes staged against the pristine commit \(browser\/OWNED\.txt\)/,
         release: () => git(engine, ['reset', '--quiet']).then(() => undefined),
       },
+      ...['skip-worktree', 'assume-unchanged'].map((flag) => ({
+        what: `an edit hidden by ${flag}`,
+        hold: async () => {
+          await git(engine, ['update-index', `--${flag}`, 'browser/modules/moz.build']);
+          await writeFile(join(engine, 'browser', 'modules', 'moz.build'), 'edited by hand\n');
+          expect(await git(engine, ['status', '--porcelain'])).not.toContain(
+            'browser/modules/moz.build'
+          );
+        },
+        reason: /edits git was told not to report \(.*: browser\/modules\/moz\.build\)/,
+        release: async () => {
+          await git(engine, ['update-index', `--no-${flag}`, 'browser/modules/moz.build']);
+          await git(engine, ['checkout', '--quiet', '--', 'browser/modules/moz.build']);
+        },
+      })),
       {
         what: 'a stash',
         hold: async () => {
@@ -613,6 +644,19 @@ describe("fireforge workspace renew keeps what is not FireForge's to delete", ()
         },
         reason: /holds a stash/,
         release: () => git(engine, ['stash', 'drop', '--quiet']).then(() => undefined),
+      },
+      {
+        what: 'an edit staged in a worktree added to the engine',
+        hold: async () => {
+          await git(engine, ['worktree', 'add', '--quiet', '--detach', beside]);
+          await writeFile(join(beside, 'NOTES.txt'), 'staged notes\n');
+          await git(beside, ['add', 'NOTES.txt']);
+        },
+        reason: /has another worktree \(.*beside\)/,
+        release: async () => {
+          expect(await git(beside, ['show', ':NOTES.txt'])).toBe('staged notes\n');
+          await git(engine, ['worktree', 'remove', '--force', beside]);
+        },
       },
       {
         what: 'a branch the pristine repository did not give the engine',
@@ -645,7 +689,7 @@ describe("fireforge workspace renew keeps what is not FireForge's to delete", ()
     // With the engine as it was given, the workspace is removable again.
     const clean = json(await cli(project, 'workspace', 'renew', '--dry-run', '--json'));
     expect((clean['removed'] as { name: string }[]).map((entry) => entry.name)).toContain('w1');
-  }, 120_000);
+  });
 
   it('does not renew such a workspace when a build asks for it, and says why', async () => {
     const project = await moved();
@@ -656,7 +700,7 @@ describe("fireforge workspace renew keeps what is not FireForge's to delete", ()
       'Workspace "w1" was left: its engine holds files changed outside FireForge (NOTES.txt)'
     );
     expect(await names(project)).toEqual([`w1@${TEST_PIN_KEY}`, `w2@${NEXT_KEY}`]);
-  }, 120_000);
+  });
 });
 
 describe('removing an old workspace after the facts changed', () => {
@@ -677,7 +721,7 @@ describe('removing an old workspace after the facts changed', () => {
       { workspace: { name: 'w1' }, renewable: false, standing: 'unknown-owner' },
     ]);
     expect(await names(project)).toEqual([`w1@${TEST_PIN_KEY}`]);
-  }, 120_000);
+  });
 
   it('does not remove the workspace another renewal created under the same name', async () => {
     const project = await moved();
@@ -695,7 +739,7 @@ describe('removing an old workspace after the facts changed', () => {
       },
     ]);
     expect(await names(project)).toEqual([`w1@${NEXT_KEY}`]);
-  }, 120_000);
+  });
 
   it.each([
     ['created at another time', { createdAt: '2001-01-01T00:00:00.000Z' }],
@@ -753,7 +797,7 @@ describe("removing an old workspace after the invoking checkout's Firefox change
     ]);
     expect(await names(project)).toEqual([`s1@${TEST_PIN_KEY}`, `w1@${TEST_PIN_KEY}`]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
-  }, 120_000);
+  });
 
   it('keeps them when the checkout no longer says which Firefox it builds on', async () => {
     const project = await moved();
@@ -767,7 +811,7 @@ describe("removing an old workspace after the invoking checkout's Firefox change
     ]);
     // The unreadable file stops the CLI from loading the project; the pool is read from disk.
     expect((await readdir(project.host.workspaces)).sort()).toEqual(['s1', 'w1']);
-  }, 120_000);
+  });
 
   it('keeps the pristine repository of a Firefox the checkout returned to while the renewal waited for the pool lock', async () => {
     const project = await moved();
@@ -790,7 +834,7 @@ describe("removing an old workspace after the invoking checkout's Firefox change
     expect(renewal.removed.map((workspace) => workspace.name)).toEqual(['s1', 'w1']);
     expect(renewal.pristineRemoved).toEqual([]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
-  }, 120_000);
+  });
 });
 
 describe('whose workspace is it when no repository was recorded', () => {
@@ -829,7 +873,7 @@ describe('whose workspace is it when no repository was recorded', () => {
       removed: [],
       left: [{ name: 'w1', standing: 'unknown-owner' }],
     });
-  }, 120_000);
+  });
 });
 
 describe('removing a pristine repository a creation may need', () => {
@@ -853,7 +897,7 @@ describe('removing a pristine repository a creation may need', () => {
     expect(warning).toContain(`The pristine repositories ${TEST_PIN_KEY} stay`);
     expect(warning).toContain('does not name them again');
     expect(warning).toContain(`remove the directory ${join(project.host.pristine, TEST_PIN_KEY)}`);
-  }, 120_000);
+  });
 
   it('keeps it when a workspace that needs it was added while the renewal waited for the pool lock', async () => {
     const project = await moved();
@@ -890,7 +934,7 @@ describe('removing a pristine repository a creation may need', () => {
     expect(renewal.pristineRemoved).toEqual([]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
     expect(await names(project)).toEqual([`late@${TEST_PIN_KEY}`]);
-  }, 120_000);
+  });
 
   it('waits for the pool lock as long as it is allowed to, and then removes it', async () => {
     const project = await moved();
@@ -911,5 +955,5 @@ describe('removing a pristine repository a creation may need', () => {
     expect(renewal.pristineRemoved).toEqual([TEST_PIN_KEY]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(false);
     expect(logged.join('')).not.toContain('stay');
-  }, 120_000);
+  });
 });

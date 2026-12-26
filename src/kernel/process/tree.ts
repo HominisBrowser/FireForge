@@ -67,6 +67,8 @@ export interface ProcessTeardown {
   detached: DetachedProcess[];
   /** Owned processes still alive after SIGKILL. */
   stillAlive: ProcessObservation[];
+  /** This process had signalled the tree before its leader ended, so what outlived the leader was on its way out. */
+  ended: boolean;
   /** Why the teardown could not be established, when it could not. */
   uncertain?: string;
 }
@@ -288,6 +290,7 @@ export function ownProcessTree(child: ChildProcess): ProcessOwnership | undefine
   const isRunning = (): boolean => child.exitCode === null && child.signalCode === null;
   const sampler = new TreeSampler(pid, isRunning);
   const roots: string[] = [];
+  let ended = false;
   const partition = (): ReturnType<typeof partitionByAuthority<ProcessObservation>> =>
     partitionByAuthority(pid, sampler.owned(), roots);
 
@@ -333,7 +336,7 @@ export function ownProcessTree(child: ChildProcess): ProcessOwnership | undefine
     }
     const last = first === undefined ? undefined : await sampler.sampleForDecision();
     const { owned, detached } = await partition();
-    const base = { signalled: [...signalled.values()], detached };
+    const base = { signalled: [...signalled.values()], detached, ended };
     if (last === undefined) {
       return { ...base, stillAlive: [], uncertain: 'the process table could not be read' };
     }
@@ -360,6 +363,7 @@ export function ownProcessTree(child: ChildProcess): ProcessOwnership | undefine
       // exit proves the group is this one. Afterwards only exact births may
       // be signalled, which takes a fresh snapshot.
       if (isRunning()) {
+        ended = true;
         try {
           process.kill(-pid, signal);
           return;

@@ -180,15 +180,15 @@ describe('repositories', () => {
     expect(await resolveRevision(repo, 'refs/heads/held')).toBe(base);
   });
 
-  it('clones with shared objects and fetches one commit from another repository', async () => {
+  it('clones a repository and fetches one commit from another', async () => {
     const source = join(dir(), 'source');
     const head = await initRepo(source, { 'a.txt': 'a\n' });
     const clone = join(dir(), 'clone');
-    await cloneRepository(source, clone, { shared: true });
+    await cloneRepository(source, clone);
     expect(await resolveRevision(clone, 'HEAD')).toBe(head);
     const target = join(dir(), 'target');
     await initRepository(target, { bare: true });
-    await fetchCommit(target, source, head, { depth: 1 });
+    await fetchCommit(target, source, head);
     await updateRef(target, 'refs/fireforge/pristine', head);
     expect(await resolveRevision(target, 'refs/fireforge/pristine', 'commit')).toBe(head);
   });

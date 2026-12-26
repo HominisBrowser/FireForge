@@ -8,26 +8,24 @@ import {
   renderAffected,
   topAffectedReasons,
 } from '../check/affected.js';
+import { requireConsumed, requireUnmoved } from '../check/gateHead.js';
 import { waitForHostCapacity } from '../check/hostBackpressure.js';
 import { arg, defineCommand, lockWaitMs, opt, usageError } from '../cli/command.js';
 import type { Out, VerdictFields } from '../cli/output.js';
 import { withHostAwake } from '../engine/hostLocks.js';
-import { buildStaleness } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
-import { ExitCode, FireForgeError } from '../kernel/errors.js';
+import { captureWorktree } from '../git/capture.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { pathInfo, readTextIfExists } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import { checkoutEngine, checkoutLacks, mutationRoots } from '../mode/changes.js';
-import {
-  deployComponents,
-  materializeIn,
-  pendingCheckoutOverlay,
-  withWorkspace,
-} from '../mode/workspace.js';
+import { describeForeign, foreignFiles } from '../mode/foreign.js';
+import { deployComponents, withWorkspace } from '../mode/workspace.js';
 import { engineRelative, loadProject, type Project } from '../project/project.js';
 import { runControl, runHeld } from '../test/control.js';
 import { preflightControl } from '../test/controlDiff.js';
 import { cleanCheckout, recordControlRun } from '../test/controlRecord.js';
+import { readTestDurations } from '../test/durations.js';
 import {
   gtestControlReport,
   gtestReport,
@@ -36,7 +34,6 @@ import {
   runGtestControl,
 } from '../test/gtest.js';
 import { requireThrottle, resolveProfileFiles } from '../test/options.js';
-import { planOverlay, withOverlay } from '../test/overlay.js';
 import {
   envAssignments,
   planTests,
@@ -45,7 +42,8 @@ import {
   type TestRequest,
 } from '../test/plan.js';
 import { describeLostPref, type LostPref, lostPrefs } from '../test/prefPins.js';
-import { buildIdentity, runTests, type TestRunResult } from '../test/run.js';
+import { type RunOptions, runTests } from '../test/run.js';
+import { clearDeadCopies } from '../test/testCopy.js';
 import {
   controlReport,
   heldReport,
@@ -76,6 +74,31 @@ function idleReport(
     document: { verdict: 'pass', pass: true, tests: listed, ...fields },
     pass: true,
     fields,
+  };
+}
+
+/**
+ * The report of a run whose `--results` document could not be written: a red
+ * run keeps its verdict and exit code, and a green one fails, since what it
+ * was asked to leave behind is missing.
+ */
+function withoutResults(report: TestReport, path: string, error: Error): TestReport {
+  const said = `The results document could not be written to ${path}: ${error.message}`;
+  const fields = { ...report.fields, results: undefined };
+  if (report.failure !== undefined) {
+    warn(said);
+    return { ...report, fields };
+  }
+  const reason = 'results-unwritable';
+  return {
+    lines: report.lines,
+    document: { ...report.document, verdict: 'fail', pass: false, reason },
+    pass: false,
+    fields: { ...fields, reason },
+    failure: new FireForgeError(reason, said, {
+      exitCode: ExitCode.GENERAL_ERROR,
+      hint: 'The tests passed. Name a path that can be written and run them again.',
+    }),
   };
 }
 
@@ -123,8 +146,7 @@ function requestOf(
   opts: PlanOptions,
   paths: readonly string[],
   profileFiles: readonly string[],
-  configuredBrowsers: number,
-  runAlone?: readonly string[]
+  cut: Pick<TestRequest, 'browsers' | 'runAlone' | 'weights'>
 ): TestRequest {
   // Large --affected runs use one-browser by default so 100s of affected files
   // do not spawn 100s of separate mach + Firefox cold startups; explicit --shard opts back in.
@@ -137,12 +159,9 @@ function requestOf(
         : 'shards';
   return {
     paths,
-    ...(runAlone === undefined ? {} : { runAlone }),
+    ...cut,
     dispatch,
     headed: opts.headed,
-    // The project's number is for runs that can be split: a window or a coverage run is one browser.
-    browsers:
-      opts.browsers ?? (opts.headed || opts.coverage !== undefined ? 1 : configuredBrowsers),
     repeat: opts.repeat,
     ...(opts.shuffle === undefined ? {} : { shuffle: opts.shuffle }),
     machArgs: opts.machArg,
@@ -206,146 +225,68 @@ async function announceAffected(
   return found;
 }
 
-/**
- * Attempts a front-end CoW overlay test run without materializing into the
- * workspace engine or rebuilding; returns undefined when overlay cannot cover
- * the checkout's changes so the caller falls back to normal materialization.
- */
-async function tryOverlayBuildRun(
+/** What a run of this command passes to every run of tests it makes. */
+type TestRun = { build: boolean; waitMs: number } & Pick<
+  RunOptions,
+  'keepLog' | 'knownEngineTree' | 'unrecorded'
+>;
+
+/** Warns of the files of an engine tree nobody accounts for. Returns their field of the verdict line. */
+async function foreignField(
   workspace: Workspace,
-  buildPlan: () => Promise<TestPlan>,
-  run: { build: boolean; waitMs: number; keepLog?: string },
-  extra: Readonly<Record<string, string | number | undefined>>
-): Promise<TestReport | undefined> {
-  const staleness = await buildStaleness(workspace);
-  if (staleness.state !== 'fresh') {
-    info(
-      `Overlay build skipped (workspace build is ${staleness.state}); falling back to normal build.`
-    );
-    return undefined;
-  }
-  const pending = await pendingCheckoutOverlay(workspace);
-  if ('refused' in pending) {
-    info(`Overlay build skipped (${pending.refused}); falling back to normal materialize.`);
-    return undefined;
-  }
-  const { files } = pending;
-  if (files.some((file) => file.original === undefined || file.mutated === undefined)) {
-    info(
-      'Overlay build skipped (checkout adds or removes engine files); falling back to normal materialize.'
-    );
-    return undefined;
-  }
-  const plan = await buildPlan();
-  if (files.length === 0) {
-    info('Overlay build: workspace already matches checkout with a fresh build.');
-    return runReport(await runTests(workspace, plan, { ...run, build: false }), extra);
-  }
-  const overlay = await planOverlay(workspace, plan, files, await buildIdentity(workspace));
-  if ('refused' in overlay) {
-    info(`Overlay build skipped (${overlay.refused}); falling back to normal materialize.`);
-    return undefined;
-  }
-  const ran = await withOverlay(workspace, overlay, files, (app) => {
-    info(
-      `Overlay build: testing ${files.length} front-end file(s) over a CoW application clone without rebuilding.`
-    );
-    return runTests(workspace, plan, { ...run, build: false, app });
-  });
-  if ('refused' in ran) {
-    info(`Overlay build skipped (${ran.refused}); falling back to normal materialize.`);
-    return undefined;
-  }
-  return runReport(ran, extra);
+  tree: string
+): Promise<{ 'foreign-files'?: number }> {
+  const foreign = await foreignFiles(workspace, tree);
+  if (foreign.length === 0) return {};
+  warn(
+    `These tests say nothing about a commit: ${describeForeign(workspace, foreign)}. ` +
+      'A pass is not recorded, and "fireforge gate" refuses this engine.'
+  );
+  return { 'foreign-files': foreign.length };
 }
 
-/** Runs up to two continuation passes over unstarted files after an incomplete run, preserving the original verdict. */
-async function continueUnstartedPasses(
+/**
+ * Looks at the engine once for all that follows until something writes into
+ * it, and says which of its files nobody accounts for: a deliberate
+ * experiment is run, but its result stands for no commit.
+ */
+async function lookAtEngine(
   workspace: Workspace,
-  initial: TestRunResult,
-  opts: PlanOptions,
-  profileFiles: readonly string[],
-  run: { build: boolean; waitMs: number; keepLog?: string }
-): Promise<TestRunResult> {
-  let pending = [
-    ...new Set(initial.dispatches.flatMap((d) => d.verdict.incomplete?.unstarted ?? [])),
-  ];
-  const allDispatches = initial.dispatches.map((d) => ({ ...d, files: [...d.files] }));
-  const allPlanDispatches = [...initial.plan.dispatches];
-  let lastUnstartedFile = initial.unstartedFile;
-  let movedEngine: string[] | undefined;
-  const continuedStarted = new Set<string>();
-  // Do not pass `keepLog` to continuation runs so the initial crashing/timing-out run's log is preserved.
-  const contRunOptions = { build: false, waitMs: run.waitMs };
-  for (let pass = 1; pass <= 2 && pending.length > 0; pass += 1) {
-    info(
-      `Continuing ${pending.length} unstarted test file(s) after incomplete run (pass ${pass}/2).`
-    );
-    const contPlan = await planTests(
-      workspace.engineDir,
-      requestOf(
-        opts,
-        pending,
-        profileFiles,
-        workspace.project.config.test.browsers,
-        workspace.project.config.test.runAlone
-      )
-    );
-    const cont = await runTests(workspace, contPlan, contRunOptions);
-    if (cont.engineMoved !== undefined) {
-      movedEngine = cont.engineMoved;
-      break;
-    }
-    const offset = allDispatches.length;
-    allPlanDispatches.push(...contPlan.dispatches);
-    for (const dispatch of cont.dispatches) {
-      const nextIndex = offset + dispatch.index;
-      allDispatches.push({
-        ...dispatch,
-        index: nextIndex,
-        files: dispatch.files.map((file) => ({ ...file, dispatch: nextIndex })),
-      });
-      for (const file of dispatch.files) {
-        if (file.planned && file.started) continuedStarted.add(file.test);
-      }
-    }
-    const nextPending = [
-      ...new Set(cont.dispatches.flatMap((d) => d.verdict.incomplete?.unstarted ?? [])),
-    ];
-    lastUnstartedFile = cont.unstartedFile;
-    if (nextPending.length >= pending.length) break;
-    pending = nextPending;
-  }
-  // Remove files that started during continuation passes from earlier dispatches' unstarted lists so summaries do not contradict each other.
-  const reconciled = allDispatches.map((dispatch, idx) => {
-    if (idx >= initial.dispatches.length || continuedStarted.size === 0) return dispatch;
-    const keptFiles = dispatch.files.filter(
-      (file) => file.started || !continuedStarted.has(file.test)
-    );
-    const inc = dispatch.verdict.incomplete;
-    if (inc === undefined) return { ...dispatch, files: keptFiles };
-    const remaining = (inc.unstarted ?? []).filter((file) => !continuedStarted.has(file));
-    return {
-      ...dispatch,
-      files: keptFiles,
-      verdict: {
-        ...dispatch.verdict,
-        incomplete: {
-          ...inc,
-          unstarted: remaining,
-        },
-      },
-    };
-  });
-  const merged: TestRunResult = {
-    ...initial,
-    plan: { ...initial.plan, dispatches: allPlanDispatches },
-    dispatches: reconciled,
-    ...(movedEngine === undefined ? {} : { engineMoved: movedEngine, reason: 'inconclusive' }),
+  params: Pick<WorkspaceExecutionParams, 'run' | 'extra' | 'against'>
+): Promise<Pick<WorkspaceExecutionParams, 'run' | 'extra' | 'against'>> {
+  const tree = await captureWorktree(workspace.engineDir);
+  const run = { ...params.run, knownEngineTree: tree };
+  const foreign = await foreignField(workspace, tree);
+  if (foreign['foreign-files'] === undefined) return { ...params, run };
+  return {
+    run: { ...run, unrecorded: true },
+    extra: { ...params.extra, ...foreign },
+    against: undefined,
   };
-  if (lastUnstartedFile === undefined) delete merged.unstartedFile;
-  else merged.unstartedFile = lastUnstartedFile;
-  return merged;
+}
+
+/**
+ * The commit a control's run says something about: the one that was checked
+ * out before the workspace was prepared, unless the engine was written to
+ * since it was looked at, or holds files the commit does not have. It is
+ * asked once the run is over, since a workspace given back during the run is
+ * prepared again.
+ */
+async function judgedCommit(
+  workspace: Workspace,
+  params: Pick<WorkspaceExecutionParams, 'run' | 'against'>,
+  engine: string | undefined
+): Promise<WorkspaceExecutionParams['against']> {
+  const { run, against } = params;
+  if (against === undefined || engine !== run.knownEngineTree) return undefined;
+  try {
+    await requireUnmoved(workspace.project, against.commit);
+    await requireConsumed(workspace, against.commit);
+    return against;
+  } catch (error: unknown) {
+    warn(`This run proves nothing for a commit: ${toError(error).message}`);
+    return undefined;
+  }
 }
 
 interface WorkspaceExecutionParams {
@@ -362,52 +303,59 @@ interface WorkspaceExecutionParams {
       }
     | undefined;
   opts: PlanOptions & {
-    overlayBuild: boolean;
     control: string | undefined;
     expect: readonly string[];
     allow: readonly string[];
     expectGreen: boolean;
-    expectCrash: boolean;
     overlay: 'off' | 'on' | undefined;
-    continueUnstarted: boolean;
   };
-  run: { build: boolean; waitMs: number; keepLog?: string };
+  run: TestRun;
   extra: Readonly<Record<string, string | number | undefined>>;
   against: { commit: string; tree: string } | undefined;
   onLost: (prefs: readonly LostPref[]) => void;
 }
 
+/** The plan of the requested tests, and the prefs their manifests take back from the command line. */
+async function planRequested(
+  workspace: Workspace,
+  { requested, profileFiles, opts, onLost }: WorkspaceExecutionParams
+): Promise<TestPlan> {
+  const { project, engineDir } = workspace;
+  const { browsers: usual, runAlone } = project.config.test;
+  // The project's number is for runs that can be split: a window or a coverage run is one browser.
+  const browsers = opts.browsers ?? (opts.headed || opts.coverage !== undefined ? 1 : usual);
+  const plan = await planTests(
+    engineDir,
+    requestOf(opts, requested, profileFiles, {
+      browsers,
+      ...(runAlone === undefined ? {} : { runAlone }),
+      ...(browsers < 2 ? {} : { weights: await readTestDurations(project) }),
+    })
+  );
+  const lost = await lostPrefs(engineDir, plan.tests, opts.machArg);
+  for (const pref of lost) warn(describeLostPref(pref));
+  onLost(lost);
+  return plan;
+}
+
 /** Executes the requested test, gtest, or control inside a leased workspace. */
 async function executeInWorkspace(
   workspace: Workspace,
-  params: WorkspaceExecutionParams
+  params: WorkspaceExecutionParams,
+  release: (() => Promise<boolean>) | undefined
 ): Promise<TestReport> {
-  const { project, paths, requested, profileFiles, gtest, opts, run, extra, against } = params;
-  const planFor = async (): Promise<TestPlan> => {
-    const plan = await planTests(
-      workspace.engineDir,
-      requestOf(
-        opts,
-        requested,
-        profileFiles,
-        workspace.project.config.test.browsers,
-        workspace.project.config.test.runAlone
-      )
-    );
-    const lost = await lostPrefs(workspace.engineDir, plan.tests, opts.machArg);
-    for (const pref of lost) warn(describeLostPref(pref));
-    params.onLost(lost);
-    return plan;
-  };
-  if (opts.overlayBuild) {
-    const overlaid = await tryOverlayBuildRun(workspace, planFor, run, extra);
-    if (overlaid !== undefined) return overlaid;
-    await materializeIn(workspace);
-  }
-  await deployComponents(workspace, { waitMs: run.waitMs });
+  const { project, paths, gtest, opts } = params;
+  await deployComponents(workspace, { waitMs: params.run.waitMs });
+  const { run, extra, against } = await lookAtEngine(workspace, params);
+  /** `extra` for a run that tested `tree`: what was written while it built is in it. */
+  const extraOf = async (tree = run.knownEngineTree): Promise<typeof extra> =>
+    tree === undefined || tree === run.knownEngineTree
+      ? extra
+      : { ...extra, ...(await foreignField(workspace, tree)) };
   if (gtest !== undefined) {
     if (opts.control === undefined) {
-      return gtestReport(await runGtest(workspace, gtest, run), extra);
+      const result = await runGtest(workspace, gtest, run);
+      return gtestReport(result, await extraOf(result.tree));
     }
     const roots = await mutationRoots(project);
     const gtestResult = await runGtestControl(
@@ -430,19 +378,28 @@ async function executeInWorkspace(
         expect: opts.expect,
         allow: opts.allow,
         result: gtestResult,
-        against,
+        against: await judgedCommit(workspace, { run, against }, gtestResult.engine),
       });
     }
-    return gtestControlReport(gtestResult, extra);
+    return gtestControlReport(gtestResult, await extraOf(gtestResult.engine));
   }
-  const plan = await planFor();
+  const plan = await planRequested(workspace, params);
   if (opts.control === undefined) {
-    const initial = await runTests(workspace, plan, run);
-    const result =
-      opts.continueUnstarted && !initial.pass && initial.engineMoved === undefined
-        ? await continueUnstartedPasses(workspace, initial, opts, profileFiles, run)
-        : initial;
-    return runReport(result, extra);
+    // What the engine says is asked before it is given back: another command may write into it then.
+    let fields: typeof extra | undefined;
+    const result = await runTests(workspace, plan, {
+      ...run,
+      toTheLastFile: true,
+      ...(release === undefined
+        ? {}
+        : {
+            release: async (tree: string) => {
+              fields = await extraOf(tree);
+              return release();
+            },
+          }),
+    });
+    return runReport(result, fields ?? (await extraOf(result.tree)));
   }
   const roots = await mutationRoots(project);
   if (opts.expectGreen) {
@@ -455,7 +412,6 @@ async function executeInWorkspace(
       diff: opts.control,
       expect: opts.expect,
       allow: opts.allow,
-      ...(opts.expectCrash ? { expectCrash: true } : {}),
       roots,
       overlay: opts.overlay ?? project.config.gate?.controlOverlay ?? 'off',
     },
@@ -467,11 +423,10 @@ async function executeInWorkspace(
     tests: paths,
     expect: opts.expect,
     allow: opts.allow,
-    ...(opts.expectCrash ? { expectCrash: true } : {}),
     result,
-    against,
+    against: await judgedCommit(workspace, { run, against }, result.engine),
   });
-  return controlReport(result, extra);
+  return controlReport(result, await extraOf(result.engine));
 }
 
 /** The fields of the verdict line: the count of affected files first, the run's own after. */
@@ -496,7 +451,6 @@ function validateTestArgs(
     control: string | undefined;
     checkOnly: boolean;
     expectGreen: boolean;
-    expectCrash: boolean;
     expect: readonly string[];
     gtest: readonly string[];
     affected: boolean;
@@ -511,10 +465,9 @@ function validateTestArgs(
     opts.control !== undefined &&
     !opts.checkOnly &&
     !opts.expectGreen &&
-    !opts.expectCrash &&
     opts.expect.length === 0
   ) {
-    throw usageError('--control requires --expect, --expect-crash or --expect-green');
+    throw usageError('--control requires --expect or --expect-green');
   }
   if (
     paths.length === 0 &&
@@ -536,7 +489,6 @@ async function preflightControlOption(
     expect: readonly string[];
     allow: readonly string[];
     expectGreen: boolean;
-    expectCrash: boolean;
     checkOnly: boolean;
   }
 ): Promise<{ targets: string[]; skipped: string[] }> {
@@ -552,8 +504,7 @@ async function preflightControlOption(
   const targets = await preflightControl(project, {
     diff: opts.control,
     expect: opts.expect,
-    green: opts.expectGreen || (opts.checkOnly && !opts.expectCrash && opts.expect.length === 0),
-    expectCrash: opts.expectCrash,
+    green: opts.expectGreen || (opts.checkOnly && opts.expect.length === 0),
     allow: opts.allow,
     tests: normalizedPaths,
     roots: await mutationRoots(project),
@@ -599,18 +550,12 @@ export const test = defineCommand({
   name: 'test',
   summary: 'Run tests in the workspace and judge the result',
   description:
-    'Runs mochitest, xpcshell and reftest files, directories or manifests through mach and ends with ' +
-    'one verdict line. With --gtest it runs the native googletest cases a filter selects ' +
-    'instead, one verdict per test. A crash, a hang, a file that never started or finished, or an engine that ' +
-    'changed under the harness never reads as a pass. With --control, runs a negative control: the ' +
-    'tests must be green without the diff and red at every --expect label with it, each an ' +
-    'assertion message or the name of the test function that fails; reds at other ' +
-    'assertions are reported and judge nothing, and --allow names those already known. With --control and --expect-green the tests must stay green with ' +
-    'the diff applied instead. ' +
-    'With --affected it also runs the test files that what differs between --since (default: the ' +
-    'merge base of HEAD and the verified commit) and the working tree can affect, found without a ' +
-    'workspace; --list prints them with their reasons and runs nothing. ' +
-    'A build that does not match the engine is built first.',
+    'Runs mochitest, xpcshell and reftest files, directories or manifests and ends with one ' +
+    'verdict line. A build that does not match the engine is built first. A crash, a hang, a ' +
+    'file that never started or an engine that changed during the run is never a pass. ' +
+    '--affected adds the tests that the changes since --since can affect. --gtest runs native ' +
+    'googletest cases instead. --control runs a negative control: the tests must be green ' +
+    'without the diff and red at every --expect label with it. See docs/testing.md.',
   group: 'Daily',
   args: {
     paths: arg.list('Engine-relative test files, directories or manifests'),
@@ -662,14 +607,11 @@ export const test = defineCommand({
       'With --affected: print the affected test files, each with why it is in, and run nothing'
     ),
     max: opt.integer(
-      'With --affected: refuse to run when more than this many test files are affected, printing the widest fan-out reasons',
+      'With --affected: refuse to run when more than this many test files are affected, and name what affects the most',
       { valueName: 'n', min: 1 }
     ),
     unstarted: opt.path(
       'Run the test files listed in an earlier incomplete run’s unstarted.txt (pass the file or its run directory)'
-    ),
-    continueUnstarted: opt.flag(
-      'After a mid-run crash or timeout leaves unstarted files, automatically run up to 2 continuation passes over the remaining files while keeping the original failure verdict'
     ),
     gtest: opt.list(
       'Run the native googletest cases this filter selects (Suite.Name, * and ?); repeat for more',
@@ -680,29 +622,23 @@ export const test = defineCommand({
     coverage: opt.path("Write the harnesses' per-test JavaScript coverage under this directory"),
     control: opt.path('Run a negative control with the mutation in this diff'),
     expect: opt.list(
-      'An assertion message or test function name the control must redden; repeat for each',
+      'With --control: an assertion message or test function name that must go red; repeat for each',
       { valueName: 'label' }
     ),
     allow: opt.list(
-      'An assertion message or test function name the control is known to redden as well, or the timeout it leaves a file to; repeat for each',
+      'With --control: a further label known to go red, or the message of the timeout a file ends at; repeat for each',
       { valueName: 'label' }
     ),
     expectGreen: opt.flag(
-      'With --control: the tests must stay green with the diff applied, the fixed half of a race proof'
-    ),
-    expectCrash: opt.flag(
-      'With --control: the mutation must crash the test process rather than fail named assertions'
+      'With --control: the tests must stay green with the diff applied, as the fixed half of a race proof'
     ),
     overlay: opt.enum(
       ['off', 'on'],
-      'With --control: "on" lays the mutation over a copy-on-write clone of the built application where the build allows it, instead of mutating the engine (default: gate.controlOverlay, else off)',
+      'With --control: "on" lays the mutation over a clone of the built application where the build allows it, "off" mutates the engine (default: gate.controlOverlay, else off)',
       { valueName: 'way' }
     ),
-    overlayBuild: opt.flag(
-      'Source mode: test changed symlinked front-end files over a CoW clone of a freshly built workspace without mutating the engine or rebuilding; falls back automatically if non-overlay files changed'
-    ),
     checkOnly: opt.flag(
-      'With --control: verify the control diff applies cleanly to the checkout engine without leasing a workspace or running tests'
+      'With --control: only check that the diff applies, without taking a workspace or running a test'
     ),
     ...workspaceOptions,
   },
@@ -711,24 +647,15 @@ export const test = defineCommand({
       ['shard', 'standalone'],
       ['expectGreen', 'expect'],
       ['expectGreen', 'allow'],
-      ['expectCrash', 'expect'],
-      ['expectCrash', 'allow'],
-      ['expectCrash', 'expectGreen'],
-      ['expectCrash', 'gtest'],
       ['max', 'list'],
       ['gtest', 'paths'],
       ['control', 'affected'],
       ['control', 'unstarted'],
-      ['control', 'continueUnstarted'],
       ['affected', 'unstarted'],
       ['gtest', 'unstarted'],
-      ['gtest', 'continueUnstarted'],
       ['checkOnly', 'unstarted'],
-      ['checkOnly', 'continueUnstarted'],
       ['expectGreen', 'overlay'],
-      ['overlayBuild', 'control'],
       ['checkOnly', 'affected'],
-      ['checkOnly', 'overlayBuild'],
       ['checkOnly', 'headed'],
       ['checkOnly', 'shard'],
       ['checkOnly', 'standalone'],
@@ -753,7 +680,6 @@ export const test = defineCommand({
           'shuffle',
           'coverage',
           'overlay',
-          'overlayBuild',
           'throttle',
           'profileFile',
         ] as const
@@ -763,7 +689,6 @@ export const test = defineCommand({
       expect: ['control'],
       allow: ['control'],
       expectGreen: ['control'],
-      expectCrash: ['control'],
       since: ['affected'],
       list: ['affected'],
       max: ['affected'],
@@ -824,7 +749,6 @@ export const test = defineCommand({
               expect: opts.expect,
               allow: opts.allow,
               expectGreen: opts.expectGreen,
-              expectCrash: opts.expectCrash,
               checkOnly: opts.checkOnly,
             });
       // A path the checkout's engine does not hold is refused before the wait for a workspace.
@@ -843,6 +767,7 @@ export const test = defineCommand({
             await waitForHostCapacity(project, { waitMs, label: 'test run' });
             // What the control runs against, read after any host backpressure wait and before workspace materialization.
             const against = opts.control === undefined ? undefined : await cleanCheckout(project);
+            await clearDeadCopies(project.host);
             return withWorkspace(
               project,
               {
@@ -850,23 +775,26 @@ export const test = defineCommand({
                 workspace: opts.workspace,
                 waitMs,
                 giveBack: true,
-                materialize: !opts.overlayBuild,
               },
-              (workspace) =>
-                executeInWorkspace(workspace, {
-                  project,
-                  paths: normalizedPaths,
-                  requested,
-                  profileFiles,
-                  gtest,
-                  opts,
-                  run,
-                  extra,
-                  against,
-                  onLost: (prefs) => {
-                    lost = prefs;
+              (workspace, release) =>
+                executeInWorkspace(
+                  workspace,
+                  {
+                    project,
+                    paths: normalizedPaths,
+                    requested,
+                    profileFiles,
+                    gtest,
+                    opts,
+                    run,
+                    extra,
+                    against,
+                    onLost: (prefs) => {
+                      lost = prefs;
+                    },
                   },
-                })
+                  release
+                )
             );
           }));
       }
@@ -875,7 +803,13 @@ export const test = defineCommand({
       ctx.out.verdict(false, refusalVerdict(error));
       throw error;
     }
-    if (opts.results !== undefined) await writeResults(opts.results, report.document);
+    if (opts.results !== undefined) {
+      try {
+        await writeResults(opts.results, report.document);
+      } catch (error: unknown) {
+        report = withoutResults(report, opts.results, toError(error));
+      }
+    }
     for (const line of report.lines) ctx.out.line(line);
     ctx.out.json(
       found === undefined ? report.document : { ...report.document, affected: affectedJson(found) }

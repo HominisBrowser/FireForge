@@ -5,13 +5,14 @@
  * policy. Group waivers and tiers the configuration declares are merged in
  * here, so they apply whichever mode produced the groups.
  */
-import { join, relative } from 'node:path';
+import { join, posix, relative } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 
 import type { FireForgeConfig } from '../config/schema/index.js';
 import type { ProjectMode } from '../config/schema/sections.js';
 import { listPristineTree, readPristineFiles } from '../engine/pristine.js';
 import { engineLockPath, type Workspace } from '../engine/workspace.js';
-import { componentHostFiles, loadFurnaceConfig } from '../furnace/config.js';
+import { componentHostFiles, loadFurnaceConfig, WIDGETS_JAR } from '../furnace/config.js';
 import { componentFiles } from '../furnace/deploy.js';
 import { type ComponentSources, componentSources } from '../furnace/sources.js';
 import { defined, errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
@@ -29,7 +30,7 @@ import {
 import type { Project, SourceProject } from '../project/project.js';
 import { engineChanges, queueChanges } from '../queue/changes.js';
 import { sourceChanges } from '../source/changes.js';
-import { readSourceFile } from '../source/edit.js';
+import { readSourceFiles } from '../source/edit.js';
 import { pinnedPristine, requireEngine } from './pristine.js';
 import { trackedFiles } from './tracked.js';
 
@@ -126,9 +127,7 @@ export interface ComponentGroup {
 }
 
 /** The files each Furnace component of a source-mode project deploys, read from `components/`. */
-async function deployedComponents(
-  project: SourceProject
-): Promise<{ name: string; files: Map<string, Buffer> }[]> {
+async function deployedComponents(project: SourceProject): ReturnType<typeof componentFiles> {
   if (!(await exists(project.paths.furnace))) return [];
   return componentFiles(project, await loadFurnaceConfig(project));
 }
@@ -203,6 +202,14 @@ async function withComponentFiles(project: SourceProject, changes: ChangeSet): P
   const components = await deployedComponents(project);
   if (components.length === 0) return changes;
   const pristine = await pinnedPristine(project);
+  const own = (path: string): boolean => changes.at(path).length === 0;
+  const deployed = components.flatMap(({ files }) => [...files.keys()]).filter(own);
+  const upstream = new Map(
+    (deployed.length === 0 ? [] : await listPristineTree(pristine, deployed)).map((entry) => [
+      entry.path,
+      entry,
+    ])
+  );
   const taken = new Set(changes.groups.map((group) => group.id));
   const groups: ChangeGroup[] = [];
   const added: OwnedChange[] = [];
@@ -217,13 +224,6 @@ async function withComponentFiles(project: SourceProject, changes: ChangeSet): P
         }
       );
     }
-    const paths = [...files.keys()].filter((path) => changes.at(path).length === 0);
-    const upstream = new Map(
-      (paths.length === 0 ? [] : await listPristineTree(pristine, paths)).map((entry) => [
-        entry.path,
-        entry,
-      ])
-    );
     const group: ChangeGroup = {
       id: name,
       sized: false,
@@ -231,8 +231,8 @@ async function withComponentFiles(project: SourceProject, changes: ChangeSet): P
     };
     const lintIgnore = configuredWaivers(project, group);
     groups.push(lintIgnore.length === 0 ? group : { ...group, lintIgnore });
-    for (const path of paths) {
-      const content = defined(files.get(path), () => `the deployed content of ${path} is known`);
+    for (const [path, content] of files) {
+      if (!own(path)) continue;
       const base = {
         path,
         group: name,
@@ -266,6 +266,29 @@ async function withComponentFiles(project: SourceProject, changes: ChangeSet): P
 }
 
 /**
+ * Turns a reader of many files into one of single files: what is asked for in
+ * one turn of the event loop is read at once. When that fails, each path is
+ * read alone, so one that cannot be read fails nobody else's request.
+ */
+function inBatches(
+  readAll: (paths: readonly string[]) => Promise<Map<string, Buffer>>
+): (path: string) => Promise<Buffer | undefined> {
+  let open: { paths: string[]; files: Promise<Map<string, Buffer>> } | undefined;
+  return async (path) => {
+    if (open === undefined) {
+      const paths: string[] = [];
+      const turn = setImmediate().then(() => {
+        open = undefined;
+        return readAll(paths);
+      });
+      open = { paths, files: turn };
+    }
+    open.paths.push(path);
+    return (await open.files.catch(() => readAll([path]))).get(path);
+  };
+}
+
+/**
  * Reads engine files as the project builds them: a patch-mode project's
  * `engine/`, a leased workspace's engine, or (source mode without a
  * workspace) the owned files and the files Furnace deploys, over the
@@ -282,9 +305,8 @@ async function engineReader(project: Project, workspace?: Workspace): Promise<En
   if (workspace !== undefined) return onDisk(workspace.engineDir);
   const pristine = await pinnedPristine(project);
   const deployed = new Map((await deployedComponents(project)).flatMap(({ files }) => [...files]));
-  return {
-    read: async (path) => (await readSourceFile(project, pristine, path)) ?? deployed.get(path),
-  };
+  const read = inBatches((paths) => readSourceFiles(project, pristine, paths));
+  return { read: async (path) => (await read(path)) ?? deployed.get(path) };
 }
 
 /**
@@ -438,28 +460,45 @@ export async function lintSubject(
   };
 }
 
-/** The engine files a project owns and still holds, readable as the project builds them. */
+/** The engine files a project supplies, readable as the project builds them. */
 export interface OwnedFiles {
   /** Engine paths, deletions left out. */
   readonly paths: string[];
-  /** Reads an engine path from the project's tracked files. */
+  /** Reads an engine path as the project supplies it, else from its tracked files. */
   read(path: string): Promise<string | undefined>;
+  /** The engine path of each jar target a deployment lists, which the project's own `jar.mn` need not name. */
+  readonly packaged: ReadonlyMap<string, string>;
 }
 
 /**
- * The engine files the project owns and still holds: what token coverage
- * and token lint judge. In patch mode the caller holds the engine still
- * (`withOwnedRead`) while it reads them.
+ * The engine files the project supplies: those it owns and still holds, and
+ * in source mode the ones its Furnace components deploy, as deployed (a path
+ * the source root also owns stays the source root's). This is what token
+ * coverage and token lint judge. In patch mode the caller holds the engine
+ * still (`withOwnedRead`) while it reads them.
  *
  * @param project - The project
  */
 export async function ownedFiles(project: Project): Promise<OwnedFiles> {
-  const files = await trackedFiles(project);
+  const tracked = await trackedFiles(project);
+  const changes = await ownedChanges(project);
+  const components = project.mode === 'source' ? await deployedComponents(project) : [];
+  const deployed = new Map(
+    components.flatMap(({ files }) => [...files]).filter(([path]) => changes.at(path).length === 0)
+  );
   return {
-    paths: (await ownedChanges(project))
-      .net()
-      .filter((change) => change.kind !== 'delete')
-      .map((change) => change.path),
-    read: (path) => files.read(path),
+    paths: [
+      ...changes
+        .net()
+        .filter((change) => change.kind !== 'delete')
+        .map((change) => change.path),
+      ...deployed.keys(),
+    ],
+    read: async (path) => deployed.get(path)?.toString('utf8') ?? tracked.read(path),
+    packaged: new Map(
+      components
+        .flatMap(({ jar }) => jar)
+        .map(({ target, source }) => [target, posix.join(posix.dirname(WIDGETS_JAR), source)])
+    ),
   };
 }

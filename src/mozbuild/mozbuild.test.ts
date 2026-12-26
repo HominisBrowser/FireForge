@@ -2,7 +2,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  findMozBuildLists,
   mozBuildChangesInstallsOnly,
   mozBuildEntryChanges,
   mozBuildReferences,
@@ -10,17 +9,6 @@ import {
   mozBuildTestManifests,
   parseMozBuild,
 } from './mozbuild.js';
-
-/** Whether a list of `variable` the selector allows holds `value`. */
-const contains = (
-  text: string,
-  variable: string,
-  value: string,
-  selector: Parameters<typeof findMozBuildLists>[2] = {}
-): boolean =>
-  findMozBuildLists(text, variable, selector).some((list) =>
-    list.items.some((item) => item.value === value)
-  );
 
 const lines = (...rows: string[]): string => rows.join('\n') + '\n';
 
@@ -41,11 +29,27 @@ describe('parseMozBuild', () => {
       ['EXTRA_JS_MODULES.sessionstore', 'EXTRA_JS_MODULES', '=', 4, 4],
       ['FOO["x"]', 'FOO', '+=', 5, 5],
     ]);
-    expect(lists[0]?.items.map((i) => [i.value, i.quote, i.ownLine])).toEqual([
-      ['Foo.sys.mjs', '"', true],
-      ['Bar.sys.mjs', "'", true],
+    expect(lists[0]?.items).toEqual([
+      { value: 'Foo.sys.mjs', line: 1 },
+      { value: 'Bar.sys.mjs', line: 2 },
     ]);
-    expect(lists[1]?.items[0]?.ownLine).toBe(false);
+  });
+
+  it('reads a variable with any number of attributes and subscripts', () => {
+    const { lists } = parseMozBuild(
+      lines(
+        'EXPORTS.mozilla.widget += [',
+        '    "Theme.h",',
+        ']',
+        'EXTRA_JS_MODULES.a.b.c += ["D.sys.mjs"]',
+        'FOO["x"]["y"].z = ["w"]'
+      )
+    );
+    expect(lists.map((l) => [l.variable, l.name, l.items.map((i) => i.value)])).toEqual([
+      ['EXPORTS.mozilla.widget', 'EXPORTS', ['Theme.h']],
+      ['EXTRA_JS_MODULES.a.b.c', 'EXTRA_JS_MODULES', ['D.sys.mjs']],
+      ['FOO["x"]["y"].z', 'FOO', ['w']],
+    ]);
   });
 
   it('marks lists inside if, elif and else, and every indented list, conditional', () => {
@@ -127,53 +131,15 @@ describe('parseMozBuild', () => {
 
   it('reads a list whose first items share the opening line', () => {
     const { lists } = parseMozBuild('EXTRA_JS_MODULES += ["B.sys.mjs",\n    "A.sys.mjs",\n]\n');
-    expect(lists[0]?.items.map((i) => [i.value, i.ownLine])).toEqual([
-      ['B.sys.mjs', false],
-      ['A.sys.mjs', true],
+    expect(lists[0]?.items.map((i) => [i.value, i.line])).toEqual([
+      ['B.sys.mjs', 0],
+      ['A.sys.mjs', 1],
     ]);
   });
-});
 
-describe('queries', () => {
-  const text = lines(
-    '# EXTRA_JS_MODULES += [',
-    '# "File.sys.mjs",',
-    '# ]',
-    'OTHER += [',
-    ' "File.sys.mjs",',
-    ']',
-    'EXTRA_JS_MODULES += [',
-    ' "File.sys.mjs.extra",',
-    " 'Real.sys.mjs',",
-    ']',
-    'if CONFIG["WIN"]:',
-    '    EXTRA_JS_MODULES += [',
-    '        "Windows.sys.mjs",',
-    '    ]'
-  );
-
-  it('matches only active values in the requested list, with either quote style', () => {
-    expect(contains(text, 'EXTRA_JS_MODULES', 'File.sys.mjs')).toBe(false);
-    expect(contains(text, 'EXTRA_JS_MODULES', 'Real.sys.mjs')).toBe(true);
-  });
-
-  it('leaves conditional lists out unless asked', () => {
-    expect(contains(text, 'EXTRA_JS_MODULES', 'Windows.sys.mjs')).toBe(false);
-    expect(contains(text, 'EXTRA_JS_MODULES', 'Windows.sys.mjs', { conditional: true })).toBe(true);
-  });
-
-  it('keeps a namespaced variable distinct from the bare one', () => {
-    const ns = 'EXTRA_JS_MODULES.ns += [\n "A.sys.mjs",\n]\n';
-    expect(contains(ns, 'EXTRA_JS_MODULES', 'A.sys.mjs')).toBe(false);
-    expect(contains(ns, 'EXTRA_JS_MODULES.ns', 'A.sys.mjs')).toBe(true);
-    expect(findMozBuildLists(ns, 'EXTRA_JS_MODULES.ns')).toHaveLength(1);
-  });
-
-  it('finds a real entry in a later or inline list', () => {
-    const css =
-      'OTHER += ["Owned.sys.mjs"]\nEXTRA_JS_MODULES += []\nEXTRA_JS_MODULES += ["Real.sys.mjs"] # retained\n';
-    expect(contains(css, 'EXTRA_JS_MODULES', 'Real.sys.mjs')).toBe(true);
-    expect(contains(css, 'EXTRA_JS_MODULES', 'Owned.sys.mjs')).toBe(false);
+  it('ignores a list that is commented out', () => {
+    const text = lines('# EXTRA_JS_MODULES += [', '# "File.sys.mjs",', '# ]', 'OTHER += ["a.mjs"]');
+    expect(parseMozBuild(text).lists.map((l) => l.variable)).toEqual(['OTHER']);
   });
 });
 
@@ -341,6 +307,7 @@ describe('mozBuildChangesInstallsOnly', () => {
       swap('BROWSER_CHROME_MANIFESTS += ["content/test/browser.toml"]\n', ''),
       true,
     ],
+    ['modules under a nested name', `${BASE}EXTRA_JS_MODULES.a.b += ["Src.sys.mjs"]\n`, true],
     ['moz-src modules', `${BASE}MOZ_SRC_FILES += ["Src.sys.mjs"]\n`, true],
     ['comments and blank lines', swap('# Header comment', '# Another comment\n\n'), true],
     ['an added compiled source', swap('["Thing.cpp"]', '["Thing.cpp", "Other.cpp"]'), false],

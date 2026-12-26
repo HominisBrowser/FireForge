@@ -108,7 +108,6 @@ describe('a pool workspace', () => {
       files: {
         'furnace.json': JSON.stringify({
           version: 1,
-          componentPrefix: 'moz-',
           custom: {
             'moz-test-chip': {
               description: 'A chip',
@@ -158,7 +157,6 @@ describe('a pool workspace', () => {
       files: {
         'furnace.json': JSON.stringify({
           version: 1,
-          componentPrefix: 'moz-',
           custom: {
             'moz-test-chip': {
               description: 'A chip',
@@ -203,7 +201,6 @@ describe('a pool workspace', () => {
         files: {
           'furnace.json': JSON.stringify({
             version: 1,
-            componentPrefix: 'moz-',
             custom: {
               'moz-test-chip': {
                 description: 'A chip',

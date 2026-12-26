@@ -5,8 +5,9 @@
  */
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
-import type { GreenSummaryRejection, HarnessVerdict, IncompleteRun } from './classify.js';
+import type { HarnessVerdict, IncompleteRun } from './classify.js';
 import { type ControlResult, describeLabels, type MutatedRun } from './control.js';
+import { clip } from './rawLog.js';
 import {
   type ChunkResult,
   dispatchReason,
@@ -19,13 +20,6 @@ import {
 /** `key=value` pairs for `ctx.out.verdict`. */
 export type VerdictFields = Record<string, string | number | undefined>;
 
-/** The note a passing dispatch carries when it overruled harness noise. */
-function passNote(verdict: HarnessVerdict): string | undefined {
-  if (verdict.kind !== 'pass') return undefined;
-  if (verdict.note === 'teardown-noise-ignored') return verdict.note;
-  return verdict.greenSummaryOverride === true ? 'exit-noise-ignored' : undefined;
-}
-
 function incompleteFields(incomplete: IncompleteRun | undefined): VerdictFields {
   if (incomplete === undefined) return {};
   return {
@@ -34,10 +28,10 @@ function incompleteFields(incomplete: IncompleteRun | undefined): VerdictFields 
       : {
           started: `${incomplete.started}/${incomplete.requested}`,
           'first-unstarted': incomplete.firstUnstarted,
-          'started-source': incomplete.startedSource,
         }),
     unfinished: incomplete.unfinished?.length,
     'app-exit': incomplete.appExit,
+    leaks: incomplete.leaks?.length,
   };
 }
 
@@ -88,7 +82,7 @@ const countsFiles = (dispatch: DispatchResult): boolean =>
  * @param result - The run
  * @param extra - Further fields: `results=`, `control=`
  */
-export function verdictFields(
+function verdictFields(
   result: TestRunResult,
   extra: VerdictFields = {}
 ): { pass: boolean; fields: VerdictFields } {
@@ -100,7 +94,7 @@ export function verdictFields(
       .filter((dispatch) => dispatch.run === index + 1)
       .every((dispatch) => dispatch.verdict.kind === 'pass')
   ).filter(Boolean).length;
-  const skipped = skippedFiles(result.dispatches).skipped.length;
+  const skipped = skippedFiles(result).skipped.length;
   const skippedTasks = result.dispatches
     .flatMap((dispatch) => dispatch.files)
     .flatMap((file) => file.skippedTasks ?? []).length;
@@ -109,9 +103,9 @@ export function verdictFields(
     reason: result.reason,
     note: startupDecides(result)
       ? 'harness-startup'
-      : single === undefined
-        ? undefined
-        : passNote(single.verdict),
+      : single?.verdict.kind === 'pass'
+        ? single.verdict.note
+        : undefined,
     port: startupDecides(result) ? result.harnessStartup?.port : undefined,
     [single !== undefined && countsFiles(single) ? 'files' : 'checks']: single?.verdict.checks,
     unexpected: single?.verdict.unexpected,
@@ -123,8 +117,14 @@ export function verdictFields(
         : undefined,
     runs: result.plan.repeat > 1 ? `${runsPassed}/${result.plan.repeat}` : undefined,
     ...incompleteFields(deciding?.verdict.incomplete),
+    continued:
+      result.dispatches.reduce(
+        (sum, dispatch) => sum + (dispatch.rest === undefined ? 0 : dispatch.paths.length),
+        0
+      ) || undefined,
     shuffle: result.plan.shuffle,
     'orphans-reaped': result.reaped > 0 ? result.reaped : undefined,
+    copy: result.copy === true ? 'yes' : undefined,
     browsers: result.chunks?.length,
     chunk: red.length > 0 ? red.map((chunk) => chunk.index).join(',') : undefined,
     'chunk-log': red[0]?.log,
@@ -151,12 +151,7 @@ function controlVerdictFields(
     pass: control.outcome === 'caught',
     fields: {
       ...base.fields,
-      reason:
-        control.outcome === 'caught'
-          ? undefined
-          : control.outcome === 'inconclusive'
-            ? 'inconclusive'
-            : `control-${control.outcome}`,
+      reason: controlReason(control.outcome),
       baseline: control.baselineFrom,
       control: control.outcome,
       via: control.via,
@@ -199,7 +194,7 @@ function redMessage(control: ControlResult): string | undefined {
  * @param error - What was thrown
  */
 export function refusalVerdict(error: unknown): VerdictFields {
-  const code = error instanceof FireForgeError ? error.code : 'internal';
+  const code = error instanceof FireForgeError ? error.code : 'unexpected-error';
   return code === 'lock-timeout' ? { reason: 'lock-timeout' } : { reason: 'preflight', note: code };
 }
 
@@ -217,12 +212,6 @@ export function refusalLines(error: unknown): string[] {
 
 /** Most reds one file lists in the results document and the lines a person reads. */
 const MAX_FAILURES_PER_FILE = 10;
-/** Longest assertion or message kept in either, in characters. */
-const MAX_FAILURE_TEXT = 400;
-
-function clip(text: string): string {
-  return text.length <= MAX_FAILURE_TEXT ? text : `${text.slice(0, MAX_FAILURE_TEXT)}…`;
-}
 
 /** One file's reds, each clipped, and how many were left out. */
 function boundedFailures(file: FileResult): {
@@ -250,9 +239,6 @@ function verdictJson(verdict: HarnessVerdict): JsonObject {
       ? {}
       : { failureBlocks: verdict.failureBlocks.map(clip) }),
     ...(verdict.note === undefined ? {} : { note: verdict.note }),
-    ...(verdict.greenSummaryRejected === undefined
-      ? {}
-      : { greenSummaryRejected: { ...verdict.greenSummaryRejected } }),
     ...(verdict.incomplete === undefined ? {} : { incomplete: { ...verdict.incomplete } }),
   };
 }
@@ -264,6 +250,7 @@ function verdictJson(verdict: HarnessVerdict): JsonObject {
  */
 function resultsDocument(result: TestRunResult): JsonObject {
   const files = result.dispatches.flatMap((dispatch) => dispatch.files);
+  const { leftOut } = result.plan;
   return {
     verdict: result.pass ? 'pass' : 'fail',
     pass: result.pass,
@@ -271,6 +258,7 @@ function resultsDocument(result: TestRunResult): JsonObject {
     log: result.log,
     tree: result.tree,
     tests: result.plan.tests.map((test) => ({ ...test })),
+    ...(leftOut === undefined ? {} : { leftOut }),
     ...(result.chunks === undefined
       ? {}
       : { chunks: result.chunks.map((chunk) => ({ ...chunk })) }),
@@ -278,6 +266,7 @@ function resultsDocument(result: TestRunResult): JsonObject {
       run: dispatch.run,
       index: dispatch.index,
       ...(dispatch.chunk === undefined ? {} : { chunk: dispatch.chunk }),
+      ...(dispatch.rest === undefined ? {} : { rest: dispatch.rest }),
       suite: dispatch.suite,
       paths: dispatch.paths,
       exitCode: dispatch.exitCode,
@@ -295,11 +284,11 @@ function resultsDocument(result: TestRunResult): JsonObject {
       };
     }),
     summary: {
-      files: files.filter((file) => file.planned).length,
+      files: files.filter((file) => file.planned).length + (leftOut?.length ?? 0),
       passed: files.filter(
         (file) => file.planned && file.finished && !file.unexpected && !file.skipped
       ).length,
-      skipped: skippedFiles(result.dispatches).skipped.length,
+      skipped: skippedFiles(result).skipped.length,
       skippedTasks: files.flatMap((file) => file.skippedTasks ?? []).length,
       failed: files.filter((file) => file.finished && file.unexpected).length,
       unfinished: files.filter((file) => file.started && !file.finished).length,
@@ -355,26 +344,7 @@ export async function writeResults(path: string, document: JsonObject): Promise<
   await writeJson(path, { schemaVersion: RESULTS_SCHEMA_VERSION, ...document });
 }
 
-/** Why a green-looking summary was refused. */
-function greenSummaryRejectedMessage(rejection: GreenSummaryRejection, exitCode: number): string {
-  const evidence = [
-    ...(rejection.crashLine === undefined ? [] : [`  - crash evidence: ${rejection.crashLine}`]),
-    ...(rejection.exitEvidence === undefined ? [] : [`  - ${rejection.exitEvidence}`]),
-    ...(rejection.neverStarted.length === 0
-      ? []
-      : [`  - requested test file(s) that never started: ${rejection.neverStarted.join(', ')}`]),
-    ...(rejection.neverEnded.length === 0
-      ? []
-      : [`  - test file(s) that started but never finished: ${rejection.neverEnded.join(', ')}`]),
-  ];
-  return (
-    `mach exited ${exitCode} and the embedded suite summary looks green, but it was NOT treated as a pass:\n` +
-    `${evidence.join('\n')}\n` +
-    'A run cut short by a crash or truncation under-reports: its counts cover only the files that ran before it died.'
-  );
-}
-
-/** Why a would-be pass was failed by the completeness veto. */
+/** What besides its red tests stands against a run. */
 function incompleteRunMessage(evidence: IncompleteRun): string {
   const lines = [
     ...(evidence.firstUnstarted === undefined
@@ -392,12 +362,11 @@ function incompleteRunMessage(evidence: IncompleteRun): string {
     ...(evidence.shutdownLine === undefined
       ? []
       : [`  - the browser shut down in the middle of a test: ${evidence.shutdownLine}`]),
-    ...(evidence.appExit === undefined ? [] : [`  - the browser died of ${evidence.appExit}`]),
-    ...(evidence.unexpected === undefined
-      ? []
-      : [`  - the suite reported ${evidence.unexpected} unexpected result(s)`]),
+    ...(evidence.crashLine === undefined ? [] : [`  - the browser crashed: ${evidence.crashLine}`]),
+    ...(evidence.leaks ?? []).map((leak) => `  - ${leak}`),
+    ...(evidence.exitEvidence === undefined ? [] : [`  - ${evidence.exitEvidence}`]),
   ];
-  return `The run is incomplete and was NOT treated as a pass:\n${lines.join('\n')}`;
+  return `Besides its tests, this stands against the run:\n${lines.join('\n')}`;
 }
 
 /** What a recognized harness failure was, once its retries were spent or a test had started. */
@@ -497,11 +466,8 @@ function dispatchLines(dispatch: DispatchResult, label: string): string[] {
     }
   }
   if (dispatch.silentSegfault) lines.push(silentSegfaultMessage(dispatch.exitCode));
-  else if (verdict.kind === 'crash') lines.push(crashMessage(verdict, dispatch.attempts));
+  else if (verdict.signature !== undefined) lines.push(crashMessage(verdict, dispatch.attempts));
   else if (verdict.kind === 'no-tests') lines.push(noTestsMessage(dispatch));
-  if (verdict.greenSummaryRejected !== undefined) {
-    lines.push(greenSummaryRejectedMessage(verdict.greenSummaryRejected, dispatch.exitCode));
-  }
   if (verdict.incomplete !== undefined && reason !== undefined)
     lines.push(incompleteRunMessage(verdict.incomplete));
   if (
@@ -533,7 +499,9 @@ function renderRun(result: TestRunResult): string[] {
         : `${dispatch.paths.length} ${dispatch.suite} files`;
     const where = result.plan.repeat > 1 ? `run ${dispatch.run}, ` : '';
     const chunk = dispatch.chunk === undefined ? '' : `chunk ${dispatch.chunk}, `;
-    lines.push(...dispatchLines(dispatch, `${chunk}${where}${files}`));
+    const rest =
+      dispatch.rest === undefined ? '' : 'in a new browser, as the one before never started it: ';
+    lines.push(...dispatchLines(dispatch, `${chunk}${where}${rest}${files}`));
   }
   for (const chunk of redChunks(result)) {
     const why =
@@ -542,12 +510,15 @@ function renderRun(result: TestRunResult): string[] {
         : `reason=${chunk.reason ?? ''}`;
     lines.push(`Chunk ${chunk.index} did not pass (${why}); its output alone is ${chunk.log}`);
   }
-  const { skipped, all } = skippedFiles(result.dispatches);
+  const { skipped, all } = skippedFiles(result);
   if (skipped.length > 0) {
     lines.push(
-      `${all ? 'No requested test ran: the' : 'The'} harness skipped ${all ? 'every requested file' : `${skipped.length} requested file(s)`} ` +
+      `${all ? 'No requested test ran: every requested file was' : `${skipped.length} requested file(s) were`} skipped ` +
         `(a condition of the manifest holds for this run, or every test task was skipped), so none of their test tasks ran: ${skipped.join(', ')}`
     );
+  }
+  if (result.plan.leftOut !== undefined) {
+    lines.push(`${result.plan.leftOut.length} of them need a window: --headed runs them.`);
   }
   if (result.engineMoved !== undefined) {
     lines.push(
@@ -613,27 +584,35 @@ const CONTROL_OUTCOMES: Readonly<
   },
 };
 
-/** What a control outcome tells a person, adjusted for crash-expecting controls. */
-function controlOutcomeInfo(control: ControlResult): {
-  line: (why: string) => string;
-  exitCode?: ExitCode;
-  message?: string;
-  hint?: string;
-} {
-  if (control.expectCrash === true) {
-    if (control.outcome === 'caught') {
-      return { line: () => 'Negative control caught: the mutated run crashed as expected.' };
-    }
-    if (control.outcome === 'wrong-red') {
-      return {
-        line: (why) => `Negative control FAILED, did not crash as expected: ${why}`,
-        exitCode: ExitCode.BUILD_ERROR,
-        message: 'The negative control went red without crashing as expected',
-        hint: 'Ensure the mutation triggers a process crash (not a timeout or assertion failure), or switch from --expect-crash to --expect <label>.',
-      };
-    }
-  }
-  return CONTROL_OUTCOMES[control.outcome];
+/**
+ * The `reason=` of a control's verdict line, absent for a caught one.
+ *
+ * @param outcome - The outcome
+ */
+export const controlReason = (outcome: ControlResult['outcome']): string | undefined =>
+  outcome === 'caught'
+    ? undefined
+    : outcome === 'inconclusive'
+      ? 'inconclusive'
+      : `control-${outcome}`;
+
+/**
+ * What a control ends the command with, absent for a caught one: exit 5
+ * (`control-<outcome>`), or 14 when it was inconclusive.
+ *
+ * @param control - The outcome, and why
+ */
+export function controlFailure({
+  outcome,
+  why = '',
+}: Pick<ControlResult, 'outcome' | 'why'>): FireForgeError | undefined {
+  const { exitCode, message = '', hint } = CONTROL_OUTCOMES[outcome];
+  if (exitCode === undefined) return undefined;
+  const detail = outcome === 'missed' ? '' : `: ${why}`;
+  return new FireForgeError(`control-${outcome}`, `${message}${detail}.`, {
+    exitCode,
+    ...(hint === undefined ? {} : { hint }),
+  });
 }
 
 /**
@@ -679,7 +658,11 @@ function renderControl(control: ControlResult): string[] {
         ]
       : []),
   ];
-  return [...runs, ...furtherReds(control), controlOutcomeInfo(control).line(control.why ?? '')];
+  return [
+    ...runs,
+    ...furtherReds(control),
+    CONTROL_OUTCOMES[control.outcome].line(control.why ?? ''),
+  ];
 }
 
 /** Everything a command reports about a finished run or control. */
@@ -761,15 +744,7 @@ export function runReport(result: TestRunResult, extra: VerdictFields = {}): Tes
  */
 export function controlReport(control: ControlResult, extra: VerdictFields = {}): TestReport {
   const { pass, fields } = controlVerdictFields(control, extra);
-  const { exitCode, message, hint } = controlOutcomeInfo(control);
-  const detail = control.outcome === 'missed' ? '' : `: ${control.why ?? ''}`;
-  const failure =
-    exitCode === undefined
-      ? undefined
-      : new FireForgeError(`control-${control.outcome}`, `${message ?? ''}${detail}.`, {
-          exitCode,
-          ...(hint === undefined ? {} : { hint }),
-        });
+  const failure = controlFailure(control);
   return {
     lines: renderControl(control),
     document: controlDocument(control),
@@ -797,7 +772,12 @@ export function heldReport(held: MutatedRun, extra: VerdictFields = {}): TestRep
       ? 'inconclusive'
       : 'not-held';
   const fields = { ...report.fields, control, 'control-restore-build': restoreBuild };
-  const document = { ...report.document, control };
+  const document = {
+    ...report.document,
+    ...(control === 'not-held' ? { reason: 'control-not-held' } : {}),
+    control,
+    ...(restoreBuild === undefined ? {} : { restoreBuild }),
+  };
   if (control !== 'not-held') {
     const lines = run.pass ? ['The tests stayed green with the diff applied.'] : [];
     return { ...report, lines: [...report.lines, ...lines], document, fields };

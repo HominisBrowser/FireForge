@@ -4,33 +4,24 @@
  * a lane whose paths the change does not match, and the entries declared
  * deep, with the deep ref and what makes a deep run owed.
  */
-import { readFile, rm } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { packageName } from '../cli/version.js';
+import { recordDeepFailure } from '../check/gateDeep.js';
+import { redStore } from '../check/gatePasses.js';
+import { packageName, packageVersion, proofSemanticsVersion } from '../cli/version.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import {
-  makeEngineProject,
-  makeSourceProject,
-  seedPristine,
-  useMachSandbox,
-} from '../testing/engine.js';
-import { type MachScript, readMachLog } from '../testing/firefox.js';
+import { cliJson as json, type CliResult } from '../testing/cli.js';
+import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
+import type { MachScript } from '../testing/firefox.js';
+import { harness, refAt, tests, useGateHost, verdict } from '../testing/gate.js';
 import { commitAll, git, gitBytes, initRepo } from '../testing/git.js';
-import {
-  harnessScript,
-  TEST_ENGINE_FILES,
-  TEST_PATHS,
-  writeScriptMutation,
-} from '../testing/harness.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { TEST_ENGINE_FILES, TEST_PATHS, writeScriptMutation } from '../testing/harness.js';
+import { writeTree } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const VERIFIED = 'refs/fireforge/verified';
@@ -38,27 +29,24 @@ const DEEP = 'refs/fireforge/deep';
 const STATE = 'refs/fireforge/deep-state';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** A run of one native test, which passes. */
+const NATIVE: MachScript = {
+  rawLog: [
+    { action: 'suite_start', source: 'gtest', name: 'gtest', tests: {} },
+    { action: 'test_start', test: 'Layers.Clip' },
+    { action: 'test_end', test: 'Layers.Clip', status: 'PASS' },
+    { action: 'suite_end', source: 'gtest' },
+  ],
+};
+
 type Project = { root: string; engine: string };
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
-
-const refAt = async (project: { root: string }, ref: string): Promise<string> =>
-  (await git(project.root, ['rev-parse', '--verify', '--quiet', ref]).catch(() => '')).trim();
-
-const harness = (reds: Readonly<Record<string, string>> = {}): MachScript => ({
-  byArg: { [A]: harnessScript([A], reds), [B]: harnessScript([B], reds) },
-});
 
 /** A committed patch-mode project on the downloaded pin. */
 async function patchProject(gate: Record<string, unknown>): Promise<Project> {
   await seedPristine(host(), {
     ...TEST_ENGINE_FILES,
     '.mach-state/script-mochitest.json': JSON.stringify(harness()),
+    '.mach-state/script-gtest.json': JSON.stringify(NATIVE),
   });
   const project = await makeEngineProject(dir(), {
     config: { test: { mochitestPorts: 'auto' }, gate },
@@ -89,11 +77,6 @@ async function reconfigure(
   return commit(project, { 'fireforge.json': JSON.stringify(config), ...files });
 }
 
-const tests = async (engine: string): Promise<string[]> =>
-  (await readMachLog(engine)).flatMap((call) =>
-    (call.args[0] === 'mochitest' ? [A, B] : []).filter((file) => call.args.includes(file))
-  );
-
 /** The tests a command ran, by the calls the stand-in logged while it did. */
 async function ranBy(
   project: Project,
@@ -108,6 +91,8 @@ type Left = { id: string; state: string; why: string };
 const notRun = (result: CliResult): Left[] => json(result)['notRun'] as Left[];
 const ids = (result: CliResult): string[] =>
   (json(result)['entries'] as { id: string }[]).map((entry) => entry.id);
+const entryOf = (result: CliResult, id: string): Record<string, unknown> | undefined =>
+  (json(result)['entries'] as Record<string, unknown>[]).find((entry) => entry['id'] === id);
 
 describe('fireforge gate and the paths of a lane', () => {
   const LANES = [
@@ -180,7 +165,9 @@ describe('fireforge gate and the paths of a lane', () => {
   it('runs every lane when asked, when fireforge.json or the pinned FireForge changed, and after a rewrite', async () => {
     const project = await patchProject({ lanes: LANES, documents: ['docs/**'] });
     const start = await commit(project, {
-      'package.json': JSON.stringify({ devDependencies: { [await packageName()]: '1.0.0' } }),
+      'package.json': JSON.stringify({
+        devDependencies: { [await packageName()]: await packageVersion() },
+      }),
     });
     expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
 
@@ -198,6 +185,15 @@ describe('fireforge gate and the paths of a lane', () => {
     );
     expect(json(documents)).toMatchObject({ basis: 'run', outcome: 'verified' });
     expect(documentsRan).toEqual([A, B]);
+
+    // At a verified commit it runs the lanes that were left out there.
+    await commit(project, { 'tools/again.mjs': 'export {};\n' });
+    expect((await ranBy(project, () => cli(project, 'gate')))[1]).toEqual([B]);
+    const [verified, verifiedRan] = await ranBy(project, () =>
+      cli(project, 'gate', '--all-lanes', '--json')
+    );
+    expect(json(verified)).toMatchObject({ basis: 'run', outcome: 'verified', notRun: [] });
+    expect(verifiedRan).toEqual([A]);
 
     // A change to the gate's own declaration reaches every lane.
     await reconfigure(
@@ -222,7 +218,9 @@ describe('fireforge gate and the paths of a lane', () => {
 
     // The FireForge the project pins.
     await commit(project, {
-      'package.json': JSON.stringify({ devDependencies: { [await packageName()]: '1.1.0' } }),
+      'package.json': JSON.stringify({
+        devDependencies: { [await packageName()]: `^${await packageVersion()}` },
+      }),
     });
     const pinned = json(await cli(project, 'gate', 'status', '--json'));
     expect(pinned['lanes']).toMatchObject([
@@ -283,7 +281,7 @@ describe('fireforge gate and the paths of a lane', () => {
     );
     const [added, addedRan] = await ranBy(project, () => cli(project, 'gate', '--json'));
     expect(json(added)).toMatchObject({ outcome: 'pending', basis: 'run', pending: ['wording'] });
-    expect(ids(added)).toEqual(['check', 'build', 'lane:b', 'control:guard']);
+    expect(ids(added)).toEqual(['check', 'build', 'lane:b']);
     expect(notRun(added)).toMatchObject([{ id: 'lane:a', state: 'not-owed' }]);
     expect(addedRan).not.toContain(A);
 
@@ -344,6 +342,15 @@ describe('fireforge gate and the tests of a lane with paths', () => {
         },
       },
     });
+    await writeTree(
+      project.root,
+      Object.fromEntries(
+        Object.entries(TEST_ENGINE_FILES)
+          .filter(([path]) => path.startsWith('browser/'))
+          .map(([path, text]) => [`src/${path}`, text])
+      )
+    );
+    await commitAll(project.root, 'the tests');
     expect(json(await cli(project, 'gate', '--lane', 'a', '--json'))).toMatchObject({ pass: true });
     await git(project.root, ['update-ref', VERIFIED, 'HEAD']);
     const lanes = async (): Promise<unknown> =>
@@ -407,16 +414,10 @@ describe('fireforge gate and the tests of a lane declared with engine/', () => {
 
 describe('fireforge gate and the deep run', () => {
   const SLOW = { id: 'slow', files: [B], deep: true };
-  const GUARD = {
-    id: 'guard',
-    diff: 'tools/guard.diff',
-    test: A,
-    assertions: ['the guard holds'],
-    deep: true,
-  };
+  const GUARD = { id: 'guard', diff: 'tools/guard.diff', test: A, assertions: ['the guard holds'] };
   const LANE_A = { id: 'a', files: [A] };
 
-  /** A project with a landing lane, a deep lane and a deep control, committed with the control's diff. */
+  /** A project with a landing lane, a deep lane and a control, committed with the control's diff. */
   async function deepProject(gate: Record<string, unknown> = {}): Promise<Project> {
     const project = await patchProject({ lanes: [LANE_A, SLOW], controls: [GUARD], ...gate });
     await writeTree(project.root, { 'tools/.keep': '' });
@@ -426,7 +427,7 @@ describe('fireforge gate and the deep run', () => {
       harness({ [A]: 'the guard holds' }),
       join(project.root, 'tools/guard.diff')
     );
-    await commitAll(project.root, 'a deep control');
+    await commitAll(project.root, 'a control');
     return project;
   }
 
@@ -457,7 +458,7 @@ describe('fireforge gate and the deep run', () => {
     await git(project.root, ['update-ref', STATE, blob]);
   }
 
-  it('leaves deep entries out of a landing gate, runs them with --deep and then moves the deep ref', async () => {
+  it('leaves deep entries and controls out of a landing gate, runs them with --deep and then moves the deep ref', async () => {
     const project = await deepProject();
     const head = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
     const [landing, landingRan] = await ranBy(project, () => cli(project, 'gate', '--json'));
@@ -467,12 +468,13 @@ describe('fireforge gate and the deep run', () => {
       deep: { ran: false, commit: null },
     });
     expect(ids(landing)).toEqual(['check', 'build', 'lane:a']);
-    expect(notRun(landing)).toMatchObject([
-      { id: 'lane:slow', state: 'deep' },
-      { id: 'control:guard', state: 'deep' },
-    ]);
+    expect(notRun(landing)).toMatchObject([{ id: 'lane:slow', state: 'deep' }]);
     expect(landingRan).toEqual([A]);
-    expect(landing.stderr).toContain('2 deep entries are left to "fireforge gate --deep".');
+    expect(landing.stderr).toContain('1 deep entry is left to "fireforge gate --deep".');
+    expect(landing.stderr).toContain(
+      '1 negative control(s) are left to "fireforge gate --deep", which runs those that are owed a run.'
+    );
+    expect(json(landing)['owed']).toMatchObject([{ id: 'guard', reason: 'never-run' }]);
     expect(await refAt(project, VERIFIED)).toBe(head);
     expect(await refAt(project, DEEP)).toBe('');
 
@@ -512,7 +514,7 @@ describe('fireforge gate and the deep run', () => {
     const text = await cli(project, 'gate');
     expect(text.stdout).toMatch(/^lane:slow +deep +a landing gate leaves it to/m);
     expect(verdict(text)).toBe(
-      `FIREFORGE-VERDICT: PASS result=verified commit=${next} deep-left=2`
+      `FIREFORGE-VERDICT: PASS result=verified commit=${next} deep-left=1`
     );
     expect(await refAt(project, DEEP)).toBe(head);
     expect(await deepOf(project)).toMatchObject({ commit: head, ahead: 1, owed: false });
@@ -537,7 +539,7 @@ describe('fireforge gate and the deep run', () => {
     expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
     expect(await refAt(project, DEEP)).toBe(first);
 
-    // A deep control that no longer catches its mutation fails the deep run, and only that.
+    // A control that no longer catches its mutation fails the deep run, and only that.
     await writeScriptMutation(
       project.engine,
       'mochitest',
@@ -573,7 +575,9 @@ describe('fireforge gate and the deep run', () => {
   it('finds a deep run owed by each thing gate.deep declares', async () => {
     const project = await deepProject({ deep: { paths: ['tools/deep/**'], commits: 2, days: 30 } });
     const first = await commit(project, {
-      'package.json': JSON.stringify({ devDependencies: { [await packageName()]: '1.0.0' } }),
+      'package.json': JSON.stringify({
+        devDependencies: { [await packageName()]: await packageVersion() },
+      }),
     });
 
     // With gate.deep declared, a repository whose deep entries never ran owes a deep run.
@@ -620,25 +624,277 @@ describe('fireforge gate and the deep run', () => {
     const passed = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
     expect(await reasons(project)).toEqual([]);
 
-    // A pass older than allowed.
+    // A pass older than allowed: at its own commit there is nothing newer to prove, and past it there is.
     await keepState(project, {
       passed: { commit: passed, at: new Date(Date.now() - 40 * DAY_MS).toISOString() },
     });
+    expect(await deepOf(project)).toMatchObject({ owed: false, reasons: [] });
+    await commit(project, { 'tools/four.mjs': 'export {};\n' });
     const old = await deepOf(project);
     expect(old.reasons.map((entry) => entry.reason)).toEqual(['days']);
     expect(old.ageDays).toBeGreaterThan(39);
+    await git(project.root, ['reset', '--quiet', '--hard', passed]);
     await keepState(project, { passed: { commit: passed, at: new Date().toISOString() } });
     expect(await reasons(project)).toEqual([]);
 
     // The FireForge the project pins, and the pinned Firefox.
     await commit(project, {
-      'package.json': JSON.stringify({ devDependencies: { [await packageName()]: '1.1.0' } }),
+      'package.json': JSON.stringify({
+        devDependencies: { [await packageName()]: `^${await packageVersion()}` },
+      }),
     });
     expect(await reasons(project)).toEqual(['fireforge']);
     await reconfigure(project, (config) => {
       config['firefox'] = { ...(config['firefox'] as object), version: '999.0esr' };
     });
     expect(await reasons(project)).toEqual(['pin', 'fireforge']);
+  }, 400_000);
+
+  it('runs a deep lane that was red since the last deep pass, whatever its paths say', async () => {
+    const project = await deepProject({
+      lanes: [
+        LANE_A,
+        { ...SLOW, paths: ['tools/slow/**'], validate: { command: ['node', 'tools/judge.mjs'] } },
+      ],
+      deep: {},
+    });
+    await commit(project, {
+      'tools/judge.mjs':
+        'import { existsSync } from "node:fs";\nprocess.exit(existsSync(".fireforge/slow") ? 1 : 0);\n',
+    });
+    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
+    const red = async (on: boolean): Promise<void> => {
+      const path = join(project.root, '.fireforge', 'slow');
+      await (on ? writeFile(path, '') : rm(path));
+    };
+    const slowDeep = async (): Promise<unknown> => {
+      const deep = await cli(project, 'gate', '--deep', '--json');
+      return entryOf(deep, 'lane:slow')?.['status'];
+    };
+
+    // In a feedback run at the commit that passed: a landing gate is not concerned, a deep run is owed.
+    const head = await refAt(project, 'HEAD');
+    await red(true);
+    expect((await cli(project, 'gate', '--lane', 'slow')).exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ basis: 'already-verified' });
+    expect(await deepOf(project)).toMatchObject({
+      owed: true,
+      reasons: [
+        {
+          reason: 'failed',
+          detail: `lane:slow: it was red at ${head.slice(0, 12)} and has not passed since`,
+        },
+      ],
+    });
+    expect(await slowDeep()).toBe('fail');
+    await red(false);
+    expect(await slowDeep()).toBe('pass');
+    expect(await deepOf(project)).toMatchObject({ owed: false, reasons: [] });
+
+    // In a deep run asked for every lane, of a commit that changes nothing the lane is about.
+    await commit(project, { 'tools/five.mjs': 'export {};\n' });
+    await red(true);
+    const every = await cli(project, 'gate', '--deep', '--all-lanes', '--json');
+    expect(entryOf(every, 'lane:slow')).toMatchObject({ status: 'fail' });
+    expect(await slowDeep()).toBe('fail');
+    expect(await refAt(project, DEEP)).toBe(head);
+    await red(false);
+    expect(await slowDeep()).toBe('pass');
+    expect(await refAt(project, DEEP)).toBe(await refAt(project, 'HEAD'));
+  }, 400_000);
+
+  it('has something to run at a commit a deep run passed once an entry of it was red again', async () => {
+    const project = await deepProject({
+      lanes: [LANE_A, { ...SLOW, validate: { command: ['node', 'tools/slow.mjs'] } }],
+      deep: {},
+    });
+    const head = await commit(project, {
+      'tools/slow.mjs':
+        'import { existsSync } from "node:fs";\nprocess.exit(existsSync(".fireforge/slow") ? 1 : 0);\n',
+    });
+    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
+    const release = async (): Promise<{ owed: boolean; controls: string[] }> => {
+      const status = json(await cli(project, 'gate', 'status', '--json'));
+      return {
+        owed: (status['deep'] as Deep).owed,
+        controls: (status['controls'] as { id: string; reason: string }[]).map(
+          ({ id, reason }) => `${id}:${reason}`
+        ),
+      };
+    };
+    expect(await release()).toEqual({ owed: false, controls: [] });
+
+    // The control did not catch its mutation in a later run on the same tree.
+    const records = join(project.root, '.fireforge/gate/controls.json');
+    const kept = JSON.parse(await readFile(records, 'utf8')) as { runs: object[] };
+    const later = new Date(Date.now()).toISOString();
+    kept.runs.push({ ...kept.runs.at(-1), at: later, outcome: 'missed' });
+    await writeFile(records, JSON.stringify(kept));
+    expect(await release()).toEqual({ owed: false, controls: ['guard:missed'] });
+    const control = await cli(project, 'gate', '--deep', '--json');
+    expect(json(control)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(entryOf(control, 'control:guard')).toMatchObject({ status: 'pass', control: 'caught' });
+    expect(entryOf(control, 'control:guard')).not.toHaveProperty('reused');
+    expect(await release()).toEqual({ owed: false, controls: [] });
+
+    // A deep lane that is red in a run made anew, once the record of the one that passed is gone.
+    await writeFile(join(project.root, '.fireforge', 'slow'), '');
+    await rm(join(project.root, '.fireforge', 'gate', head), { recursive: true });
+    const red = await cli(project, 'gate', '--deep', '--all-controls');
+    expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(await refAt(project, DEEP)).toBe(head);
+    expect((await deepOf(project)).reasons).toEqual([
+      {
+        reason: 'failed',
+        detail: `the last deep run, of ${head.slice(0, 12)}, was red: lane:slow`,
+      },
+    ]);
+    await rm(join(project.root, '.fireforge', 'slow'));
+    expect(json(await cli(project, 'gate', '--deep', '--json'))).toMatchObject({
+      outcome: 'verified',
+      basis: 'run',
+    });
+    expect(await release()).toEqual({ owed: false, controls: [] });
+    expect(json(await cli(project, 'gate', '--deep', '--json'))).toMatchObject({
+      basis: 'already-verified',
+    });
+  }, 400_000);
+
+  it('takes no pass from before another deep run was red on the entry', async () => {
+    const project = await deepProject({ gtest: [{ id: 'layers', filters: ['Layers.*'] }] });
+    expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
+    const commit = await refAt(project, 'HEAD');
+    /** What a deep run of the commit in another checkout leaves when it is red. */
+    const redElsewhere = (...entries: string[]): Promise<void> =>
+      recordDeepFailure({ repository: project.root, commit, tree: '' }, entries);
+    const deep = async (): Promise<CliResult> => cli(project, 'gate', '--deep', '--json');
+
+    // The landing gate passed both, and one of them was red since.
+    await redElsewhere('gtest:layers');
+    const continued = await deep();
+    expect(json(continued)).toMatchObject({
+      outcome: 'verified',
+      resume: { reused: ['lane:a'] },
+    });
+    expect(entryOf(continued, 'control:guard')).toMatchObject({ control: 'caught' });
+
+    // Neither does the recorded result of a deep run answer, nor the proof its control left.
+    await redElsewhere('gtest:layers', 'control:guard');
+    const again = await deep();
+    expect(json(again)).toMatchObject({
+      outcome: 'verified',
+      basis: 'run',
+      resume: { reused: ['lane:a', 'lane:slow'] },
+    });
+    expect(entryOf(again, 'control:guard')).not.toHaveProperty('carried');
+    expect(json(await deep())).toMatchObject({ basis: 'already-verified' });
+
+    // While the record cannot be read, any entry may have been red.
+    const blob = await gitBytes(project.root, ['hash-object', '-w', '--stdin'], 'not a record');
+    const unreadDeep = async (): Promise<{ stderr: string; taken: unknown[] }> => {
+      await git(project.root, ['update-ref', STATE, blob.toString().trim()]);
+      const unread = await deep();
+      expect(json(unread)).toMatchObject({ outcome: 'verified', basis: 'run' });
+      const taken = (json(unread)['entries'] as Record<string, unknown>[]).filter(
+        (entry) => entry['reused'] === true || 'carried' in entry || 'stood' in entry
+      );
+      return { stderr: unread.stderr, taken: taken.map((entry) => entry['id']) };
+    };
+    expect((await unreadDeep()).taken).toEqual([]);
+    expect(json(await deep())).toMatchObject({ basis: 'already-verified' });
+    // Nor does the recorded pass of a lane stand on a later commit: its red may be in that record alone.
+    await git(project.root, ['commit', '--allow-empty', '-m', 'later']);
+    const later = await unreadDeep();
+    expect(later.taken).toEqual([]);
+    expect(later.stderr).toContain('so this gate takes nothing from an earlier run');
+  }, 400_000);
+
+  it('goes by the later of two reds of a lane when only one is recorded as that of a lane', async () => {
+    const project = await deepProject({ controls: [] });
+    const [commit, tree] = [await refAt(project, 'HEAD'), await refAt(project, 'HEAD^{tree}')];
+    const head = { repository: project.root, commit, tree };
+    await recordDeepFailure(head, ['lane:a'], ['lane:a']);
+    expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
+    const made = {
+      tool: await proofSemanticsVersion(),
+      platform: process.platform,
+      arch: process.arch,
+    };
+    const red = { commit, tree, ...made, at: new Date().toISOString() };
+    await redStore.merge(project.root, { 'lane:a': [red] });
+    const [deep, ran] = await ranBy(project, () => cli(project, 'gate', '--deep', '--json'));
+    expect(json(deep)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(ran.sort()).toEqual([A, B].sort());
+  }, 400_000);
+
+  it('runs a lane anew at its commit once the pass that answered a red is no longer kept', async () => {
+    const project = await deepProject({ deep: {}, controls: [] });
+    // Reds of a FireForge with other rules, in which no pass of this one is noted.
+    const made = { tool: 'other', platform: process.platform, arch: process.arch };
+    const redAtHead = async (id: string): Promise<void> => {
+      const [commit, tree] = [await refAt(project, 'HEAD'), await refAt(project, 'HEAD^{tree}')];
+      const red = { commit, tree, ...made, at: new Date().toISOString() };
+      await redStore.merge(project.root, { [id]: [red] });
+    };
+    await redAtHead('lane:a');
+    await commit(project, { 'tools/later.mjs': 'export {};\n' });
+    await redAtHead('lane:slow');
+    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await reasons(project)).toEqual([]);
+    await git(project.root, ['update-ref', '-d', 'refs/fireforge/passes']);
+    expect(await reasons(project)).toEqual(['failed']);
+    // The recorded result holds the passes, but would leave the lanes owed.
+    const [deep, ran] = await ranBy(project, () => cli(project, 'gate', '--deep', '--json'));
+    expect(json(deep)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(ran.sort()).toEqual([A, B].sort());
+    expect(await reasons(project)).toEqual([]);
+    expect(json(await cli(project, 'gate', '--json'))).toMatchObject({ basis: 'already-verified' });
+  }, 400_000);
+
+  it('takes the recorded result of a lane that stood in it on a pass from after its red', async () => {
+    const project = await deepProject({
+      controls: [],
+      acceptance: [{ id: 'look', reason: 'A person looks.', evidence: ['lane:slow'] }],
+    });
+    const [commit, tree] = [await refAt(project, 'HEAD'), await refAt(project, 'HEAD^{tree}')];
+    await recordDeepFailure({ repository: project.root, commit, tree }, ['lane:a'], ['lane:a']);
+    expect((await cli(project, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.SUCCESS);
+    const deep = await cli(project, 'gate', '--deep', '--json');
+    expect(json(deep)).toMatchObject({ outcome: 'pending' });
+    expect(entryOf(deep, 'lane:a')?.['stood']).toBeDefined();
+    const accepted = await cli(project, 'gate', 'accept', 'look', '--note', 'seen');
+    expect(accepted.exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(await cli(project, 'gate', '--deep', '--json'))).toMatchObject({
+      outcome: 'verified',
+      basis: 'recorded',
+    });
+  }, 400_000);
+
+  it('answers a red deep run with a new one, also once the lane it was red on has passed again', async () => {
+    const project = await deepProject({ deep: {} });
+    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
+    // A deep run in another checkout was red on the lane, which then passed there by itself.
+    const [commit, tree] = [await refAt(project, 'HEAD'), await refAt(project, 'HEAD^{tree}')];
+    const head = { repository: project.root, commit, tree };
+    const red = {
+      commit,
+      tree,
+      tool: await proofSemanticsVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      at: new Date().toISOString(),
+    };
+    await redStore.merge(project.root, { 'lane:slow': [red] });
+    await recordDeepFailure(head, ['lane:slow']);
+    expect((await cli(project, 'gate', '--lane', 'slow')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await reasons(project)).toEqual(['failed']);
+    const deep = await cli(project, 'gate', '--deep', '--json');
+    expect(json(deep)).toMatchObject({
+      outcome: 'verified',
+      basis: 'run',
+      resume: { reused: ['lane:a', 'lane:slow'] },
+    });
+    expect(await reasons(project)).toEqual([]);
   }, 400_000);
 
   it('judges the paths of a deep lane against the last deep pass, not the verified commit', async () => {
@@ -684,6 +940,8 @@ describe('fireforge gate and the deep run', () => {
         why: expect.stringContaining('lane:slow, which only a deep run runs') as string,
       },
     ]);
+    const early = await cli(project, 'gate', 'accept', 'budget', '--note', 'not seen');
+    expect(early.stderr).toContain('Run "fireforge gate --deep" here first');
 
     const deep = await cli(project, 'gate', '--deep', '--json');
     expect(json(deep)).toMatchObject({
@@ -692,9 +950,8 @@ describe('fireforge gate and the deep run', () => {
       deep: { ran: true },
     });
     expect(await refAt(project, DEEP)).toBe('');
-    expect(
-      (await cli(project, 'gate', 'accept', 'budget', '--note', 'within budget')).exitCode
-    ).toBe(ExitCode.SUCCESS);
+    const accepted = await cli(project, 'gate', 'accept', 'budget', '--note', 'within budget');
+    expect(accepted.stdout).toContain('run "fireforge gate --deep" to move the verified and the');
     // The recorded deep pass stands, whichever way the gate is asked, and moves both refs.
     const moved = await cli(project, 'gate', '--json');
     expect(json(moved)).toMatchObject({ basis: 'already-verified' });
@@ -741,13 +998,13 @@ describe('fireforge gate and the deep run', () => {
     const deep = await cli(project, 'gate', '--deep', '--json');
     expect(json(deep)).toMatchObject({ outcome: 'pending', pending: ['budget'] });
     expect(await refAt(project, DEEP)).toBe(passed);
-    expect(
-      (await cli(project, 'gate', 'accept', 'budget', '--note', 'ui.ts looked at')).exitCode
-    ).toBe(ExitCode.SUCCESS);
-    expect(json(await cli(project, 'gate', '--deep', '--json'))).toMatchObject({
-      outcome: 'verified',
-      deep: { ran: true, commit: changed },
+    // The gate of --verify is a deep run again: no other moves the deep ref at a verified commit.
+    const accept = ['accept', 'budget', '--note', 'ui.ts looked at', '--verify', '--json'];
+    expect(json(await cli(project, 'gate', ...accept))).toMatchObject({
+      deep: true,
+      gateOutcome: 'verified',
     });
+    expect(await refAt(project, DEEP)).toBe(changed);
 
     // A change the paths do not name is not owed, and the message says since when.
     await commit(project, { 'tools/other.mjs': 'export {};\n' });
@@ -821,6 +1078,7 @@ describe('fireforge gate and the deep run', () => {
     expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
     expect(await refAt(project, VERIFIED)).toBe(head);
     expect((await deepOf(project)) as unknown).toMatchObject({
+      owed: true,
       error: expect.stringContaining('The record of the deep run') as string,
     });
     expect(await refAt(project, STATE)).toBe(blob);
@@ -845,9 +1103,30 @@ describe('fireforge gate and the deep run', () => {
     await loseTreeOf(project, passed);
 
     const status = json(await cli(project, 'gate', 'status', '--json'));
-    expect(status['deep']).toMatchObject({ scheduled: true, error: expect.any(String) as string });
+    // A release script reads `owed` alone, so what cannot be read is owed.
+    expect(status['deep']).toMatchObject({
+      scheduled: true,
+      owed: true,
+      error: expect.any(String) as string,
+    });
     expect((await cli(project, 'gate', 'status')).stdout).toContain(
-      'Where the deep run stands could not be read:'
+      'Where the deep run stands could not be read, so one is owed:'
     );
+  }, 300_000);
+
+  it('lists every control in the status while their proofs cannot be judged', async () => {
+    const project = await deepProject();
+    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.SUCCESS);
+    const controls = async (): Promise<unknown> =>
+      json(await cli(project, 'gate', 'status', '--json'))['controls'];
+    expect(await controls()).toEqual([]);
+    await commit(project, { 'furnace.json': '{' });
+    expect(await controls()).toEqual([
+      {
+        id: 'guard',
+        reason: 'not-judged',
+        detail: expect.stringContaining('its proof could not be judged: ') as string,
+      },
+    ]);
   }, 300_000);
 });

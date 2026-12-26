@@ -12,6 +12,4 @@ export interface CommandContext {
   readonly env: Readonly<Record<string, string | undefined>>;
   /** Where the command writes its result. */
   readonly out: Out;
-  /** Whether a prompt can be answered. False in scripts, CI and agent sessions. */
-  readonly interactive: boolean;
 }

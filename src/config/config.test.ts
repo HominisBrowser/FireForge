@@ -314,4 +314,58 @@ describe('setConfigValue', () => {
     expect(bad.code).toBe('config-invalid');
     expect(bad.message).toContain('bad.json');
   });
+
+  it('names every wrong sidecar at once, a shared problem in one line, beside what is wrong in fireforge.json', async () => {
+    const base = JSON.parse(DOCUMENT) as Record<string, unknown>;
+    base['gate'] = { controlsDir: 'controls', gone: true };
+    const root = await project(JSON.stringify(base, null, 2));
+    await mkdir(join(root, 'controls'), { recursive: true });
+    const sidecar = async (name: string, extra: object): Promise<void> => {
+      const control = { diff: `controls/${name}.diff`, test: 'a.js', assertions: ['a'], ...extra };
+      await writeFile(join(root, 'controls', `${name}.json`), JSON.stringify(control));
+    };
+    for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g']) await sidecar(name, { slow: true });
+    await sidecar('h', { assertions: 'a' });
+    await sidecar('sound', {});
+
+    const refused = await failure(loadConfig(root));
+    expect(refused.code).toBe('config-invalid');
+    expect(refused.message.split('\n')).toEqual([
+      `8 control file(s) in ${join(root, 'controls')} are refused:`,
+      '  a.json, b.json, c.json, d.json, e.json and 2 more: "slow" is not a known key.',
+      '  h.json: "assertions" must be an array of a non-empty string (got "a")',
+      '  fireforge.json: "gate.gone" is not a known key.',
+    ]);
+    expect(refused.hint).toContain('docs/configuration.md');
+  });
+
+  it('still counts the control of a refused sidecar as declared, and the sound ones beside it', async () => {
+    const root = await project();
+    await mkdir(join(root, 'controls'), { recursive: true });
+    const sidecar = (name: string, extra: object): Promise<void> =>
+      writeFile(
+        join(root, 'controls', `${name}.json`),
+        JSON.stringify({ diff: 'a.diff', test: 'a.js', assertions: ['a'], ...extra })
+      );
+    await sidecar('refused', { slow: true });
+    await sidecar('sound', {});
+    await sidecar('Bad name', {});
+    const naming = async (...evidence: string[]): Promise<string[]> => {
+      const base = JSON.parse(DOCUMENT) as Record<string, unknown>;
+      base['gate'] = {
+        controlsDir: 'controls',
+        acceptance: [{ id: 'looks', reason: 'A person looks', evidence }],
+      };
+      await writeFile(join(root, 'fireforge.json'), JSON.stringify(base));
+      return (await failure(loadConfig(root))).message.split('\n').slice(1);
+    };
+    const ownFaults = await naming('control:refused', 'control:sound');
+    expect(ownFaults).toHaveLength(2);
+    expect(ownFaults[0]).toMatch(/^ {2}Bad name\.json: "id" /);
+    expect(ownFaults[1]).toBe('  refused.json: "slow" is not a known key.');
+    expect(await naming('control:refused', 'control:lost')).toEqual([
+      ...ownFaults,
+      '  fireforge.json: "gate" has acceptance "looks" naming control:lost, which the gate does not declare',
+    ]);
+  });
 });

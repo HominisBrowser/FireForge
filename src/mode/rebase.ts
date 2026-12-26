@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * Moving a source-mode project to a new Firefox pin: merges every owned path
- * three ways against the new pristine commit and leaves conflicts as markers.
+ * three ways against the new pristine commit and leaves the conflicts to a
+ * person.
  */
 import {
   type FirefoxConfig,
   type FirefoxProduct,
   inferFirefoxProduct,
 } from '../config/schema/sections.js';
+import { pinKey } from '../engine/pin.js';
 import { ensurePristine } from '../engine/pristine.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { Project } from '../project/project.js';
-import { requireSourceMode } from '../source/edit.js';
+import { changeSource, requireSourceMode } from '../source/edit.js';
 import { refreshPin } from '../source/refresh.js';
 import { pinnedPristine } from './pristine.js';
 
@@ -36,7 +38,7 @@ export type RebaseReport = {
   pin: { version: string; product: FirefoxProduct };
   /** Per owned path, what happened to it. */
   entries: { subject: string; outcome: string }[];
-  /** Paths left with conflict markers. */
+  /** Paths left to a person, with conflict markers where the lines of a text overlap. */
   conflicts: string[];
 };
 
@@ -48,11 +50,17 @@ function newPin(project: Project, options: RebaseOptions): FirefoxConfig {
     (inferred === 'firefox-beta' && current.product === 'firefox-devedition'
       ? current.product
       : inferred);
+  // The archive of a release is the one of the candidate it was made from, so its digest stays.
+  const released =
+    options.to === current.version &&
+    product === current.product &&
+    options.candidate === undefined;
+  const sha256 = options.sha256 ?? (released ? current.sha256 : undefined);
   return {
     version: options.to,
     product,
     allowUnverifiedDownload: current.allowUnverifiedDownload,
-    ...(options.sha256 === undefined ? {} : { sha256: options.sha256 }),
+    ...(sha256 === undefined ? {} : { sha256 }),
     ...(options.candidate === undefined ? {} : { candidate: options.candidate }),
   };
 }
@@ -65,14 +73,19 @@ function pinDocument(pin: FirefoxConfig): Record<string, unknown> {
 /** Moves a source-mode project to a new Firefox pin. */
 export async function rebase(project: Project, options: RebaseOptions): Promise<RebaseReport> {
   const source = requireSourceMode(project);
-  if (options.to === source.config.firefox.version && options.product === undefined) {
-    throw new FireForgeError(
-      'invalid-argument',
-      `The project is already on Firefox ${options.to}.`,
-      { exitCode: ExitCode.INVALID_ARGUMENT }
-    );
-  }
+  // A rebase that was killed may have written the new pin already. This undoes it, and refuses the pin loaded here.
+  await changeSource(source, { label: 'the rebase' }, () => Promise.resolve());
+  const { firefox } = source.config;
   const pin = newPin(source, options);
+  if (
+    pinKey(pin) === pinKey(firefox) &&
+    (options.sha256 === undefined || options.sha256 === firefox.sha256)
+  ) {
+    throw new FireForgeError('invalid-argument', `The project is already on ${pinKey(pin)}.`, {
+      exitCode: ExitCode.INVALID_ARGUMENT,
+      hint: 'Name another --to, --product or --candidate, or the --sha256 of another archive.',
+    });
+  }
   const current = await pinnedPristine(source);
   const next = await ensurePristine(
     source.host,

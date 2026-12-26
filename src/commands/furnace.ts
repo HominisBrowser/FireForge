@@ -3,33 +3,34 @@ import { arg, defineCommand, lockOptions, lockWaitMs, opt } from '../cli/command
 import type { CommandContext } from '../cli/context.js';
 import type { Workspace } from '../engine/workspace.js';
 import { loadFurnaceConfig } from '../furnace/config.js';
-import { type DeploymentResult, deploymentStatus } from '../furnace/deploy.js';
-import type { EditResult } from '../furnace/edit.js';
+import { type DeploymentResult, deploymentStatus, isUndeployable } from '../furnace/deploy.js';
 import { typingDrift, updateTypingFiles } from '../furnace/typing.js';
 import { validateComponents, validationPasses } from '../furnace/validate.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { trackedFiles } from '../mode/tracked.js';
-import { deployComponents, withWorkspace } from '../mode/workspace.js';
+import {
+  deployComponents,
+  furnaceWorkspace,
+  withOwnedRead,
+  withWorkspace,
+} from '../mode/workspace.js';
 import type { TrackedFiles } from '../project/project.js';
 import { loadProject, type Project } from '../project/project.js';
 import { workspaceOptions } from './workspace.js';
 
 interface FurnaceTarget {
   project: Project;
-  /** The writer for engine files the project tracks; a first touch of an upstream file is a registration. */
   tracked: TrackedFiles;
 }
 
 async function target(ctx: CommandContext): Promise<FurnaceTarget> {
   const project = await loadProject(ctx.cwd, ctx.env);
-  return { project, tracked: await trackedFiles(project, { declare: true }) };
+  return { project, tracked: await trackedFiles(project) };
 }
 
 /**
- * Runs `body` in the workspace whose engine the components deploy into. Only
- * `validate` has the workspace deployed into first, so it judges the files
- * the project deploys; `apply` deploys itself and the rest read the
- * deployment as it stands.
+ * Runs `body` in the workspace whose engine the components deploy into, with
+ * the deployment as it stands.
  */
 function inWorkspace<T>(
   project: Project,
@@ -43,7 +44,7 @@ function inWorkspace<T>(
       command: `furnace ${command}`,
       workspace: opts.workspace,
       waitMs: lockWaitMs(opts.waitLock),
-      deploy: command === 'validate',
+      deploy: false,
       // The others answer for the deployment a build reads; a validation judges the source.
       needs: command === 'validate' ? 'source' : 'build',
     },
@@ -52,12 +53,6 @@ function inWorkspace<T>(
 }
 
 const dryRun = opt.flag('Show what would change without writing');
-
-function reportEdit(ctx: CommandContext, result: EditResult, dry: boolean): void {
-  for (const path of result.paths) ctx.out.line(`${dry ? 'would change' : 'changed'} ${path}`);
-  for (const note of result.notes) ctx.out.line(`note: ${note}`);
-  ctx.out.json({ dryRun: dry, paths: result.paths, notes: result.notes });
-}
 
 function reportDeployment(ctx: CommandContext, result: DeploymentResult, dry: boolean): void {
   const touched = result.components.filter((component) => component.status !== 'current');
@@ -96,7 +91,7 @@ const status = defineCommand({
   run: async (ctx, _args, opts) => {
     const { project } = await target(ctx);
     const result = await inWorkspace(project, 'status', opts, (workspace) =>
-      deploymentStatus(project, workspace)
+      deploymentStatus(project, furnaceWorkspace(workspace))
     );
     for (const component of result.components) {
       const why = component.reasons.length === 0 ? '' : `: ${component.reasons.join('; ')}`;
@@ -119,12 +114,20 @@ const validate = defineCommand({
   verdict: true,
   run: async (ctx, { name }, opts) => {
     const { project, tracked } = await target(ctx);
-    const report = await inWorkspace(project, 'validate', opts, (workspace) =>
-      validateComponents(project, tracked, {
-        workspace,
+    const report = await inWorkspace(project, 'validate', opts, async (workspace) => {
+      // A pool workspace may hold another checkout's components. Those that cannot be deployed are a finding.
+      if (project.mode === 'source') {
+        await deployComponents(workspace, { waitMs: lockWaitMs(opts.waitLock) }).catch(
+          (error: unknown) => {
+            if (!isUndeployable(error)) throw error;
+          }
+        );
+      }
+      return validateComponents(project, tracked, {
+        workspace: furnaceWorkspace(workspace),
         ...(name === undefined ? {} : { component: name }),
-      })
-    );
+      });
+    });
     for (const finding of report.findings) {
       ctx.out.line(
         `${finding.severity} ${finding.component} [${finding.check}] ${finding.message}`
@@ -164,8 +167,11 @@ const types = defineCommand({
   json: true,
   run: async (ctx, _args, opts) => {
     const { project, tracked } = await target(ctx);
+    const waitMs = lockWaitMs(opts.waitLock);
     if (opts.check) {
-      const drift = await typingDrift(project, await loadFurnaceConfig(project), tracked);
+      const drift = await withOwnedRead(project, { command: 'furnace types', waitMs }, async () =>
+        typingDrift(project, await loadFurnaceConfig(project), tracked)
+      );
       for (const file of drift) ctx.out.line(`${file.file}: ${file.detail}`);
       ctx.out.json({ current: drift.length === 0, drift });
       if (drift.length > 0) {
@@ -180,11 +186,9 @@ const types = defineCommand({
       }
       return;
     }
-    reportEdit(
-      ctx,
-      await updateTypingFiles(project, tracked, { waitMs: lockWaitMs(opts.waitLock) }),
-      false
-    );
+    const paths = await updateTypingFiles(project, tracked, { waitMs });
+    for (const path of paths) ctx.out.line(`changed ${path}`);
+    ctx.out.json({ paths });
   },
 });
 

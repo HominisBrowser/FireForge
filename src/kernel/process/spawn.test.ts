@@ -5,15 +5,15 @@
  */
 import { mkdir, readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
-import { PassThrough } from 'node:stream';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useTempDir } from '../../testing/temp.js';
+import { exists } from '../fs.js';
 import * as log from '../log.js';
 import { onShutdown, resetShutdown, runShutdown } from '../signals.js';
 import { isProcessAlive, processHasExited, processIdentity } from './identity.js';
-import { findExecutable, onProcessGroup, run, runBytes } from './spawn.js';
+import { converse, findExecutable, onProcessGroup, run, runBytes } from './spawn.js';
 import type { ProcessOwnership } from './tree.js';
 
 const dir = useTempDir();
@@ -150,15 +150,6 @@ describe('run: capture', () => {
     expect(lines).toContain('stderr:e1');
   });
 
-  it('mirrors output to the given streams while still capturing it', async () => {
-    const mirror = new PassThrough();
-    const seen: Buffer[] = [];
-    mirror.on('data', (chunk: Buffer) => seen.push(chunk));
-    const result = await run(node, ['-e', 'console.log("shown")'], { mirror: { stdout: mirror } });
-    expect(result.stdout).toBe('shown\n');
-    expect(Buffer.concat(seen).toString()).toBe('shown\n');
-  });
-
   it('reports a missing program as a missing dependency', async () => {
     await expect(run('fireforge-no-such-program', [])).rejects.toMatchObject({
       code: 'command-not-found',
@@ -246,6 +237,21 @@ describe.skipIf(process.platform === 'win32')('run: process groups', () => {
     expect(result.exitCode).toBe(0);
     expect(await processIdentity(survivor)).toBeUndefined();
     expect(logged.join('')).toContain('outlived their command and were terminated');
+  });
+
+  it('says nothing of what outlived a leader that was ended from here', async () => {
+    let owner: ProcessOwnership | undefined;
+    const result = await run(
+      'sh',
+      ['-c', `(trap '' TERM; echo ready; exec ${node} -e 'setTimeout(()=>{},30000)') & wait`],
+      {
+        processGroup: true,
+        onProcessGroup: (started) => (owner = started),
+        onLine: () => owner?.signal('SIGTERM'),
+      }
+    );
+    expect(result).toMatchObject({ exitCode: 143, outlived: 0 });
+    expect(logged.join('')).not.toContain('outlived');
   });
 
   function detachingLeader(pidFile: string, argument: string): string {
@@ -356,7 +362,7 @@ describe.skipIf(process.platform === 'win32')('run: interrupts', () => {
     let ready: () => void = () => undefined;
     const isReady = new Promise<void>((resolve) => (ready = resolve));
     const running = run(node, ['-e', script], {
-      forwardSignals: true,
+      processGroup: true,
       graceMs: 200,
       onLine: ready,
     });
@@ -365,7 +371,7 @@ describe.skipIf(process.platform === 'win32')('run: interrupts', () => {
     expect((await running).exitCode).toBe(137);
   });
 
-  it('does not signal a captured child by default, but still waits for it', async () => {
+  it('does not signal a captured child, but still waits for it', async () => {
     const script = `process.on('SIGTERM', () => process.exit(9)); console.log('ready'); setTimeout(() => process.exit(0), 300);`;
     let ready: () => void = () => undefined;
     const isReady = new Promise<void>((resolve) => (ready = resolve));
@@ -401,6 +407,65 @@ describe.skipIf(process.platform === 'win32')('run: interrupts', () => {
   });
 });
 
+describe('a child asked for once an interrupt is being handled', () => {
+  it('is not started', async () => {
+    const marker = join(dir(), 'started');
+    const script = `require('fs').writeFileSync(${JSON.stringify(marker)}, '')`;
+    await runShutdown('SIGTERM');
+    for (const refused of [run(node, ['-e', script]), runBytes(node, ['-e', script])]) {
+      await expect(refused).rejects.toMatchObject({ code: 'interrupted', exitCode: 143 });
+    }
+    expect(() => converse(node, ['-e', script], () => undefined)).toThrow(
+      expect.objectContaining({ code: 'interrupted', exitCode: 143 })
+    );
+    expect(await exists(marker)).toBe(false);
+  });
+});
+
+describe('converse', () => {
+  /** Starts a script that answers each chunk it reads in capitals, and waits for its first answer. */
+  async function shouting(): Promise<{ talk: ReturnType<typeof converse>; heard: string[] }> {
+    const heard: string[] = [];
+    let answered: () => void = () => undefined;
+    const answer = new Promise<void>((resolve) => (answered = resolve));
+    const script = `process.stdin.on('data', (text) => process.stdout.write(String(text).toUpperCase()));`;
+    const talk = converse(node, ['-e', script], (chunk) => {
+      heard.push(chunk.toString());
+      answered();
+    });
+    talk.send('hello');
+    await answer;
+    return { talk, heard };
+  }
+
+  it('exchanges text with a child until it is killed', async () => {
+    const { talk, heard } = await shouting();
+    expect(heard).toEqual(['HELLO']);
+    await talk.kill();
+    expect((await talk.ended).exitCode).toBe(137);
+    // Neither ends the caller.
+    talk.send('too late');
+    await talk.kill();
+  });
+
+  it('says how the child ended by itself, or that it never started', async () => {
+    const script = 'console.error("broken"); process.exit(4)';
+    expect(await converse(node, ['-e', script], () => undefined).ended).toEqual({
+      exitCode: 4,
+      stderr: 'broken\n',
+    });
+    const missing = converse(join(dir(), 'nothing'), [], () => undefined);
+    missing.send('anyone?');
+    expect(await missing.ended).toMatchObject({ exitCode: 127 });
+  });
+
+  it('ends the child on an interrupt', async () => {
+    const { talk } = await shouting();
+    await runShutdown('SIGTERM');
+    expect((await talk.ended).exitCode).toBe(143);
+  });
+});
+
 describe('runBytes, findExecutable', () => {
   it('returns stdout as exact bytes', async () => {
     const result = await runBytes(node, ['-e', 'process.stdin.pipe(process.stdout)'], {
@@ -421,6 +486,27 @@ describe('runBytes, findExecutable', () => {
         code: 'command-output-incomplete',
       });
       leftovers.push(await readPid(pidFile));
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'reads the whole output of a child that ended while the main thread was at work',
+    async () => {
+      const block = (ms: number): void => {
+        const end = Date.now() + ms;
+        while (Date.now() < end);
+      };
+      // The second child ends while the first one's line is handled, so its end is known before its output.
+      const first = run('sh', ['-c', 'echo go'], {
+        onLine: () => {
+          block(600);
+          setImmediate(block, 1_200);
+        },
+      });
+      const second = runBytes('sh', ['-c', 'sleep 0.5; echo done']);
+      block(250);
+      expect((await second).stdout.toString()).toBe('done\n');
+      expect((await first).truncated).toBe(false);
     }
   );
 

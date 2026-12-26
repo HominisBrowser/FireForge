@@ -4,7 +4,7 @@
  * build takes none, and a compile that waits for them holds no build slot
  * and, where its command lets it, no workspace either.
  */
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -16,7 +16,7 @@ import { temporaryTransaction } from '../kernel/journal.js';
 import { acquireLock, type HeldLock } from '../kernel/lock.js';
 import type { SourceProject } from '../project/project.js';
 import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
-import { readMachLog } from '../testing/firefox.js';
+import { readMachLog, scriptMach } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 import { withWorkspace } from './workspace.js';
@@ -72,7 +72,7 @@ describe('a build while a quiet run holds the host', () => {
     } finally {
       await quiet.release();
     }
-  }, 60_000);
+  });
 
   it('gives the workspace back while a compile waits, holds no build slot meanwhile, and brings the workspace back to the checkout before it compiles', async () => {
     const project = await builtCheckout();
@@ -113,7 +113,34 @@ describe('a build while a quiet run holds the host', () => {
     const locks = await readHostLocks(project.host);
     expect(locks.build.holders).toEqual([]);
     expect(locks.quiet.holders).toEqual([]);
-  }, 60_000);
+  });
+
+  it('chooses the build anew once it has the workspace back, and runs a UI build without the locks', async () => {
+    const project = await builtCheckout();
+    const engineDir = join(project.host.workspaces, 'w1', 'engine');
+    const quiet = await holdQuiet(project);
+    let compiling: ReturnType<typeof testBuild> | undefined;
+    try {
+      await writeTree(project.root, { [`src/${CPP}`]: 'int thing;\n' });
+      compiling = testBuild(project);
+      await waitUntil(
+        async () => (await readHostLocks(project.host)).quiet.waiting === 1,
+        'the compile to wait for the quiet lock'
+      );
+      await rm(join(project.root, 'src', CPP));
+      await writeTree(project.root, { [`src/${SCRIPT}`]: 'B\n' });
+      await scriptMach(engineDir, 'build', { waitFor: '.mach-state/go' });
+    } finally {
+      await quiet.release();
+    }
+    await waitUntil(async () => (await builds(engineDir)).length === 2, 'the build to start');
+    const locks = await readHostLocks(project.host);
+    await writeTree(engineDir, { '.mach-state/go': '' });
+    expect((await compiling).kind).toBe('ui');
+    expect((await builds(engineDir)).at(-1)).toBe('build faster');
+    expect(locks.quiet.holders).toEqual([]);
+    expect(locks.build.holders).toEqual([]);
+  });
 
   it('lets the locks go and waits for the workspace when another command took it meanwhile', async () => {
     const project = await builtCheckout();
@@ -151,7 +178,7 @@ describe('a build while a quiet run holds the host', () => {
     const built = await compiling;
     expect(built.kind).toBe('full');
     expect(await readFile(join(built.engineDir, CPP), 'utf8')).toBe('int thing;\n');
-  }, 60_000);
+  });
 
   it('keeps a workspace that holds a change only the command can undo, and waits for the locks with it', async () => {
     const project = await builtCheckout();
@@ -185,5 +212,5 @@ describe('a build while a quiet run holds the host', () => {
       await quiet.release();
     }
     expect(await compiling).toBe('full');
-  }, 60_000);
+  });
 });

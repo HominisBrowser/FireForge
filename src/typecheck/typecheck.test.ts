@@ -183,16 +183,12 @@ describe('runTypecheck', () => {
     expect(report.projects[0]?.issues[1]?.message).toContain('install it');
   });
 
-  it('names the file the compiler failed on, and still checks the other programs', async () => {
-    // Each return type is inferred from the next function's, which overflows the checker's stack.
-    const overflow =
-      Array.from({ length: 4000 }, (_, at) => `function f${at}() { return f${at + 1}(); }\n`).join(
-        ''
-      ) + 'function f4000() { return 1; }\nexport { f0 };\n';
+  it('says where the compiler failed, and still checks the other programs', async () => {
+    // Nested so deep that the compiler's stack overflows while it reads the file.
+    const deep = `export const x = ${'!'.repeat(1_500_000)}1;\n`;
     await writeTree(dir(), {
       'project/one/jsconfig.json': JSCONFIG,
-      'project/one/a.mjs': '/** @type {number} */\nexport const n = "x";\n',
-      'project/one/deep.mjs': overflow,
+      'project/one/deep.mjs': deep,
       'project/two/jsconfig.json': JSCONFIG,
       'project/two/b.mjs': '/** @type {number} */\nexport const n = "x";\n',
     });
@@ -202,24 +198,15 @@ describe('runTypecheck', () => {
           typecheck: { projects: ['one/jsconfig.json', 'two/jsconfig.json'] },
           patchLint: { checkJs: true },
         },
-        [
-          { path: 'browser/Deep.sys.mjs', after: overflow },
-          { path: 'browser/tests/browser_a.js', after: '/** @type {number} */\nconst n = "x";\n' },
-        ]
+        [{ path: 'browser/Deep.sys.mjs', after: deep }]
       )
     );
     const failed = (program: string): string =>
-      `The TypeScript compiler failed here (Maximum call stack size exceeded), so the rest of ${program} was not checked. ` +
-      'A type that is built from itself without end does this: look at the last type-level edit.';
+      'The TypeScript compiler failed here (it ended with exit code 2: runtime: goroutine stack exceeds ' +
+      `1000000000-byte limit), so the rest of ${program} was not checked. ` +
+      'A type that is built from itself without end can do this: look at the last type-level edit.';
     expect(issues(report)).toEqual([
-      ['one/jsconfig.json', 'one/deep.mjs', '1', 'error', failed('project one/jsconfig.json')],
-      [
-        'one/jsconfig.json',
-        'one/a.mjs',
-        '2',
-        'error',
-        "Type 'string' is not assignable to type 'number'.",
-      ],
+      ['one/jsconfig.json', 'one/jsconfig.json', '1', 'error', failed('project one/jsconfig.json')],
       [
         'two/jsconfig.json',
         'two/b.mjs',
@@ -232,8 +219,8 @@ describe('runTypecheck', () => {
       ['browser/Deep.sys.mjs', 1, failed('the program of browser/Deep.sys.mjs')],
     ]);
     // A compiler failure is a typecheck error like any other: the command's verdict and exit code follow it.
-    expect(typecheckVerdict(report)).toEqual({ pass: false, errors: 4, warnings: 0 });
-  });
+    expect(typecheckVerdict(report)).toEqual({ pass: false, errors: 3, warnings: 0 });
+  }, 60_000);
 
   it('skips a project that inherits checkJs false, reporting no files checked', async () => {
     await writeTree(dir(), {
@@ -284,35 +271,63 @@ describe('runTypecheck', () => {
     ).toEqual([['a/jsconfig.json', 1, 0]]);
   });
 
-  it('invalidates the project cache when a file is added or an extended base config changes', async () => {
+  it('reads the options, files, types and modules the project names', async () => {
+    const project = (compilerOptions: object, rest: object): string =>
+      JSON.stringify({
+        compilerOptions: { target: 'es2022', module: 'esnext', ...compilerOptions },
+        ...rest,
+      });
     await writeTree(dir(), {
-      'project/base.json': JSON.stringify({
-        compilerOptions: { checkJs: true, strictNullChecks: false },
-      }),
-      'project/sub/jsconfig.json': JSON.stringify({
-        extends: '../base.json',
-        include: ['*.js'],
-      }),
-      'project/sub/a.js': '/** @type {string} */\nconst s = null;\nexport const ok = s;\n',
+      'project/base.json': project({ checkJs: true, strictNullChecks: true }, {}),
+      'project/extends/jsconfig.json': JSON.stringify({ extends: '../base.json' }),
+      'project/extends/a.js': '/** @type {string} */\nconst s = null;\n',
+      'project/files/jsconfig.json': project({}, { files: ['a.js', 'gone.js'] }),
+      'project/files/a.js': '/// <reference path="./gone.d.ts" />\nexport {};\n',
+      'project/types/jsconfig.json': project({ types: ['*'] }, { include: ['*.js'] }),
+      // A byte order mark is no part of a line.
+      'project/types/a.js': '\uFEFF/** @type {number} */ const n = one;\n',
+      'project/types/node_modules/@types/one/index.d.ts': 'declare const one: string;\n',
+      'project/paths/jsconfig.json': project(
+        { moduleResolution: 'bundler', paths: { 'resource:///modules/*': ['../modules/*'] } },
+        { include: ['*.mjs'] }
+      ),
+      'project/paths/a.mjs':
+        'import { n, gone } from "resource:///modules/N.mjs";\n/** @type {string} */\nexport const s = n;\ngone;\n',
+      'project/modules/N.mjs': 'export const n = 1;\n',
     });
-    const req = request({ typecheck: { projects: ['sub/jsconfig.json'] } });
-    // Clean under strictNullChecks: false -> cached.
-    expect(issues(await runTypecheck(req))).toEqual([]);
+    const projects = ['extends', 'files', 'types', 'paths'].map((name) => `${name}/jsconfig.json`);
+    const report = await runTypecheck(request({ typecheck: { projects } }));
+    const found = report.projects.flatMap((result) =>
+      result.issues.map(({ path, line, column, code }) => `${path}:${line}:${column} TS${code}`)
+    );
+    expect(found).toEqual([
+      'extends/a.js:2:7 TS2322',
+      'files/jsconfig.json:1:1 TS6053',
+      'files/a.js:1:22 TS6053',
+      'types/a.js:1:29 TS2322',
+      'paths/a.mjs:1:13 TS2305',
+      'paths/a.mjs:3:14 TS2322',
+    ]);
+  });
 
-    // Adding a new broken file matching include must invalidate the cached clean result.
-    await writeTree(dir(), {
-      'project/sub/b.js': '/** @type {number} */\nexport const bad = "nope";\n',
-    });
-    expect(issues(await runTypecheck(req)).map((row) => row[1])).toEqual(['sub/b.js']);
-
-    // Remove the broken file, re-cache clean, then flip strictNullChecks in the extended base config.
-    await writeTree(dir(), { 'project/sub/b.js': 'export const bad = 1;\n' });
-    expect(issues(await runTypecheck(req))).toEqual([]);
-    await writeTree(dir(), {
-      'project/base.json': JSON.stringify({
-        compilerOptions: { checkJs: true, strictNullChecks: true },
-      }),
-    });
-    expect(issues(await runTypecheck(req)).map((row) => row[1])).toEqual(['sub/a.js']);
+  it('names a project file that is no JSON', async () => {
+    await writeTree(dir(), { 'project/a/jsconfig.json': '{ "include": [' });
+    const report = await runTypecheck(request({ typecheck: { projects: ['a/jsconfig.json'] } }));
+    expect(report.projects).toEqual([
+      {
+        project: 'a/jsconfig.json',
+        filesChecked: 0,
+        issues: [
+          {
+            path: 'a/jsconfig.json',
+            line: 1,
+            column: 15,
+            code: 1005,
+            severity: 'error',
+            message: "']' expected.",
+          },
+        ],
+      },
+    ]);
   });
 });

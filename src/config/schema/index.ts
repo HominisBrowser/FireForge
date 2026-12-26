@@ -22,7 +22,6 @@ import {
   testSection,
   toolchainsSection,
   typecheckSection,
-  wireSection,
   workspaceSection,
   worktreeSection,
 } from './sections.js';
@@ -49,7 +48,6 @@ export const configSchema = s
     gate: gateSection.optional(),
     exportQueue: filled(exportQueueSection),
     externalToolchains: toolchainsSection.optional(),
-    wire: filled(wireSection),
     workspace: filled(workspaceSection),
     worktree: filled(worktreeSection),
   })

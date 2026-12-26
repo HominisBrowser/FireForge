@@ -72,7 +72,7 @@ describe('fireforge test --affected', () => {
     });
     expect(await pool()).toEqual([]);
     expect(await readMachLog(join(made.root, 'engine')).catch(() => [])).toEqual([]);
-  }, 60_000);
+  });
 
   it('passes with a line that says so when the change affects no test, leasing no workspace', async () => {
     const made = await project();
@@ -92,7 +92,7 @@ describe('fireforge test --affected', () => {
       affected: { tests: [] },
     });
     expect(await pool()).toEqual([]);
-  }, 60_000);
+  });
 
   it('refuses without a verified commit and asks for --since, which then names where the change starts', async () => {
     const made = await project();
@@ -106,7 +106,7 @@ describe('fireforge test --affected', () => {
     const since = await cli(made, 'test', '--affected', '--list', '--since', 'HEAD');
     expect(since.exitCode).toBe(ExitCode.SUCCESS);
     expect(await pool()).toEqual([]);
-  }, 60_000);
+  });
 
   it('takes --since and --list only with --affected, and not with --gtest, a control or no path at all', async () => {
     const made = await project();
@@ -119,7 +119,7 @@ describe('fireforge test --affected', () => {
     ]) {
       expect((await cli(made, ...args)).exitCode, args.join(' ')).toBe(ExitCode.INVALID_ARGUMENT);
     }
-  }, 60_000);
+  });
 
   it('runs what it found as the paths would, and with paths of its own runs the union', async () => {
     const made = await project();
@@ -141,7 +141,7 @@ describe('fireforge test --affected', () => {
     expect(
       (JSON.parse(union.stdout) as { tests: { path: string }[] }).tests.map((test) => test.path)
     ).toEqual([Z, A]);
-  }, 120_000);
+  });
 
   it('defaults --affected to one-browser for multiple files and restores per-file sharding on explicit --shard', async () => {
     const made = await project();
@@ -158,7 +158,7 @@ describe('fireforge test --affected', () => {
     expect(sharded.exitCode).toBe(ExitCode.SUCCESS);
     const afterShard = (await readMachLog(engine)).filter((call) => call.args[0] === 'mochitest');
     expect(afterShard.length - afterDefault.length).toBe(2);
-  }, 120_000);
+  });
 
   it('normalizes leading src/ paths and includes explicit paths in --affected --list', async () => {
     const made = await project();
@@ -168,7 +168,7 @@ describe('fireforge test --affected', () => {
     expect(listed.stdout).toContain(`${Z}  (changed)`);
     expect(listed.stdout).toContain(`${Y}  (explicit)`);
     expect(await pool()).toEqual([]);
-  }, 60_000);
+  });
 
   it('refuses --affected when selected files exceed --max and rejects --max with --list', async () => {
     const made = await project();
@@ -185,5 +185,5 @@ describe('fireforge test --affected', () => {
 
     const conflict = await cli(made, 'test', '--affected', '--max', '1', '--list');
     expect(conflict.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
-  }, 60_000);
+  });
 });

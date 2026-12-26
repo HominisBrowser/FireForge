@@ -1,51 +1,18 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Whether the proof of a declared negative control stands for a tree.
+ * Whether the proof of a declared negative control stands for a tree: it does when none of the
+ * control's inputs differ from the tree it was caught on. docs/gate.md lists the inputs.
  *
- * A control that was caught proves that its test goes red at its labels when
- * its mutation is applied. That stays true while the control's own inputs
- * are what they were: its diff, its declaration, the files the diff patches,
- * what its `test` selects and what that can reach, the FireForge build and
- * the pinned Firefox. A regular test file reaches the part of its
- * directory's manifests that applies to it, what that part installs, the
- * scripts it loads (`head.js` of the directory, its `head` entries and what
- * each loads with `loadSubScript`, followed statically) and the files they
- * name; a test manifest above the directory and the `moz.build` files that
- * register it count too. What cannot be read that way (a name computed at
- * run time, a manifest that does not read, a test that is no text) keeps
- * the wider reach: every file of the directory but the other tests it does
- * not name, and what every manifest of it installs from outside it. A `test`
- * that is a glob, a directory or a manifest has everything below its
- * directory as inputs. So a proof made on one tree stands for another when
- * none of those differs between the two, and the gate runs only the controls
- * without one.
+ * What cannot be read counts as the wider reach, never as nothing. A proof is taken only for the
+ * gated tree itself, or from a commit that has the recorded tree and is an ancestor of the gated
+ * one. A newer run in this checkout that was not caught outweighs every older proof.
  *
- * A file a component deployment writes into the engine has no one file in
- * the checkout behind it: which component file lands where is decided by
- * `furnace.json` and by what the components hold. A control whose diff
- * patches one component has `furnace.json` and what that component reaches
- * as inputs: its directory, the fragments it includes and the components it
- * names. One whose diff patches a shared fragment, a Fluent file or a
- * registration file the deployment edits has every component directory, under the
- * mapping of the tree it was caught on as well as under the gated tree's.
- *
- * A proof is taken only from where it can have been made: for the gated
- * tree itself, or for a commit that exists, has the recorded tree and is an
- * ancestor of the gated commit.
- *
- * What this does not see: a change elsewhere that keeps the mutation from
- * reaching the test (the mutated line is not reached, the test does not
- * look at what it changes). Such a control keeps its proof until one of its
- * inputs changes or every control is run again.
- *
- * Proofs come from two places: the ones every worktree shares
- * (`refs/fireforge/controls`), and this checkout's record of its own runs. A
- * newer run in this checkout that was not caught, of the control as
- * declared, outweighs every older proof.
+ * What this cannot see: a change elsewhere that keeps the mutation from reaching the test. Such a
+ * control keeps its proof until one of its inputs changes or every control runs again.
  */
 import { join, posix as posixPath, relative } from 'node:path';
 
-import { isCompatibleProofTool, proofSemanticsVersion } from '../cli/version.js';
+import { proofSemanticsVersion } from '../cli/version.js';
 import { controlTarget, type GateConfig, type GateLane } from '../config/schema/gate.js';
 import { ftlDir, loadFurnaceConfig } from '../furnace/config.js';
 import { changedPaths } from '../git/diff.js';
@@ -53,6 +20,7 @@ import { readBlobs } from '../git/objects.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
 import { exists, readBytesIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
+import { mapLimit } from '../kernel/time.js';
 import { mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
 import { controlDiffPaths } from '../test/controlDiff.js';
@@ -62,16 +30,14 @@ import {
   type ControlRun,
   normalizeControlTarget,
   readControlRuns,
+  sameLabels,
 } from '../test/controlRecord.js';
 import {
   add,
-  type CausedChange,
   type Context,
-  type InputCause,
   type InputChange,
   type Inputs,
   inRepository,
-  type ReachRule,
   type StandingHead,
   type TestPlace,
 } from './proofContext.js';
@@ -87,7 +53,7 @@ import {
 } from './proofMapping.js';
 import { countedInputs } from './proofReach.js';
 import { type Selection, selectionOf } from './testDirectory.js';
-export type { CausedChange, InputChange, StandingHead } from './proofContext.js';
+export type { InputChange, StandingHead } from './proofContext.js';
 
 type Control = NonNullable<GateConfig['controls']>[number];
 
@@ -101,22 +67,20 @@ export interface OwedControl {
   reason: OwedReason;
   /** One sentence for a person. */
   detail: string;
-  /** Structured cause for `reason: 'changed'` (internal; omitted from JSON). */
-  cause?: 'diff' | 'declaration' | 'tool' | 'pin';
   /** For `tree-changed` by inputs: the first of the inputs that changed. */
   inputs?: InputChange[];
   /** How many inputs changed in all. */
   inputCount?: number;
-  /** Whether the control is declared `deep: true` (settled by `fireforge gate --deep`). */
-  deep?: boolean;
-  /**
-   * Set when what changed since a run that caught it is neither its diff, its
-   * declaration, its test nor a file it patches, but something it shares with
-   * other controls: a landing gate leaves it to the deep run. A control never
-   * caught, or one whose inputs are unknown, is not deferred.
-   */
-  deferred?: true;
 }
+
+/**
+ * Whether a control is owed because its last run did not catch the mutation:
+ * a defect to look at, not only a run to catch up on.
+ *
+ * @param owed - The owed control
+ */
+export const notCaught = ({ reason }: OwedControl): boolean =>
+  reason === 'missed' || reason === 'wrong-red' || reason === 'not-caught';
 
 /** A proof that stands for the tree it was asked about. */
 export interface StandingProof {
@@ -136,28 +100,12 @@ export interface ControlStanding {
   owed?: OwedControl;
 }
 
-/**
- * The inputs whose change affects a control directly: its diff, its tests and
- * the files it patches. In a patch-mode project any patch can be the one that
- * holds a patched file, and in a place that could not be read any path can be
- * the test, so both count.
- */
-const DIRECT: ReadonlySet<InputCause> = new Set([
-  'diff',
-  'test',
-  'test-directory',
-  'patched',
-  'patch-queue',
-  'fallback:unread-place',
-]);
-
+/** How many controls are judged at once: each waits on git reads, which they share. */
+const JUDGED_AT_ONCE = 16;
 /** Input paths a detail names before it counts the rest. */
 const NAMED_PATHS = 3;
 /** Changed inputs an owed control lists. */
 const LISTED_INPUTS = 50;
-
-const sameSet = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === b.length && [...a].sort().every((value, index) => value === [...b].sort()[index]);
 
 /** How the gate runs a declared control's test. */
 export interface ControlWay {
@@ -189,12 +137,11 @@ export function controlWay(gate: GateConfig | undefined, control: Control): Cont
 /** Whether a recorded run is of the control as declared: same diff file, tests and labels, required and allowed. */
 const sameDeclaration = (run: ControlRun, control: Control): boolean =>
   run.diff.path === posix(control.diff) &&
-  sameSet(run.tests.map(normalizeControlTarget), [
+  sameLabels(run.tests.map(normalizeControlTarget), [
     normalizeControlTarget(controlTarget(control)),
   ]) &&
-  sameSet(run.expect, control.assertions ?? []) &&
-  sameSet(run.allow ?? [], control.allowed ?? []) &&
-  (run.expectCrash === true) === (control.expectCrash === true);
+  sameLabels(run.expect, control.assertions ?? []) &&
+  sameLabels(run.allow ?? [], control.allowed ?? []);
 
 /**
  * The runs that count for a declared control: its ID's, or an ad hoc run of
@@ -256,7 +203,7 @@ function inputsOf(
   });
   if (engine === undefined) return undefined;
   const inputs = emptyInputs(context, mapping);
-  add(inputs.files, at(control.diff), 'diff');
+  add(inputs.files, at(control.diff), 'other');
   const sourceRoots = mapping.roots.filter((root) => root.engine === '');
   // A patch-mode project holds its components' changes in the queue, where no file is one component's.
   let every = sourceRoots.length === 0;
@@ -289,11 +236,10 @@ function inputsOf(
       deployed = every = true;
     }
   }
-  if (context.rule === 'directory') every ||= deployed;
   if (deployed) add(inputs.files, at(furnaceFile(project)), 'furnace.json');
   if (every) add(inputs.directories, at(componentsDir(project)), 'components-all');
   if (sourceRoots.length === 0) {
-    add(inputs.directories, at(relative(project.root, project.paths.patches)), 'patch-queue');
+    add(inputs.directories, at(relative(project.root, project.paths.patches)), 'other');
   }
   if (selection !== undefined) addPlaces(inputs, selection);
   return inputs;
@@ -334,9 +280,9 @@ function addPlaces(inputs: Inputs, selection: Selection): void {
       root: root.directory,
       test,
     });
-    if (test === undefined) add(inputs.directories, found.directory, 'test-directory');
+    if (test === undefined) add(inputs.directories, found.directory, 'other');
     else {
-      add(inputs.files, test, 'test');
+      add(inputs.files, test, 'other');
       add(inputs.files, `${found.directory}/moz.build`, 'moz.build');
     }
     // A manifest above the directory can list the test or include its manifest, and moz.build files register
@@ -344,7 +290,7 @@ function addPlaces(inputs: Inputs, selection: Selection): void {
     for (let above = found.directory; above !== root.directory && above.includes('/');) {
       above = posixPath.dirname(above);
       inputs.manifestDirectories.push(above);
-      add(inputs.files, `${above}/moz.build`, 'moz.build-above');
+      add(inputs.files, `${above}/moz.build`, 'moz.build');
     }
   }
 }
@@ -387,9 +333,8 @@ function fromShared(proof: ControlProof, control: Control, way: ControlWay): Can
     diff: proof.diff,
     declared:
       proof.test === controlTarget(control) &&
-      sameSet(proof.assertions, control.assertions ?? []) &&
-      sameSet(proof.allowed ?? [], control.allowed ?? []) &&
-      (proof.expectCrash === true) === (control.expectCrash === true) &&
+      sameLabels(proof.assertions, control.assertions ?? []) &&
+      sameLabels(proof.allowed ?? [], control.allowed ?? []) &&
       proof.headed === way.headed &&
       proof.lane === way.key,
     tool: proof.tool,
@@ -497,29 +442,20 @@ function changedRefusal(
   identity: string
 ): Omit<OwedControl, 'id'> | undefined {
   if (candidate.diff !== identity) {
-    return { reason: 'changed', cause: 'diff', detail: 'its diff changed since it last ran' };
+    return { reason: 'changed', detail: 'its diff changed since it last ran' };
   }
   if (!candidate.declared) {
     return {
       reason: 'changed',
-      cause: 'declaration',
       detail:
         'its declaration (test, assertions, allowed labels, window or lane) changed since it last ran',
     };
   }
-  if (!isCompatibleProofTool(candidate.tool, context.tool)) {
-    return {
-      reason: 'changed',
-      cause: 'tool',
-      detail: 'FireForge changed since it was last caught',
-    };
+  if (candidate.tool !== context.tool) {
+    return { reason: 'changed', detail: 'FireForge changed since it was last caught' };
   }
   if (candidate.pin !== context.pin) {
-    return {
-      reason: 'changed',
-      cause: 'pin',
-      detail: 'the pinned Firefox changed since it was last caught',
-    };
+    return { reason: 'changed', detail: 'the pinned Firefox changed since it was last caught' };
   }
   return undefined;
 }
@@ -588,7 +524,7 @@ async function refusal(
         !seen.has(path) &&
         (/(?:^|\/)gtest\//i.test(path) || /Test[^/]*\.(?:cpp|cc|h|mm)$/i.test(path))
       ) {
-        counted.push({ path, cause: 'test' });
+        counted.push({ path });
       }
     }
   }
@@ -601,9 +537,8 @@ async function refusal(
         .slice(0, NAMED_PATHS)
         .map((change) => change.path)
         .join(', ')}` + (rest > 0 ? ` and ${rest} more` : ''),
-    inputs: counted.slice(0, LISTED_INPUTS).map(({ path }) => ({ path })),
+    inputs: counted.slice(0, LISTED_INPUTS),
     inputCount: counted.length,
-    ...(counted.some(({ cause }) => DIRECT.has(cause)) ? {} : { deferred: true }),
   };
 }
 
@@ -627,41 +562,15 @@ function failed(run: ControlRun): Omit<OwedControl, 'id'> {
   return { reason: 'not-caught', detail: `the last run ended ${run.outcome}` };
 }
 
-/**
- * Upgrades an input-less non-ancestor refusal (`first`) with an older
- * ancestor proof's input diff or diff/declaration change so rebased branches
- * keep meaningful `inputs` / `cause` for `gate.deepControlsOnChange`.
- */
-async function informativeRefusal(
-  context: Context,
-  candidate: Candidate,
-  first: Omit<OwedControl, 'id'>,
-  why: Omit<OwedControl, 'id'>
-): Promise<Omit<OwedControl, 'id'> | undefined> {
-  if (first.reason !== 'tree-changed' || (first.inputs?.length ?? 0) > 0) return undefined;
-  const hasInputs = (why.inputs?.length ?? 0) > 0;
-  const isAncestorChange =
-    why.reason === 'changed' &&
-    (why.cause === 'diff' || why.cause === 'declaration') &&
-    (await madeHere(context, candidate));
-  if (!hasInputs && !isAncestorChange) return undefined;
-  return {
-    ...why,
-    detail: `caught on a commit outside this history; since the last caught ancestor proof, ${why.detail}`,
-  };
-}
-
 async function standingOf(
   context: Context,
   control: Control,
   runs: readonly ControlRun[],
   shared: readonly ControlProof[]
 ): Promise<ControlStanding> {
-  // Whether some proof of it is older only than changes that do not affect it directly.
-  let deferred = false;
   const owed = (found: Omit<OwedControl, 'id'>): ControlStanding => ({
     id: control.id,
-    owed: { id: control.id, ...found, ...(deferred ? { deferred: true } : {}) },
+    owed: { id: control.id, ...found },
   });
   const own = runsOf(runs, control);
   const last = own.at(-1);
@@ -689,7 +598,6 @@ async function standingOf(
     (candidate) => failing === undefined || candidate.at > failing.at
   );
   let first: Omit<OwedControl, 'id'> | undefined;
-  let informative: Omit<OwedControl, 'id'> | undefined;
   for (const candidate of candidates) {
     const why = await refusal(context, candidate, identity, bytes, control);
     if (why === undefined) {
@@ -703,24 +611,11 @@ async function standingOf(
         },
       };
     }
-    deferred ||= why.deferred === true;
     first ??= why;
-    informative ??= await informativeRefusal(context, candidate, first, why);
   }
   // A later run of the same diff and declaration that did catch it has settled the one that did not.
   const settled = candidates.some(({ declared, diff }) => declared && diff === identity);
-  if (failing !== undefined && !settled) {
-    // A run that did not catch it says nothing new about what this change affects: a proof from before it does.
-    // On a tree that is not committed nothing says what changed, so it is not deferred.
-    for (const candidate of context.head === undefined ? [] : caught) {
-      if (deferred) break;
-      if (candidates.includes(candidate)) continue;
-      const why = await refusal(context, candidate, identity, bytes, control);
-      deferred = why === undefined || why.deferred === true;
-    }
-    return owed(failed(failing));
-  }
-  if (informative !== undefined) return owed(informative);
+  if (failing !== undefined && !settled) return owed(failed(failing));
   if (first !== undefined) return owed(first);
   // Only runs that were not caught, of the control as it was declared before.
   const what =
@@ -730,12 +625,8 @@ async function standingOf(
   return owed({ reason: 'changed', detail: `${what} changed since it last ran` });
 }
 
-/** What the judgement of a project's controls shares, under a rule. */
-async function contextOf(
-  project: Project,
-  head: StandingHead | undefined,
-  rule: ReachRule
-): Promise<Context> {
+/** What the judgement of a project's controls shares. */
+async function contextOf(project: Project, head: StandingHead | undefined): Promise<Context> {
   const repository = project.checkout.worktree;
   const fluent = (await exists(project.paths.furnace))
     ? ftlDir(await loadFurnaceConfig(project))
@@ -755,104 +646,53 @@ async function contextOf(
     reaches: new Map(),
     blobs: new Map(),
     listings: new Map(),
+    held: new Map(),
     scripts: new Map(),
     componentReaches: new Map(),
     changes: new Map(),
-    rule,
   };
 }
 
-/** A control as a replay reads it from a commit, with its diff's bytes there. */
-export interface ReplayedControl {
-  control: Control;
-  diff: Uint8Array;
-}
-
 /**
- * The inputs that changed between two trees for each control, under one
- * rule: what a proof caught on `trees.proof` would find changed when weighed
- * for `trees.head`, with the mapping of the head's `furnace.json`. Only the
- * inputs are judged, not records, FireForge or the pin. Undefined for a
- * control whose inputs are unknown (a test outside the engine, a diff that
- * does not read). Read-only: it reads git objects and nothing else.
+ * Per test the changed paths it takes, as repository paths, in the order of `changed`.
  *
- * @param project - The project whose repository holds both trees
- * @param rule - See {@link ReachRule}
- * @param trees - The tree a proof was caught on and the tree it is weighed for
- * @param controls - The controls as the head's tree declares them
+ * @param changed - The repository paths that differ between the two trees, each below a source or component root
+ * @param tests - Engine paths of the test files, which the end tree holds
  */
-export async function replayInputs(
-  project: Project,
-  rule: ReachRule,
-  trees: { proof: string; head: string },
-  controls: readonly ReplayedControl[]
-): Promise<Map<string, CausedChange[] | undefined>> {
-  const context = await contextOf(project, { tree: trees.head }, rule);
-  context.mapping = (await mappingAt(context, trees.head)) ?? context.mapping;
-  const changed = await changedSince(context, trees.proof, trees.head);
-  const judged = new Map<string, CausedChange[] | undefined>();
-  for (const { control, diff } of controls) {
-    const selection = control.test === undefined ? undefined : selected(control.test);
-    const inputs =
-      changed === undefined || (control.test !== undefined && selection === undefined)
-        ? undefined
-        : await inputsBetween(
-            context,
-            (mapping) => inputsOf(context, control, selection, diff, mapping),
-            { proof: trees.proof, changed }
-          );
-    judged.set(
-      control.id,
-      inputs === undefined || changed === undefined
-        ? undefined
-        : await countedInputs(context, inputs, trees, changed)
-    );
-  }
-  return judged;
-}
+export type TestReach = (
+  changed: readonly string[],
+  tests: readonly string[]
+) => Promise<Map<string, InputChange[]>>;
 
 /**
- * The changed paths each of several regular test files takes, by the rule a
- * control's proof reads (`loads`): the test itself, the `moz.build` of its
- * directory and the manifests above it, the part of the directory's
- * manifests that applies to it, what that installs, the scripts it loads
- * and the files they name; what cannot be read that way counts the whole
- * directory. Read-only: it reads git objects and nothing else.
+ * Starts reading which changed paths regular test files take, by the rule a
+ * control's proof reads: the test itself, the `moz.build` of its
+ * directory and the manifests above it, the part that applies to it of the
+ * directory's manifests and of those above that list it, what that installs,
+ * the scripts it loads and the files they name; what cannot be read that way
+ * counts the whole directory. It reads git objects and nothing else, each of
+ * them once.
  *
  * @param project - The project whose repository holds both trees
  * @param trees - The tree the change starts from and the tree it ends in
- * @param changed - The repository paths that differ between them
- * @param tests - Engine paths of the test files, which the end tree holds
- * @returns Per test the changed paths it takes, as repository paths, in the order of `changed`
  */
-export async function testsReached(
+export async function testReach(
   project: Project,
-  trees: { base: string; head: string },
-  changed: readonly string[],
-  tests: readonly string[]
-): Promise<Map<string, InputChange[]>> {
-  const context = await contextOf(project, { tree: trees.head }, 'loads');
+  trees: { base: string; head: string }
+): Promise<TestReach> {
+  const context = await contextOf(project, { tree: trees.head });
   context.mapping = (await mappingAt(context, trees.head)) ?? context.mapping;
   const pair = { proof: trees.base, head: trees.head };
-  const reached = new Map<string, InputChange[]>();
-  for (const file of tests) {
-    const inputs = await inputsBetween(
-      context,
-      (mapping) => {
-        const own = emptyInputs(context, mapping);
-        addPlaces(own, { kind: 'file', file });
-        return own;
-      },
-      { proof: trees.base, changed }
-    );
-    reached.set(
-      file,
-      inputs === undefined
-        ? []
-        : (await countedInputs(context, inputs, pair, changed)).map(({ path }) => ({ path }))
-    );
-  }
-  return reached;
+  return async (changed, tests) => {
+    const reached = new Map<string, InputChange[]>();
+    for (const file of tests) {
+      // `furnace.json` lies below no root, so it is not among the changes and the mapping is the end tree's.
+      const inputs = emptyInputs(context, context.mapping);
+      addPlaces(inputs, { kind: 'file', file });
+      reached.set(file, await countedInputs(context, inputs, pair, changed));
+    }
+    return reached;
+  };
 }
 
 /**
@@ -868,23 +708,12 @@ export async function controlStandings(
 ): Promise<ControlStanding[]> {
   const declared = project.config.gate?.controls ?? [];
   if (declared.length === 0) return [];
-  const context = await contextOf(project, head, 'loads');
+  const context = await contextOf(project, head);
   const runs = await readControlRuns(project);
   const { repository } = context;
   const proofs = repository === undefined ? {} : await readControlProofs(repository);
-  const evidence = new Set(
-    (project.config.gate?.acceptance ?? []).flatMap((entry) => entry.evidence ?? [])
-  );
-  const standings: ControlStanding[] = [];
-  for (const control of declared) {
+  return mapLimit(declared, JUDGED_AT_ONCE, (control) => {
     const shared = Object.hasOwn(proofs, control.id) ? proofs[control.id] : undefined;
-    const standing = await standingOf(context, control, runs, shared ?? []);
-    if (standing.owed !== undefined) {
-      if (control.deep) standing.owed.deep = true;
-      // A person is to look at what this run of it produces, so a landing gate runs it.
-      else if (evidence.has(`control:${control.id}`)) delete standing.owed.deferred;
-    }
-    standings.push(standing);
-  }
-  return standings;
+    return standingOf(context, control, runs, shared ?? []);
+  });
 }

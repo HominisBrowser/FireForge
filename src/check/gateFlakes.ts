@@ -1,264 +1,382 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * High-load isolated single-file flake recovery for full-gate lanes.
- * When a non-stress full-gate lane fails only in 1–5 untouched test files
- * while host load peaked above 2x CPUs, reruns each failing file once in
- * isolation (re-running its validator if declared) and logs telemetry to
- * `~/.fireforge/flakes.jsonl`.
+ * Reds of a lane that do not come again. A browser test can go red once for a
+ * reason that lies in the host or in its own timing, and to repeat a whole
+ * lane is a long way to find that out. So the lane of a full gate that is red
+ * in a few named test files and in nothing else runs each of them by itself,
+ * {@link RUNS_ALONE} times, each time in a new browser and judged by the
+ * lane's validator: only passes excuse the red. One more red makes it stand,
+ * and so does a run that skipped the file.
+ *
+ * What the files' own reds do not account for is never excused: a crash, a
+ * browser that did not end in order, an error the harness reports of its own,
+ * a validator that rejected. A file that judges what the files before it left
+ * behind says so in its manifest ({@link JUDGES_FOLDER}). By itself it would
+ * pass whatever they leave, so it is run with its whole folder.
+ *
+ * Every excuse is recorded for all worktrees of the repository, and a file
+ * excused {@link EXCUSES_PER_FILE} times in {@link EXCUSE_DAYS} days is not
+ * excused again: by then it is the file that needs work.
  */
-import { join } from 'node:path';
+import { basename, join, posix } from 'node:path';
 
-import type { GateLane } from '../config/schema/gate.js';
-import { withQuiet } from '../engine/hostLocks.js';
 import type { Workspace } from '../engine/workspace.js';
-import { mergeBase, resolveRevision } from '../git/repo.js';
-import { appendText, ensureDir } from '../kernel/fs.js';
-import { warn } from '../kernel/log.js';
-import type { InTurn } from '../kernel/turns.js';
+import { createRefStore } from '../git/refStore.js';
+import { toError } from '../kernel/errors.js';
+import { ensureDir, readTextIfExists } from '../kernel/fs.js';
+import { info } from '../kernel/log.js';
+import { type Infer, s } from '../kernel/schema.js';
+import { testTags } from '../mozbuild/testManifest.js';
 import type { Project } from '../project/project.js';
-import type { Validated } from '../test/host.js';
-import { planTests, type TestPlan, type TestRequest } from '../test/plan.js';
-import { holdsPortsExclusively, runTests, type TestRunResult } from '../test/run.js';
-import { affectedTests } from './affected.js';
+import { findCrashMarkerLine } from '../test/classify.js';
+import type { TestPlan } from '../test/plan.js';
+import { listingManifests } from '../test/prefPins.js';
+import { parseRecord } from '../test/rawLog.js';
+import {
+  type DispatchResult,
+  type FileResult,
+  type RunOptions,
+  runTests,
+  type TestRunResult,
+} from '../test/run.js';
+import { isInterrupt } from './gateSpares.js';
 import { type PeakLoad, sampleLoad } from './hostLoad.js';
-import { DEEP_REF, VERIFIED_REF } from './record.js';
 
-/** Maximum untouched failing files eligible for a high-load isolated single-file rerun. */
-const MAX_FLAKE_RERUN_FILES = 5;
-/** Host load multiplier above logical CPU count required before high-load flake reruns engage. */
-const FLAKE_RERUN_LOAD_FACTOR = 2;
+/** How often a red file is run by itself. */
+const RUNS_ALONE = 3;
+/** The most red files of one lane, and of all lanes of one gate, that are run again. */
+const FILES_PER_LANE = 5;
+const FILES_PER_GATE = 8;
+/** How often a file is excused in how many days. */
+const EXCUSES_PER_FILE = 3;
+const EXCUSE_DAYS = 14;
+
+/** The manifest tag of a test file that judges what the files of its folder before it left behind. */
+const JUDGES_FOLDER = 'judges-folder';
+
+/** Why the red files of a lane whose line names nothing but red tests do not run again. */
+const NOT_FILES_ALONE =
+  'no file runs again, since its log shows more than the reds of test files that finished';
+
+/** What a raw log holds when nothing but tests ran: any other record is the harness's own finding. */
+const ORDINARY_ACTIONS: ReadonlySet<unknown> = new Set(
+  (
+    'suite_start suite_end group_start group_end test_groups add_subsuite test_start test_status ' +
+    'test_end process_start process_output process_exit shutdown log'
+  ).split(' ')
+);
+
+const excuseSchema = s.object({
+  /** When the file had passed the last of its runs (ISO). */
+  at: s.string(),
+  commit: s.string({ min: 1 }),
+  lane: s.string({ min: 1 }),
+  /** The first check of the file that failed in the lane. */
+  check: s.string(),
+  /** The highest load average of the host while the lane ran, and its CPUs. */
+  load: s.number().optional(),
+  cpus: s.number().optional(),
+  /** How long each of its runs by itself took, all of them passes, in milliseconds. */
+  passes: s.array(s.number({ min: 0 })),
+  /** The output of the lane's red run. */
+  log: s.string(),
+});
+
+const excuses = createRefStore<Infer<typeof excuseSchema>>({
+  ref: 'refs/fireforge/flakes',
+  field: 'flakes',
+  version: 1,
+  itemSchema: excuseSchema,
+  maxPerKey: 20,
+  maxKeys: 500,
+  identity: ({ at, commit, lane }) => JSON.stringify([at, commit, lane]),
+});
+
+/** How many red files the lanes of one gate may still run again. */
+export interface RerunBudget {
+  left: number;
+}
 
 /**
- * Returns the unique planned failing test files eligible for isolated flake
- * rerun, or undefined if the run had incomplete dispatches, unplanned
- * unexpected entries, or unattributed unexpected counts (e.g. leak checks).
+ * The budget of a gate that takes over entries of an earlier run of its
+ * commit: what was excused there counts.
+ *
+ * @param reused - The entries taken over
  */
-function isolatedFlakeCandidates(result: TestRunResult): string[] | undefined {
-  if (
-    result.dispatches.some((dispatch) => dispatch.verdict.incomplete?.firstUnstarted !== undefined)
-  ) {
+export function rerunBudget(reused: Iterable<{ flaky?: string[] | undefined }> = []): RerunBudget {
+  const spent = [...reused].reduce((sum, entry) => sum + (entry.flaky?.length ?? 0), 0);
+  return { left: Math.max(0, FILES_PER_GATE - spent) };
+}
+
+/** A lane of a full gate that ended red. */
+export interface RedLane {
+  project: Project;
+  /** `lane:<id>`. */
+  id: string;
+  workspace: Workspace;
+  plan: TestPlan;
+  /** Its run, with what its validator said. */
+  result: TestRunResult;
+  /** The lane's output directory, which holds the output of the run as `output.log`. */
+  artifacts: string;
+  commit: string;
+  peak: PeakLoad | undefined;
+  budget: RerunBudget;
+  /** Plans what runs again the way the lane runs it, writing into `output`, where the lane's validator judges it. */
+  planFiles: (rerun: Rerun, output: string) => Promise<TestPlan>;
+  /** Holds what the lane holds while its tests run. */
+  hold: <T>(body: () => Promise<T>) => Promise<T>;
+  options: RunOptions;
+}
+
+/** What is run again for one file: the file, or its folder. */
+interface Rerun {
+  test: string;
+  paths: string[];
+  /** The first check it failed; absent for a file that was green, but apart from the files it judges. */
+  check?: string | undefined;
+}
+
+/** Why the red of a lane stands, and what its validator found in a run it rejected. */
+interface Stands {
+  why: string;
+  findings?: string[] | undefined;
+}
+
+/** The files that were red, without those that only judge what these left. */
+const redOnes = (reruns: readonly Rerun[]): string[] =>
+  reruns.filter(({ check }) => check !== undefined).map(({ test }) => test);
+
+/** Says that more files are red than may still run again; undefined when they are not. */
+function tooMany(reruns: readonly Rerun[], budget: RerunBudget): string | undefined {
+  const red = redOnes(reruns).length;
+  const most = Math.min(FILES_PER_LANE, budget.left);
+  return red > most ? `${red} red files, of which at most ${most} may run again` : undefined;
+}
+
+/** Whether a raw log tells of one suite of tests alone: every browser came and went with status 0, and nothing but a test went wrong. */
+function endedInOrder(text: string): boolean {
+  let suites = 0;
+  let open = 0;
+  for (const line of text.split('\n').filter((entry) => entry.trim() !== '')) {
+    const record = parseRecord(line.trim());
+    if (record === undefined || !ORDINARY_ACTIONS.has(record['action'])) return false;
+    if (record['action'] === 'suite_start') suites += 1;
+    if (record['action'] === 'process_start') open += 1;
+    if (record['action'] === 'process_exit') {
+      if (record['exitcode'] !== 0) return false;
+      open -= 1;
+    }
+    // An error a unit test threw is written at this level by the script that runs it.
+    const error = record['level'] === 'ERROR' || record['level'] === 'CRITICAL';
+    if (error && record['source'] !== 'xpcshell/head.js') return false;
+  }
+  // The harness's count is of its last suite only.
+  return suites === 1 && open === 0;
+}
+
+/**
+ * How many unexpected results the harness counts for a red file: its failed
+ * checks, and its own end when that is unexpected. A thrown error of a unit
+ * test is a red the raw log reader adds; the harness counts the end alone.
+ */
+const countedReds = (file: FileResult): number =>
+  file.failures.filter(({ status }) => status !== 'ERROR').length +
+  (file.status === file.expected ? 0 : 1);
+
+/** The red files of an invocation that is red in nothing else, or undefined. */
+async function namedReds(dispatch: DispatchResult): Promise<FileResult[] | undefined> {
+  const { verdict } = dispatch;
+  if (verdict.kind !== 'test-failures' || verdict.incomplete !== undefined) return undefined;
+  const red = dispatch.files.filter((file) => file.unexpected);
+  if (red.length === 0 || red.some((file) => !file.planned || !file.finished)) return undefined;
+  if (verdict.unexpected !== red.reduce((sum, file) => sum + countedReds(file), 0)) {
     return undefined;
   }
-  const failed = new Set<string>();
-  for (const dispatch of result.dispatches) {
-    if (dispatch.files.some((file) => !file.planned && file.unexpected)) return undefined;
-    const plannedUnexpected = dispatch.files.filter((file) => file.planned && file.unexpected);
-    if (dispatch.verdict.kind !== 'pass' && plannedUnexpected.length === 0) return undefined;
-    const attributedCount = plannedUnexpected.reduce(
-      (sum, file) => sum + Math.max(1, file.failures.length),
-      0
+  const raw = await readTextIfExists(dispatch.rawLog);
+  return raw !== undefined && endedInOrder(raw) ? red : undefined;
+}
+
+/** The first check a red file failed, or how the file itself ended. */
+function firstCheck({ failures: [first], status = '', message }: FileResult): string {
+  const [what, said] = first === undefined ? [status, message] : [first.assertion, first.message];
+  return `${what}${said === undefined ? '' : `: ${said}`}`.slice(0, 500);
+}
+
+/** The files a second browser started although the browser before it had begun their folder. */
+function filesOfCutFolders(dispatches: readonly DispatchResult[]): string[] {
+  return dispatches.flatMap((dispatch, index) => {
+    if (dispatch.rest === undefined) return [];
+    const begun = new Set(
+      (dispatches[index - 1]?.files ?? []).map((file) => posix.dirname(file.test))
     );
-    if (
-      dispatch.verdict.unexpected !== undefined &&
-      dispatch.verdict.unexpected > attributedCount
-    ) {
-      return undefined;
-    }
-    for (const file of plannedUnexpected) failed.add(file.test);
-  }
-  return failed.size > 0 && failed.size <= MAX_FLAKE_RERUN_FILES ? [...failed] : undefined;
-}
-
-/** Resolves the affected test set against the relevant gate ref; returns undefined when no base exists or the commit has no diff. */
-async function flakeAffectedSet(
-  project: Project,
-  deep: boolean,
-  headCommitOverride: string | undefined
-): Promise<Set<string> | undefined> {
-  const baseRef = deep ? DEEP_REF : VERIFIED_REF;
-  const target = await resolveRevision(project.root, baseRef, 'commit').catch(() => undefined);
-  if (target === undefined) return undefined;
-  const headCommit =
-    headCommitOverride ??
-    (await resolveRevision(project.root, 'HEAD', 'commit').catch(() => undefined));
-  if (headCommit === undefined) return undefined;
-  const since = await mergeBase(project.root, headCommit, target).catch(() => undefined);
-  // Fail closed when no merge-base exists or the diff against the relevant gate ref is empty.
-  if (since === undefined || since === headCommit) return undefined;
-  const affected = await affectedTests(project, { since });
-  return new Set(affected.tests.map((test) => test.path));
-}
-
-/** Runs one failing test file once in isolation under the lane's full environment (without its validator). */
-async function rerunSingleFlake(params: {
-  project: Project;
-  id: string;
-  declared: GateLane;
-  file: string;
-  isoDir: string;
-  artifacts: string;
-  workspace: Workspace;
-  runOptions: { build: false; beside: boolean; waitMs?: number };
-  portsTurn: InTurn;
-  dispatchOf: (
-    lane: GateLane,
-    artifacts: string
-  ) => Promise<Pick<TestRequest, 'env' | 'machArgs' | 'uploadDir' | 'validate'>>;
-}): Promise<boolean> {
-  const { project, id, declared, file, isoDir, artifacts, workspace, runOptions, portsTurn } =
-    params;
-  await ensureDir(isoDir);
-  // For scene lanes, point env/args/uploadDir at the lane's artifacts dir so recovered captures land beside the passing ones.
-  const dispatchArtifacts = declared.scenes !== undefined ? artifacts : isoDir;
-  const laneDispatch = await params.dispatchOf(declared, dispatchArtifacts);
-  const isoPlan = await planTests(workspace.engineDir, {
-    ...(laneDispatch.env === undefined ? {} : { env: laneDispatch.env }),
-    ...(laneDispatch.machArgs === undefined ? {} : { machArgs: laneDispatch.machArgs }),
-    ...(laneDispatch.uploadDir === undefined ? {} : { uploadDir: laneDispatch.uploadDir }),
-    paths: [file],
-    dispatch: declared.dispatch === 'standalone' ? 'standalone' : 'shards',
-    headed: declared.headed,
+    return dispatch.paths.filter((path) => begun.has(posix.dirname(path)));
   });
-  const rerun = async (): Promise<TestRunResult> =>
-    declared.quiet
-      ? withQuiet(
-          project.host,
-          {
-            mode: 'exclusive',
-            waitMs: runOptions.waitMs,
-            info: { command: 'gate', entry: `${id}:flake-rerun`, checkout: project.root },
-          },
-          () => runTests(workspace, isoPlan, { ...runOptions, keepLog: join(isoDir, 'output.log') })
-        )
-      : runTests(workspace, isoPlan, { ...runOptions, keepLog: join(isoDir, 'output.log') });
-  const isolated = (await holdsPortsExclusively(workspace, isoPlan))
-    ? await portsTurn(rerun)
-    : await rerun();
-  return isolated.pass;
 }
 
-/** Records recovered flaky test files to host-level `flakes.jsonl` telemetry (best-effort). */
-async function recordFlakeTelemetry(entry: {
-  project: Project;
-  id: string;
-  head: { commit: string; tree: string } | undefined;
-  recovered: readonly string[];
-  peakValue: number;
-  cpus: number;
-}): Promise<void> {
-  const { project, id, head, recovered, peakValue, cpus } = entry;
-  try {
-    const lines = recovered
-      .map((test) =>
-        JSON.stringify({
-          at: new Date().toISOString(),
-          checkout: project.root,
-          ...(head === undefined ? {} : { commit: head.commit }),
-          lane: id,
-          test,
-          peak: Math.round(peakValue * 100) / 100,
-          cpus,
-        })
-      )
-      .join('\n');
-    await appendText(join(project.host.root, 'flakes.jsonl'), `${lines}\n`);
-  } catch {
-    // Telemetry write failure never blocks a recovered pass.
+/** What would have to pass for the lane's red to be excused, or undefined for a red no rerun excuses. */
+async function whatToRerun({ workspace, plan, result }: RedLane): Promise<Rerun[] | undefined> {
+  if (result.reason !== 'test-failures' || (result.validateExit ?? 0) !== 0) return undefined;
+  const checks = new Map<string, string>();
+  for (const dispatch of result.dispatches.filter(({ verdict }) => verdict.kind !== 'pass')) {
+    const red = await namedReds(dispatch);
+    if (red === undefined) return undefined;
+    for (const file of red) checks.set(file.test, checks.get(file.test) ?? firstCheck(file));
   }
+  for (const log of result.chunks?.map((chunk) => chunk.log) ?? [result.log]) {
+    const text = await readTextIfExists(log);
+    if (text === undefined || findCrashMarkerLine(text) !== undefined) return undefined;
+  }
+  const browserTests = plan.tests
+    .filter(({ suite }) => suite === 'mochitest')
+    .map(({ path }) => path);
+  const texts = new Map<string, string | undefined>();
+  const reruns: Rerun[] = [];
+  for (const test of new Set([...checks.keys(), ...filesOfCutFolders(result.dispatches)])) {
+    const check = checks.get(test);
+    let judges = false;
+    if (browserTests.includes(test)) {
+      const manifests = await listingManifests(workspace.engineDir, test, texts);
+      // Without its manifest, nothing says whether the file judges others.
+      if (manifests.length === 0) return undefined;
+      judges = manifests.some(({ path, text }) =>
+        testTags(path, text, test).includes(JUDGES_FOLDER)
+      );
+    }
+    if (judges) {
+      const folder = browserTests.filter((path) => posix.dirname(path) === posix.dirname(test));
+      reruns.push({ test, paths: folder, check });
+    } else if (check !== undefined) {
+      reruns.push({ test, paths: [test], check });
+    }
+  }
+  return reruns;
 }
 
-/** Whether a lane result is structurally eligible for high-load isolated flake recovery. */
-function isFlakeEligible(
-  project: Project,
-  id: string,
-  declared: GateLane,
-  source: 'gate' | 'feedback',
-  result: TestRunResult
-): boolean {
-  // On scene lanes, a flaked capture test can cause the pre-recovery validator to fail on missing PNGs;
-  // validateOnce() re-verifies after isolated recovery regenerates those captures.
-  const validatorBlocks =
-    declared.scenes === undefined && result.validateExit !== undefined && result.validateExit !== 0;
-  return (
-    source === 'gate' &&
-    !result.pass &&
-    !id.startsWith('stress:') &&
-    project.config.gate?.flakeRerunOnLoad !== false &&
-    result.reason === 'test-failures' &&
-    !validatorBlocks
-  );
+/** Says which red file has more than `most` recent excuses on record; undefined when none has. */
+async function wornOut(
+  repository: string,
+  reruns: readonly Rerun[],
+  most: number
+): Promise<string | undefined> {
+  const { entries, unreadable, foreign } = await excuses.read(repository);
+  if (foreign) throw new Error('another version of FireForge wrote it');
+  const since = new Date(Date.now() - EXCUSE_DAYS * 86_400_000).toISOString();
+  const worn = reruns.find(({ test, check }) => {
+    if (check === undefined) return false;
+    const recent = (entries[test] ?? []).filter((excuse) => excuse.at >= since).length;
+    return recent + (unreadable.get(test)?.length ?? 0) > most;
+  });
+  return worn === undefined
+    ? undefined
+    : `${worn.test} was excused ${EXCUSES_PER_FILE} times in ${EXCUSE_DAYS} days`;
+}
+
+/** Runs one file by itself until it has passed often enough: how long the passes took, or why its red stands. */
+async function passesAlone(
+  { id, workspace, artifacts, planFiles, options, result }: RedLane,
+  rerun: Rerun,
+  place: number
+): Promise<number[] | Stands> {
+  const { test, paths, check } = rerun;
+  const was = (what: string): Stands => ({ why: `${test} was ${what} when it ran again` });
+  const passes: number[] = [];
+  for (let run = 1; run <= RUNS_ALONE; run += 1) {
+    const alone = paths.length === 1 ? 'by itself' : `with its folder of ${paths.length} files`;
+    const why = check === undefined ? 'ran apart from the files before it' : 'was red';
+    info(`Gate: ${id}: running ${test}, which ${why}, ${alone} (${run} of ${RUNS_ALONE}).`);
+    const output = join(artifacts, 'reruns', `${place}-${basename(test)}`, String(run));
+    await ensureDir(output);
+    const started = Date.now();
+    const again = await runTests(workspace, await planFiles(rerun, output), {
+      ...options,
+      toTheLastFile: false,
+      knownEngineTree: result.tree,
+      keepLog: join(output, 'output.log'),
+    });
+    // A run passes with a skipped file in it, and one that skips the file says nothing of its red.
+    const file = again.dispatches.flatMap(({ files }) => files).find((ran) => ran.test === test);
+    if (file?.skipped) return was('skipped');
+    if (again.reason === 'validate') {
+      return { ...was('rejected by the validator'), findings: again.validateFindings };
+    }
+    if (!again.pass || file?.finished !== true) return was('red');
+    passes.push(Date.now() - started);
+  }
+  return passes;
+}
+
+/** Runs the files, and records the excuse when every one passed; says why the red stands otherwise. */
+async function rerunAll(lane: RedLane, reruns: readonly Rerun[]): Promise<Stands | undefined> {
+  const { project, id, artifacts, commit, peak, budget } = lane;
+  const repository = project.checkout.worktree ?? project.root;
+  const worn = await wornOut(repository, reruns, EXCUSES_PER_FILE - 1);
+  if (worn !== undefined) return { why: worn };
+  // Other lanes may have run files again while this one waited for its hold of the host.
+  const many = tooMany(reruns, budget);
+  if (many !== undefined) return { why: many };
+  budget.left -= redOnes(reruns).length;
+  const passes = new Map<string, number[]>();
+  for (const [index, rerun] of reruns.entries()) {
+    const passed = await passesAlone(lane, rerun, index + 1);
+    if (!Array.isArray(passed)) return passed;
+    passes.set(rerun.test, passed);
+  }
+  const { load = 0, cpus } = sampleLoad() ?? {};
+  const excused = {
+    at: new Date().toISOString(),
+    commit,
+    lane: id,
+    ...(cpus === undefined ? {} : { load: Math.max(load, peak?.load ?? 0), cpus }),
+    log: join(artifacts, 'output.log'),
+  };
+  const added: Record<string, Infer<typeof excuseSchema>[]> = {};
+  for (const { test, check } of reruns) {
+    if (check !== undefined) added[test] = [{ ...excused, check, passes: passes.get(test) ?? [] }];
+  }
+  if (!(await excuses.merge(repository, added))) {
+    return { why: 'the record of excused files could not be written' };
+  }
+  // Another lane, of this gate or of one in another worktree, may have taken the last excuse meanwhile.
+  const spent = await wornOut(repository, reruns, EXCUSES_PER_FILE);
+  return spent === undefined ? undefined : { why: spent };
 }
 
 /**
- * High-load isolated single-file flake recovery for a failing full-gate lane.
- * Returns `{ flaky, flakeNote }` when every untouched failing file passes in
- * isolation (and any lane validator passes once afterwards); `rejected` is
- * the judgement of that validator when it did not.
+ * Runs the red files of a lane by themselves and says whether their red is
+ * excused. Nothing is run when the lane is red in anything but a few named
+ * files, or when one of them has used up its excuses.
+ *
+ * @param lane - The lane that ended red
+ * @returns The files when their red is excused, what the lane's line says of them, and what its
+ *   validator found when it rejected one of their runs
  */
-export async function recoverFlakyLane(params: {
-  project: Project;
-  id: string;
-  declared: GateLane;
-  result: TestRunResult;
-  plan: TestPlan;
-  source: 'gate' | 'feedback';
-  workspace: Workspace;
-  artifacts: string;
-  head: { commit: string; tree: string } | undefined;
-  peakLoad: (() => PeakLoad | undefined) | undefined;
-  beside: boolean;
-  waitMs: number | undefined;
-  portsTurn: InTurn;
-  dispatchOf: (
-    lane: GateLane,
-    artifacts: string
-  ) => Promise<Pick<TestRequest, 'env' | 'machArgs' | 'uploadDir' | 'validate'>>;
-  validateOnce: () => Promise<Validated | undefined>;
-}): Promise<{ flaky?: string[]; flakeNote: string; rejected?: Validated }> {
-  const { project, id, declared, result, source, workspace, artifacts, head, peakLoad } = params;
-  if (!isFlakeEligible(project, id, declared, source, result)) return { flakeNote: '' };
-  const failedFiles = isolatedFlakeCandidates(result);
-  const sample = failedFiles === undefined ? undefined : sampleLoad();
-  if (failedFiles === undefined || sample === undefined) return { flakeNote: '' };
-  const peakValue = Math.max(sample.load, peakLoad?.()?.load ?? 0);
-  if (peakValue <= FLAKE_RERUN_LOAD_FACTOR * sample.cpus) return { flakeNote: '' };
-  const affectedSet = await flakeAffectedSet(project, declared.deep, head?.commit).catch(
-    () => undefined
-  );
-  if (affectedSet === undefined || failedFiles.some((file) => affectedSet.has(file))) {
-    return { flakeNote: '' };
+export async function excuseReds(
+  lane: RedLane
+): Promise<{ flaky?: string[]; note: string; findings?: string[] | undefined }> {
+  const { budget, peak, result } = lane;
+  const reruns = await whatToRerun(lane);
+  if (reruns === undefined) {
+    // Any other reason, or a red validator, is in the lane's line already.
+    const testsAlone = result.reason === 'test-failures' && (result.validateExit ?? 0) === 0;
+    return { note: testsAlone ? `; ${NOT_FILES_ALONE}` : '' };
   }
-  const runOptions = {
-    build: false as const,
-    beside: params.beside,
-    ...(params.waitMs === undefined ? {} : { waitMs: params.waitMs }),
-  };
-  const recovered: string[] = [];
-  for (let i = 0; i < failedFiles.length; i += 1) {
-    const file = failedFiles[i] ?? '';
-    warn(
-      `Gate: ${id} failed untouched ${file} under high host load (peak ${peakValue.toFixed(1)} on ${sample.cpus} CPUs); rerunning once in isolation.`
-    );
-    const passed = await rerunSingleFlake({
-      project,
-      id,
-      declared,
-      file,
-      isoDir: join(artifacts, `flake-rerun-${i + 1}`),
-      artifacts,
-      workspace,
-      runOptions,
-      portsTurn: params.portsTurn,
-      dispatchOf: params.dispatchOf,
-    });
-    if (!passed) return { flakeNote: `; isolated rerun also failed (${file})` };
-    recovered.push(file);
+  const many = tooMany(reruns, budget);
+  if (many !== undefined) return { note: `; ${many}` };
+  let stands: Stands | undefined;
+  try {
+    stands = await lane.hold(() => rerunAll(lane, reruns));
+  } catch (error: unknown) {
+    if (isInterrupt(error)) throw error;
+    stands = { why: `its red files could not be run again: ${toError(error).message}` };
   }
-  const hasValidators =
-    params.plan.validate !== undefined ||
-    params.plan.chunks?.some((chunk) => chunk.validate !== undefined) === true;
-  if (hasValidators) {
-    const rejected = await params.validateOnce();
-    if (rejected !== undefined && rejected.exit !== 0) {
-      return {
-        rejected,
-        flakeNote: `; isolated rerun also failed (validator exited ${rejected.exit})`,
-      };
-    }
+  if (stands !== undefined) {
+    return { note: `; the red stands: ${stands.why}`, findings: stands.findings };
   }
-  await recordFlakeTelemetry({ project, id, head, recovered, peakValue, cpus: sample.cpus });
+  const flaky = redOnes(reruns);
+  const busy = peak === undefined ? '' : ` at load ${peak.load.toFixed(1)}`;
   return {
-    flaky: recovered,
-    flakeNote: `, flaky=${recovered.length} (${recovered.join(', ')} passed in isolation after peak load ${peakValue.toFixed(1)}/${sample.cpus})`,
+    flaky,
+    note: `, flaky: ${flaky.join(', ')} (red once${busy}, then green ${RUNS_ALONE} times by itself)`,
   };
 }

@@ -53,10 +53,16 @@ export const setup = defineCommand({
   options: {
     name: opt.string('Display name of the browser', { valueName: 'name' }),
     vendor: opt.string('Vendor or company name', { valueName: 'name' }),
-    appId: opt.string('Application ID (default org.<name>.browser)', { valueName: 'id' }),
-    binaryName: opt.string('Executable name (default: the name in lowercase)', {
-      valueName: 'name',
-    }),
+    appId: opt.string(
+      'Application ID (default: org.<name>.browser, the name in lowercase, letters and digits only)',
+      { valueName: 'id' }
+    ),
+    binaryName: opt.string(
+      'Executable name (default: the name in lowercase, letters and digits only)',
+      {
+        valueName: 'name',
+      }
+    ),
     firefoxVersion: opt.string('Firefox version to build on', { valueName: 'version' }),
     product: opt.enum(FIREFOX_PRODUCTS, "Mozilla product (default: by the version's shape)"),
     license: opt.enum(PROJECT_LICENSES, `Project license (default ${DEFAULT_LICENSE})`),
@@ -88,7 +94,7 @@ export const setup = defineCommand({
     });
     for (const file of written) ctx.out.line(`wrote ${file}`);
     ctx.out.line(
-      `Created ${spec.name} (${spec.mode} mode). Next: fireforge download, fireforge bootstrap, fireforge build, fireforge run.`
+      `Created ${spec.name} (${spec.mode} mode). Next: ${spec.mode === 'source' ? '' : 'fireforge download, '}fireforge bootstrap, fireforge build, fireforge run.`
     );
     ctx.out.json({ ...spec, files: written });
   },
@@ -286,19 +292,13 @@ const clear = defineCommand({
   name: 'clear',
   summary: 'Remove the worktrees and branches whose work has landed',
   description:
-    'Removes a git worktree only when all of this holds: it is not the main checkout, not the ' +
-    'one the command runs in and not the one holding the default branch; a branch is checked ' +
-    'out in it; its working tree is clean; its HEAD is the tip of the default branch or an ' +
-    'ancestor of it; no FireForge command runs from it or leases a workspace for it, and no ' +
-    'process names a path inside it; it holds no patch-mode engine/; and ' +
-    "nothing used it within --idle-for, read from its .fireforge/ records, the pool's record " +
-    'of its last lease and the worktree\'s own files in the git directory. It uses "git ' +
-    'worktree remove" without --force. It then deletes, with "git branch -d", the branch of ' +
-    'each worktree it removed and every other local branch no worktree has checked out, when ' +
-    'the branch is merged into the default branch; never the default branch, never a remote ' +
-    'branch. Everything that stays is listed with what keeps it, and a refusal of git is ' +
-    'reported for that item without stopping the rest. The default branch is the one the ' +
-    'remote "origin" names as its head, else "main", else "master".',
+    'Removes each worktree whose work is part of the default branch and that nothing uses: its ' +
+    'working tree is clean, no command runs from it, and it was not used within --idle-for. ' +
+    'Then deletes the local branches that are merged into the default branch and checked out ' +
+    'nowhere. The main checkout, the current checkout, the default branch and remote branches ' +
+    'always stay. Git removes a worktree without force. Everything that stays is listed with ' +
+    'the reason. The default branch is the one the remote "origin" names as its head, else ' +
+    '"main", else "master". See docs/workspaces.md.',
   options: {
     dryRun: opt.flag('Say what would be removed and what would be left, and change nothing'),
     idleFor: opt.duration(

@@ -10,7 +10,6 @@ const dir = useTempDir();
 
 const FURNACE = {
   version: 1,
-  componentPrefix: 'moz-',
   ftlBasePath: 'toolkit/locales/en-US/toolkit/global',
   custom: {
     'moz-acme-chip': {
@@ -45,7 +44,8 @@ const FILES = {
   'components/custom/moz-acme-row/moz-acme-row.mjs': 'export {};\n',
   'components/custom/moz-acme-row/moz-acme-row.css':
     '/* @fireforge-include base.css */\n.row { gap: 0; }\n',
-  'components/overrides/moz-card/moz-card.css': '.card { gap: 0; }\n',
+  'components/overrides/moz-card/moz-card.css':
+    '/* @fireforge-include deep.css */\n.card { gap: 0; }\n',
   'components/overrides/moz-card/moz-card.mjs': 'export {};\n',
   'components/shared/base.css': ':host { display: block; }\n',
   'components/shared/unused.css': ':host { display: none; }\n',
@@ -53,8 +53,8 @@ const FILES = {
   'components/shared/deep.css': '.deep { gap: 0; }\n',
 };
 
-async function sources(): Promise<Map<string, ComponentSources>> {
-  const fixture = await makeFurnaceFixture(dir(), { furnace: FURNACE, files: FILES });
+async function sources(furnace: object = FURNACE): Promise<Map<string, ComponentSources>> {
+  const fixture = await makeFurnaceFixture(dir(), { furnace, files: FILES });
   const config = await loadFurnaceConfig(fixture.project);
   return new Map(
     componentSources(fixture.project, config).map((entry) => [entry.directory, entry])
@@ -77,6 +77,28 @@ describe('componentSources', () => {
     expect(all.get('custom/moz-acme-chip')?.engine).toBe('toolkit/content/widgets/moz-acme-chip');
     expect(all.get('overrides/moz-card')?.engine).toBe('toolkit/content/widgets/moz-card');
     expect(all.get('shared')?.engine).toBeUndefined();
+  });
+
+  it('gives one engine path for a directory named with and without a trailing slash', async () => {
+    const slashed = JSON.parse(
+      JSON.stringify(FURNACE).replaceAll(/("(?:ftlBase|target|base)Path":"[^"]+)"/g, '$1/"')
+    ) as object;
+    expect(JSON.stringify(slashed)).toContain('global/"');
+    const reached = async (furnace: object): Promise<unknown[]> => {
+      const all = await sources(furnace);
+      const paths = async (directory: string, file: string): Promise<unknown[]> => {
+        const entry = all.get(directory);
+        const deployed = (await entry?.deploy(file, bytes('\n'))) ?? [];
+        return [entry?.engine, ...deployed.map(({ path }) => path)];
+      };
+      return Promise.all([
+        paths('custom/moz-acme-chip', 'moz-acme-chip.mjs'),
+        paths('custom/moz-acme-chip', 'moz-acme-chip.ftl'),
+        paths('overrides/moz-card', 'moz-card.css'),
+        paths('shared', 'base.css'),
+      ]);
+    };
+    expect(await reached(slashed)).toEqual(await reached(FURNACE));
   });
 
   it('deploys a stylesheet text with its fragments inlined, whatever the text', async () => {
@@ -123,6 +145,11 @@ describe('componentSources', () => {
     ).toEqual({
       'toolkit/content/widgets/moz-card/moz-card.css': '.card { gap: 2px; }\n',
     });
+    const include = bytes('/* @fireforge-include deep.css */\n');
+    expect(texts((await card?.deploy('moz-card.css', include)) ?? [])).toEqual({
+      'toolkit/content/widgets/moz-card/moz-card.css':
+        '/* @fireforge-include deep.css */\n.deep { gap: 0; }\n/* @fireforge-end-include deep.css */\n',
+    });
     // A css-only override deploys no module.
     expect(await card?.deploy('moz-card.mjs', bytes('export {};\n'))).toEqual([]);
     expect(Buffer.from((await chip?.read('moz-acme-chip.ftl')) ?? []).toString()).toBe(
@@ -154,7 +181,11 @@ describe('componentSources', () => {
     );
     // A fragment reached through another fragment reaches its includers too.
     const deep = texts((await shared?.deploy('deep.css', bytes('.deep { gap: 1px; }\n'))) ?? []);
-    expect(Object.keys(deep)).toEqual(['toolkit/content/widgets/moz-acme-chip/moz-acme-chip.css']);
+    expect(Object.keys(deep)).toEqual([
+      'toolkit/content/widgets/moz-acme-chip/moz-acme-chip.css',
+      'toolkit/content/widgets/moz-card/moz-card.css',
+    ]);
+    expect(deep['toolkit/content/widgets/moz-card/moz-card.css']).toContain('.deep { gap: 1px; }');
     expect(deep['toolkit/content/widgets/moz-acme-chip/moz-acme-chip.css']).toContain(
       '/* @fireforge-include deep.css */\n.deep { gap: 1px; }\n/* @fireforge-end-include deep.css */'
     );

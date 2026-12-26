@@ -21,6 +21,7 @@ import { checkAttributes, listFiles, status } from '../git/status.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { pathInfo, toPosixPath } from '../kernel/fs.js';
 import { readJsonIfExists } from '../kernel/json.js';
+import { foldCase } from '../kernel/text.js';
 import { mapLimit } from '../kernel/time.js';
 import type { SourceProject } from '../project/project.js';
 import {
@@ -28,7 +29,6 @@ import {
   compareText,
   defaultComponent,
   enginePathProblem,
-  foldCase,
   type OverrideRecord,
   overrideRecordSchema,
   type RegularMode,
@@ -218,7 +218,7 @@ async function listRoots(
         ? file.slice(overridesPrefix.length, -'.json'.length)
         : projectPrefix(file);
   for (const entry of changes) {
-    if (entry.index === '?') files.add(entry.path);
+    if (entry.index === '?' && !DISPOSABLE.test(basename(entry.path))) files.add(entry.path);
     if (isUnmerged(entry)) {
       problems.push(
         problem(
@@ -360,7 +360,8 @@ async function pristineEntries(
   return new Map(entries.map((entry) => [entry.path, entry]));
 }
 
-function regularMode(entry: TreeEntry | undefined): RegularMode | undefined {
+/** The mode of a regular file; undefined for anything else, and for no entry. */
+export function regularMode(entry: TreeEntry | undefined): RegularMode | undefined {
   return entry?.type === 'blob' && (entry.mode === '100644' || entry.mode === '100755')
     ? entry.mode
     : undefined;

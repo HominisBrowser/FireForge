@@ -2,8 +2,8 @@
 /**
  * Watches the host while a gate entry runs for the things that make a red say
  * nothing about the commit: the process did not run for a while (the host
- * slept, or the process was stopped), the host lost its network, no display
- * was awake, and, for an entry with a window, input reached the host (a key
+ * slept, or the process was stopped), the host lost its network, and, for an
+ * entry with a window, no display was awake or input reached the host (a key
  * press or the pointer: a person at the machine).
  *
  * A suspension is read from the watch's own timer: a tick that comes much
@@ -159,23 +159,19 @@ function tracked(
 /**
  * Starts watching the host. The timer never keeps the process alive.
  *
+ * @param headed - Also watch the display and the input, for an entry with a window
  * @param sources - Where the host is read (default the host)
- * @param options - `input` also watches for input, for an entry with a window
  */
-export function watchHost(
-  sources: WatchSources = HOST,
-  options: { input?: boolean; display?: boolean } = {}
-): HostWatch {
+export function watchHost(headed: boolean, sources: WatchSources = HOST): HostWatch {
   const started = sources.now();
   const seen: Disturbance[] = [];
   const network = tracked('network-lost', started, seen);
-  const watchDisplay = options.display !== false;
   const display = tracked('display-asleep', started, seen);
   let last = started;
   let displayRead = Number.NEGATIVE_INFINITY;
   let reading: Promise<void> = Promise.resolve();
   let busy = false;
-  const idleOf = options.input === true ? sources.idle : undefined;
+  const idleOf = headed ? sources.idle : undefined;
   let inputRead = Number.NEGATIVE_INFINITY;
   let inputReading: Promise<void> = Promise.resolve();
   let inputBusy = false;
@@ -215,7 +211,6 @@ export function watchHost(
   };
 
   const readDisplay = (): void => {
-    if (!watchDisplay) return;
     const at = sources.now();
     displayRead = at;
     busy = true;
@@ -247,7 +242,7 @@ export function watchHost(
     } catch {
       // A host whose interfaces cannot be read says nothing about its network.
     }
-    if (watchDisplay && !busy && now - displayRead >= sources.displayMs) readDisplay();
+    if (headed && !busy && now - displayRead >= sources.displayMs) readDisplay();
     if (!inputBusy && now - inputRead >= (sources.inputMs ?? INPUT_MS)) readInput();
   };
 
@@ -259,7 +254,7 @@ export function watchHost(
       clearInterval(timer);
       sample();
       await reading;
-      if (watchDisplay && thorough && sources.now() > displayRead) {
+      if (headed && thorough && sources.now() > displayRead) {
         readDisplay();
         await reading;
       }
@@ -275,20 +270,20 @@ export function watchHost(
 }
 
 /**
- * Waits for the host to have its network and (for headed entries) an awake
- * display, for a run that follows one they left. A display that sleeps is woken once.
+ * Waits for the host to have its network and, for an entry with a window, an
+ * awake display, for a run that follows one they left. A display that sleeps
+ * is woken once.
  *
+ * @param headed - Whether the entry has a window
  * @param limitMs - How long to wait at most
  * @param sources - Where the host is read (default the host)
- * @param options - Set `display: false` for headless entries that do not require an awake display
  * @returns Whether the host is ready
  */
 export async function hostBack(
+  headed: boolean,
   limitMs: number = HOST_BACK_MS,
-  sources: WatchSources = HOST,
-  options: { display?: boolean } = {}
+  sources: WatchSources = HOST
 ): Promise<boolean> {
-  const checkDisplay = options.display !== false;
   const deadline = sources.now() + limitMs;
   let woken = false;
   for (;;) {
@@ -296,7 +291,7 @@ export async function hostBack(
     let awake: boolean | undefined;
     try {
       online = sources.online();
-      awake = checkDisplay ? await sources.display() : true;
+      awake = headed ? await sources.display() : true;
     } catch {
       // A host that cannot be read is not waited for.
     }
@@ -376,28 +371,26 @@ function idleOf(...runs: readonly { idle: number | undefined }[]): { idle?: numb
 
 /** How {@link decide} reads the host. */
 export interface HostReaders {
-  /** Starts a watch; `input` also watches for input, which only an entry with a window has reason to. */
-  watch: (options?: { input?: boolean }) => HostWatch;
-  /** Whether the entry has a window, so that input is watched and counts. */
-  input?: boolean;
-  /** Waits for the network and the display, `limitMs` at most (default ten minutes); whether they are there. */
+  /** Whether the entry has a window. */
+  headed: boolean;
+  /** Starts a watch. */
+  watch: () => HostWatch;
+  /** Waits for what the entry needs of the host, `limitMs` at most (default ten minutes); whether it is there. */
   back: (limitMs?: number) => Promise<boolean>;
 }
 
-const READERS: HostReaders = {
-  watch: (options) => watchHost(HOST, { ...options, display: options?.input === true }),
-  back: (limitMs) => hostBack(limitMs, HOST, { display: false }),
-};
-
 /**
- * The readers for an entry that runs with a window: the host's, with display
- * and input watched as well.
+ * How {@link decide} reads the host for an entry. Only one with a window
+ * paints on a display and can take a person's input, so only for one of those
+ * are the display and the input watched, and the display waited for.
+ *
+ * @param headed - Whether the entry runs with a window
  */
-export const HEADED_READERS: HostReaders = {
-  watch: (options) => watchHost(HOST, { ...options, display: true }),
-  input: true,
-  back: (limitMs) => hostBack(limitMs, HOST, { display: true }),
-};
+export const hostReaders = (headed: boolean): HostReaders => ({
+  headed,
+  watch: () => watchHost(headed),
+  back: (limitMs) => hostBack(headed, limitMs),
+});
 
 /** The error of an entry whose work a signal ended: an interrupt, not a result. */
 export const interrupted = (): FireForgeError =>
@@ -423,10 +416,11 @@ const explains = (
 
 /**
  * Runs an entry's work with the host watched. A red that came while the host
- * slept, lost its network or had no display awake says nothing about the
- * commit, so the work runs once more, after the network and the display are
- * back, and that run decides: its pass
- * stands, and its red is the commit's unless the host was disturbed again.
+ * slept, lost its network or, for an entry with a window, had no display
+ * awake or had input says nothing about the commit, so the work runs once
+ * more, after what the entry needs of the host is back, and that run decides:
+ * its pass stands, and its red is the commit's unless the host was disturbed
+ * again.
  * A pass is never run again, and a red on a quiet host is never excused. A
  * red that says when its failing test files ended is excused only by a
  * disturbance that began before the last of them ended: a file that began
@@ -436,18 +430,18 @@ const explains = (
  * @param work - One run of the entry
  * @param red - Whether a result is a red the host could have caused, or what failed in it and when that ended
  * @param between - Runs before the second run, given the first result, to keep what the first left
- * @param host - How the host is read (default the host)
+ * @param host - How the host is read ({@link hostReaders})
  */
 export async function decide<T>(
   id: string,
   work: () => Promise<T>,
   red: (result: T) => boolean | Failed,
-  between?: (first: T) => Promise<void>,
-  host: HostReaders = READERS
+  between: ((first: T) => Promise<void>) | undefined,
+  host: HostReaders
 ): Promise<Decided<T>> {
   const watched = async (): Promise<Watched<T>> => {
     const began = Date.now();
-    const watch = host.watch({ input: host.input === true });
+    const watch = host.watch();
     let result: T;
     try {
       result = await work();
@@ -479,7 +473,7 @@ export async function decide<T>(
   }
   if (!(await host.back(0))) {
     info(
-      `Gate: ${id} was red while ${what}; waiting for the network and the display before it runs once more.`
+      `Gate: ${id} was red while ${what}; waiting for the network${host.headed ? ' and the display' : ''} before it runs once more.`
     );
     const back = await host.back();
     if (isShuttingDown()) throw interrupted();

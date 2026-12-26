@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -48,7 +48,6 @@ describe('queueStatus', () => {
       'browser/untracked.js': '// mine\n',
     });
     const status = await queueStatus(await fixture.project());
-    expect(status.patches).toBe(6);
     expect(status.failure).toBeUndefined();
     expect(status.paths.map((path) => [path.path, path.state, path.owners])).toEqual([
       [BROWSER, 'modified', ['001-ui-title.patch']],
@@ -160,6 +159,7 @@ describe('queueChanges', () => {
     await fixture.upstream({ [MOZBUILD]: 'DIRS += ["upstream"]\n' });
     await expect(queueChanges(await fixture.project())).rejects.toMatchObject({
       code: 'queue-does-not-apply',
+      hint: expect.stringContaining('export the queue again') as string,
     });
   });
 });
@@ -192,7 +192,7 @@ describe('verifyQueue', () => {
   it('passes a sound queue and names each kind of problem', async () => {
     const fixture = await imported();
     const project = await fixture.project();
-    expect(await verifyQueue(project)).toEqual({ patches: 6, problems: [], replayed: true });
+    expect(await verifyQueue(project)).toEqual([]);
 
     await writeFile(join(fixture.patches, '099-ui-stray.patch'), '');
     await writeFile(
@@ -200,14 +200,14 @@ describe('verifyQueue', () => {
       `diff --git a/${PNG} b/${PNG}\nindex 1111111..2222222 100644\nBinary files a/${PNG} and b/${PNG} differ\n`
     );
     const found = await verifyQueue(project);
-    expect(found.problems.map((problem) => [problem.code, problem.patch])).toEqual([
+    expect(found.map((problem) => [problem.code, problem.patch])).toEqual([
       ['stray-patch-file', '099-ui-stray.patch'],
       ['binary-stub', '006-ui-new-more.patch'],
       ['does-not-apply', '006-ui-new-more.patch'],
     ]);
 
     await rm(join(fixture.patches, '001-ui-title.patch'));
-    expect((await verifyQueue(project)).problems).toMatchObject([{ code: 'queue-patch-missing' }]);
+    expect(await verifyQueue(project)).toMatchObject([{ code: 'queue-patch-missing' }]);
   });
 
   it('flags a patch that creates a file upstream already has', async () => {
@@ -215,7 +215,7 @@ describe('verifyQueue', () => {
     await fixture.addPatch('ui-new', { [NEW]: 'mine\n' });
     await fixture.upstream({ [NEW]: 'upstream\n' });
     const project = await fixture.project();
-    expect((await verifyQueue(project)).problems).toMatchObject([
+    expect(await verifyQueue(project)).toMatchObject([
       { code: 'replaces-upstream-file', patch: '001-ui-new.patch' },
     ]);
     await importQueue(project, { force: true });
@@ -276,4 +276,34 @@ describe('writeStates', () => {
     expect(await readFile(join(engine, 'deep/keep.js'), 'utf8')).toBe('keep\n');
     expect(await readFile(join(engine, 'sibling.js'), 'utf8')).toBe('sibling\n');
   });
+
+  it.each([
+    { what: 'case', link: 'browser/Link', directory: 'browser/link' },
+    { what: 'accent', link: 'browser/cafe\u0301', directory: 'browser/caf\u00e9' },
+  ])(
+    'writes nothing through a link that differs from a directory only in $what',
+    async ({ link, directory }) => {
+      const fixture = await createPatchProject(dir());
+      const engine = join(fixture.root, 'engine');
+      const outside = join(dir(), 'outside');
+      await mkdir(outside);
+      const target = new Map([
+        [link, { ...(await blob(engine, outside)), mode: '120000' }],
+        [`${directory}/payload.sh`, await blob(engine, 'payload\n')],
+      ]);
+      // On a volume that keeps the two names apart, both are written where they belong.
+      await writeFile(join(engine, link), '');
+      const oneName = await exists(join(engine, directory));
+      await rm(join(engine, link));
+
+      const write = transaction(join(fixture.root, '.fireforge/engine.journal'), 'test', (tx) =>
+        writeStates(tx, engine, target, new Map())
+      );
+
+      if (oneName) await expect(write).rejects.toMatchObject({ code: 'path-escape', exitCode: 8 });
+      else expect(await write).toHaveLength(2);
+      expect(await readdir(outside)).toEqual([]);
+      expect(await exists(join(engine, link))).toBe(!oneName);
+    }
+  );
 });

@@ -25,7 +25,7 @@ import {
   workspaceLockPath,
 } from './pool.js';
 import { leaseWorkspace } from './poolLease.js';
-import { buildStaleness, readBuildBaseline } from './staleness.js';
+import { buildStaleness } from './staleness.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -135,53 +135,15 @@ describe('a workspace whose record this FireForge cannot read', () => {
     });
   });
 
-  it('is repaired into one this FireForge reads, and says what it dropped', async () => {
-    const project = await seeded();
-    const added = await addWorkspace(project.host, 'alpha', { pin: pin(project), for: 'a round' });
-    await leaseWorkspace(project, { name: 'alpha' }, (workspace) => build(workspace));
-    await rewrite(project, 'alpha', (document) => {
-      document['workspace'] = { ...document['workspace'], sandboxed: true, static: 'maybe' };
-      document['build'] = { ...document['build'], compiler: 'newer' };
-    });
-    expect((await readPool(project.host)).unreadable).toHaveLength(1);
-
-    expect(await repairWorkspace(project.host, 'alpha')).toEqual({
-      dropped: ['sandboxed', 'static'],
-      buildDropped: true,
-    });
-    const [repaired] = await listWorkspaces(project.host);
-    expect(repaired).toMatchObject({
-      name: 'alpha',
-      pin: added.pin,
-      commit: added.commit,
-      for: 'a round',
-    });
-    expect(repaired).not.toHaveProperty('static');
-    // Nothing says the object directory is current any more.
-    expect(
-      await readBuildBaseline({ paths: { state: recordPath(project, 'alpha'), stateDir: '' } })
-    ).toBeUndefined();
-    expect(await repairWorkspace(project.host, 'alpha')).toEqual({
-      dropped: [],
-      buildDropped: false,
-    });
-  });
-
-  it('cannot be repaired when its record does not say which commit the engine holds', async () => {
+  it('is not repaired, and the refusal names its removal', async () => {
     const project = await seeded();
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
-    await rewrite(project, 'alpha', (document) => {
-      document['workspace'] = { pin: document['workspace']?.['pin'], revision: 'abc' };
-    });
+    await newerKey(project, 'alpha');
     await expect(repairWorkspace(project.host, 'alpha')).rejects.toMatchObject({
       code: 'workspace-unreadable',
-      hint: 'Remove it with "fireforge workspace remove alpha".',
+      hint: expect.stringContaining('"fireforge workspace remove <name>"') as string,
     });
-    await writeFile(recordPath(project, 'alpha'), '{ not json');
-    await expect(repairWorkspace(project.host, 'alpha')).rejects.toMatchObject({
-      code: 'workspace-unreadable',
-    });
-    await removeWorkspace(project.host, 'alpha');
+    expect((await readPool(project.host)).unreadable).toHaveLength(1);
   });
 });
 
@@ -204,7 +166,7 @@ describe('a build record this FireForge cannot read', () => {
         why: expect.stringContaining('another FireForge version probably wrote it') as string,
       });
       await build(workspace);
-      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
     });
   });
 });

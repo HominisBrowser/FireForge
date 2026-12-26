@@ -13,12 +13,12 @@
  * The engine's state is read through a private index (`captureWorktree`),
  * so judging it never writes the engine's own index.
  *
- * Every write of engine files (import, rebase, discard, reset) is one
- * `kernel/journal` transaction on the engine journal, and records in the
- * project state the state it left each path in (the applied record). A path
- * still holding that state is not an edit: when the queue changes underneath
- * (a pulled patch, another branch of the project), the engine is merely
- * behind, and the next import brings it up to date.
+ * Every write of engine files (`import`) is one `kernel/journal` transaction
+ * on the engine journal, and records in the project state the state it left
+ * each path in (the applied record). A path still holding that state is not
+ * an edit: when the queue changes underneath (a pulled patch, another branch
+ * of the project), the engine is merely behind, and the next import brings it
+ * up to date.
  */
 import { basename, dirname, join } from 'node:path';
 
@@ -35,7 +35,6 @@ import { type Infer, s } from '../kernel/schema.js';
 import { JOURNALS, type PatchProject } from '../project/project.js';
 import { defineStateSection, readState, updateState } from '../project/state.js';
 import {
-  covers,
   replay,
   type ReplayFailure,
   type ReplayStep,
@@ -43,7 +42,7 @@ import {
   statesIn,
   type TreeState,
 } from './apply.js';
-import { pathsOf, type Queue, queueError, queueJournal } from './queue.js';
+import { pathsOf, type Queue, queueError } from './queue.js';
 
 /**
  * The engine's HEAD commit, the pristine Firefox the queue applies to.
@@ -85,8 +84,6 @@ export interface Projection {
   readonly failure: ReplayFailure | undefined;
   /** Every path some patch touches, sorted. */
   readonly paths: readonly string[];
-  /** The tree after every patch before `index` (the start for 0). */
-  treeBefore(index: number): string;
   /** The states a path takes: at the base, then after each patch that changes it. */
   history(path: string): readonly PathHistoryEntry[];
   /** The state after every patch that applied. */
@@ -103,7 +100,7 @@ const appliedSchema = s.object({
   base: s.string({ min: 1 }),
   states: s.record(s.union(stateSchema, s.literal(null))),
 });
-const APPLIED = defineStateSection('queueApplied', appliedSchema, 'fireforge reset');
+const APPLIED = defineStateSection('queueApplied', appliedSchema);
 
 /**
  * The engine journal: one transaction at a time changes engine files, under
@@ -116,16 +113,16 @@ export function engineJournal(project: PatchProject): string {
 }
 
 /**
- * Undoes what an interrupted run left in the engine or the queue, before
- * anything is read. A changing operation calls it first: what it would read
+ * Undoes what an interrupted run left in the engine, before anything is
+ * read. A changing operation calls it first: what it would read
  * otherwise is the half-made state, which may not validate or may be about to
  * change. The caller holds the engine lock exclusively.
  *
  * @param project - A patch-mode project
  */
 export async function recoverInterrupted(project: PatchProject): Promise<void> {
+  await recoverJournal(join(project.paths.stateDir, JOURNALS.furnaceDeploy));
   await recoverJournal(engineJournal(project));
-  await recoverJournal(queueJournal(project));
 }
 
 /**
@@ -160,16 +157,19 @@ export async function recordApplied(
     head: ReadonlyMap<string, TreeState | null>;
   }
 ): Promise<void> {
-  await tx.change([project.paths.state], async () => {
-    await updateState(project, APPLIED, (record) => {
+  await updateState(
+    project,
+    APPLIED,
+    (record) => {
       const states = record?.base === written.base ? { ...record.states } : {};
       for (const [path, state] of written.states) {
         if (sameState(state, written.head.get(path))) Reflect.deleteProperty(states, path);
         else states[path] = state;
       }
       return Object.keys(states).length === 0 ? undefined : { base: written.base, states };
-    });
-  });
+    },
+    { tx }
+  );
 }
 
 const cacheSchema = s.object({
@@ -182,7 +182,6 @@ const cacheSchema = s.object({
     s.object({
       patch: s.string(),
       tree: s.string(),
-      fuzz: s.int({ min: 0 }),
       replaced: s.array(s.string()),
       changes: s.array(
         s.object({ path: s.string(), state: s.union(stateSchema, s.literal(null)) })
@@ -191,7 +190,6 @@ const cacheSchema = s.object({
   ),
   failure: s
     .object({
-      index: s.int({ min: 0 }),
       patch: s.string(),
       conflicts: s.array(
         s.object({ path: s.string(), reason: s.string(), line: s.int().optional() })
@@ -227,8 +225,6 @@ function buildProjection(queue: Queue, cache: ProjectionCache): Projection {
     steps: cache.steps,
     failure: cache.failure,
     paths: [...owners.keys()].sort(),
-    treeBefore: (index) =>
-      index === 0 ? cache.start : (cache.steps[index - 1]?.tree ?? cache.start),
     history: (path) => histories.get(path) ?? [{ patch: undefined, state: null }],
     final: (path) => histories.get(path)?.at(-1)?.state ?? null,
     owners: (path) => owners.get(path) ?? [],
@@ -250,14 +246,8 @@ async function readCache(project: PatchProject): Promise<ProjectionCache | undef
  *
  * @param project - A patch-mode project
  * @param queue - The project's queue
- * @param options - `cache: false` leaves the cache as it is, for a queue
- *   that is not (yet) the stored one
  */
-export async function projectQueue(
-  project: PatchProject,
-  queue: Queue,
-  options: { cache?: boolean } = {}
-): Promise<Projection> {
+export async function projectQueue(project: PatchProject, queue: Queue): Promise<Projection> {
   const engine = project.paths.engine;
   const base = await engineHead(project);
   const cached = await readCache(project);
@@ -275,7 +265,7 @@ export async function projectQueue(
   for (const [path, state] of await statesIn(engine, start, paths)) {
     if (state !== null) baseStates[path] = state;
   }
-  const failure = result.failures[0];
+  const { failure } = result;
   const cache: ProjectionCache = {
     version: 1,
     digest: queue.digest,
@@ -291,7 +281,7 @@ export async function projectQueue(
       ? {}
       : { failure: { ...failure, conflicts: [...failure.conflicts] } }),
   };
-  if (options.cache !== false) await writeJson(cachePath(project), cache);
+  await writeJson(cachePath(project), cache);
   return buildProjection(queue, cache);
 }
 
@@ -324,8 +314,8 @@ export function sameState(
  * How an engine path compares with the queue baseline:
  *  - `clean`: holds what the fully applied queue leaves there.
  *  - `unapplied`: holds the pristine state (absence included), and the queue changes it.
- *  - `outdated`: holds what the last import or rebase left there, and the
- *    queue has changed since (a pulled patch, a removed one). Not an edit;
+ *  - `outdated`: holds what the last import left there, and the queue has
+ *    changed since (a pulled patch, a removed one). Not an edit;
  *    `import` brings it up to date.
  *  - `modified`: holds something else (an edit not exported yet).
  *  - `missing`: absent, where the queue leaves a file and upstream or the last
@@ -342,35 +332,26 @@ export interface EnginePath {
   readonly owners: readonly string[];
 }
 
-function inScope(path: string, scope: readonly string[] | undefined): boolean {
-  return scope === undefined || scope.some((root) => covers(root, path));
-}
-
 /**
  * Compares the engine with the queue baseline: every path the queue touches,
  * and every other path that differs from HEAD.
  *
  * @param project - A patch-mode project
  * @param projection - The queue's projection
- * @param scope - Limit to these engine paths (files or directories)
  * @returns One entry per path, sorted by path
  */
 export async function classifyEngine(
   project: PatchProject,
-  projection: Projection,
-  scope?: readonly string[]
+  projection: Projection
 ): Promise<EnginePath[]> {
   const engine = project.paths.engine;
   const applied = await readApplied(project, projection.base);
-  const owned = projection.paths.filter((path) => inScope(path, scope));
-  const ownedSet = new Set(projection.paths);
-  const changed = (
-    await status(engine, scope === undefined ? {} : { paths: scope.map((root) => root || '.') })
-  )
+  const owned = new Set(projection.paths);
+  const changed = (await status(engine))
     .map((entry) => entry.path)
     // A build or another command may be replacing a file of the engine at this
     // moment: the staging file of that write is no change of anyone's.
-    .filter((path) => !ownedSet.has(path) && !TEMP_PATH_PATTERN.test(path));
+    .filter((path) => !owned.has(path) && !TEMP_PATH_PATTERN.test(path));
   const current = await engineStates(engine, projection.start, [
     ...owned,
     ...changed.filter((path) => applied.has(path)),
@@ -521,8 +502,10 @@ export async function writeStates(
     await tx.remove(absolute);
     await pruneEmptyParents(tx, engine, path);
   }
-  for (const { absolute, write } of plan) {
+  for (const { path, absolute, write } of plan) {
     if (write === undefined) continue;
+    // Again: a link written a moment ago can be a later path's parent under another spelling.
+    await locate(engine, path);
     if (write.mode === 'symlink') {
       await tx.change([absolute], () => writeLink(absolute, write.bytes.toString('utf8')));
     } else {

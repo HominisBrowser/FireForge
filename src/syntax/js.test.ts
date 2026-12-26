@@ -99,6 +99,26 @@ describe('importSpecifiers', () => {
   });
 });
 
+describe('importSpecifiers on re-exports', () => {
+  it.each([
+    ['a program', ''],
+    ['a fragment that does not parse', '} // closes something above\n'],
+  ])('reads the source of every form in %s', (_, before) => {
+    const source = [
+      'export { a, b as c } from "resource:///modules/A.sys.mjs";',
+      'export * from "resource:///modules/B.sys.mjs";',
+      'export * as ns from "chrome://x/content/C.mjs";',
+      'const from = "resource:///modules/No.sys.mjs"; export { from };',
+      'export const text = `export * from "resource:///modules/No.sys.mjs"`;',
+    ].join('\n');
+    expect(importSpecifiers(before + source).map((entry) => entry.specifier)).toEqual([
+      'resource:///modules/A.sys.mjs',
+      'resource:///modules/B.sys.mjs',
+      'chrome://x/content/C.mjs',
+    ]);
+  });
+});
+
 describe('importSpecifiers on strings and getter keys', () => {
   const specifiers = (source: string): string[] =>
     importSpecifiers(source).map((entry) => entry.specifier);

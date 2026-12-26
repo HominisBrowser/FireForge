@@ -11,12 +11,13 @@
  *   entry's output directory names no file of the checkout. A named directory
  *   takes everything below it.
  * - What each of its test files takes, by the rule a control's proof reads
- *   and `test --affected` lists by (`testsReached` in `proofs.ts`): the test
- *   itself, the part of its directory's manifests that applies to it, what
- *   that installs from wherever it lies, the scripts it loads and the files
- *   they name, and the manifests and `moz.build` files above it. A project
- *   without a source root keeps the engine's changes in its patch queue,
- *   where no file is one test's, so there every test takes the whole queue.
+ *   and `test --affected` lists by (`testReach` in `proofs.ts`): the test
+ *   itself, the part that applies to it of its directory's manifests and of
+ *   those above that list it, what that installs from wherever it lies, the
+ *   scripts it loads and the files they name, and the manifests and
+ *   `moz.build` files above it. A project without a source root keeps the
+ *   engine's changes in its patch queue, where no file is one test's, so
+ *   there every test takes the whole queue.
  *
  * Where what the tests take cannot be read, the entry is owed: a declared
  * test file the checkout does not hold (in a project with a source root,
@@ -36,7 +37,8 @@ import { isGlob, normalizeRequest } from '../test/plan.js';
 import { ownedTests, selectTests } from './affected.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
-import { testsReached } from './proofs.js';
+import { repositoryPath } from './proofMapping.js';
+import { type TestReach, testReach } from './proofs.js';
 import { isManifestName } from './testDirectory.js';
 
 /**
@@ -107,31 +109,32 @@ export type TakesJudge = (
 
 /**
  * Starts judging what the test files of entries take, for one gated commit.
- * What the checkout holds is read once.
+ * What the checkout holds is read once, and what tests reach once per base.
  *
  * @param project - The project
  * @param head - The gated commit
  */
 export function testTakes(project: Project, head: Head): TakesJudge {
   const prefix = toPosixPath(relative(head.repository, project.root));
-  const at = (path: string): string => (prefix === '' ? path : `${prefix}/${path}`);
+  const at = (path: string): string => repositoryPath(prefix, path);
   let held:
     | Promise<{ roots: { directory: string; engine: string }[]; owned: Map<string, string> }>
     | undefined;
   const checkout = (): NonNullable<typeof held> =>
     (held ??= (async () => {
       const roots = (await mutationRoots(project)).map(({ directory, engine }) => ({
-        directory: at(toPosixPath(directory)),
+        directory: at(directory),
         engine,
       }));
       return { roots, owned: await ownedTests(head.repository, head.tree, roots) };
     })());
+  const reaches = new Map<string, Promise<TestReach>>();
   return async (entry, { commit, proved }, changed) => {
     try {
       const { roots, owned } = await checkout();
       const sourceRoot = roots.some((root) => root.engine === '');
       if (!sourceRoot) {
-        const queue = at(toPosixPath(relative(project.root, project.paths.patches)));
+        const queue = at(relative(project.root, project.paths.patches));
         const patched = changed.find((path) => path.startsWith(`${queue}/`));
         if (patched !== undefined) {
           return `${patched}, in the patch queue, changed since ${proved}, and any test can take what the queue patches`;
@@ -154,10 +157,11 @@ export function testTakes(project: Project, head: Head): TakesJudge {
         roots.some((root) => path.startsWith(`${root.directory}/`))
       );
       if (inRoots.length === 0) return undefined;
-      const reached = await testsReached(project, { base: tree, head: head.tree }, inRoots, [
-        ...tests,
-      ]);
-      for (const [test, paths] of reached) {
+      const reach = reaches.get(tree) ?? testReach(project, { base: tree, head: head.tree });
+      reaches.set(tree, reach);
+      for (const [test, paths] of await (
+        await reach
+      )(inRoots, [...tests])) {
         const [first] = paths;
         if (first !== undefined)
           return `${first.path}, which ${test} takes, changed since ${proved}`;

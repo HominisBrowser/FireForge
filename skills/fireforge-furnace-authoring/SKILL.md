@@ -1,61 +1,63 @@
 ---
 name: fireforge-furnace-authoring
-description: Create, override, rename, or remove Furnace MozLitElement UI components under components/ and furnace.json, then regenerate types and validate deterministically with FireForge.
+description: Create, override, rename or remove the UI components (Furnace, MozLitElement) of a FireForge project under components/ and in furnace.json, and check them.
 ---
 
-# Authoring Furnace UI Components
+# Furnace components
 
-Furnace deterministically deploys (`furnace apply`), validates (`furnace validate`), checks status (`furnace status`), and generates TypeScript/JSConfig bindings (`furnace types`). Create, override, rename, and remove component source files directly.
+Components lie under `components/`, and `furnace.json` lists them. Edit both by hand. FireForge copies the components into the engine and registers them.
 
-## 1. Creating a custom component (`moz-<name>`)
+## 1. Create a component
 
-1. Pick a valid custom-element tag matching `/^[a-z][a-z0-9]*(-[a-z0-9]+)+$/` (e.g. `moz-acme-chip`).
-2. Create `components/custom/<tag>/`:
-   - `<tag>.mjs` extending `MozLitElement` (imported from `chrome://global/content/lit-utils.mjs`) with `html` from `chrome://global/content/vendor/lit.all.mjs`, exporting the class, and calling `customElements.define("<tag>", ClassName)`.
-   - `<tag>.css` using project design tokens (no raw hardcoded hex/rgb colors) and `:host` scoping.
-   - Optional `<tag>.ftl` when `localized: true` (unless using `sharedFtl`).
-   - Add the project's SPDX license header to every new file.
-3. Add the entry under `"custom"` in `furnace.json`:
+1. Choose a tag with a hyphen, such as `moz-acme-chip`.
+2. Create `components/custom/<tag>/` with the project's license header in every file:
+   - `<tag>.mjs`: import `MozLitElement` from `chrome://global/content/lit-utils.mjs` and `html` from `chrome://global/content/vendor/lit.all.mjs`. Export the class and call `customElements.define("<tag>", ClassName)`. Import by `chrome://` or `resource://` URL, never by relative path.
+   - `<tag>.css`: use design tokens, not raw colours.
+   - `<tag>.ftl`: only with `"localized": true`.
+   - Further modules and stylesheets are named `<tag>-<part>.mjs` or `.css`. Subdirectories are not deployed.
+3. Add it to `custom` in `furnace.json`:
+
    ```json
    "moz-acme-chip": {
-     "description": "Short purpose description",
+     "description": "Shows one filter as a chip",
      "targetPath": "toolkit/content/widgets/moz-acme-chip",
      "register": true,
      "localized": false
    }
    ```
-   Set `"kind": "library"` and `"register": false` for shared non-element helper modules.
-4. Regenerate typing files:
-   ```bash
-   npx fireforge furnace types
-   ```
 
-## 2. Overriding a stock Firefox component
+   Shared helpers without an element take `"kind": "library"` and `"register": false`.
 
-1. Inspect the stock widget files via `npx fireforge upstream <path>` (default upstream location: `toolkit/content/widgets/<tag>/`).
-2. Copy the files you intend to replace into `components/overrides/<tag>/` (for CSS-only overrides, copy only the `.css` files and set `"type": "css-only"`; use `"type": "full"` when overriding JS/Fluent as well).
-3. Register the override under `"overrides"` in `furnace.json`:
+The file's address in the browser is `chrome://global/content/elements/<file>`.
+
+## 2. Override a component of Firefox
+
+1. Look at the original: `npx fireforge upstream --list toolkit/content/widgets/<tag>`.
+2. Copy each file you change: `npx fireforge upstream <path> --out components/overrides/<tag>/<file>`.
+3. Add it to `overrides` in `furnace.json`:
+
    ```json
    "moz-button": {
      "type": "css-only",
-     "description": "Why this stock widget is overridden",
+     "description": "Rounder buttons",
      "basePath": "toolkit/content/widgets/moz-button",
      "baseVersion": "140.9.0esr"
    }
    ```
 
-## 3. Renaming or removing a component
+   `baseVersion` must be `firefox.version` of `fireforge.json`. Use `"type": "full"` when you override more than stylesheets.
 
-- **Rename:** Move `components/custom/<old>` to `components/custom/<new>`, update filenames, class name, `customElements.define(...)`, `chrome://global/content/elements/<old>.*` imports, `furnace.json` keys/composes, and tests.
-- **Remove:** Delete `components/custom/<tag>` (or `components/overrides/<tag>`), remove its entry from `furnace.json`, and remove any manual lines for it if your checkout overrides `src/toolkit/content/jar.mn` or `src/toolkit/content/customElements.js`.
-- Always run `npx fireforge furnace types` after any rename or removal.
+## 3. Rename or remove a component
 
-## 4. Deterministic verification
+- **Rename**: change the directory, the file names, the class, the `define` call, the entry in `furnace.json`, `composes` of other components, every `chrome://global/content/elements/` URL and the tests.
+- **Remove**: delete the directory and the entry in `furnace.json`. If the project has its own `src/toolkit/content/jar.mn` or `src/toolkit/content/customElements.js`, delete the component's lines there too.
+
+## 4. Check
 
 ```bash
-npx fireforge furnace types --check
-npx fireforge furnace apply --dry-run
+npx fireforge furnace types       # after every added, renamed or removed module
 npx fireforge furnace validate
+npx fireforge build --ui
 ```
 
-In source mode, `fireforge build`, `fireforge test`, and `fireforge check` deploy components automatically into leased workspaces.
+`build`, `test`, `run` and the gate deploy the components by themselves.

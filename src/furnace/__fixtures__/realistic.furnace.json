@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "componentPrefix": "moz-",
   "stock": [],
   "overrides": {},
   "custom": {
@@ -61,9 +60,6 @@
     "--acme-group-color",
     "--acme-pill-alpha",
     "--acme-slider-progress"
-  ],
-  "tokenHostDocuments": [
-    "browser/base/content/acme.xhtml"
   ],
   "typecheckJsconfig": [
     "components/custom/jsconfig.json",

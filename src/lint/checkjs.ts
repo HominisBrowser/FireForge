@@ -5,42 +5,59 @@
  * Programs are built in memory over the owned files' final content; the
  * engine is never read except for the targets of a reviewed `paths`
  * mapping. One program checks every created module (`.sys.mjs`); with
- * `checkJsTestFiles` each created test script is its own program with the
- * created helpers it loads, since mochitest scripts share top-level scope
- * only with those: its directory's `head*.js`, the heads its directory's
- * test manifests install from elsewhere, and what any of them names in an
+ * `checkJsTestFiles` each created test script is checked with the created
+ * helpers it loads, since mochitest scripts share top-level scope only with
+ * those: its directory's `head*.js`, the heads its directory's test
+ * manifests install from elsewhere, and what any of them names in an
  * `import-globals-from` comment. Every program resolves `resource:` and
  * `chrome:` imports to the created module whose basename the specifier ends
  * with (`.mjs` also finding `.sys.mjs`), when exactly one matches and no
  * reviewed `paths` mapping names the specifier; any other
- * URL import falls to the shim's wildcard modules and types as `any`.
+ * URL import falls to the shim's wildcard modules and types as `any`. The
+ * compiler itself follows `/// <reference path>` directives, to the created
+ * files they name.
  *
- * Each program's result is cached by the digests of everything it read
- * (see `cache.ts`), so an unchanged program is not rebuilt.
+ * Tests with the same helpers first share a program, which clears nearly all
+ * of them at once (see `sharedScope.ts`). A test it says anything about, and
+ * one that cannot sit in it, gets a program of its own, and only programs of
+ * one's own are reported from.
+ *
+ * The result of the whole pass is cached under everything it read (see
+ * `cache.ts`): an unchanged tree costs no compiler, any change runs it all.
  */
 import { posix } from 'node:path';
 
 import type { PatchLintConfig } from '../config/schema/lint.js';
 import { hash } from '../kernel/hash.js';
+import { type Infer, s } from '../kernel/schema.js';
 import { manifestKind, resolveManifestPath } from '../mozbuild/paths.js';
 import { installedPaths } from '../mozbuild/testManifest.js';
 import { textContent } from '../project/changes.js';
-import { importSpecifiers } from '../syntax/js.js';
-import { type CachedFinding, cacheWarner, pruneCache, readCached, writeCached } from './cache.js';
+import { cacheKey, cacheWarner, pruneCache, readCached, writeCached } from './cache.js';
+import {
+  type Compiler,
+  type CompilerDiagnostic,
+  compilerFailure,
+  type CompilerOptions,
+  compilerVersion,
+  libraryNames,
+  type ProgramRequest,
+  type ProgramResult,
+  withCompiler,
+} from './compiler.js';
 import type { OwnedFiles } from './input.js';
 import { basename, directoryOf, type Draft, type EngineReader, isTestFile } from './rule.js';
-import {
-  compilerFailure,
-  composeShim,
-  judgeDiagnostic,
-  loadTypeScript,
-  type Shim,
-  type TypeScript,
-  withGeckoDomTypes,
-} from './typescript.js';
+import { sharedText, words } from './sharedScope.js';
+import { composeShim, judgeDiagnostic, namedReferences, type Shim } from './typescript.js';
 
 /** Where owned files live inside a program: a root no real file can sit under. */
 const ROOT = '/fireforge-engine/';
+
+/** Where the tests of a shared program live, as modules. */
+const SHARED_ROOT = '/fireforge-shared/';
+
+/** The engine path of a program's file under either root. */
+const enginePath = (file: string): string => file.slice(file.indexOf('/', 1) + 1);
 
 /** What {@link checkOwnedJs} reads. */
 export interface CheckJsInput {
@@ -49,15 +66,15 @@ export interface CheckJsInput {
   readonly lint: PatchLintConfig;
   readonly projectRoot: string;
   readonly cacheDir: string | undefined;
-  /** The run covers every owned file, so cache entries it does not use are dropped. */
+  /** The run covers every owned file, so the cache drops what is out of use. */
   readonly complete: boolean;
   readonly selected: (path: string) => boolean;
 }
 
-/** One program: its roots, the files it reports on, and its shim. */
+/** One program: the files it reports on, the helpers it holds beside them, and its shim. */
 interface Unit {
-  readonly roots: readonly string[];
-  readonly report: ReadonlySet<string>;
+  readonly report: readonly string[];
+  readonly helpers: readonly string[];
   readonly shim: Shim;
 }
 
@@ -129,29 +146,69 @@ export function pathsCandidates(
   return candidates;
 }
 
-const TYPE_IMPORT = /\bimport\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/g;
-
-function specifiersOf(source: string): string[] {
-  return [
-    ...importSpecifiers(source).map((entry) => entry.specifier),
-    ...[...source.matchAll(TYPE_IMPORT)].map((match) => match[1] ?? ''),
-  ];
+/**
+ * Every quoted string of a source, wherever a quote may open one: a superset
+ * of its module specifiers in statements, calls, types and comments.
+ */
+function quotedStrings(source: string): string[] {
+  const quoted = source.matchAll(/(["'`])(?=((?:(?!\1)[^\\\n]|\\.)+)\1)/g);
+  return [...quoted].map((match) => match[2] ?? '');
 }
 
-/** The program's in-memory files: owned content plus the `paths` targets it can reach. */
+const LIBRARY_REFERENCE = /\/\/\/\s*<reference\s[^>\n]*?\blib\s*=/i;
+/** What the compiler puts behind the path of a reference that has no extension. */
+const REFERENCE_EXTENSIONS = ['', '.ts', '.tsx', '.d.ts', '.js', '.jsx'];
+
+/** The engine paths that the `/// <reference path>` directives of a file can lead to. */
+function referencePaths(path: string, source: string): string[] {
+  return namedReferences(source).flatMap((named) => {
+    const target = posix.join(directoryOf(path), named.replaceAll('\\', '/'));
+    return REFERENCE_EXTENSIONS.map((extension) => target + extension);
+  });
+}
+
+/** The files the programs can reach, and where a reviewed `paths` mapping leads. */
+interface ProgramFiles {
+  /** Text by engine path. */
+  readonly files: ReadonlyMap<string, string>;
+  /** Engine path by module specifier; undefined where a pattern fits and none of its targets exists. */
+  readonly mapped: ReadonlyMap<string, string | undefined>;
+}
+
+/**
+ * Collects the units' files, the created modules, and what any of them or a
+ * shim reaches: the created files behind references, and `paths` targets.
+ */
 async function programFiles(
   input: CheckJsInput,
-  sources: ReadonlyMap<string, string>,
-  paths: Readonly<Record<string, readonly string[]>> | undefined
-): Promise<{ files: Map<string, string>; mapped: Map<string, string> }> {
-  const files = new Map(sources);
-  const mapped = new Map<string, string>();
+  created: { sources: ReadonlyMap<string, string>; modules: readonly string[] },
+  units: readonly Unit[]
+): Promise<ProgramFiles> {
+  const files = new Map<string, string>();
+  const queue = [...new Set(units.map((unit) => unit.shim.source))];
+  const add = (path: string, text: string): void => {
+    if (files.has(path)) return;
+    files.set(path, text);
+    queue.push(text);
+    for (const target of referencePaths(path, text)) {
+      const named = created.sources.get(target);
+      if (named !== undefined) add(target, named);
+    }
+  };
+  for (const path of [
+    ...created.modules,
+    ...units.flatMap((unit) => [...unit.report, ...unit.helpers]),
+  ])
+    add(path, created.sources.get(path) ?? '');
+  const mapped = new Map<string, string | undefined>();
+  const { checkJsStrict, checkJsCompilerOptions } = input.lint;
+  const paths = checkJsStrict ? checkJsCompilerOptions?.paths : undefined;
   if (paths === undefined) return { files, mapped };
-  const queue = [...files.values()];
   for (let source = queue.pop(); source !== undefined; source = queue.pop()) {
-    for (const specifier of specifiersOf(source)) {
+    for (const specifier of quotedStrings(source)) {
       if (mapped.has(specifier)) continue;
       for (const candidate of pathsCandidates(paths, specifier)) {
+        mapped.set(specifier, undefined);
         let text = files.get(candidate) ?? input.owned.get(candidate)?.text;
         if (text === undefined && !input.owned.deletes(candidate)) {
           const bytes = await input.engine.read(candidate);
@@ -159,10 +216,7 @@ async function programFiles(
         }
         if (text === undefined) continue;
         mapped.set(specifier, candidate);
-        if (!files.has(candidate)) {
-          files.set(candidate, text);
-          queue.push(text);
-        }
+        add(candidate, text);
         break;
       }
     }
@@ -170,25 +224,23 @@ async function programFiles(
   return { files, mapped };
 }
 
-function compilerOptions(
-  ts: TypeScript,
-  lint: PatchLintConfig
-): import('typescript').CompilerOptions {
+/** The options of every program. */
+async function compilerOptions(lint: PatchLintConfig): Promise<CompilerOptions> {
+  const { ModuleKind, ModuleResolutionKind, ScriptTarget } =
+    await import('@typescript/native/async');
   const strict = lint.checkJsStrict;
-  const { paths, ...flags } = lint.checkJsCompilerOptions ?? {};
   return {
     allowJs: true,
     checkJs: true,
     noEmit: true,
-    target: ts.ScriptTarget.ESNext,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    target: ScriptTarget.ESNext,
+    module: ModuleKind.ESNext,
+    moduleResolution: ModuleResolutionKind.Bundler,
     skipLibCheck: true,
     types: [],
     strict,
     noImplicitAny: strict,
-    ...(strict ? flags : {}),
-    ...(strict && paths !== undefined ? { paths } : {}),
+    ...(strict ? lint.checkJsCompilerOptions : {}),
   };
 }
 
@@ -196,139 +248,215 @@ function compilerOptions(
 const IMPLICIT_ANY = new Set([7005, 7006, 7008, 7010, 7011, 7019, 7031, 7034]);
 const WILDCARD_MEMBER = /^Namespace '"([^"]*)"' has no exported member /;
 
-interface Shared {
-  readonly ts: TypeScript;
-  readonly options: import('typescript').CompilerOptions;
-  readonly files: ReadonlyMap<string, string>;
-  readonly resolveModule: (specifier: string) => string | undefined;
-  readonly parsed: Map<string, import('typescript').SourceFile>;
-  readonly undefinedIdentifiers: 'off' | 'warning' | 'error';
+const findingsSchema = s.array(
+  s.object({
+    path: s.string(),
+    line: s.int({ min: 1 }),
+    severity: s.enum(['error', 'warning']),
+    message: s.string(),
+  })
+);
+
+/** A finding of a program, as the cache stores it. */
+type CheckFinding = Infer<typeof findingsSchema>[number];
+
+const REFERENCE_NOT_FOUND = 6053;
+
+/** Codes that say a name is declared twice. */
+const REDECLARED = new Set([2300, 2451]);
+
+/**
+ * Whether a diagnostic only says that a file binds a name the shim declares.
+ * A test may do so (an xpcshell test imports `TestUtils`, which its scope
+ * lacks), and its own binding, which the program reads first, types the name.
+ */
+function rebindsShim({ code, related }: CompilerDiagnostic, shimPath: string): boolean {
+  return REDECLARED.has(code) && related.length > 0 && related.every((file) => file === shimPath);
 }
 
-/** The extension TypeScript is told a resolved file has. */
-function extensionOf(ts: TypeScript, path: string): import('typescript').Extension {
-  if (path.endsWith('.d.ts')) return ts.Extension.Dts;
-  if (path.endsWith('.ts')) return ts.Extension.Ts;
-  if (path.endsWith('.js')) return ts.Extension.Js;
-  return ts.Extension.Mjs;
-}
-
-/** Builds one program and returns its findings on the unit's report files. */
-function runUnit(shared: Shared, unit: Unit): { findings: CachedFinding[]; read: string[] } {
-  const { ts, options, files } = shared;
-  const shimPath = ROOT + unit.shim.fileName;
-  const unresolved = new Map<string, Set<string>>();
-  const resolved = new Map<string, Set<string>>();
-  const note = (into: Map<string, Set<string>>, file: string, specifier: string): void => {
-    into.set(file, new Set([...(into.get(file) ?? []), specifier]));
-  };
-  const base = withGeckoDomTypes(ts, ts.createCompilerHost(options));
-  const memoryText = (fileName: string): string | undefined =>
-    fileName === shimPath
-      ? unit.shim.source
-      : fileName.startsWith(ROOT)
-        ? files.get(fileName.slice(ROOT.length))
-        : undefined;
-  const host: import('typescript').CompilerHost = {
-    ...base,
-    getCurrentDirectory: () => ROOT,
-    getSourceFile(fileName, languageVersion, onError) {
-      const key = `${fileName}\0${typeof languageVersion === 'object' ? languageVersion.languageVersion : languageVersion}`;
-      const cached = shared.parsed.get(key);
-      if (cached !== undefined) return cached;
-      const text = memoryText(fileName);
-      const file =
-        text !== undefined
-          ? ts.createSourceFile(fileName, text, languageVersion, true)
-          : fileName.startsWith(ROOT)
-            ? ts.createSourceFile(fileName, '', languageVersion, true)
-            : base.getSourceFile(fileName, languageVersion, onError);
-      if (file !== undefined) shared.parsed.set(key, file);
-      return file;
-    },
-    fileExists: (fileName) =>
-      memoryText(fileName) !== undefined ||
-      (!fileName.startsWith(ROOT) && base.fileExists(fileName)),
-    readFile: (fileName) =>
-      memoryText(fileName) ?? (fileName.startsWith(ROOT) ? undefined : base.readFile(fileName)),
-    resolveModuleNameLiterals: (literals, containingFile) =>
-      literals.map((literal) => {
-        const target = shared.resolveModule(literal.text);
-        if (target === undefined) {
-          if (/^(?:resource|chrome):/.test(literal.text))
-            note(unresolved, containingFile, literal.text);
-          return { resolvedModule: undefined };
-        }
-        note(resolved, containingFile, literal.text);
-        return {
-          resolvedModule: {
-            resolvedFileName: ROOT + target,
-            extension: extensionOf(ts, target),
-            isExternalLibraryImport: false,
-          },
-        };
-      }),
-  };
-  const program = ts.createProgram(
-    [...unit.roots.map((root) => ROOT + root), shimPath],
-    options,
-    host
-  );
-  const findings: CachedFinding[] = [];
-  for (const file of program.getSourceFiles()) {
-    const path = file.fileName.startsWith(ROOT) ? file.fileName.slice(ROOT.length) : undefined;
-    if (path === undefined || !unit.report.has(path)) continue;
-    const anyTyped = unresolved.get(file.fileName);
-    let diagnostics: import('typescript').Diagnostic[];
-    try {
-      diagnostics = [
-        ...program.getSyntacticDiagnostics(file),
-        ...program.getSemanticDiagnostics(file),
-      ];
-    } catch (error: unknown) {
-      // A checker that threw answers nothing more that can be trusted.
-      const others = unit.roots.length - 1;
-      const named = `the program of ${unit.roots[0] ?? path}${others > 0 ? ` and ${others} more` : ''}`;
-      findings.push({ path, line: 1, severity: 'error', message: compilerFailure(error, named) });
-      break;
-    }
-    for (const diagnostic of diagnostics) {
-      const judged = judgeDiagnostic(ts, diagnostic, {
-        undefinedIdentifiers: shared.undefinedIdentifiers,
-        // The program resolves no file path and no package itself (it holds owned files only,
-        // never node_modules or the rest of the engine), so an unresolved one says nothing here:
-        // `relative-import` flags relative imports, and `typecheck` projects resolve the rest.
-        missingModules: { path: 'off', bare: 'off' },
-        isResolved: (containing, specifier) => resolved.get(containing)?.has(specifier) === true,
-      });
-      if (judged === undefined) continue;
-      const member = judged.code === 2694 ? WILDCARD_MEMBER.exec(judged.message)?.[1] : undefined;
-      if (
-        member !== undefined &&
-        (member === 'resource:*' || member === 'chrome:*' || anyTyped?.has(member) === true)
-      ) {
-        continue;
-      }
-      const hint =
-        IMPLICIT_ANY.has(judged.code) && anyTyped !== undefined
-          ? ` (${[...anyTyped].sort().join(', ')} resolves to no owned module here, so it types as any; annotate explicitly.)`
-          : '';
-      findings.push({
-        path,
-        line: file.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line + 1,
-        severity: judged.severity,
-        message: `TS${judged.code}: ${judged.message}${hint}`,
-      });
-    }
+/** Turns one diagnostic of a program into its finding, or nothing when it does not count. */
+async function findingOf(
+  diagnostic: CompilerDiagnostic,
+  shimPath: string,
+  undefinedIdentifiers: PatchLintConfig['undefinedIdentifiers']
+): Promise<CheckFinding | undefined> {
+  const { code, file, line } = diagnostic;
+  // Like an import below: a reference to a file of Firefox leads nowhere here either.
+  if (code === REFERENCE_NOT_FOUND) return undefined;
+  const judged = await judgeDiagnostic(diagnostic, {
+    undefinedIdentifiers,
+    // The program resolves no file path and no package itself (it holds owned files only,
+    // never node_modules or the rest of the engine), so an unresolved one says nothing here:
+    // `relative-import` flags relative imports, and `typecheck` projects resolve the rest.
+    missingModules: { path: 'off', bare: 'off' },
+  });
+  if (judged === undefined || file === undefined || rebindsShim(diagnostic, shimPath)) {
+    return undefined;
   }
-  const read = program
-    .getSourceFiles()
-    .flatMap((file) =>
-      file.fileName.startsWith(ROOT) && files.has(file.fileName.slice(ROOT.length))
-        ? [file.fileName.slice(ROOT.length)]
-        : []
+  const member = code === 2694 ? WILDCARD_MEMBER.exec(judged.message)?.[1] : undefined;
+  if (member === 'resource:*' || member === 'chrome:*') return undefined;
+  let hint = '';
+  if (member !== undefined || IMPLICIT_ANY.has(code)) {
+    const unresolved = (await diagnostic.imports())
+      .filter(({ resolved, specifier }) => !resolved && /^(?:resource|chrome):/.test(specifier))
+      .map(({ specifier }) => specifier);
+    const anyTyped = [...new Set(unresolved)].sort();
+    if (member !== undefined && anyTyped.includes(member)) return undefined;
+    if (IMPLICIT_ANY.has(code) && anyTyped.length > 0)
+      hint = ` (${anyTyped.join(', ')} resolves to no owned module here, so it types as any; annotate explicitly.)`;
+  }
+  return {
+    path: enginePath(file),
+    line,
+    severity: judged.severity,
+    message: `TS${code}: ${judged.message}${hint}`,
+  };
+}
+
+/** A program of tests as modules, with the tests in it. */
+interface SharedProgram {
+  readonly tests: readonly Unit[];
+  /** The tests' text as modules, by engine path. */
+  readonly texts: ReadonlyMap<string, string>;
+}
+
+/**
+ * Puts the tests with the same helpers into one program, those that can
+ * share one. None can where an unknown member of `globalThis` is no error,
+ * for a script's names are its members and a module's are not; and none
+ * where a `paths` target is no module, or a module references a script or a
+ * library, for the names of these would reach every test.
+ */
+async function shareTests(
+  tests: readonly Unit[],
+  { files, mapped }: ProgramFiles,
+  options: CompilerOptions
+): Promise<SharedProgram[]> {
+  if (options['noImplicitAny'] !== true) return [];
+  if ([...mapped.values()].some((path) => path?.endsWith('.mjs') === false)) return [];
+  const referencedBy = (path: string): string[] =>
+    referencePaths(path, files.get(path) ?? '').filter((target) => files.has(target));
+  for (const [path, text] of files) {
+    if (!path.endsWith('.mjs')) continue;
+    if (LIBRARY_REFERENCE.test(text)) return [];
+    if (referencedBy(path).some((target) => !target.endsWith('.mjs'))) return [];
+  }
+  const groups = new Map<string, Unit[]>();
+  for (const test of tests) {
+    const key = JSON.stringify(test.helpers);
+    groups.set(key, [...(groups.get(key) ?? []), test]);
+  }
+  const library = await libraryNames();
+  return [...groups.values()].flatMap((group) => {
+    const [first] = group;
+    if (first === undefined || group.length === 1) return [];
+    const helpers = new Set(first.helpers);
+    // A set visits what joins it while it is walked, so the references of a referenced file count.
+    for (const path of helpers) for (const target of referencedBy(path)) helpers.add(target);
+    const beside = [first.shim.source, ...[...helpers].map((path) => files.get(path) ?? '')];
+    const taken = new Set([...library, ...beside.flatMap(words)]);
+    const texts = new Map<string, string>();
+    for (const path of group.flatMap((test) => test.report)) {
+      const text = sharedText(files.get(path) ?? '', taken);
+      if (text !== undefined) texts.set(path, text);
+    }
+    const able = group.filter((test) => test.report.every((path) => texts.has(path)));
+    return able.length > 1 ? [{ tests: able, texts }] : [];
+  });
+}
+
+/** What a run of the pass came to. */
+interface PassResult {
+  readonly findings: CheckFinding[];
+  /** Whether the compiler answered for every program: a failure may be of the moment. */
+  readonly complete: boolean;
+}
+
+/** Runs the pass: the shared programs, then every unit they did not clear. */
+async function runPass(
+  input: CheckJsInput,
+  { units, tests }: Plan,
+  modules: readonly string[],
+  program: ProgramFiles
+): Promise<PassResult> {
+  const options = await compilerOptions(input.lint);
+  const { files, mapped } = program;
+  const shared = await shareTests(tests, program, options);
+  const memory = new Map([...files].map(([path, text]) => [ROOT + path, text]));
+  for (const { shim } of units) memory.set(ROOT + shim.fileName, shim.source);
+  for (const { texts } of shared)
+    for (const [path, text] of texts) memory.set(SHARED_ROOT + path, text);
+  const matchModule = moduleMatcher(modules);
+  const paths = options['paths'] ?? {};
+  const resolveModule = (specifier: string): string | undefined => {
+    // `mapped` has every specifier as it is written, and the compiler asks for what that means.
+    if (!mapped.has(specifier) && pathsCandidates(paths, specifier).length > 0)
+      throw new Error(`"${specifier}" is written with an escape, so "paths" was not applied to it`);
+    const target = mapped.get(specifier) ?? matchModule(specifier);
+    return target === undefined ? undefined : ROOT + target;
+  };
+
+  const request = ({ report, helpers, shim }: Unit, root: string): ProgramRequest => ({
+    report: report.map((path) => root + path),
+    // The shim comes last: a name that a file binds as well has the file's type.
+    roots: [
+      ...report.map((path) => root + path),
+      ...helpers.map((path) => ROOT + path),
+      ROOT + shim.fileName,
+    ],
+    options,
+  });
+  const check = (
+    compiler: Compiler,
+    requests: readonly ProgramRequest[]
+  ): Promise<ProgramResult<CheckFinding>[]> =>
+    compiler.check(requests, async ({ roots }, diagnostics) => {
+      const shimPath = roots.at(-1) ?? '';
+      const findings: CheckFinding[] = [];
+      for (const diagnostic of diagnostics) {
+        const finding = await findingOf(diagnostic, shimPath, input.lint.undefinedIdentifiers);
+        if (finding !== undefined) findings.push(finding);
+      }
+      return findings;
+    });
+
+  return withCompiler({ files: memory, resolveModule }, async (compiler) => {
+    const cleared = new Set<Unit>();
+    const answers = await check(
+      compiler,
+      shared.flatMap(({ tests }) => {
+        const [first] = tests;
+        const report = tests.flatMap((unit) => unit.report);
+        return first === undefined ? [] : request({ ...first, report }, SHARED_ROOT);
+      })
     );
-  return { findings, read };
+    for (const [index, { findings, failure }] of answers.entries()) {
+      if (failure !== undefined) continue;
+      const suspects = new Set(findings.map(({ path }) => path));
+      for (const unit of shared[index]?.tests ?? [])
+        if (!unit.report.some((path) => suspects.has(path))) cleared.add(unit);
+    }
+    const own = units.filter((unit) => !cleared.has(unit));
+    const results = await check(
+      compiler,
+      own.map((unit) => request(unit, ROOT))
+    );
+    const findings: CheckFinding[] = [];
+    let complete = true;
+    for (const [index, result] of results.entries()) {
+      findings.push(...result.findings);
+      if (result.failure === undefined) continue;
+      complete = false;
+      const { report } = own[index] ?? { report: [] };
+      const others = report.length - 1;
+      const first = report[0] ?? '';
+      const named = `the program of ${first}${others > 0 ? ` and ${others} more` : ''}`;
+      const path = result.failure.file === undefined ? first : enginePath(result.failure.file);
+      const message = compilerFailure(result.failure, named);
+      findings.push({ path, line: 1, severity: 'error', message });
+    }
+    return { findings, complete };
+  });
 }
 
 const IMPORT_GLOBALS = /\/\*\s*import-globals-from\s+(\S+)\s*\*\//g;
@@ -384,34 +512,38 @@ function createdFiles(input: CheckJsInput): { sources: Map<string, string>; modu
   return { sources, modules };
 }
 
-/** The programs to run: the module program, then one per test script. */
+/** The programs of a pass: one for all modules, when there are any, then one per test script. */
+interface Plan {
+  readonly units: readonly Unit[];
+  /** The test scripts' among them. */
+  readonly tests: readonly Unit[];
+}
+
 async function plan(
-  input: CheckJsInput
-): Promise<{ units: Unit[]; modules: string[]; sources: Map<string, string> }> {
-  const { sources, modules } = createdFiles(input);
-  const roots = modules.filter((path) => path.endsWith('.sys.mjs') && input.selected(path));
+  input: CheckJsInput,
+  { sources, modules }: { sources: ReadonlyMap<string, string>; modules: readonly string[] }
+): Promise<Plan> {
+  const { projectRoot, selected, lint } = input;
+  const { litTypes } = lint;
+  const report = modules.filter((path) => path.endsWith('.sys.mjs') && selected(path));
+  const scripts = [...sources.keys()]
+    .filter((path) => isTestScript(path) && !isHeadScript(path) && selected(path))
+    .sort();
   const units: Unit[] = [];
-  const litTypes = input.lint.litTypes;
-  if (roots.length > 0) {
-    const shim = await composeShim(input.projectRoot, input.lint.checkJsExtraShim, { litTypes });
-    units.push({ roots, report: new Set(roots), shim });
+  const tests: Unit[] = [];
+  if (report.length > 0) {
+    const shim = await composeShim(projectRoot, lint.checkJsExtraShim, { litTypes });
+    units.push({ report, helpers: [], shim });
   }
-  if (input.lint.checkJsTestFiles) {
-    const tests = [...sources.keys()].filter(
-      (path) => isTestScript(path) && !isHeadScript(path) && input.selected(path)
-    );
-    if (tests.length > 0) {
-      const shim = await composeShim(input.projectRoot, input.lint.checkJsTestShim, {
-        litTypes,
-        testHarness: true,
-      });
-      for (const test of tests.sort()) {
-        const loaded = loadedWith(input, sources, test);
-        units.push({ roots: [test, ...loaded], report: new Set([test]), shim });
-      }
-    }
+  if (lint.checkJsTestFiles && scripts.length > 0) {
+    const shim = await composeShim(projectRoot, lint.checkJsTestShim, {
+      litTypes,
+      testHarness: true,
+    });
+    for (const test of scripts)
+      tests.push({ report: [test], helpers: loadedWith(input, sources, test), shim });
   }
-  return { units, modules, sources };
+  return { units: [...units, ...tests], tests };
 }
 
 /**
@@ -419,81 +551,36 @@ async function plan(
  * test scripts. Findings carry the path and line they are on.
  *
  * @param input - See {@link CheckJsInput}
- * @throws FireForgeError when TypeScript is not installed or a configured shim is missing
+ * @throws FireForgeError when the compiler is not installed or a configured shim is missing
  */
 export async function checkOwnedJs(input: CheckJsInput): Promise<Draft[]> {
-  const { units, modules, sources } = await plan(input);
+  const created = createdFiles(input);
+  const planned = await plan(input, created);
+  const { units } = planned;
   if (units.length === 0) return [];
-  const ts = await loadTypeScript();
-  const options = compilerOptions(ts, input.lint);
-  const { files, mapped } = await programFiles(input, sources, options.paths);
-  const matchModule = moduleMatcher(modules);
-  const shared: Shared = {
-    ts,
-    options,
-    files,
-    resolveModule: (specifier) => mapped.get(specifier) ?? matchModule(specifier),
-    parsed: new Map(),
-    undefinedIdentifiers: input.lint.undefinedIdentifiers,
-  };
-  const digests = new Map([...files].map(([path, text]) => [path, hash(text)]));
-  const drafts: Draft[] = [];
-  const used = new Set<string>();
-  const cacheFailed = input.cacheDir === undefined ? undefined : cacheWarner(input.cacheDir);
-  for (const unit of units) {
-    // Module units depend on the full module table. Test units walk their
-    // transitive `resource:`/`chrome:` imports so adding an unrelated module
-    // does not bust unaffected test caches; any non-resource/chrome import
-    // (such as `moz-src:///`, relative, or bare) falls back to the full table.
-    const isModuleUnit = unit.roots.some((root) => root.endsWith('.sys.mjs'));
-    const unitModules = ((): unknown => {
-      if (isModuleUnit) return modules;
-      const visited = new Set<string>();
-      const queue = [...unit.roots];
-      const bindings = new Set<string>();
-      while (queue.length > 0) {
-        const current = queue.shift();
-        if (current === undefined || visited.has(current)) continue;
-        visited.add(current);
-        for (const specifier of specifiersOf(files.get(current) ?? '')) {
-          if (!/^(?:resource|chrome):/.test(specifier)) return modules;
-          const target = shared.resolveModule(specifier);
-          bindings.add(`${specifier}=${target ?? ''}`);
-          if (target !== undefined && !visited.has(target)) queue.push(target);
-        }
-      }
-      return [...bindings].sort();
-    })();
-    const key = hash(
-      JSON.stringify([
-        ts.version,
-        unit.roots,
-        [...unit.report],
-        unit.shim.fileName,
-        options,
-        unitModules,
-        [...mapped],
-        input.lint.undefinedIdentifiers,
-      ])
-    );
-    used.add(key);
-    let findings = await readCached(input.cacheDir, key, digests, cacheFailed);
-    if (findings === undefined) {
-      const result = runUnit(shared, unit);
-      findings = result.findings;
-      await writeCached(input.cacheDir, key, { read: result.read, digests, findings }, cacheFailed);
-    }
-    drafts.push(
-      ...findings.map((finding) => ({
-        path: finding.path,
-        line: finding.line,
-        severity: finding.severity,
-        message: finding.message,
-        group: input.owned.get(finding.path)?.group,
-      }))
-    );
+  const program = await programFiles(input, created, units);
+  const key = await cacheKey([
+    compilerVersion,
+    [input.lint.checkJsStrict, input.lint.checkJsCompilerOptions, input.lint.undefinedIdentifiers],
+    units.map(({ report, helpers, shim }) => [report, helpers, shim.fileName]),
+    created.modules,
+    [...program.mapped].sort(),
+    [...program.files].map(([path, text]) => [path, hash(text)]).sort(),
+  ]);
+  const { cacheDir } = input;
+  const cacheFailed = cacheDir === undefined ? undefined : cacheWarner(cacheDir);
+  let findings = await readCached(cacheDir, key, findingsSchema, cacheFailed);
+  if (findings === undefined) {
+    const pass = await runPass(input, planned, created.modules, program);
+    findings = pass.findings;
+    if (pass.complete) await writeCached(cacheDir, key, findings, cacheFailed);
   }
-  if (input.complete && input.cacheDir !== undefined)
-    await pruneCache(input.cacheDir, used, cacheFailed);
-  return drafts;
+  if (input.complete && cacheDir !== undefined) await pruneCache(cacheDir, key, cacheFailed);
+  return findings.map(({ path, line, severity, message }) => ({
+    path,
+    line,
+    severity,
+    message,
+    group: input.owned.get(path)?.group,
+  }));
 }

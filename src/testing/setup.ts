@@ -4,21 +4,39 @@
  * much disk space is free before they start work, and the gate reads how
  * fast the host runs git; the tests must come out the same on a disk that is
  * nearly full and on a host that is slow, so every volume reads as having
- * room and every host as fast unless a test says otherwise. It imports only
- * the readers and what they load, which is the git module and the kernel.
+ * room and every host as fast unless a test says otherwise. The engine scanner
+ * is compiled into a directory of the tests, not into the user's cache. Only
+ * the readers are imported and what they load: the git module, the package's
+ * own location and the kernel.
+ * `vitest.config.ts` gives the tests a home that does not exist; the variables
+ * that lead past it are dropped here.
  */
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { beforeEach } from 'vitest';
 
+import { scannerCache } from '../git/scan.js';
 import { speedReader } from '../git/speed.js';
 import { diskReader } from '../kernel/disk.js';
 
 const ROOMY = 1024 ** 4;
 
+/** One compiled engine scanner for every test run, not one per test. */
+const SCANNER_CACHE = join(tmpdir(), 'fireforge-tests-scanner');
+
 /** A git call on a healthy host, in milliseconds. */
 const FAST_CALL_MS = 9;
+
+for (const name of Object.keys(process.env)) {
+  if (name.startsWith('FIREFORGE_') || name === 'XDG_CONFIG_HOME' || name === 'GIT_CONFIG_GLOBAL') {
+    Reflect.deleteProperty(process.env, name);
+  }
+}
 
 beforeEach(() => {
   diskReader.free = () => Promise.resolve(ROOMY);
   speedReader.callMs = () => Promise.resolve(FAST_CALL_MS);
   speedReader.pause = () => Promise.resolve();
+  scannerCache.directory = () => SCANNER_CACHE;
 });

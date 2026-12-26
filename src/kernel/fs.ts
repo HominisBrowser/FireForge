@@ -23,6 +23,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
   symlink,
   utimes,
@@ -32,8 +33,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 
 import { errnoCode, ExitCode, FireForgeError, toError } from './errors.js';
 import { randomId } from './hash.js';
+import { info, verbose } from './log.js';
+import { isProcessAlive } from './process/identity.js';
 import { run } from './process/spawn.js';
-import { sleep } from './time.js';
+import { mapLimit, sleep } from './time.js';
 
 /** What a path is, without following a final symlink. */
 export type PathKind = 'file' | 'directory' | 'symlink' | 'other';
@@ -179,6 +182,20 @@ export async function remove(path: string): Promise<void> {
 }
 
 /**
+ * Removes a directory that holds nothing. One that holds something, or is
+ * not there, is left as it is.
+ *
+ * @param path - The directory
+ */
+export async function removeIfEmpty(path: string): Promise<void> {
+  try {
+    await rmdir(path);
+  } catch (error: unknown) {
+    if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(errnoCode(error) ?? '')) throw error;
+  }
+}
+
+/**
  * Renames a path, retrying the transient sharing violations some platforms
  * report while another process briefly holds the target.
  *
@@ -195,7 +212,7 @@ const TEMP_MARKER = '.fireforge-tmp-';
  * Matches the temp files atomic writes create, anywhere in a forward-slash
  * path, so a listing can leave out a write that is mid-flight.
  */
-export const TEMP_PATH_PATTERN = /(^|\/)\.[^/]+\.fireforge-tmp-\d+-[0-9a-f-]{36}$/i;
+export const TEMP_PATH_PATTERN = /(^|\/)\.[^/]+\.fireforge-tmp-(\d+)-[0-9a-f-]{36}$/i;
 
 /**
  * A unique sibling path for staging a replacement of `target`. The same
@@ -205,6 +222,35 @@ export const TEMP_PATH_PATTERN = /(^|\/)\.[^/]+\.fireforge-tmp-\d+-[0-9a-f-]{36}
  */
 export function tempPathFor(target: string): string {
   return join(dirname(target), `.${basename(target)}${TEMP_MARKER}${process.pid}-${randomId()}`);
+}
+
+/**
+ * The name of the file a temp file was to replace, or undefined for a name
+ * that is no temp file's.
+ *
+ * @param name - A name in a directory
+ */
+export function tempTargetOf(name: string): string | undefined {
+  return TEMP_PATH_PATTERN.test(name) ? name.slice(1, name.lastIndexOf(TEMP_MARKER)) : undefined;
+}
+
+/**
+ * Removes what {@link tempPathFor} named in a directory for a process that
+ * has ended: a replacement it was staging, or what it had moved out of sight
+ * to delete. Best effort: what cannot be removed stays for the next call.
+ *
+ * @param dir - The directory whose entries are looked at
+ */
+export async function removeAbandoned(dir: string): Promise<void> {
+  for (const { name } of await listDir(dir)) {
+    const pid = Number(TEMP_PATH_PATTERN.exec(name)?.[2] ?? process.pid);
+    if (isProcessAlive(pid)) continue;
+    const left = join(dir, name);
+    info(`Removing ${left}, which a killed command left behind.`);
+    await remove(left).catch((error: unknown) => {
+      verbose(`${left} stays: ${toError(error).message}`);
+    });
+  }
 }
 
 /**
@@ -230,6 +276,9 @@ async function syncDirectory(path: string): Promise<void> {
   }
 }
 
+/** Flushes asked for at once: as many as Node hands to the system side by side. */
+const FLUSH_CONCURRENCY = 4;
+
 /**
  * Flushes paths to stable storage: each existing file's content, and each
  * directory's entries (so a rename or removal inside it survives a power
@@ -243,8 +292,8 @@ export async function syncToDisk(
   files: Iterable<string>,
   directories: Iterable<string>
 ): Promise<void> {
-  for (const path of new Set(files)) {
-    if ((await pathInfo(path))?.kind !== 'file') continue;
+  await mapLimit([...new Set(files)], FLUSH_CONCURRENCY, async (path) => {
+    if ((await pathInfo(path))?.kind !== 'file') return;
     // Windows flushes only through a handle that may write.
     const handle = await open(path, process.platform === 'win32' ? 'r+' : 'r');
     try {
@@ -252,8 +301,8 @@ export async function syncToDisk(
     } finally {
       await handle.close();
     }
-  }
-  for (const path of new Set(directories)) await syncDirectory(path);
+  });
+  await mapLimit([...new Set(directories)], FLUSH_CONCURRENCY, syncDirectory);
 }
 
 /** How {@link writeFile} publishes its content. */
@@ -311,6 +360,51 @@ export async function writeFile(
     },
     options
   );
+}
+
+/** One file of {@link writeFiles}. */
+export interface FileWrite {
+  path: string;
+  /** Text (as UTF-8) or bytes. */
+  content: string | Uint8Array;
+  /** Permission bits, as for {@link writeFile}. */
+  mode?: number;
+}
+
+/**
+ * Writes several files, each replaced atomically, with their content on
+ * stable storage before the first of them is replaced. A file costs a flush
+ * of its own once it has been renamed, and next to none before that when
+ * others are flushed with it, so all are staged and flushed and then renamed.
+ * The caller flushes the directories ({@link syncToDisk}).
+ *
+ * @param files - The files
+ */
+export async function writeFiles(files: readonly FileWrite[]): Promise<void> {
+  const staged: { temp: string; path: string }[] = [];
+  try {
+    for (const { path, content, mode } of files) {
+      await ensureDir(dirname(path));
+      const bits = mode ?? (await pathInfo(path))?.mode;
+      const temp = tempPathFor(path);
+      staged.push({ temp, path });
+      const handle = await open(temp, 'wx');
+      try {
+        await handle.writeFile(content);
+        if (bits !== undefined) await handle.chmod(bits);
+      } finally {
+        await handle.close();
+      }
+    }
+    await syncToDisk(
+      staged.map(({ temp }) => temp),
+      []
+    );
+    for (const { temp, path } of staged) await move(temp, path);
+  } catch (error: unknown) {
+    for (const { temp } of staged) await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /**

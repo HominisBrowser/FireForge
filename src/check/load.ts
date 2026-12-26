@@ -7,6 +7,7 @@
 import { readHostConfig, readHostLocks } from '../engine/hostLocks.js';
 import { listWorkspaces } from '../engine/pool.js';
 import type { HostPaths } from '../project/project.js';
+import { listTestCopies } from '../test/testCopy.js';
 import {
   type Busiest,
   busiestOutsider,
@@ -22,7 +23,7 @@ export type OtherRun = NonNullable<GateLoad['others']>[number];
 
 const KEPT_OTHERS = 8;
 
-/** Commands other than `own` that currently hold a pool workspace, display, or build slot. */
+/** Commands other than `own` that currently hold a pool workspace, a test copy, the display, or a build slot. */
 export async function otherRuns(host: HostPaths, own: number = process.pid): Promise<OtherRun[]> {
   const found = new Map<number, OtherRun>();
   const other = (pid: number): OtherRun => {
@@ -31,7 +32,7 @@ export async function otherRuns(host: HostPaths, own: number = process.pid): Pro
     return known;
   };
   try {
-    for (const workspace of await listWorkspaces(host)) {
+    for (const workspace of [...(await listWorkspaces(host)), ...(await listTestCopies(host))]) {
       for (const holder of workspace.holders) {
         if (holder.pid === own) continue;
         const entry = other(holder.pid);

@@ -3,11 +3,9 @@
 import { dirname, resolve } from 'node:path';
 
 import { checkJson, renderCheckSummary, runCheck } from '../check/check.js';
-import { diffScenes, renderScenes } from '../check/gateScenes.js';
+import { diffScenes, exportScenes, renderScenes } from '../check/gateScenes.js';
 import { waitForQuietLanes } from '../check/hostBackpressure.js';
-import { VERIFIED_REF } from '../check/record.js';
 import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '../cli/command.js';
-import { resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { info, isVerbose } from '../kernel/log.js';
 import { lintReportJson, lintVerdict, renderLintReport } from '../lint/report.js';
@@ -21,7 +19,6 @@ import {
   withWorkspace,
 } from '../mode/workspace.js';
 import { engineRelative, loadProject, loadProjectIfAny } from '../project/project.js';
-import { exportStoredScenes } from '../scenes/store.js';
 import {
   renderTypecheckReport,
   runTypecheck,
@@ -34,7 +31,7 @@ export const status = defineCommand({
   name: 'status',
   summary: 'Show the owned changes and anything unaccounted for',
   description:
-    'Patch mode: edits no patch holds, queue files not applied, a paused import or rebase. ' +
+    'Patch mode: edits no patch holds, queue files not applied, a patch that does not apply. ' +
     'Source mode: undeclared edits of upstream files, stale or orphaned override records. ' +
     '--groups lists the groups of the owned paths by ID: the name patchLint.waivers, ' +
     'patchPolicy.scopeRules and patchPolicy.reservedRanges select a group by.',
@@ -75,7 +72,7 @@ export const status = defineCommand({
         `${report.pending.length} thing(s) are unaccounted for.`,
         {
           exitCode: ExitCode.GENERAL_ERROR,
-          hint: 'Each line above names the command that accounts for it.',
+          hint: 'Each line above names what accounts for it.',
         }
       );
     }
@@ -140,8 +137,8 @@ export const lint = defineCommand({
       if (!verdict.pass) {
         throw new FireForgeError('lint-failed', `Lint failed: ${verdict.reason ?? ''}.`, {
           hint:
-            'Fix the findings listed above, or, for a reviewed exception, add the rule to the ' +
-            "group's lintIgnore.",
+            'Fix the findings listed above, or, for a reviewed exception, add a waiver for the rule ' +
+            'and its group to patchLint.waivers in fireforge.json (docs/quality.md#waivers).',
         });
       }
     });
@@ -230,7 +227,7 @@ export const check = defineCommand({
   name: 'check',
   summary: 'Run the static checks as one judgement',
   description:
-    'Runs status, verify, lint, typecheck, furnace-validate, token-coverage, token-lint, controls and the ' +
+    'Runs status, verify, lint, typecheck, furnace-validate, token-lint, controls and the ' +
     "project's check.extraSteps, side by side where they do not depend on each other, and ends " +
     'with one verdict line. A step with nothing to run is skipped. The steps that work in an ' +
     'engine share one workspace. With yieldToGate in host.json the check waits while a landing ' +
@@ -286,10 +283,13 @@ export const check = defineCommand({
     if (unjudged.length > 0) {
       throw new FireForgeError(
         'check-inconclusive',
-        `The check could not judge ${unjudged.join(', ')}: each ended on its timeout while the host was overloaded.`,
+        `The check could not judge ${report.steps
+          .filter((step) => unjudged.includes(step.name))
+          .map((step) => `${step.name} (${step.detail})`)
+          .join(', ')}.`,
         {
           exitCode: ExitCode.INCONCLUSIVE,
-          hint: `Run them again when the load is lower: "fireforge check ${unjudged.map((name) => `--only ${name}`).join(' ')}".`,
+          hint: `Run what was not judged again: "fireforge check ${unjudged.map((name) => `--only ${name}`).join(' ')}".`,
         }
       );
     }
@@ -305,16 +305,11 @@ const diff = defineCommand({
   name: 'diff',
   summary: 'Compare the PNG scenes of two directories',
   description:
-    'Compares every PNG file directly in <after> with the file of the same name in <before>, ' +
-    'as the gate compares the scenes of a lane with those of the verified commit: a scene is ' +
-    'the same, changed (with the share of its pixels that differ and the rectangle holding ' +
-    'them; also when they are dense in one region), small (some pixels differ, too few or too scattered ' +
-    'to count), resized, added or removed, or renamed when a removed and an added file hold the ' +
-    'same bytes. Inside a project, the tolerance, the masks and the ' +
-    'volatile scenes of the first gate lane that declares scenes apply; elsewhere the default ' +
-    'tolerance does. It exits 0 whether or not scenes differ. --out writes the page with the ' +
-    'pictures side by side, one row per scene where the lane declares variants or --variant ' +
-    'names them; --json prints the comparison as scenes.json holds it.',
+    'Compares every PNG file directly in <after> with the one of the same name in <before>, by ' +
+    'the rules the gate uses for the scenes of a lane. A scene comes out as the same, changed, ' +
+    'small, resized, added, removed or renamed. Inside a project the tolerance, the masks and ' +
+    'the volatile scenes of the first lane that declares scenes apply. It exits 0 whether or ' +
+    'not scenes differ. --out writes a page with the pictures side by side. See docs/gate.md.',
   args: {
     before: arg.path('Directory of the scenes to compare with'),
     after: arg.path('Directory of the scenes to judge'),
@@ -342,7 +337,7 @@ const diff = defineCommand({
   },
 });
 
-const exportScenes = defineCommand({
+const exportCommand = defineCommand({
   name: 'export',
   summary: 'Copy stored scene PNGs for a commit out of the host scene store',
   description:
@@ -362,33 +357,9 @@ const exportScenes = defineCommand({
   json: true,
   run: async (ctx, { commit, scenes: names }, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
-    const { worktree, commonDir } = project.checkout;
-    if (worktree === undefined || commonDir === undefined) {
-      throw new FireForgeError(
-        'scenes-export-missing',
-        'No git repository was found for this project.'
-      );
-    }
-    const lanes = (project.config.gate?.lanes ?? []).filter((lane) => lane.scenes !== undefined);
-    const lane = opts.lane ?? lanes[0]?.id;
-    if (lane === undefined) {
-      throw usageError('No gate lane declares scenes; pass --lane <id> explicitly.');
-    }
-    let resolvedCommit = commit;
-    if (commit === 'verified') {
-      const sha = await resolveRevision(worktree, VERIFIED_REF, 'commit');
-      if (sha === undefined) {
-        throw new FireForgeError('scenes-export-missing', 'No commit is verified yet.');
-      }
-      resolvedCommit = sha;
-    } else if (commit !== 'latest') {
-      const sha = await resolveRevision(worktree, commit, 'commit').catch(() => undefined);
-      if (sha !== undefined) resolvedCommit = sha;
-    }
-    const result = await exportStoredScenes(project.host, {
-      repository: commonDir,
-      commit: resolvedCommit,
-      lane,
+    const result = await exportScenes(project, {
+      commit,
+      lane: opts.lane,
       scenes: names,
       to: resolve(ctx.cwd, opts.to),
     });
@@ -408,5 +379,5 @@ export const scenes = defineCommand({
     '"scenes diff" makes the same comparison between any two directories, and "scenes export" ' +
     'copies stored scenes out of ~/.fireforge/scenes.',
   group: 'Daily',
-  subcommands: [diff, exportScenes],
+  subcommands: [diff, exportCommand],
 });

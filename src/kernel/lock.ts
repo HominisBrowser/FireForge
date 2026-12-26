@@ -1,35 +1,16 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Locks between FireForge processes: exclusive, shared, and shared with a
- * limit on concurrent holders.
+ * Locks between FireForge processes: exclusive, shared, and shared with a limit on holders. A lock
+ * is a directory of owner records; {@link GATE_FILE} lists its files.
  *
- * A lock is a directory:
+ * The gate is the one atomic step: whoever owns the highest generation `gate.<n>` holds it. A
+ * generation is created complete, by a hard link, and never moved or removed until a higher one
+ * exists, so nothing can delete a live claim. An exclusive holder keeps the gate; a shared one
+ * passes through it and leaves a record, so an exclusive waiter is not starved.
  *
- *     gate.<n>               owner record of generation n of the gate
- *     gate.<n>.free          generation n was released
- *                            (so does a `gate.<n>` whose modification time is the epoch)
- *     holder.<token>         owner record of a shared holder
- *     group.<token>.<pgid>   a process group that owner started while holding
- *     waiters/<ticket>       a queued waiter
- *     proposal.<pid>.<token> an owner record waiting to be linked into place
- *
- * The gate is the one atomic step. Its holder is whoever owns the highest
- * generation, and a generation file is only ever created, complete, by a hard
- * link, and never moved or removed until a higher one exists. Taking over
- * from a holder that died is therefore the same step as taking a free gate:
- * link the next generation. Two contenders that both saw the old holder dead
- * race on one link and one of them loses; nothing ever deletes a live claim.
- *
- * An exclusive holder keeps the gate for as long as it holds the lock, having
- * first waited for the shared holders to finish. A shared holder passes
- * through the gate: it takes it, records itself, and lets go. So shared
- * holders overlap each other, exclude an exclusive one, and cannot starve it,
- * because nobody new gets through a gate an exclusive waiter is holding.
- *
- * A holder is identified by pid and process start, so a reused pid is not
- * mistaken for it, and it stays a holder while any process group it started
- * under the lock still runs: a build that outlives a killed FireForge must
- * not overlap the next one. Locks are not reentrant.
+ * A holder is known by pid and process start. It stays one while a process group it started under
+ * the lock still runs, or for a group of `helpersKeepLocks: false` while the group's leader does,
+ * unless the lock was taken with `groups: false`. Locks are not reentrant.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { rmSync, writeFileSync } from 'node:fs';
@@ -39,7 +20,7 @@ import { join } from 'node:path';
 import { errnoCode, ExitCode, FireForgeError, toError } from './errors.js';
 import { ensureDir, listDir, pathInfo, readTextIfExists, remove, writeFile } from './fs.js';
 import { randomId } from './hash.js';
-import { parseJson } from './json.js';
+import { isRecord, parseJson } from './json.js';
 import { info, verbose, warn } from './log.js';
 import {
   isIdentityAlive,
@@ -51,6 +32,7 @@ import {
 import { onProcessGroup } from './process/spawn.js';
 import { type Infer, s } from './schema.js';
 import { onShutdown } from './signals.js';
+import { arrivedBefore, type HeldTicket, readTickets, takeTicket } from './tickets.js';
 import { formatDuration, sleep } from './time.js';
 
 /** How a lock is held. */
@@ -65,12 +47,18 @@ export interface LockOptions {
   mode?: LockMode;
   /** Shared mode only: at most this many holders at once. Omit for no limit. */
   limit?: number;
-  /** How long to wait for the lock, in milliseconds (default 30 000). Zero does not wait. */
+  /** How long to wait for the lock, in milliseconds (default 30 000). Zero does not wait for a holder. */
   waitMs?: number;
   /** Names the lock in messages: "engine" reads as "the engine lock". */
   label?: string;
   /** Describes this holder to whoever waits on it, such as `{ command: 'build' }`. */
   info?: Readonly<Record<string, string>>;
+  /**
+   * Whether the process groups this process starts while it holds the lock keep
+   * it held once the process is gone (default true). False for a lock that only
+   * puts FireForge processes in order, such as a gate's turn to move a ref.
+   */
+  groups?: boolean;
   /** Queue priority (`high` waits ahead of `normal`; inherits from {@link withLockPriority} when omitted). */
   priority?: LockPriority;
 }
@@ -84,6 +72,8 @@ export interface LockHolder {
   /** ISO timestamp of when the holder asked for the lock. */
   requestedAt: string;
   info: Readonly<Record<string, string>>;
+  /** Set when the process itself is gone: a process group it started, which still runs and keeps the lock. */
+  group?: number;
 }
 
 /** Who holds a lock and how many wait for it. */
@@ -121,11 +111,17 @@ const OwnerRecord = s.object(
   { unknownKeys: 'keep' }
 );
 type OwnerRecord = Infer<typeof OwnerRecord>;
+/** An owner that still has its lock; see {@link LockHolder} for `group`. */
+type Owner = OwnerRecord & Pick<LockHolder, 'group'>;
 
 const POLL_MIN_MS = 10;
 const POLL_MAX_MS = 1_000;
+/** The longest poll gap of the next two in line: a lock that was let go stands free for no longer. */
+const POLL_NEXT_MS = 100;
 /** Poll gap behind a shared taker that is only passing through the gate. */
 const PASSING_POLL_MS = 5;
+/** How long a taker that does not wait gives such a one all the same: it says nothing of whether the lock is free. */
+const PASSING_GRACE_MS = 1_000;
 /** A probe that may cost a `ps` runs this often; polls in between use the cheap check. */
 const THOROUGH_PROBE_MS = 5_000;
 /** A waiter's first progress line comes after this long, later ones at {@link PROGRESS_EVERY_MS}. */
@@ -138,13 +134,19 @@ export const PROGRESS_EVERY_MS = 60_000;
  * wants. Interrupting the wait stops it.
  */
 export const COMMAND_WAIT_MS = 2 * 60 * 60 * 1000;
-const TICKET_HEARTBEAT_MS = 5_000;
-/**
- * A ticket not refreshed for this long is skipped, so a stopped waiter does
- * not hold the head of the queue. Six heartbeats of slack for a loaded host.
- */
-const TICKET_STALE_MS = 30_000;
 const GATE_ATTEMPTS = 8;
+/**
+ * The files of a lock's directory; this matches the first two:
+ *
+ *     gate.<n>               owner record of generation n of the gate
+ *     gate.<n>.free          generation n was released
+ *                            (so is a `gate.<n>` whose modification time is the epoch)
+ *     holder.<token>         owner record of a shared holder
+ *     group.<token>.<pgid>   a process group that owner started while holding;
+ *                            it says `leader` when only its leader keeps the lock
+ *     waiters/<ticket>       a queued waiter
+ *     proposal.<pid>.<token> an owner record waiting to be linked into place
+ */
 const GATE_FILE = /^gate\.(\d+)(\.free)?$/;
 /**
  * A generation whose record carries a modification time at or before this
@@ -152,17 +154,12 @@ const GATE_FILE = /^gate\.(\d+)(\.free)?$/;
  */
 const RELEASED_MTIME_MS = 1_000;
 
-const gatePath = (dir: string, generation: number): string => join(dir, `gate.${generation}`);
+/** What the marker of a group says whose leader alone keeps the lock. */
+const LEADER_ONLY = 'leader';
 
-/** A queued waiter's ticket: who is waiting and at what priority. */
-const TicketRecord = s.object(
-  {
-    pid: s.int(),
-    start: s.string().optional(),
-    priority: s.enum(['high', 'normal']).optional(),
-  },
-  { unknownKeys: 'keep' }
-);
+const gatePath = (dir: string, generation: number): string => join(dir, `gate.${generation}`);
+const holderPath = (dir: string, token: string): string => join(dir, `holder.${token}`);
+const waitersDir = (dir: string): string => join(dir, 'waiters');
 
 async function names(dir: string): Promise<string[]> {
   return (await listDir(dir)).map((entry) => entry.name);
@@ -182,15 +179,28 @@ async function readRecord(path: string): Promise<OwnerRecord | 'absent' | 'unrea
 
 async function liveGroups(dir: string, token: string): Promise<number[]> {
   const prefix = `group.${token}.`;
-  return (await names(dir))
-    .filter((name) => name.startsWith(prefix))
-    .map((name) => Number(name.slice(prefix.length)))
-    .filter((pgid) => Number.isSafeInteger(pgid) && isProcessGroupAlive(pgid));
+  const live: number[] = [];
+  for (const name of await names(dir)) {
+    const pgid = Number(name.slice(prefix.length));
+    if (!name.startsWith(prefix) || !Number.isSafeInteger(pgid) || !isProcessGroupAlive(pgid)) {
+      continue;
+    }
+    const leaderOnly = (await readTextIfExists(join(dir, name))) === LEADER_ONLY;
+    if (!leaderOnly || isProcessAlive(pgid)) live.push(pgid);
+  }
+  return live;
 }
 
-async function ownerGone(dir: string, owner: OwnerRecord, thorough: boolean): Promise<boolean> {
+/** The owner while it keeps its lock, by living or by a group it left behind; undefined once it is gone. */
+async function standing(
+  dir: string,
+  owner: OwnerRecord,
+  thorough: boolean
+): Promise<Owner | undefined> {
   const alive = thorough ? !(await processHasExited(owner)) : isIdentityAlive(owner);
-  return !alive && (await liveGroups(dir, owner.token)).length === 0;
+  if (alive) return owner;
+  const [group] = await liveGroups(dir, owner.token);
+  return group === undefined ? undefined : { ...owner, group };
 }
 
 async function readGate(dir: string): Promise<{ top: number; free: boolean }> {
@@ -229,7 +239,7 @@ async function retire(dir: string, generation: number, token: string): Promise<v
   }
 }
 
-type GateAttempt = { generation: number } | { heldBy: OwnerRecord | 'unidentified' | 'contended' };
+type GateAttempt = { generation: number } | { heldBy: Owner | 'unidentified' | 'contended' };
 
 /** Takes the next generation of the gate, or reports who holds the current one. */
 async function takeGate(attempt: Attempt, thorough: boolean): Promise<GateAttempt> {
@@ -240,7 +250,8 @@ async function takeGate(attempt: Attempt, thorough: boolean): Promise<GateAttemp
       const owner = await readRecord(gatePath(dir, top));
       if (owner === 'absent') continue; // A newer generation replaced it.
       if (owner === 'unreadable') return { heldBy: 'unidentified' };
-      if (!(await ownerGone(dir, owner, thorough))) return { heldBy: owner };
+      const holder = await standing(dir, owner, thorough);
+      if (holder !== undefined) return { heldBy: holder };
       verbose(`Taking over lock ${dir}: holder PID ${owner.pid} is gone.`);
     }
     const mine = top + 1;
@@ -249,7 +260,7 @@ async function takeGate(attempt: Attempt, thorough: boolean): Promise<GateAttemp
     } catch (error: unknown) {
       if (errnoCode(error) === 'EEXIST') continue;
       if (errnoCode(error) !== 'ENOENT') throw error;
-      // Someone removed the lock directory by hand. Start over in a fresh one.
+      // The last try gave the record away, or someone removed the lock directory by hand.
       await writeProposal(attempt);
       continue;
     }
@@ -268,29 +279,46 @@ async function takeGate(attempt: Attempt, thorough: boolean): Promise<GateAttemp
   return { heldBy: 'contended' };
 }
 
-async function releaseGate(dir: string, generation: number, token: string): Promise<void> {
-  const held = gatePath(dir, generation);
-  const owner = (await readGate(dir)).top === generation ? await readRecord(held) : 'absent';
+/**
+ * Gives back the gate an acquisition holds. One that cannot be given back stays
+ * the acquisition's: its next try goes on with it, and its release tries again.
+ *
+ * @returns Whether the time of its record says so, which holds for every name of that record
+ */
+async function releaseGate(attempt: Attempt): Promise<boolean> {
+  const { dir, gate, token } = attempt;
+  if (gate === undefined) return false;
+  const held = gatePath(dir, gate);
+  const stays = (why: string): false => {
+    // Whoever waits takes over once this process is gone. A waiter comes here again at every poll.
+    attempt.gate = gate;
+    (attempt.warned === true ? verbose : warn)(
+      `Could not release lock ${dir} (${why}); it is free again when this command ends.`
+    );
+    attempt.warned = true;
+    return false;
+  };
+  const owner = (await readGate(dir)).top === gate ? await readRecord(held) : 'absent';
+  if (owner === 'unreadable') return stays('its record cannot be read');
+  attempt.gate = undefined;
   if (typeof owner === 'string' || owner.token !== token) {
     warn(`Lock ${dir} changed hands while this process held it; leaving it alone.`);
-    return;
+    return false;
   }
   // A second name for the same bytes: letting go needs no new data.
   try {
     await link(held, `${held}.free`);
-    return;
+    return false;
   } catch (error: unknown) {
-    if (errnoCode(error) === 'EEXIST') return;
+    if (errnoCode(error) === 'EEXIST') return false;
     // A full disk refuses the new directory entry. The record's own
     // modification time needs none, and reads as released the same way.
     try {
       await utimes(held, 0, 0);
       verbose(`Released lock ${dir} by its record's time: ${toError(error).message}`);
+      return true;
     } catch {
-      // Whoever waits takes over once this process is gone.
-      warn(
-        `Could not release lock ${dir} (${toError(error).message}); it is free again when this command ends.`
-      );
+      return stays(toError(error).message);
     }
   }
 }
@@ -299,16 +327,20 @@ async function releaseGate(dir: string, generation: number, token: string): Prom
 async function sharedHolders(
   dir: string,
   options: { thorough: boolean; reap: boolean }
-): Promise<{ holders: OwnerRecord[]; unidentified: number }> {
-  const holders: OwnerRecord[] = [];
+): Promise<{ holders: Owner[]; unidentified: number }> {
+  const holders: Owner[] = [];
   let unidentified = 0;
   for (const name of await names(dir)) {
     if (!name.startsWith('holder.')) continue;
     const path = join(dir, name);
     const owner = await readRecord(path);
     if (owner === 'absent') continue;
-    if (owner === 'unreadable') unidentified += 1;
-    else if (!(await ownerGone(dir, owner, options.thorough))) holders.push(owner);
+    if (owner === 'unreadable') {
+      unidentified += 1;
+      continue;
+    }
+    const holder = await standing(dir, owner, options.thorough);
+    if (holder !== undefined) holders.push(holder);
     else if (options.reap) {
       verbose(`Removing shared hold of PID ${owner.pid} on ${dir}: the process is gone.`);
       await remove(path);
@@ -320,120 +352,40 @@ async function sharedHolders(
   return { holders, unidentified };
 }
 
-interface Ticket {
+/** The place a waiter asks for its line's state from. */
+interface Place {
   name: string;
-  startedAt: number;
-  pid: number;
   priority: LockPriority;
 }
 
-function parseTicket(name: string, priority: LockPriority = 'normal'): Ticket | undefined {
-  const match = /^(\d+)-(\d+)-/.exec(name);
-  return match === null
-    ? undefined
-    : { name, startedAt: Number(match[1]), pid: Number(match[2]), priority };
-}
-
-/** Arrival order: high-priority waiters first, then wait start, then name, so every reader agrees. */
-function arrivedBefore(a: Ticket, b: Ticket): boolean {
-  const rank = (priority: LockPriority): number => (priority === 'high' ? 0 : 1);
-  if (rank(a.priority) !== rank(b.priority)) return rank(a.priority) < rank(b.priority);
-  return a.startedAt !== b.startedAt ? a.startedAt < b.startedAt : a.name < b.name;
-}
-
 /**
- * The live queue. A ticket whose process is gone is skipped, and removed with
- * `reap`; one that has merely stopped being refreshed is skipped, since its
- * owner may resume.
+ * The live queue: how many wait, and how many of them stand before `self`,
+ * the high-priority waiters first and otherwise in arrival order.
  */
 async function readQueue(
   dir: string,
-  self?: Ticket,
+  self?: Place,
   reap = true
 ): Promise<{ depth: number; ahead: number }> {
-  const waiters = join(dir, 'waiters');
-  const now = Date.now();
-  const live: Ticket[] = [];
-  for (const name of await names(waiters).catch(() => [])) {
-    if (name === self?.name) {
-      live.push(self);
-      continue;
-    }
-    const baseTicket = parseTicket(name);
-    if (baseTicket === undefined) continue;
-    const path = join(waiters, name);
-    try {
-      const text = await readTextIfExists(path);
-      const recorded = text === undefined ? undefined : TicketRecord.validate(parseJson(text));
-      const start = recorded?.ok === true ? recorded.value.start : undefined;
-      const priority: LockPriority =
-        recorded?.ok === true && recorded.value.priority === 'high' ? 'high' : 'normal';
-      const modified = (await pathInfo(path))?.mtimeMs;
-      if (text === undefined || modified === undefined) continue;
-      if (!isIdentityAlive({ pid: baseTicket.pid, start })) {
-        if (reap) await remove(path);
-      } else if (now - modified <= TICKET_STALE_MS) {
-        live.push({ ...baseTicket, priority });
-      }
-    } catch {
-      // Left the queue between the listing and this read.
-    }
-  }
-  const listed = self === undefined || live.some((ticket) => ticket.name === self.name);
-  return {
-    depth: live.length + (listed ? 0 : 1),
-    ahead: self === undefined ? 0 : live.filter((ticket) => arrivedBefore(ticket, self)).length,
-  };
-}
-
-/**
- * Takes a ticket. The tickets decide the grant: only the waiter with nobody
- * live ahead of it attempts the lock, so "you are next" is a promise. A queue
- * that cannot be written never fails an acquisition: the waiter then contends
- * without a place in line.
- */
-async function joinQueue(
-  dir: string,
-  startedAt: number,
-  start: string | undefined,
-  priority: LockPriority
-): Promise<{ ticket: Ticket | undefined; heartbeat(): Promise<void>; leave(): Promise<void> }> {
-  const name = `${startedAt}-${process.pid}-${randomId()}`;
-  const path = join(dir, 'waiters', name);
-  const content = JSON.stringify({
-    pid: process.pid,
-    start,
-    ...(priority === 'high' ? { priority } : {}),
+  const tickets = await readTickets(waitersDir(dir), self?.name, reap);
+  if (self === undefined) return { depth: tickets.length, ahead: 0 };
+  const others = tickets.filter((ticket) => ticket.name !== self.name);
+  const ahead = others.filter(({ name, record }) => {
+    const priority = isRecord(record) && record['priority'] === 'high' ? 'high' : 'normal';
+    return priority === self.priority ? arrivedBefore(name, self.name) : priority === 'high';
   });
-  const write = (): Promise<void> => writeFile(path, content, { durable: false });
-  try {
-    await write();
-  } catch (error: unknown) {
-    verbose(`Could not join the queue for ${dir}: ${toError(error).message}`);
-    const nothing = (): Promise<void> => Promise.resolve();
-    return { ticket: undefined, heartbeat: nothing, leave: nothing };
-  }
-  let lastBeat = Date.now();
-  return {
-    ticket: { name, startedAt, pid: process.pid, priority },
-    async heartbeat() {
-      if (Date.now() - lastBeat < TICKET_HEARTBEAT_MS) return;
-      lastBeat = Date.now();
-      // A rewrite, not a touch: it also recreates a ticket removed while this
-      // process was stopped long enough to look dead.
-      await write().catch(() => undefined);
-    },
-    async leave() {
-      await remove(path).catch(() => undefined);
-    },
-  };
+  return { depth: others.length + 1, ahead: ahead.length };
 }
 
 function describeHolders(status: { holders: readonly LockHolder[]; unidentified: number }): string {
   const { holders, unidentified } = status;
   const named = holders.map((holder) => {
     const details = Object.entries(holder.info).map(([key, value]) => `${key}=${value}`);
-    return `PID ${holder.pid}${details.length > 0 ? ` (${details.join(', ')})` : ''}`;
+    const group =
+      holder.group === undefined
+        ? ''
+        : `, which is gone while process group ${holder.group} it started still runs`;
+    return `PID ${holder.pid}${details.length > 0 ? ` (${details.join(', ')})` : ''}${group}`;
   });
   if (unidentified > 0) named.push(`${unidentified} unidentified process(es)`);
   return named.length === 0 ? '' : ` held by ${named.join(', ')}`;
@@ -441,13 +393,12 @@ function describeHolders(status: { holders: readonly LockHolder[]; unidentified:
 
 function describeQueue(queue: { depth: number; ahead: number }): string {
   if (queue.depth <= 1 && queue.ahead === 0) return '';
-  return queue.ahead === 0
-    ? ` You are next in a queue of ${queue.depth} (granted in arrival order).`
-    : ` ${queue.ahead} ahead of you in a queue of ${queue.depth} (granted in arrival order).`;
+  const place = queue.ahead === 0 ? 'You are next' : `${queue.ahead} ahead of you`;
+  return ` ${place} in a queue of ${queue.depth} (landing gates first, then in arrival order).`;
 }
 
 /** Locks this process holds, for the interrupt path and for process-group markers. */
-const held = new Map<string, { dir: string; release: () => Promise<void> }>();
+const held = new Map<string, { dir: string; groups: boolean; release: () => Promise<void> }>();
 let hooked = false;
 
 function hookProcess(): void {
@@ -460,10 +411,12 @@ function hookProcess(): void {
   });
   // Synchronous on purpose: the marker must exist before the group can outlive this process.
   onProcessGroup({
-    started(pgid) {
+    started(pgid, helpersKeepLocks) {
       for (const [token, lock] of held) {
+        if (!lock.groups) continue;
         try {
-          writeFileSync(join(lock.dir, `group.${token}.${pgid}`), '');
+          const says = helpersKeepLocks ? '' : LEADER_ONLY;
+          writeFileSync(join(lock.dir, `group.${token}.${pgid}`), says);
         } catch (error: unknown) {
           verbose(
             `Could not record process group ${pgid} on ${lock.dir}: ${toError(error).message}`
@@ -499,6 +452,8 @@ interface Attempt {
   limit: number | undefined;
   /** The gate generation held right now, if any. */
   gate: number | undefined;
+  /** A warning said that the gate could not be given back. */
+  warned?: boolean;
 }
 
 async function writeProposal(attempt: Attempt): Promise<void> {
@@ -525,6 +480,10 @@ interface Blocked {
   passing?: boolean;
 }
 
+/** Until when a taker goes on in the face of what blocked it. */
+const patience = (startedAt: number, waitMs: number, passing: boolean): number =>
+  startedAt + (passing ? Math.max(waitMs, PASSING_GRACE_MS) : waitMs);
+
 /** Tries once. Returns undefined when the lock is now held, otherwise what is in the way. */
 async function attemptOnce(attempt: Attempt, thorough: boolean): Promise<Blocked | undefined> {
   const { dir, token } = attempt;
@@ -543,15 +502,18 @@ async function attemptOnce(attempt: Attempt, thorough: boolean): Promise<Blocked
     // Keep the gate while the shared holders finish: nobody new gets in.
     return count === 0 ? undefined : shared;
   }
-  const generation = attempt.gate;
-  attempt.gate = undefined;
+  let spent: boolean;
   try {
-    if (attempt.limit !== undefined && count >= attempt.limit) return shared;
-    await link(attempt.proposal, join(dir, `holder.${token}`));
-    return undefined;
+    if (attempt.limit === undefined || count < attempt.limit) {
+      await link(attempt.proposal, holderPath(dir, token));
+      return undefined;
+    }
   } finally {
-    await releaseGate(dir, generation, token);
+    spent = await releaseGate(attempt);
   }
+  // The proposal is that record by another name: a gate taken with it would read as released.
+  if (spent) await remove(attempt.proposal);
+  return shared;
 }
 
 function timeoutError(
@@ -572,8 +534,6 @@ function timeoutError(
   );
 }
 
-type Waiter = Awaited<ReturnType<typeof joinQueue>>;
-
 /** Ambient lock priority for nested acquisitions inside `withLockPriority`. */
 const lockPriority = new AsyncLocalStorage<LockPriority>();
 
@@ -581,6 +541,9 @@ const lockPriority = new AsyncLocalStorage<LockPriority>();
 export function withLockPriority<T>(priority: LockPriority, body: () => Promise<T>): Promise<T> {
   return lockPriority.run(priority, body);
 }
+
+/** The priority a lock asked for here waits with: the one of {@link withLockPriority}, or `normal` outside of it. */
+export const currentLockPriority = (): LockPriority => lockPriority.getStore() ?? 'normal';
 
 /** The time the work of {@link tallyingWaits} stood in the line of a lock, in milliseconds. */
 const waits = new AsyncLocalStorage<{ ms: number }>();
@@ -629,27 +592,38 @@ export async function tallyingWaits<T>(
   return { value, waitedMs: tally.ms };
 }
 
-/** Polls until the lock is held or the wait is over. Returns the queue ticket to give back. */
+/**
+ * Polls until the lock is held or the wait is over. Returns the queue ticket
+ * to give back. The tickets decide the grant: only the waiter with nobody
+ * live ahead of it attempts the lock, so "you are next" is a promise. A queue
+ * that cannot be written never fails an acquisition: the waiter then contends
+ * without a place in line.
+ */
 async function waitUntilHeld(
   attempt: Attempt,
   wait: { startedAt: number; waitMs: number; label: string; priority: LockPriority }
-): Promise<Waiter | undefined> {
+): Promise<HeldTicket | undefined> {
   const { dir, record } = attempt;
   const { startedAt, waitMs, label, priority } = wait;
-  let waiter: Waiter | undefined;
+  const lineUp = async (): Promise<{ ticket: HeldTicket | undefined }> => ({
+    ticket: await takeTicket(waitersDir(dir), startedAt, {
+      pid: process.pid,
+      start: record.start,
+      ...(priority === 'high' ? { priority } : {}),
+    }),
+  });
+  let queued: { ticket: HeldTicket | undefined } | undefined;
   let pollMs = POLL_MIN_MS;
   let lastThorough = Number.NEGATIVE_INFINITY;
   let lastProgress = startedAt;
   try {
     // A newcomer that finds others queued lines up behind them instead of
     // racing them for the next free moment.
-    if ((await readQueue(dir)).depth > 0) {
-      waiter = await joinQueue(dir, startedAt, record.start, priority);
-    }
+    if ((await readQueue(dir)).depth > 0) queued = await lineUp();
     for (;;) {
       const thorough = Date.now() - lastThorough >= THOROUGH_PROBE_MS;
       if (thorough) lastThorough = Date.now();
-      const queue = await readQueue(dir, waiter?.ticket);
+      const queue = await readQueue(dir, queued?.ticket && { name: queued.ticket.name, priority });
       // Only the head of the queue contends. Whoever already holds the gate
       // (an exclusive taker waiting out the shared holders) keeps going.
       const blocked =
@@ -658,17 +632,18 @@ async function waitUntilHeld(
           : 'queued';
       if (blocked === undefined) {
         // Only a lock that was not free when it was asked for was waited for.
-        if (waiter !== undefined) countWait(startedAt);
-        return waiter;
+        if (queued !== undefined) countWait(startedAt);
+        return queued?.ticket;
       }
       // A waiter further back did not look at the lock itself; look now, for the message.
       const inTheWay = async (): Promise<Blocked> =>
         blocked === 'queued' ? readLockStatus(dir) : blocked;
-      if (Date.now() - startedAt >= waitMs) {
-        throw timeoutError(label, waitMs, await inTheWay(), queue);
-      }
-      waiter ??= await joinQueue(dir, startedAt, record.start, priority);
-      await waiter.heartbeat();
+      const passing = blocked !== 'queued' && blocked.passing === true;
+      const until = patience(startedAt, waitMs, passing);
+      if (Date.now() >= until) throw timeoutError(label, waitMs, await inTheWay(), queue);
+      // A taker that does not wait is none of the line: others like it would give up behind it.
+      if (waitMs > 0) queued ??= await lineUp();
+      await queued?.ticket?.heartbeat();
       if (
         Date.now() - lastProgress >=
         (lastProgress === startedAt ? PROGRESS_FIRST_MS : PROGRESS_EVERY_MS)
@@ -680,20 +655,20 @@ async function waitUntilHeld(
             describeQueue(queue)
         );
       }
-      const passing = blocked !== 'queued' && blocked.passing === true;
-      await sleep(
-        Math.max(1, Math.min(passing ? PASSING_POLL_MS : pollMs, startedAt + waitMs - Date.now()))
-      );
+      const gapMs = passing
+        ? PASSING_POLL_MS
+        : Math.min(pollMs, queue.ahead <= 1 ? POLL_NEXT_MS : POLL_MAX_MS);
+      await sleep(Math.max(1, Math.min(gapMs, until - Date.now())));
       if (!passing) pollMs = Math.min(pollMs * 2, POLL_MAX_MS);
     }
   } catch (error: unknown) {
-    await waiter?.leave();
+    await queued?.ticket?.leave();
     throw error;
   }
 }
 
 /**
- * Takes a lock, waiting in arrival order behind earlier waiters.
+ * Takes a lock, waiting behind the waiters of a higher priority and the earlier ones of its own.
  *
  * @param path - The lock directory, created if absent
  * @param options - See {@link LockOptions}
@@ -726,30 +701,37 @@ export async function acquireLock(path: string, options: LockOptions = {}): Prom
       startedAt: Date.now(),
       waitMs: options.waitMs ?? 30_000,
       label: options.label ?? path,
-      priority: options.priority ?? lockPriority.getStore() ?? 'normal',
+      priority: options.priority ?? currentLockPriority(),
     });
     acquired = true;
     await waiter?.leave();
   } finally {
     await remove(attempt.proposal).catch(() => undefined);
-    if (!acquired && attempt.gate !== undefined) await releaseGate(path, attempt.gate, token);
+    // Nobody gets a handle to let go of what was taken, so both go here, each whatever becomes of the other.
+    if (!acquired) {
+      await Promise.allSettled([remove(holderPath(path, token)), releaseGate(attempt)]);
+    }
   }
 
-  const gate = attempt.gate;
   let released: Promise<void> | undefined;
   const lock: HeldLock = {
     path,
     release() {
       released ??= (async (): Promise<void> => {
-        held.delete(token);
-        if (gate === undefined) await remove(join(path, `holder.${token}`));
-        else await releaseGate(path, gate, token);
+        if (attempt.record.mode === 'shared') await remove(holderPath(path, token));
+        // An exclusive holder has the gate, and a shared one that could not give it back has it too.
+        await releaseGate(attempt);
         await removeGroupMarkers(path, token);
-      })();
+        // Not before: an interrupt waits for the releases of what is held.
+      })().finally(() => held.delete(token));
       return released;
     },
   };
-  held.set(token, { dir: path, release: () => lock.release() });
+  held.set(token, {
+    dir: path,
+    groups: options.groups !== false,
+    release: () => lock.release(),
+  });
   return lock;
 }
 
@@ -806,21 +788,19 @@ export async function readLockStatus(path: string): Promise<LockStatus> {
     const owner = await readRecord(gatePath(path, gate.top));
     if (owner === 'unreadable') unidentified += 1;
     // A shared holder is in the gate only for the instant it registers.
-    else if (
-      owner !== 'absent' &&
-      owner.mode === 'exclusive' &&
-      !(await ownerGone(path, owner, false))
-    ) {
-      holders.unshift(owner);
+    else if (owner !== 'absent' && owner.mode === 'exclusive') {
+      const holder = await standing(path, owner, false);
+      if (holder !== undefined) holders.unshift(holder);
     }
   }
   return {
-    holders: holders.map(({ pid, start, mode, requestedAt, info: details }) => ({
+    holders: holders.map(({ pid, start, mode, requestedAt, info: details, group }) => ({
       pid,
       ...(start === undefined ? {} : { start }),
       mode,
       requestedAt,
       info: details,
+      ...(group === undefined ? {} : { group }),
     })),
     unidentified,
     waiting: (await readQueue(path, undefined, false)).depth,

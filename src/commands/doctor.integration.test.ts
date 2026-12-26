@@ -6,11 +6,12 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { engineLockPath } from '../engine/workspace.js';
+import { scannerCache } from '../git/scan.js';
 import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
+import { type HostPaths, hostPaths, JOURNALS, LOCKS } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
 import {
@@ -19,7 +20,9 @@ import {
   seedPristine,
   useMachSandbox,
 } from '../testing/engine.js';
+import { makeFurnaceFixture } from '../testing/furnace.js';
 import { commitAll, git, GIT_PASSES_ANCESTOR_LABEL } from '../testing/git.js';
+import { leaveHalfDone } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 
 const dir = useTempDir();
@@ -67,17 +70,17 @@ describe('fireforge doctor', () => {
     expect(healthy.stdout).toMatch(/\d+ ok, \d+ warning\(s\), 0 failed\.\n$/);
 
     // A run killed mid-transaction leaves its journal; doctor says so and undoes it on request.
-    const journal = join(project.root, '.fireforge', 'queue.journal');
+    const journal = join(project.root, '.fireforge', 'engine.journal');
     await mkdir(join(project.root, '.fireforge'), { recursive: true });
     await writeFile(
       journal,
-      `${JSON.stringify({ journal: 1, label: 'the patch queue update', pid: 999_999_99, startedAt: '2026-01-01T00:00:00.000Z' })}\n`
+      `${JSON.stringify({ journal: 1, label: 'the patch queue import', pid: 999_999_99, startedAt: '2026-01-01T00:00:00.000Z' })}\n`
     );
     const interrupted = await cli(project, 'doctor', '--json');
     expect(interrupted.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(checks(interrupted)['journals']).toMatchObject({
       status: 'fail',
-      detail: expect.stringContaining('the patch queue update') as unknown,
+      detail: expect.stringContaining('the patch queue import') as unknown,
       fix: expect.stringContaining('fireforge doctor --recover') as unknown,
     });
     const recovered = await cli(project, 'doctor', '--recover', '--json');
@@ -86,7 +89,7 @@ describe('fireforge doctor', () => {
     expect(await exists(journal)).toBe(false);
 
     // Recovery waits for the lock its owner would hold: a held engine lock, or no known lock, leaves the journal.
-    const dead = `${JSON.stringify({ journal: 1, label: 'the patch queue update', pid: 999_999_99, startedAt: '2026-01-01T00:00:00.000Z' })}\n`;
+    const dead = `${JSON.stringify({ journal: 1, label: 'the patch queue import', pid: 999_999_99, startedAt: '2026-01-01T00:00:00.000Z' })}\n`;
     await writeFile(journal, dead);
     const held = await acquireLock(engineLockPath(project));
     try {
@@ -111,10 +114,21 @@ describe('fireforge doctor', () => {
     expect(await exists(unguarded)).toBe(true);
     await rm(unguarded);
 
-    // Furnace deployment journals are guarded by furnace.lock (not the engine lock).
+    // A deployment's journal waits for those who read the engine, and for another deployment.
     const furnaceJournal = join(project.root, '.fireforge', 'furnace-deployment.journal');
     const furnaceLock = join(project.root, '.fireforge', 'furnace.lock');
     await writeFile(furnaceJournal, dead);
+    const reader = await acquireLock(engineLockPath(project), { mode: 'shared' });
+    try {
+      const blockedByReader = await cli(project, 'doctor', '--recover', '--json');
+      expect(checks(blockedByReader)['journals']).toMatchObject({
+        status: 'fail',
+        detail: expect.stringContaining(`${engineLockPath(project)} is held by PID`) as unknown,
+      });
+      expect(await exists(furnaceJournal)).toBe(true);
+    } finally {
+      await reader.release();
+    }
     const heldFurnace = await acquireLock(furnaceLock);
     try {
       const blockedFurnace = await cli(project, 'doctor', '--recover', '--json');
@@ -135,9 +149,48 @@ describe('fireforge doctor', () => {
     const moved = await cli(project, 'doctor', '--json');
     expect(checks(moved)['engine']).toMatchObject({
       status: 'fail',
-      fix: expect.stringContaining('fireforge rebase') as unknown,
+      fix: 'Run "fireforge download --force" to replace engine/ with the pin.',
     });
-  }, 60_000);
+  });
+
+  it.each([JOURNALS.engine, JOURNALS.furnaceEdit])(
+    'undoes a change of a patch-mode engine recorded in %s only while nobody uses engine/',
+    async (name) => {
+      const f = await makeFurnaceFixture(dir());
+      await leaveHalfDone(f.project, { 'engine/tags.d.ts': 'text\n' }, name);
+      const recover = async (): Promise<Check | undefined> =>
+        checks(await cli(f, 'doctor', '--recover', '--json'))['journals'];
+      const reader = await acquireLock(engineLockPath(f.project), { mode: 'shared' });
+      try {
+        expect((await recover())?.detail).toContain('locks/engine is held');
+      } finally {
+        await reader.release();
+      }
+      expect(await recover()).toMatchObject({ detail: 'Undid 1 interrupted run(s)' });
+      expect(await exists(join(f.engineDir, 'tags.d.ts'))).toBe(false);
+    }
+  );
+
+  it.each([JOURNALS.sourceEdit, JOURNALS.furnaceEdit])(
+    'undoes a change of owned files recorded in %s, as their only writer',
+    async (name) => {
+      await seedPristine(host());
+      const project = await makeSourceProject(dir());
+      const owned = join(project.paths.source, 'browser/new.txt');
+      await leaveHalfDone(project, { 'src/browser/new.txt': 'text\n' }, name);
+      const recover = async (): Promise<Check | undefined> =>
+        checks(await cli(project, 'doctor', '--recover', '--json'))['journals'];
+      const writer = await acquireLock(join(project.paths.stateDir, LOCKS.sourceEdit));
+      try {
+        expect((await recover())?.detail).toContain('source.lock is held');
+        expect(await exists(owned)).toBe(true);
+      } finally {
+        await writer.release();
+      }
+      expect(await recover()).toMatchObject({ detail: 'Undid 1 interrupted run(s)' });
+      expect(await exists(owned)).toBe(false);
+    }
+  );
 
   it('reports a configuration that does not load and still checks the host', async () => {
     await writeTree(dir(), { 'fireforge.json': '{ "name": 1 }' });
@@ -147,10 +200,56 @@ describe('fireforge doctor', () => {
       config: { status: 'fail' },
       python: { status: 'ok' },
       journals: { status: 'ok' },
-      locks: { status: 'ok', detail: 'None held' },
+      locks: {
+        status: 'ok',
+        detail: expect.stringMatching(/^No engine or host lock held /) as unknown,
+      },
     });
     expect(checks(result)).not.toHaveProperty('pristine');
   });
+
+  it.each(['display', 'build', 'quiet', 'browsers'])(
+    'names who holds the %s lock',
+    async (name) => {
+      await writeTree(dir(), { 'fireforge.json': '{ "name": 1 }' });
+      const path = join(host().locks, name);
+      const held = await acquireLock(path, { info: { command: 'gate' } });
+      try {
+        expect(checks(await cli({ root: dir() }, 'doctor', '--json'))['locks']).toMatchObject({
+          status: 'ok',
+          detail: expect.stringContaining(`Held: ${path} by PID ${process.pid} (gate)`) as unknown,
+        });
+      } finally {
+        await held.release();
+      }
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    "asks for the Python the engine's own mach accepts",
+    async () => {
+      // No host has a Python 3.30, so only the stand-in below can answer for it.
+      const range = 'MIN_PYTHON_VERSION = (3, 30)\nMAX_PYTHON_VERSION_TO_CONSIDER = (3, 31)\n';
+      const project = await makeSourceProject(dir());
+      await seedPristine(host());
+      expect((await cli(project, 'workspace', 'add', 'w1')).exitCode).toBe(ExitCode.SUCCESS);
+      await writeFile(join(host().workspaces, 'w1/engine/mach'), range);
+      expect(checks(await cli(project, 'doctor', '--json'))['python']).toMatchObject({
+        status: 'fail',
+        detail: 'mach needs Python 3.30 to 3.31, and none is on PATH',
+        fix: expect.stringContaining('Install Python 3.31') as unknown,
+      });
+
+      const bin = join(dir(), 'bin');
+      await writeTree(bin, { 'python3.30': '#!/bin/sh\necho 3.30\n' });
+      await chmod(join(bin, 'python3.30'), 0o755);
+      vi.stubEnv('PATH', `${bin}:${process.env['PATH'] ?? ''}`);
+      expect(checks(await cli(project, 'doctor', '--json'))['python']).toMatchObject({
+        status: 'ok',
+        detail: join(bin, 'python3.30'),
+      });
+    }
+  );
 
   it('shows how long a git call takes against the limit, as a warning above it, and nothing when the check is off', async () => {
     await writeTree(dir(), { 'fireforge.json': '{ "name": 1 }' });
@@ -173,6 +272,28 @@ describe('fireforge doctor', () => {
       status: 'ok',
     });
   });
+
+  it.runIf(process.platform === 'darwin')(
+    'says whether the engine scanner is compiled, and only warns when it cannot be',
+    async () => {
+      await writeTree(dir(), {
+        'fireforge.json': '{ "name": 1 }',
+        'home/host.json': '{}',
+        'bin/cc': '#!/bin/sh\necho "the license is not accepted" >&2\nexit 69\n',
+      });
+      expect(checks(await cli({ root: dir() }, 'doctor', '--json'))['scanner']).toMatchObject({
+        status: 'ok',
+      });
+      await chmod(join(dir(), 'bin/cc'), 0o755);
+      vi.stubEnv('PATH', `${join(dir(), 'bin')}:${process.env['PATH'] ?? ''}`);
+      scannerCache.directory = () => join(dir(), 'home/cache');
+      expect(checks(await cli({ root: dir() }, 'doctor', '--json'))['scanner']).toMatchObject({
+        status: 'warn',
+        detail: expect.stringContaining('the license is not accepted') as unknown,
+        fix: expect.stringContaining('xcode-select --install') as unknown,
+      });
+    }
+  );
 
   it.skipIf(process.platform === 'win32')(
     'probes each declared tool by path, by xcrun and on PATH, failing only for a required one',
@@ -236,8 +357,7 @@ describe('fireforge doctor', () => {
         /^fail +Toolchain release: notary +notary, which toolchain "release" requires, was not found at tools\/notary$/m
       );
       expect(required.stderr).toContain('1 check(s) failed: toolchain:release/notary.');
-    },
-    60_000
+    }
   );
 
   // A git without the ancestor label is itself a finding, so no project is healthy on it.
@@ -257,24 +377,18 @@ describe('fireforge doctor', () => {
 
       expect((await cli(project, 'merge-driver', 'install')).exitCode).toBe(ExitCode.SUCCESS);
 
-      // A driver of an earlier format whose program went away with its worktree: git would run it
-      // for every file that still names it, so a setting that merely exists is not "configured".
-      const gone = '/nonexistent/removed-worktree/node_modules/.bin/fireforge';
-      await git(project.root, [
-        'config',
-        'merge.fireforge-authored.driver',
-        `${gone} authored merge-driver %O %A %B`,
-      ]);
-      const stale = await cli(project, 'doctor', '--json');
-      expect(stale.exitCode).toBe(ExitCode.GENERAL_ERROR);
-      expect(checks(stale)['merge-driver']).toMatchObject({
+      // Git would run whatever stands there, so another command is not "configured".
+      const gone = '/nonexistent/removed-worktree/node_modules/.bin/fireforge merge-driver run %A';
+      await git(project.root, ['config', 'merge.fireforge.driver', gone]);
+      expect(checks(await cli(project, 'doctor', '--json'))['merge-driver']).toEqual({
+        id: 'merge-driver',
+        title: 'Merge driver',
         status: 'fail',
-        detail: `merge.fireforge-authored.driver runs ${gone}, which does not exist (no worktree names it)`,
-        fix: expect.stringContaining('fireforge merge-driver install') as unknown,
+        detail: `merge.fireforge.driver is not the command this FireForge configures: ${gone}`,
+        fix: 'Run "fireforge merge-driver install".',
       });
-      const repaired = await cli(project, 'merge-driver', 'install');
-      expect(repaired.exitCode).toBe(ExitCode.SUCCESS);
-      expect(repaired.stdout).toContain('Removed the stale driver merge.fireforge-authored');
+      const repaired = await cli(project, 'merge-driver', 'install', '--json');
+      expect(JSON.parse(repaired.stdout)).toMatchObject({ changed: true });
       expect(checks(await cli(project, 'doctor', '--json'))['merge-driver']).toMatchObject({
         status: 'ok',
       });
@@ -293,7 +407,6 @@ describe('fireforge doctor', () => {
       expect(broken.exitCode).toBe(ExitCode.GENERAL_ERROR);
       expect(checks(broken)['storage']).toMatchObject({ status: 'fail' });
       expect(broken.stderr).toContain('1 check(s) failed: storage.');
-    },
-    60_000
+    }
   );
 });

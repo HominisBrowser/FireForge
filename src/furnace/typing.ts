@@ -19,12 +19,11 @@ import { dirname, join, relative, resolve } from 'node:path';
 
 import type * as estree from 'estree';
 
-import { isInside, toPosixPath } from '../kernel/fs.js';
+import { isInside, listDir, readTextIfExists, toPosixPath } from '../kernel/fs.js';
 import type { Transaction } from '../kernel/journal.js';
 import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
 import { editJsonText } from '../kernel/json-edit.js';
-import type { TrackedFiles } from '../project/project.js';
-import { configuredPath } from '../project/project.js';
+import { configuredPath, type TrackedFiles } from '../project/project.js';
 import { isStringLiteral, parseJs, walkJs } from '../syntax/js.js';
 import {
   componentDir,
@@ -35,13 +34,6 @@ import {
   jsconfigPaths,
   loadFurnaceConfig,
 } from './config.js';
-import {
-  diskView,
-  type EditOptions,
-  editProject,
-  type EditResult,
-  type ProjectView,
-} from './edit.js';
 
 /** One generated typing file whose content is not what the components want. */
 export type TypingDrift = {
@@ -62,7 +54,6 @@ interface TypingFile {
 async function locate(
   project: FurnaceProject,
   tracked: TrackedFiles,
-  view: ProjectView,
   file: string
 ): Promise<{ absolute: string; current: string | undefined }> {
   const named = configuredPath(file);
@@ -70,20 +61,21 @@ async function locate(
     return { absolute: tracked.locate(named.path), current: await tracked.read(named.path) };
   }
   const absolute = join(project.paths.root, named.path);
-  return { absolute, current: await view.readText(absolute) };
+  return { absolute, current: await readTextIfExists(absolute) };
 }
 
 /** The `.mjs` files of each custom component, by component. */
 async function componentModules(
   project: FurnaceProject,
   config: FurnaceConfig,
-  view: ProjectView,
   include: (name: string) => boolean
 ): Promise<{ name: string; dir: string; files: string[] }[]> {
   const modules = [];
   for (const name of Object.keys(config.custom).filter(include)) {
     const dir = componentDir(project, 'custom', name);
-    const files = (await view.listFiles(dir)).filter((file) => file.endsWith('.mjs'));
+    const files = (await listDir(dir))
+      .filter((entry) => entry.kind === 'file' && entry.name.endsWith('.mjs'))
+      .map((entry) => entry.name);
     modules.push({ name, dir, files });
   }
   return modules;
@@ -93,10 +85,9 @@ async function jsconfigFile(
   project: FurnaceProject,
   config: FurnaceConfig,
   tracked: TrackedFiles,
-  view: ProjectView,
   file: string
 ): Promise<TypingFile> {
-  const { absolute, current } = await locate(project, tracked, view, file);
+  const { absolute, current } = await locate(project, tracked, file);
   const document = current === undefined ? undefined : parseJson(current, { source: file });
   if (current === undefined || !isRecord(document)) {
     throw furnaceError(
@@ -110,7 +101,7 @@ async function jsconfigFile(
   const base = dirname(absolute);
   const customRoot = join(project.paths.components, 'custom');
   const wanted = new Map<string, string>();
-  for (const { dir, files } of await componentModules(project, config, view, () => true)) {
+  for (const { dir, files } of await componentModules(project, config, () => true)) {
     for (const name of files) {
       const path = toPosixPath(relative(base, join(dir, name)));
       wanted.set(`${ELEMENTS_URL}${name}`, path.startsWith('.') ? path : `./${path}`);
@@ -225,19 +216,15 @@ interface TagEntry {
   exportName: string;
 }
 
-async function tagMapEntries(
-  project: FurnaceProject,
-  config: FurnaceConfig,
-  view: ProjectView
-): Promise<TagEntry[]> {
+async function tagMapEntries(project: FurnaceProject, config: FurnaceConfig): Promise<TagEntry[]> {
   const entries: TagEntry[] = [];
   const registered = (name: string): boolean => {
     const entry = config.custom[name];
     return entry !== undefined && entry.register && entry.kind !== 'library';
   };
-  for (const { dir, files } of await componentModules(project, config, view, registered)) {
+  for (const { dir, files } of await componentModules(project, config, registered)) {
     for (const file of files) {
-      const source = await view.readText(join(dir, file));
+      const source = await readTextIfExists(join(dir, file));
       let program: estree.Program;
       try {
         program = parseJs(source ?? '', 'module').program;
@@ -275,16 +262,15 @@ function renderTagMap(entries: readonly TagEntry[]): string {
 async function typingFiles(
   project: FurnaceProject,
   config: FurnaceConfig,
-  tracked: TrackedFiles,
-  view: ProjectView
+  tracked: TrackedFiles
 ): Promise<TypingFile[]> {
   const files: TypingFile[] = [];
   for (const file of jsconfigPaths(config))
-    files.push(await jsconfigFile(project, config, tracked, view, file));
+    files.push(await jsconfigFile(project, config, tracked, file));
   if (config.typecheckTagMap !== undefined) {
     const file = config.typecheckTagMap;
-    const { absolute, current } = await locate(project, tracked, view, file);
-    const next = renderTagMap(await tagMapEntries(project, config, view));
+    const { absolute, current } = await locate(project, tracked, file);
+    const next = renderTagMap(await tagMapEntries(project, config));
     const detail =
       current === undefined ? 'the file does not exist' : 'custom element definitions changed';
     files.push({ file, absolute, current, next, detail });
@@ -305,56 +291,56 @@ export async function typingDrift(
   config: FurnaceConfig,
   tracked: TrackedFiles
 ): Promise<TypingDrift[]> {
-  return (await typingFiles(project, config, tracked, diskView))
+  return (await typingFiles(project, config, tracked))
     .filter((file) => file.next !== file.current)
     .map(({ file, detail }) => ({ file, detail }));
 }
 
-/**
- * Brings the generated typing files up to date as part of a transaction.
- *
- * @param project - The project
- * @param config - The configuration as it will be once the transaction commits
- * @param tracked - The project's tracked engine files
- * @param tx - The transaction the writes join
- * @param view - How the project's files are read, by default from disk; a dry run passes its own edits
- * @returns The files written
- */
-async function writeTypingFiles(
-  project: FurnaceProject,
-  config: FurnaceConfig,
-  tracked: TrackedFiles,
-  tx: Transaction,
-  view: ProjectView = diskView
-): Promise<string[]> {
-  const written: string[] = [];
-  for (const file of await typingFiles(project, config, tracked, view)) {
-    if (file.next === file.current) continue;
-    const named = configuredPath(file.file);
-    if (named.tree === 'engine') {
-      await tracked.write(tx, named.path, file.next);
-    } else {
-      await tx.write(file.absolute, file.next);
-    }
-    written.push(file.file);
-  }
-  return written;
+/** A transaction that passes every change on to `inner` and adds the changed paths to `paths`. */
+function recording(inner: Transaction, paths: Set<string>): Transaction {
+  const writeFiles: Transaction['writeFiles'] = (files) => {
+    for (const { path } of files) paths.add(path);
+    return inner.writeFiles(files);
+  };
+  return {
+    write: (path, content, options) => writeFiles([{ path, content, ...options }]),
+    writeFiles,
+    remove: (path) => {
+      paths.add(path);
+      return inner.remove(path);
+    },
+    change: (changed, mutate) => {
+      for (const path of changed) paths.add(path);
+      return inner.change(changed, mutate);
+    },
+  };
 }
 
 /**
- * Brings the generated typing files up to date.
+ * Brings the generated typing files up to date, as one change of the tracked
+ * files: a failure or a signal leaves every file as it was.
  *
  * @param project - The project
  * @param tracked - The project's tracked engine files
- * @param options - See {@link EditOptions}
+ * @param options - `waitMs`: how long to wait for another writer of the tracked files
+ * @returns The changed paths, relative to the project root, in the order they were changed: a
+ *   tracked engine file is where the project keeps it, with the record of a first touch
  */
 export async function updateTypingFiles(
   project: FurnaceProject,
   tracked: TrackedFiles,
-  options: EditOptions = {}
-): Promise<EditResult> {
-  return editProject(project, 'updating the component typing files', options, async (tx, view) => {
-    await writeTypingFiles(project, await loadFurnaceConfig(project), tracked, tx, view);
-    return [];
+  options: { waitMs?: number | undefined } = {}
+): Promise<string[]> {
+  const paths = new Set<string>();
+  const change = { label: 'the update of the typing files', waitMs: options.waitMs };
+  await tracked.change(change, async (inner) => {
+    const tx = recording(inner, paths);
+    for (const file of await typingFiles(project, await loadFurnaceConfig(project), tracked)) {
+      if (file.next === file.current) continue;
+      const named = configuredPath(file.file);
+      if (named.tree === 'engine') await tracked.write(tx, named.path, file.next);
+      else await tx.write(file.absolute, file.next);
+    }
   });
+  return [...paths].map((path) => toPosixPath(relative(project.paths.root, path)));
 }

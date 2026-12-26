@@ -24,8 +24,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { packageName } from '../cli/version.js';
 import { changedPaths } from '../git/diff.js';
 import { readBlobs } from '../git/objects.js';
-import { toPosixPath } from '../kernel/fs.js';
 import { isRecord, parseJson } from '../kernel/json.js';
+import { posix } from './proofMapping.js';
 
 /** What a range of commits changed. */
 export interface RangeChange {
@@ -43,8 +43,6 @@ export interface RangeChange {
    */
   wide: string | undefined;
 }
-
-const posix = (path: string): string => toPosixPath(path).replace(/^\.\//, '');
 
 /** Where a `package.json` names what it installs. */
 const DEPENDENCY_KEYS = [

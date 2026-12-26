@@ -48,7 +48,7 @@ vi.mock('./hostSpeed.js', () => ({ slowHost: () => Promise.resolve(undefined) })
 
 const project = {
   config: { gate: { lanes: [{ id: 'a', deep: false, files: ['browser/a.js'] }] } },
-  host: { root: '/host' },
+  host: { root: '/host', copies: '/host/copies' },
 } as unknown as Project;
 
 beforeEach(() => {

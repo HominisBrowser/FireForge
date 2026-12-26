@@ -36,6 +36,7 @@ function dispatch(
     exitCode: verdict.kind === 'pass' ? 0 : 1,
     attempts: 1,
     verdict,
+    rawLog: '/runs/one/run1-dispatch1-attempt1.raw.jsonl',
     silentSegfault: false,
     files: paths.map((test) => ({
       test,
@@ -118,7 +119,7 @@ describe('runReport', () => {
   it('passes one dispatch with its counts, its noise note and the log', () => {
     const report = runReport(
       result([
-        dispatch([A], { kind: 'pass', checks: 3, unexpected: 0, note: 'teardown-noise-ignored' }),
+        dispatch([A], { kind: 'pass', checks: 3, unexpected: 0, note: 'exit-noise-ignored' }),
       ]),
       { results: '/runs/results.json' }
     );
@@ -127,7 +128,7 @@ describe('runReport', () => {
     expect(report.fields).toMatchObject({
       checks: 3,
       unexpected: 0,
-      note: 'teardown-noise-ignored',
+      note: 'exit-noise-ignored',
       log: '/runs/output.log',
       results: '/runs/results.json',
     });
@@ -136,6 +137,18 @@ describe('runReport', () => {
       verdict: 'pass',
       summary: { files: 1, passed: 1, failed: 0, unfinished: 0, neverStarted: 0 },
     });
+  });
+
+  it('counts the files left out for want of a window as skipped, and names them', () => {
+    const ran = result([dispatch([A], { kind: 'pass', checks: 3, unexpected: 0 })]);
+    const report = runReport({ ...ran, plan: { ...ran.plan, leftOut: [B] } });
+    expect(report).toMatchObject({
+      pass: true,
+      fields: { skipped: 1 },
+      document: { leftOut: [B], summary: { files: 2, passed: 1, skipped: 1 } },
+    });
+    expect(report.lines.at(-2)).toMatch(/^1 requested file\(s\) were skipped .*browser_b\.js$/);
+    expect(report.lines.at(-1)).toBe('1 of them need a window: --headed runs them.');
   });
 
   it('reports files= and says so when xpcshell ran several files in parallel and counted no assertion', () => {
@@ -166,7 +179,7 @@ describe('runReport', () => {
     const red: HarnessVerdict = {
       kind: 'test-failures',
       failureLine: 'TEST-UNEXPECTED-FAIL | b | boom',
-      incomplete: { started: 1, requested: 2, firstUnstarted: B, startedSource: 'raw' },
+      incomplete: { started: 1, requested: 2, firstUnstarted: B },
     };
     const shards = runReport(result([dispatch([A], { kind: 'pass' }), dispatch([B], red)]));
     expect(shards.pass).toBe(false);
@@ -175,12 +188,11 @@ describe('runReport', () => {
       shards: '1/2',
       started: '1/2',
       'first-unstarted': B,
-      'started-source': 'raw',
     });
     expect(shards.lines).toEqual([
       `PASS  ${A}`,
       `FAIL test-failures  ${B}`,
-      `The run is incomplete and was NOT treated as a pass:\n  - only 1 of 2 requested test files started; the first that never started is ${B}`,
+      `Besides its tests, this stands against the run:\n  - only 1 of 2 requested test files started; the first that never started is ${B}`,
       'TEST-UNEXPECTED-FAIL | b | boom',
     ]);
     expect(shards.failure).toBeInstanceOf(FireForgeError);
@@ -234,19 +246,34 @@ describe('runReport', () => {
     );
   });
 
-  it('says why a green summary was refused, and fails an engine that moved as inconclusive', () => {
-    const refused = runReport(
+  it('says what besides its tests stands against a run', () => {
+    const report = runReport(
       result([
-        dispatch([A], {
+        dispatch([A, B], {
           kind: 'test-failures',
-          greenSummaryRejected: { crashLine: 'PROCESS-CRASH', neverStarted: [B], neverEnded: [] },
+          unexpected: 1,
+          incomplete: {
+            started: 1,
+            requested: 2,
+            firstUnstarted: B,
+            unstarted: [B],
+            unfinished: [A],
+            appExit: 'SIGSEGV',
+            crashLine: 'Main app process: killed by SIGSEGV',
+            leaks: ['tab leaked 4096 bytes (threshold 0)'],
+            exitEvidence: 'the harness exited 1',
+          },
         }),
       ])
     );
-    expect(refused.lines.join('\n')).toContain(
-      'mach exited 1 and the embedded suite summary looks green, but it was NOT treated as a pass:\n  - crash evidence: PROCESS-CRASH\n' +
-        `  - requested test file(s) that never started: ${B}`
-    );
+    expect(report.fields).toMatchObject({ unfinished: 1, 'app-exit': 'SIGSEGV', leaks: 1 });
+    const text = report.lines.join('\n');
+    expect(text).toContain('  - the browser crashed: Main app process: killed by SIGSEGV\n');
+    expect(text).toContain('  - tab leaked 4096 bytes (threshold 0)\n');
+    expect(text).toContain('  - the harness exited 1');
+  });
+
+  it('fails an engine that moved as inconclusive', () => {
     const moved = runReport(
       result([dispatch([A], { kind: 'pass' })], {
         pass: false,
@@ -271,7 +298,7 @@ describe('heldReport', () => {
     expect(held).toMatchObject({
       pass: true,
       fields: { checks: 3, control: 'held', 'control-restore-build': 'done' },
-      document: { verdict: 'pass', control: 'held' },
+      document: { verdict: 'pass', control: 'held', restoreBuild: 'done' },
     });
     expect(held.failure).toBeUndefined();
 
@@ -288,6 +315,7 @@ describe('heldReport', () => {
     expect(red).toMatchObject({
       pass: false,
       fields: { reason: 'control-not-held', control: 'not-held', 'control-red': 'test_wait' },
+      document: { reason: 'control-not-held', control: 'not-held' },
       failure: { code: 'control-not-held', exitCode: ExitCode.BUILD_ERROR },
     });
     expect(red.failure?.message).toBe(
@@ -409,7 +437,10 @@ describe('refusals and the results document', () => {
     expect(refusalVerdict(new FireForgeError('lock-timeout', 'held'))).toEqual({
       reason: 'lock-timeout',
     });
-    expect(refusalVerdict(new Error('boom'))).toEqual({ reason: 'preflight', note: 'internal' });
+    expect(refusalVerdict(new Error('boom'))).toEqual({
+      reason: 'preflight',
+      note: 'unexpected-error',
+    });
     expect(refusalLines(refusal)).toEqual([
       'Preflight refused:',
       'x is not a test',

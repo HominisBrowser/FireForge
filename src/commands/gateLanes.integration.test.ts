@@ -8,15 +8,15 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { readHostLocks, withQuiet } from '../engine/hostLocks.js';
+import { readHostLocks, withCompileLocks } from '../engine/hostLocks.js';
 import { listWorkspaces } from '../engine/pool.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli, startCli } from '../testing/cli.js';
-import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { cliJson as json, type CliResult, startCli } from '../testing/cli.js';
+import { makeSourceProject, seedPristine } from '../testing/engine.js';
 import { type MachScript, readMachLog } from '../testing/firefox.js';
+import { entries, type Entry, entry, head, useGateHost } from '../testing/gate.js';
 import { commitAll, git } from '../testing/git.js';
 import {
   harnessScript,
@@ -26,11 +26,10 @@ import {
 } from '../testing/harness.js';
 import { paintPng } from '../testing/png.js';
 import type { StartedProcess } from '../testing/script.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const LANE_A = { id: 'a', files: [A] };
@@ -39,16 +38,7 @@ const SCRIPT = '.mach-state/script-mochitest.json';
 /** The header the check asks of a file the project adds. */
 const HEADER = '/* SPDX-License-Identifier: EUPL-1.2 */\n';
 
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
 const engineOf = (name: string): string => join(host().workspaces, name, 'engine');
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-type Entry = Record<string, unknown> & { id: string };
-const entries = (result: CliResult): Entry[] => json(result)['entries'] as Entry[];
-const entry = (result: CliResult, id: string): Entry | undefined =>
-  entries(result).find((candidate) => candidate.id === id);
 
 /** The file a held test file waits for, and where the stand-in mach records when its calls ran. */
 const go = (file: string): string => join(dir(), file === A ? 'go-a' : 'go-b');
@@ -153,9 +143,6 @@ const recorded = async (project: { root: string }, commit: string): Promise<stri
       await readFile(join(runDir(project, commit), 'progress.json'), 'utf8').catch(() => '{}')
     ) as { entries?: { id: string }[] }
   ).entries?.map((each) => each.id) ?? [];
-
-const head = async (project: { root: string }): Promise<string> =>
-  (await git(project.root, ['rev-parse', 'HEAD'])).trim();
 
 const noHolders = async (): Promise<void> => {
   for (const workspace of await listWorkspaces(host())) expect(workspace.holders).toEqual([]);
@@ -280,7 +267,7 @@ describe('fireforge gate and lanes in several workspaces', () => {
     // What a lane passed names the engine it ran in, for the controls.
     expect(
       JSON.parse(await readFile(join(runDir(project, commit), 'lane-b', 'green.json'), 'utf8'))
-    ).toMatchObject({ from: 'lane:b', engineDir: engineOf('w2') });
+    ).toMatchObject([{ from: 'lane:b', engineDir: engineOf('w2') }]);
 
     // What each lane logged stands together: its own harness output and none of the other's.
     const blocks = done.stderr.split(/^> Gate: (?=lane:)/m).slice(1);
@@ -667,6 +654,49 @@ describe('fireforge gate and lanes in several workspaces', () => {
     await noHolders();
   }, 400_000);
 
+  it('names a red only once its file was run by itself, and moves the ref when that excused it', async () => {
+    const both = { id: 'both', files: [A, B], dispatch: 'one-browser' };
+    // The browser with both files is the one A comes first in; B by itself is held.
+    const project = await sourceProject(
+      { lanes: [both] },
+      {
+        byArg: {
+          [A]: harnessScript([A, B], { [B]: 'the row is drawn' }),
+          [B]: { ...harnessScript([B]), waitFor: go(B) },
+        },
+      }
+    );
+    const commit = await head(project);
+    const running = cli(project, 'gate');
+    let done: CliResult;
+    try {
+      await waitUntil(
+        async () =>
+          (await readMachLog(engineOf('w1'))).some(
+            ({ args }) => args.includes(B) && !args.includes(A)
+          ),
+        'the red file to run by itself'
+      );
+      expect(await recorded(project, commit)).not.toContain('lane:both');
+      await release(B);
+    } finally {
+      done = await running;
+    }
+    expect(done.exitCode).toBe(ExitCode.SUCCESS);
+    expect(done.stdout).toContain(`flaky: ${B} (red once`);
+    expect(done.stdout.trimEnd().split('\n').at(-1)).toBe(
+      `FIREFORGE-VERDICT: PASS result=verified commit=${commit} flaky=${B}`
+    );
+    const result = JSON.parse(
+      await readFile(join(runDir(project, commit), 'result.json'), 'utf8')
+    ) as { entries: Entry[] };
+    expect(result.entries.find(({ id }) => id === 'lane:both')).toMatchObject({
+      status: 'pass',
+      flaky: [B],
+    });
+    expect((await git(project.root, ['rev-parse', 'refs/fireforge/verified'])).trim()).toBe(commit);
+  });
+
   it('takes a pass made in the spare workspace when it is resumed', async () => {
     const flaky = {
       ...LANE_A,
@@ -735,18 +765,18 @@ describe('fireforge gate, lanes in several workspaces and what follows them', ()
   it('starts the controls only after the last lane has ended in every workspace', async () => {
     const project = await withControls({ laneWorkers: 2, lanes: [LANE_A, LANE_B] }, { hold: [B] });
     const commit = await head(project);
-    const started = cli(project, 'gate', '--json');
+    const started = cli(project, 'gate', '--deep', '--json');
     let done: CliResult;
     try {
       // Lane a has ended in the gate's own workspace; lane b is still at work in the spare.
-      await waitUntil(
-        async () => (await recorded(project, commit)).includes('lane:a'),
-        'lane a to end'
-      );
+      await waitUntil(async () => {
+        const ended = await recorded(project, commit);
+        return ended.includes('lane:a') && ended.includes('check');
+      }, 'the check and lane a to end');
       for (let look = 0; look < 2; look += 1) {
         const status = json(await cli(project, 'gate', 'status', '--json'));
         expect(status['running']).toMatchObject([{ entries: [{ id: 'lane:b' }] }]);
-        expect(await recorded(project, commit)).toEqual(['check', 'build', 'lane:a']);
+        expect((await recorded(project, commit)).sort()).toEqual(['build', 'check', 'lane:a']);
       }
     } finally {
       await release(B);
@@ -785,7 +815,7 @@ describe('fireforge gate, lanes in several workspaces and what follows them', ()
 
   it('gives a control the baseline of a lane from its own workspace or another workspace of the same gate on the same tree', async () => {
     const project = await withControls({ laneWorkers: 2, lanes: [LANE_A, LANE_B] });
-    const full = await cli(project, 'gate', '--json');
+    const full = await cli(project, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(full)).toMatchObject({ outcome: 'verified' });
     // Lane a ran in the gate's own workspace and lane b in the spare: each control runs where its lane ran.
@@ -835,14 +865,10 @@ describe('fireforge gate, lanes in several workspaces and what follows them', ()
         { pid: process.pid, mode: 'exclusive', info: { command: 'gate' } },
       ]);
       // A compile of another session waits.
-      compiled = withQuiet(
-        host(),
-        { mode: 'shared', waitMs: 300_000, info: { command: 'build' } },
-        () => {
-          compiledAt = Date.now() / 1000;
-          return Promise.resolve();
-        }
-      );
+      compiled = withCompileLocks(host(), { waitMs: 300_000, info: { command: 'build' } }, () => {
+        compiledAt = Date.now() / 1000;
+        return Promise.resolve();
+      });
       await waitUntil(
         async () => (await readHostLocks(host())).quiet.waiting === 1,
         'the compile to wait for the quiet lock'
@@ -855,7 +881,7 @@ describe('fireforge gate, lanes in several workspaces and what follows them', ()
       // One quiet lane is left: the lock is still held alone, and a compile that does not wait is refused.
       expect((await readHostLocks(host())).quiet.holders).toMatchObject([{ mode: 'exclusive' }]);
       await expect(
-        withQuiet(host(), { mode: 'shared', waitMs: 0 }, () => Promise.resolve())
+        withCompileLocks(host(), { waitMs: 0 }, () => Promise.resolve())
       ).rejects.toMatchObject({ code: 'lock-timeout' });
       expect(compiledAt).toBe(0);
     } finally {

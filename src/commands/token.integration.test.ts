@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { runCli } from '../testing/cli.js';
+import { makeSourceProject } from '../testing/engine.js';
 import { initRepo } from '../testing/git.js';
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
 import { TOKENS_CSS } from '../testing/tokens.js';
@@ -44,6 +45,46 @@ describe('fireforge token lint and coverage', () => {
     const report = JSON.parse(result.stdout) as { findings: { token: string }[] };
     expect(report.findings.map((f) => f.token).sort()).toEqual(['--acme-missing', '--acme-orphan']);
   });
+
+  it.each(['toolkit/content/widgets/moz-acme-chip', 'toolkit/content/widgets/moz-acme-chip/'])(
+    'knows in source mode which stylesheets a component in %s loads together',
+    async (targetPath) => {
+      const link = (sheet: string): string =>
+        `<link rel="stylesheet" href="chrome://global/content/elements/${sheet}">`;
+      const component = 'components/custom/moz-acme-chip/moz-acme-chip';
+      const project = await makeSourceProject(dir(), {
+        files: {
+          'furnace.json': JSON.stringify({
+            version: 1,
+            tokenFile: TOKEN_FILE,
+            tokenPrefix: '--acme-',
+            custom: {
+              'moz-acme-chip': {
+                description: 'A chip',
+                targetPath,
+                register: true,
+                localized: false,
+              },
+            },
+          }),
+          [`src/${TOKEN_FILE}`]: TOKENS_CSS,
+          [`${component}.mjs`]: `export default \`${link('moz-acme-chip.css')}${link('moz-acme-chip-part.css')}\`;\n`,
+          [`${component}.css`]: ':host { --acme-own: 1px; }\n',
+          [`${component}-part.css`]: 'a { gap: var(--acme-own); top: var(--acme-gone); }\n',
+        },
+      });
+      const result = await runCli(['token', 'lint', '--json'], {
+        cwd: project.root,
+        env: { FIREFORGE_HOME: project.host.root },
+      });
+      const report = JSON.parse(result.stdout) as {
+        filesScanned: number;
+        findings: { token: string }[];
+      };
+      expect(report.filesScanned).toBe(3);
+      expect(report.findings.map((f) => f.token)).toEqual(['--acme-gone']);
+    }
+  );
 
   it('measures coverage of changed stylesheets and fails below --min', async () => {
     await writeTree(join(dir(), 'engine'), {

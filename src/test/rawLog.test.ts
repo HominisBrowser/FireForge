@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { parseRawTestLog, readRawTestLog } from './rawLog.js';
+import { parseRawTestLog, readRawTestLog, sameTest } from './rawLog.js';
 
 const dir = useTempDir();
 const line = (record: Record<string, unknown>): string => JSON.stringify(record);
@@ -282,6 +282,39 @@ describe('parseRawTestLog', () => {
     expect(parsed.results.map((result) => result.durationMs)).toEqual([10, 10, undefined]);
   });
 
+  it('gives a file that runs beside itself the reds of both runs', () => {
+    const red = (subtest: string): string =>
+      line({ action: 'test_status', test: 'a', subtest, status: 'FAIL', expected: 'PASS' });
+    // mozlog writes one start and one end for the two, and an error in place of each other one.
+    const parsed = parseRawTestLog(
+      [
+        line({ action: 'test_start', test: 'a', time: 10 }),
+        red('first'),
+        line({
+          action: 'log',
+          level: 'ERROR',
+          message: 'test_start for a logged while in progress.',
+        }),
+        red('second'),
+        line({ action: 'test_end', test: 'a', status: 'OK', time: 50 }),
+        line({
+          action: 'log',
+          level: 'ERROR',
+          message: 'test_end for a logged while not in progress. Logged with data: {"test": "a"}',
+        }),
+      ].join('\n')
+    );
+    expect(parsed.results).toMatchObject([
+      {
+        unexpected: true,
+        failures: [{ assertion: 'first' }, { assertion: 'second' }],
+        durationMs: 40,
+      },
+    ]);
+    expect(parsed.unfinished).toEqual([]);
+    expect(parsed.fault).toBe('test_start for a logged while in progress.');
+  });
+
   it('times each task of a browser file from the records the harness logs around it', () => {
     const at = (time: number, message: string): string =>
       line({ action: 'log', test: 'b/browser_a.js', time, message });
@@ -341,36 +374,43 @@ describe('parseRawTestLog', () => {
     expect(parsed.results[2]).not.toHaveProperty('skippedTasks');
   });
 
-  it('joins every suite_start roster, by manifest in sorted order, each test once', () => {
+  it('names each process that leaked more than its threshold', () => {
+    const total = (process: string, bytes: number | null, threshold: number): string =>
+      line({ action: 'mozleak_total', process, bytes, threshold });
     const parsed = parseRawTestLog(
       [
-        line({
-          action: 'suite_start',
-          tests: {
-            'd/z/browser.toml': ['d/z/browser_z.js'],
-            'd/a/browser.toml': ['d/a/browser_a.js', 'd/a/browser_b.js'],
-            'd/missing/browser.toml': [],
-          },
-        }),
-        line({ action: 'suite_end' }),
-        line({
-          action: 'suite_start',
-          tests: { default: ['d/a/browser_a.js', 'd/y/browser_y.js'] },
-        }),
-        line({ action: 'suite_end' }),
-        line({ action: 'suite_start', tests: ['d/x/browser_x.js', 7] }),
-        line({ action: 'suite_end' }),
+        total('default', 4096, 0),
+        total('tab', 900, 1000),
+        total('gpu', 0, -1),
+        // A process that wrote no total says nothing about a leak.
+        total('socket', null, 0),
+        total('tab', 1001, 1000),
       ].join('\n')
     );
-    expect(parsed.roster).toEqual([
-      'd/a/browser_a.js',
-      'd/a/browser_b.js',
-      'd/z/browser_z.js',
-      'd/y/browser_y.js',
-      'd/x/browser_x.js',
+    expect(parsed.leaks).toEqual([
+      'default leaked 4096 bytes (threshold 0)',
+      'tab leaked 1001 bytes (threshold 1000)',
     ]);
-    expect(parsed.suiteCompleted).toBe(true);
-    expect(parseRawTestLog(LOG).roster).toEqual([]);
+    expect(parseRawTestLog(LOG).leaks).toEqual([]);
+  });
+});
+
+describe('sameTest', () => {
+  const path = 'toolkit/x/test/unit/test_a.js';
+
+  it.each([path, `/build/tree/${path}`, 'unit/test_a.js', `xpcshell.toml:${path}`])(
+    'finds the path in the id %s',
+    (id) => {
+      expect(sameTest(id, path)).toBe(true);
+    }
+  );
+
+  it.each([
+    'toolkit/y/test/unit/test_a.js',
+    `xpcshell.toml:toolkit/x/test/unit/test_aa.js`,
+    'a.js',
+  ])('does not find it in %s', (id) => {
+    expect(sameTest(id, path)).toBe(false);
   });
 });
 

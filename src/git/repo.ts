@@ -48,30 +48,20 @@ export async function initRepository(directory: string, options: InitOptions = {
 }
 
 /**
- * Clones a local repository. With `shared`, the clone borrows the source's
- * objects instead of copying them (`git clone --shared`), so it costs
- * almost nothing but must not outlive the source.
+ * Clones a local repository.
  *
  * @param source - The repository to clone
  * @param target - The new repository's directory; must not exist or be empty
- * @param options - `shared`, and `bare` for a clone without a worktree
+ * @param options - `bare` for a clone without a worktree
  */
 export async function cloneRepository(
   source: string,
   target: string,
-  options: { shared?: boolean; bare?: boolean } = {}
+  options: { bare?: boolean } = {}
 ): Promise<void> {
   await ensureDir(dirname(target));
   await git(
-    [
-      'clone',
-      '--quiet',
-      ...(options.shared === true ? ['--shared'] : []),
-      ...(options.bare === true ? ['--bare'] : []),
-      '--',
-      source,
-      target,
-    ],
+    ['clone', '--quiet', ...(options.bare === true ? ['--bare'] : []), '--', source, target],
     { cwd: dirname(target) }
   );
 }
@@ -83,27 +73,11 @@ export async function cloneRepository(
  * @param cwd - The receiving repository
  * @param source - A path or URL of the repository holding `commit`
  * @param commit - The full commit id
- * @param options - `depth` limits history (1: the commit alone)
  */
-export async function fetchCommit(
-  cwd: string,
-  source: string,
-  commit: string,
-  options: { depth?: number } = {}
-): Promise<void> {
-  await git(
-    [
-      'fetch',
-      '--quiet',
-      '--no-tags',
-      '--no-write-fetch-head',
-      ...(options.depth === undefined ? [] : [`--depth=${options.depth}`]),
-      '--',
-      source,
-      commit,
-    ],
-    { cwd }
-  );
+export async function fetchCommit(cwd: string, source: string, commit: string): Promise<void> {
+  await git(['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--', source, commit], {
+    cwd,
+  });
 }
 
 /**
@@ -437,45 +411,15 @@ export async function setConfig(
   if (result.exitCode !== 0 && result.exitCode !== 5) throw gitFailure(args, result, cwd);
 }
 
-/**
- * The settings of the repository's own configuration file whose key matches
- * a pattern.
- *
- * @param cwd - The repository
- * @param pattern - A regular expression over the whole key (`^merge\..*\.driver$`)
- * @returns Each key, lowercased but for a subsection name as git prints it, with its value
- */
-export async function matchConfig(
-  cwd: string,
-  pattern: string
-): Promise<{ key: string; value: string }[]> {
-  const args = ['config', '--local', '-z', '--get-regexp', pattern];
-  const result = await gitResult(args, { cwd });
-  // 1: no key matches.
-  if (result.exitCode === 1) return [];
-  if (result.exitCode !== 0) throw gitFailure(args, result, cwd);
-  return nulFields(result.stdout).map((field) => {
-    const at = field.indexOf('\n');
-    return at === -1
-      ? { key: field, value: '' }
-      : { key: field.slice(0, at), value: field.slice(at + 1) };
-  });
-}
-
-/**
- * Removes a section of the repository's own configuration file with every
- * setting in it. A section that is not there is left as it is.
- *
- * @param cwd - The repository
- * @param section - The section (`merge.fireforge`)
- */
-export async function removeConfigSection(cwd: string, section: string): Promise<void> {
+/** Removes a section of the repository's own configuration file with every setting in it, if it is there. */
+async function removeConfigSection(cwd: string, section: string): Promise<void> {
   const args = ['config', '--local', '--remove-section', section];
   const result = await gitResult(args, { cwd });
   if (result.exitCode === 0) return;
-  if ((await matchConfig(cwd, `^${escapeRegExp(section)}\\.`)).length > 0) {
-    throw gitFailure(args, result, cwd);
-  }
+  const settings = `^${escapeRegExp(section)}\\.`;
+  const left = await gitResult(['config', '--local', '--get-regexp', settings], { cwd });
+  // 1: no key matches, so there was nothing to remove.
+  if (left.exitCode !== 1) throw gitFailure(args, result, cwd);
 }
 
 /**

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { execFile } from 'node:child_process';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -16,8 +16,7 @@ import {
   extractArchive,
   fetchWithRetry,
   sourceArchive,
-  unsafeArchiveLink,
-  unsafeArchiveMember,
+  unsafeArchiveLine,
 } from './archive.js';
 import type { FirefoxPin } from './pin.js';
 
@@ -147,7 +146,7 @@ describe('ensureArchive', () => {
 
   it('downloads once, verifies against the published digest, and then uses the cache offline', async () => {
     const online = network(published(digest));
-    const path = await ensureArchive(host(), pin, { fetch: online });
+    const { path } = await ensureArchive(host(), pin, { fetch: online });
     expect(await readFile(path, 'utf8')).toBe(bytes);
     expect(await record(host().cache)).toMatchObject({
       url: archive.url,
@@ -156,7 +155,11 @@ describe('ensureArchive', () => {
       verification: 'published',
     });
     const offline = network(unavailable);
-    expect(await ensureArchive(host(), pin, { fetch: offline })).toBe(path);
+    expect(await ensureArchive(host(), pin, { fetch: offline })).toEqual({
+      path,
+      sha256: digest,
+      verification: 'published',
+    });
     expect(offline.calls).toEqual([]);
   });
 
@@ -222,7 +225,7 @@ describe('ensureArchive', () => {
     await ensureArchive(host(), pin, { fetch: network(published(digest)) });
     await writeFile(join(host().cache, archive.filename), 'tampered with, same record');
     const online = network(published(digest));
-    const path = await ensureArchive(host(), pin, { fetch: online });
+    const { path } = await ensureArchive(host(), pin, { fetch: online });
     expect(online.calls).toContain(archive.url);
     expect(await readFile(path, 'utf8')).toBe(bytes);
   });
@@ -244,6 +247,35 @@ describe('ensureArchive', () => {
       exitCode: 3,
       message: expect.stringContaining('terminated') as string,
     });
+  });
+
+  it('names what a failed connection came of, and the proxy that Node leaves unused', async () => {
+    const refused = vi.fn(() =>
+      Promise.reject(
+        new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED 192.0.2.1:443') })
+      )
+    );
+    const attempt = (): Promise<unknown> =>
+      fetchWithRetry('https://fixture.invalid/SHA256SUMS', (reply) => reply.text(), {
+        fetch: refused,
+        retryDelayMs: 0,
+      }).catch((error: unknown) => error);
+    for (const name of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy']) {
+      vi.stubEnv(name, '');
+    }
+    vi.stubEnv('NODE_USE_ENV_PROXY', '');
+    try {
+      expect(await attempt()).toMatchObject({
+        message: expect.stringContaining('fetch failed (connect ECONNREFUSED') as string,
+        hint: 'Check the network connection and retry.',
+      });
+      vi.stubEnv('HTTPS_PROXY', 'http://proxy.invalid:3128');
+      expect(await attempt()).toMatchObject({
+        hint: expect.stringContaining('NODE_USE_ENV_PROXY=1') as string,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('reports a release Mozilla does not publish', async () => {
@@ -349,7 +381,7 @@ describe('a download that stalls', () => {
 
   it('is continued from what was kept in the same call, and verified as a whole', async () => {
     served = await serveArchive(content, [{ stallAfter: 40_000 }], { validator: '"v1"' });
-    const path = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
+    const { path } = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
     expect(Buffer.compare(await readFile(path), content)).toBe(0);
     expect(served.requests).toEqual([
       { range: undefined, ifRange: undefined },
@@ -375,7 +407,7 @@ describe('a download that stalls', () => {
       `${archive.filename}.part`,
       `${archive.filename}.part.json`,
     ]);
-    const later = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
+    const { path: later } = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
     expect(Buffer.compare(await readFile(later), content)).toBe(0);
     expect(served.requests.at(-1)).toEqual({ range: 'bytes=45000-', ifRange: '"v1"' });
   });
@@ -392,7 +424,7 @@ describe('a download that stalls', () => {
       });
       return response;
     };
-    const path = await ensureArchive(host(), pinned, { fetch: collecting, ...tuning });
+    const { path } = await ensureArchive(host(), pinned, { fetch: collecting, ...tuning });
     expect(Buffer.compare(await readFile(path), content)).toBe(0);
   });
 
@@ -402,7 +434,7 @@ describe('a download that stalls', () => {
     await expect(
       ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning })
     ).rejects.toMatchObject({ code: 'download-failed' });
-    const path = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
+    const { path } = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
     expect(Buffer.compare(await readFile(path), content)).toBe(0);
     expect(served.requests.map((request) => request.range)).toEqual([undefined, undefined]);
     await served.close();
@@ -410,7 +442,7 @@ describe('a download that stalls', () => {
       validator: '"v1"',
       ranges: false,
     });
-    const again = await ensureArchive({ cache: join(dir(), 'cache-two') }, pinned, {
+    const { path: again } = await ensureArchive({ cache: join(dir(), 'cache-two') }, pinned, {
       fetch: served.fetch,
       ...tuning,
     });
@@ -422,7 +454,7 @@ describe('a download that stalls', () => {
     served = await serveArchive(content, [{ stallAfter: 40_000 }, { refuseRange: true }], {
       validator: '"v1"',
     });
-    const path = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
+    const { path } = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
     expect(Buffer.compare(await readFile(path), content)).toBe(0);
     expect(served.requests.map((request) => request.range)).toEqual([
       undefined,
@@ -443,19 +475,27 @@ describe('a download that stalls', () => {
   });
 });
 
-describe('archive member checks', () => {
+describe('unsafeArchiveLine', () => {
   it.each([
     ['firefox-140.0/browser/app.js', false],
     ['firefox-140.0/.gitignore', false],
     ['firefox-140.0/.gitmodules', false],
+    ['firefox-140.0/a..b/...', false],
+    // A name outside ASCII, as tar lists it in the C locale.
+    ['firefox-140.0/an \\303\\251.txt', false],
     ['/etc/passwd', true],
+    ['../outside', true],
     ['firefox-140.0/../../outside', true],
+    ['firefox-140.0/..', true],
     ['C:\\Windows\\system.ini', true],
+    ['\\\\host\\share', true],
     ['firefox-140.0/.git/config', true],
+    ['firefox-140.0/.git', true],
     ['firefox-140.0/sub/.GIT/hooks/pre-commit', true],
-    ['', false],
   ])('member %j is unsafe: %s', (name, unsafe) => {
-    expect(unsafeArchiveMember(name) !== undefined).toBe(unsafe);
+    const [bsd, gnu] = ['0 user group  9 Jan  1 00:00', 'user/group  9 2026-01-01 00:00'];
+    expect(unsafeArchiveLine(`-rw-r--r--  ${bsd} ${name}`)).toBe(unsafe);
+    expect(unsafeArchiveLine(`-rw-r--r-- ${gnu} ${name}`)).toBe(unsafe);
   });
 
   it.each([
@@ -466,7 +506,7 @@ describe('archive member checks', () => {
     ['hrw-r--r--  0 user group 0 Jan  1 00:00 firefox/hard link to firefox/other', false],
     ['-rw-r--r--  0 user group 9 Jan  1 00:00 firefox/notes -> not a link.txt', false],
   ])('link line %j is unsafe: %s', (line, unsafe) => {
-    expect(unsafeArchiveLink(line) !== undefined).toBe(unsafe);
+    expect(unsafeArchiveLine(line)).toBe(unsafe);
   });
 });
 
@@ -502,11 +542,29 @@ describe.skipIf(process.platform === 'win32')('extractArchive', () => {
     await expect(readFile(`${packed}.json`)).rejects.toThrow();
   });
 
-  it('refuses a file that is not an archive', async () => {
+  it('refuses a file that is not an archive, and drops it from the cache', async () => {
     const bogus = join(dir(), 'bogus.tar.xz');
     await writeFile(bogus, 'not an archive');
     await expect(extractArchive(bogus, join(dir(), 'tree'))).rejects.toMatchObject({
       code: 'extract-failed',
     });
+    await expect(readFile(bogus)).rejects.toThrow();
+  });
+
+  it.each([
+    ['a signal ended it while it listed', 'kill -KILL $$'],
+    ['a signal ended it while it extracted', '[ "$1" = -tvf ] || kill -KILL $$'],
+    ['the disk is full', 'echo "tar: No space left on device" >&2; exit 1'],
+  ])('keeps an archive tar gave no verdict on: %s', async (_why, script) => {
+    const kept = join(dir(), 'kept.tar.xz');
+    await writeFile(kept, 'archive');
+    await writeTree(join(dir(), 'bin'), { tar: `#!/bin/sh\n${script}\n` });
+    await chmod(join(dir(), 'bin/tar'), 0o755);
+    vi.stubEnv('PATH', `${join(dir(), 'bin')}${delimiter}${process.env['PATH'] ?? ''}`);
+    await expect(extractArchive(kept, join(dir(), 'tree'))).rejects.toMatchObject({
+      code: 'extract-failed',
+      hint: expect.stringContaining('the downloaded archive is kept') as string,
+    });
+    expect(await readFile(kept, 'utf8')).toBe('archive');
   });
 });

@@ -100,7 +100,8 @@ function parse(
       if (pattern.split('/').includes('..')) continue;
       index.patterns.push({
         symlink: type === '5',
-        base: path,
+        // The build writes most bases with a trailing slash.
+        base: path.replace(/\/+$/, ''),
         pattern: globToRegExp(pattern),
         destination: at(fields[4]),
         atTest: manifest.atTest,
@@ -248,6 +249,49 @@ export async function deliveryOf(
     if (!install.symlink || !(await linksTo(install.destination, source))) return 'packaged';
   }
   return 'live';
+}
+
+/**
+ * Which files the build also generates others from: `mach build faster` reruns
+ * a generator over them, so an edit to one is not live everywhere although
+ * the file itself is served by symlink. They are named as prerequisites in
+ * the faster backend's Makefile and in the dependency files it includes.
+ *
+ * @param engineDir - The engine
+ * @param objDir - Its object directory
+ * @param paths - Engine-relative paths to look for
+ */
+export async function generatorInputs(
+  engineDir: string,
+  objDir: string,
+  paths: readonly string[]
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  if (paths.length === 0) return found;
+  const root = toPosixPath(engineDir);
+  const real = toPosixPath(await realPath(engineDir));
+  const wanted = new Map<string, string>(
+    paths.flatMap((path) => [root, real].map((base) => [`${base}/${path}`, path] as const))
+  );
+  const scan = (text: string): void => {
+    for (const word of text.split(/[\s:]+/)) {
+      const path = wanted.get(word);
+      if (path !== undefined) found.add(path);
+    }
+  };
+  const makefile = ((await readTextIfExists(join(objDir, 'faster', 'Makefile'))) ?? '')
+    .replaceAll('$(TOPSRCDIR)', root)
+    .replaceAll('$(TOPOBJDIR)', toPosixPath(objDir))
+    .replaceAll('$(MDDEPDIR)', '.deps');
+  scan(makefile);
+  for (const [, path = ''] of makefile.matchAll(/^EXTRA_MDDEPEND_FILES \+= (\S+)$/gm)) {
+    scan((await readTextIfExists(path)) ?? '');
+  }
+  const preprocessed = join(objDir, 'faster', '.deps');
+  for (const { name } of await listDir(preprocessed)) {
+    scan((await readTextIfExists(join(preprocessed, name))) ?? '');
+  }
+  return found;
 }
 
 /** Reads and caches the `_test_files` install index for an object directory. */

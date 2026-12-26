@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -24,6 +25,13 @@ import {
 } from './pristine.js';
 
 const run = promisify(execFile);
+
+/** The PID of a process that has ended. */
+async function endedPid(): Promise<number> {
+  const ended = run(process.execPath, ['-e', '']);
+  await ended;
+  return ended.child.pid ?? 0;
+}
 const dir = useTempDir();
 
 const pin: FirefoxPin = {
@@ -118,7 +126,7 @@ describe('ensurePristine', () => {
       expect(record).toEqual({
         firefox: pin,
         commit: pristine.commit,
-        archive: { sha256: await hashFile(network.file) },
+        archive: { sha256: await hashFile(network.file), verification: 'published' },
       });
       expect(await findPristine(host, pin)).toEqual(pristine);
       // Nothing of the import is left beside it.
@@ -161,6 +169,18 @@ describe('ensurePristine', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
+    'removes what an import that was killed left behind, and not what one at work holds',
+    async () => {
+      const host = hostAt('host');
+      const left = (pid: number): string => `.other-1.0.fireforge-tmp-${pid}-${randomUUID()}`;
+      const [dead, live] = [left(await endedPid()), left(process.ppid)];
+      await writeTree(host.pristine, { [`${dead}/tree/mach`]: '', [`${live}/tree/mach`]: '' });
+      await ensurePristine(host, pin, { fetch: await mozilla() });
+      expect((await readdir(host.pristine)).sort()).toEqual([live, 'firefox-esr-140.9.0esr']);
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')(
     'refuses an archive that does not reproduce the pinned commit, leaving no repository',
     async () => {
       const host = hostAt('host');
@@ -178,22 +198,6 @@ describe('ensurePristine', () => {
       expect(await ensurePristine(host, pin, { expectCommit: pristine.commit })).toEqual(pristine);
     }
   );
-
-  it('finds a repository filed without the candidate when its record names the same archive', async () => {
-    const host = hostAt('host');
-    const candidate: FirefoxPin = { ...pin, candidate: 'build1', sha256: 'ab'.repeat(32) };
-    const repo = join(host.pristine, 'firefox-esr-140.9.0esr');
-    const commit = 'c'.repeat(40);
-    await writeTree(repo, { 'fireforge-pin.json': JSON.stringify({ firefox: candidate, commit }) });
-    expect(await findPristine(host, candidate)).toEqual({ repo, commit });
-    // Another candidate, another digest, or no digest to compare is another archive.
-    expect(await findPristine(host, { ...candidate, candidate: 'build2' })).toBeUndefined();
-    expect(await findPristine(host, { ...candidate, sha256: 'cd'.repeat(32) })).toBeUndefined();
-    await writeTree(repo, {
-      'fireforge-pin.json': JSON.stringify({ firefox: { ...pin, candidate: 'build1' }, commit }),
-    });
-    expect(await findPristine(host, { ...pin, candidate: 'build1' })).toBeUndefined();
-  });
 
   describe.skipIf(process.platform === 'win32')('a repository already imported', () => {
     const recordOf = async (repo: string): Promise<Record<string, unknown>> =>
@@ -263,16 +267,34 @@ describe('ensurePristine', () => {
     it('imported on trust alone is verified again once the project stops allowing that', async () => {
       const host = hostAt('host');
       const network = await mozilla();
+      const unlisted = Object.assign(
+        (url: string) =>
+          url === sourceArchive(pin).checksumsUrl
+            ? Promise.resolve(new Response('', { status: 404 }))
+            : network(url),
+        {}
+      ) as typeof fetch;
       const lenient = { ...pin, allowUnverifiedDownload: true };
-      const imported = await ensurePristine(host, lenient, { fetch: network });
+      const imported = await ensurePristine(host, lenient, { fetch: unlisted });
       expect(await findPristine(host, lenient)).toEqual(imported);
       await expect(findPristine(host, pin)).rejects.toMatchObject({
         code: 'pristine-unsatisfied',
       });
-      expect(await ensurePristine(host, pin, { fetch: network })).toEqual(imported);
+      const progress: string[] = [];
+      const onProgress = (message: string): void => void progress.push(message);
+      expect(await ensurePristine(host, pin, { fetch: network, onProgress })).toEqual(imported);
       expect(await recordOf(imported.repo)).toMatchObject({ firefox: pin });
       expect(await findPristine(host, pin)).toEqual(imported);
       expect(network.calls.filter((url) => url.endsWith('.tar.xz'))).toHaveLength(1);
+      // The archive is the one it was imported from, so nothing is imported again.
+      expect(progress.join('\n')).not.toContain('Extracting');
+    });
+
+    it('serves a project that allows no unverified download when another that does imported it verified', async () => {
+      const host = hostAt('host');
+      const lenient = { ...pin, allowUnverifiedDownload: true };
+      const imported = await ensurePristine(host, lenient, { fetch: await mozilla() });
+      expect(await findPristine(host, pin)).toEqual(imported);
     });
   });
 
@@ -380,7 +402,7 @@ describe.skipIf(process.platform === 'win32')('installProjectEngine', () => {
     await installProjectEngine(project, pristine);
     const engine = project.paths.engine;
     await writeFile(join(engine, 'browser/new.js'), 'saved earlier\n');
-    const earlier = (await saveRecoverySnapshot(engine, { label: 'discard' }))?.ref ?? '';
+    const earlier = (await saveRecoverySnapshot(engine, 'discard'))?.ref ?? '';
     await git(engine, ['clean', '-fdq']);
 
     const replaced = await installProjectEngine(project, pristine, { force: true });

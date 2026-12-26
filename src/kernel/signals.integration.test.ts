@@ -66,7 +66,6 @@ describe.skipIf(process.platform === 'win32')('an interrupted command', () => {
     await writeFile(join(dir(), 'manifest.json'), 'old');
     const child = await command(`
       onShutdown('announce', (signal) => console.log('FIREFORGE-VERDICT: FAIL reason=killed signal=' + signal));
-      onShutdown('finish', () => console.log('finish'));
       await withLock(dir + '/engine.lock', { info: { command: 'deploy' } }, () =>
         transaction(dir + '/state/deploy.journal', 'the deployment', async (tx) => {
           await tx.write(dir + '/manifest.json', 'new');
@@ -99,15 +98,14 @@ describe.skipIf(process.platform === 'win32')('an interrupted command', () => {
     // The verdict comes first, before anything that can stall; the exit comes last.
     expect(lines.filter((line) => !line.startsWith('helper'))).toEqual([
       'FIREFORGE-VERDICT: FAIL reason=killed signal=SIGTERM',
-      'finish',
       'exit 143',
     ]);
-  }, 30_000);
+  });
 
-  it('exits at once on a second signal, killing a child that would not stop', async () => {
+  it('exits at once on another signal, killing a child that would not stop', async () => {
     const child = await command(`
       void run(process.execPath, ['-e', "process.on('SIGTERM', () => console.log('got SIGTERM')); console.log(process.pid); setTimeout(() => {}, 60000)"], {
-        forwardSignals: true,
+        processGroup: true,
         graceMs: 60_000,
         onLine: (line) => console.log('stubborn ' + line),
       });
@@ -120,12 +118,12 @@ describe.skipIf(process.platform === 'win32')('an interrupted command', () => {
     await child.waitForOutput('stubborn got SIGTERM');
     expect(isProcessAlive(stubborn)).toBe(true);
     const secondAt = Date.now();
-    child.kill('SIGINT');
+    child.kill('SIGTERM');
     const result = await child.result;
-    expect(result.exitCode).toBe(130);
+    expect(result.exitCode).toBe(143);
     expect(Date.now() - secondAt).toBeLessThan(5_000);
-    expect(await readFile(join(dir(), 'forced'), 'utf8')).toBe('130');
-    expect(result.stdout).not.toContain('exit 130');
+    expect(await readFile(join(dir(), 'forced'), 'utf8')).toBe('143');
+    expect(result.stdout).not.toMatch(/^exit /m);
     expect(await gone(stubborn)).toBe(true);
-  }, 30_000);
+  });
 });

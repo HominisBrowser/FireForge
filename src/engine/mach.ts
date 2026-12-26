@@ -64,6 +64,14 @@ export interface MachOptions {
   stopOnce?: () => Promise<boolean>;
   /** Print the known remedy for a recognised failure (default true). */
   hints?: boolean;
+  /** See `RunOptions` in `kernel/process/spawn.ts`. */
+  helpersKeepLocks?: boolean;
+  /**
+   * The application the command starts in place of the built one. A process
+   * whose command line names it is the command's own, as one that names the
+   * engine is, and ends with it.
+   */
+  appDir?: string | undefined;
   /** Run mach, and everything it starts, at background priority. */
   background?: boolean;
   /**
@@ -122,7 +130,7 @@ export interface MachResult {
   stderr: string;
   /** The deadline passed and mach was terminated for it. */
   timedOut: boolean;
-  /** How many processes mach left running that were terminated after it. */
+  /** How many processes mach left running that were terminated after it; none when mach itself was ended here. */
   outlived: number;
   /** `stopWhen` accepted a line, or `stopOnce` said yes, and the tree was ended for it. */
   stopped: boolean;
@@ -134,11 +142,11 @@ export interface MachResult {
  * @param workspace - The workspace
  * @param args - The mach command and its arguments
  * @param options - See {@link MachOptions}
- * @throws `engine-missing` when the engine has no `mach`, `python-not-found`
- *   (exit code 7) when no Python mach accepts is installed
+ * @throws `engine-missing` when the engine has no `mach`, and what
+ *   {@link machPython} throws when it finds no Python for it
  */
 export async function runMach(
-  workspace: Pick<Workspace, 'engineDir' | 'objDir' | 'releaseObjDir'>,
+  workspace: Pick<Workspace, 'engineDir' | 'objDir' | 'releaseObjDir' | 'project'>,
   args: readonly string[],
   options: MachOptions = {}
 ): Promise<MachResult> {
@@ -157,13 +165,19 @@ export async function runMach(
     }
     const python = await machPython(engineDir);
     guard = await installResourceGuard(engineDir, {
+      cache: workspace.project.host.cache,
       objDirs: [workspace.releaseObjDir],
       env: { ...process.env, ...options.env },
     });
     direct = { command: python, args: [mach, ...args] };
   }
   // A command line may name either spelling of a directory behind a symlink.
-  const roots = [engineDir, workspace.objDir, workspace.releaseObjDir];
+  const roots = [
+    engineDir,
+    workspace.objDir,
+    workspace.releaseObjDir,
+    ...(options.appDir === undefined ? [] : [options.appDir]),
+  ];
   const anchors = [...new Set([...roots, ...(await Promise.all(roots.map(realPathIfExists)))])];
   const launch =
     options.background === true ? backgroundCommand(direct.command, direct.args) : direct;
@@ -186,6 +200,7 @@ export async function runMach(
     env: { ...guard, ...options.direct?.env, ...options.env },
     output: options.terminal === true ? 'inherit' : 'capture',
     processGroup: true,
+    helpersKeepLocks: options.helpersKeepLocks ?? true,
     timeoutIsResult: true,
     onLine: (line, stream) => {
       options.onLine?.(line, stream);

@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { hash } from '../kernel/hash.js';
+import { useMachSandbox } from '../testing/engine.js';
+import { git } from '../testing/git.js';
 import { createSourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import type { ControlResult } from './control.js';
@@ -14,6 +16,7 @@ import { DEFAULT_GTEST_TIMEOUT_MS, type GtestControlResult, type GtestPlan } fro
 import type { TestPlan } from './plan.js';
 
 const dir = useTempDir();
+const logged = useMachSandbox();
 
 const DIFF_TEXT = '--- a/browser/a.js\n+++ b/browser/a.js\n@@ -1 +1 @@\n-old\n+new\n';
 const DIFF_HASH = hash(Buffer.from(DIFF_TEXT));
@@ -67,6 +70,20 @@ const gtestResult = (planOverrides: Partial<GtestPlan> = {}): GtestControlResult
   },
 });
 
+describe('cleanCheckout', () => {
+  it('is nothing while git hides an edit, so a control run there proves nothing', async () => {
+    const made = await createSourceFixture(dir());
+    await made.write({ 'controls/a.diff': DIFF_TEXT });
+    await made.commit('add control diff');
+    const project = await made.load();
+    await git(made.root, ['update-index', '--assume-unchanged', 'controls/a.diff']);
+    expect(await cleanCheckout(project)).toBeDefined();
+    await made.write({ 'controls/a.diff': `${DIFF_TEXT}\n` });
+    expect(await git(made.root, ['status', '--porcelain'])).toBe('');
+    expect(await cleanCheckout(project)).toBeUndefined();
+  });
+});
+
 describe('recordControlRun crediting', () => {
   it('credits all matching declared controls on a clean tree, supports single-file one-browser, and skips headed/lane mismatches or dirty trees', async () => {
     const made = await createSourceFixture(dir(), {
@@ -112,6 +129,7 @@ describe('recordControlRun crediting', () => {
     const shared = await readControlProofs(made.root);
     expect(Object.keys(shared).sort()).toEqual(['c1', 'c2']);
     expect(shared['c1']?.[0]?.test).toBe(TEST_FILE);
+    expect(logged()).toContain('Recorded shared proof for declared control(s): c1, c2.');
 
     // Dirty tree records locally without sharing new proofs.
     await writeFile(join(made.root, 'dirty.txt'), 'uncommitted\n');
@@ -124,6 +142,7 @@ describe('recordControlRun crediting', () => {
       against: await cleanCheckout(project),
     });
     expect(Object.keys(await readControlProofs(made.root)).sort()).toEqual(['c1', 'c2']);
+    expect(logged()).toContain('Control proof was not shared for declared control(s) (c-headed)');
   });
 
   it('credits plain gtest control runs and rejects gtest runs with custom env or non-default timeout', async () => {

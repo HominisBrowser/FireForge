@@ -7,28 +7,118 @@
  * declares the common globals, mostly as `any`. Structured globals
  * (`ChromeUtils`, `Cu`, `Localization`) are declared through named
  * interfaces (`ChromeUtilsShim`, `CuShim`, ...) so a project shim adds
- * members by interface merging; `Cu` has a closed member list
- * (`nsIXPCComponents_Utils`), so calling a member it lacks is an error.
+ * members by interface merging; `ChromeUtils` and `Cu` have closed member
+ * lists, so calling a member they lack is an error.
  * `resource:` and `chrome:` imports no file resolves fall to ambient
- * wildcard modules and type as `any`.
+ * wildcard modules and type as `any`. For an import with attributes the
+ * compiler takes a wildcard module that fits even when a file resolves;
+ * `with { type?: undefined }` makes ours fit only imports that have none. The
+ * compiler calls that form an error, but none of a shim's errors is reported.
+ *
+ * A test whose top-level name is a word of the shim is checked in a program
+ * of its own (`sharedScope.ts`), so longer explanations stand up here.
  */
 
 /** Firefox's privileged globals. */
 export const FIREFOX_GLOBALS_SHIM = `
 declare var Services: any;
-// Extensible via interface merging from a project shim.
+// The members of dom/chrome-webidl/ChromeUtils.webidl but those only Nightly builds have, with
+// loose (any) objects and results. The member set is closed: a call to a member ChromeUtils does
+// not have (import(), which is importESModule()) is a typecheck error instead of a runtime
+// TypeError. Extensible via interface merging from a project shim.
 interface ChromeUtilsShim {
-  defineESModuleGetters(target: any, modules: Record<string, string>): void;
-  importESModule(specifier: string): any;
-  import(specifier: string): any;
-  registerWindowActor(name: string, options: Record<string, any>): void;
-  defineModuleGetter(target: any, name: string, specifier: string): void;
+  importESModule(specifier: string, options?: { global?: string }): any;
+  defineESModuleGetters(target: any, modules: Record<string, string>, options?: { global?: string }): void;
   defineLazyGetter(target: any, name: string, getter: () => any): void;
   generateQI(interfaces: any[]): Function;
+  now(): number;
+  dateNow(): number;
+  awakeNow(): number;
+  idleDispatch(callback: (deadline: any) => any, options?: { timeout?: number }): void;
+  addProfilerMarker(name: string, options?: object | number, data?: string | object): void;
+  registerMarkerSchema(schema: object): void;
+  registerWindowActor(name: string, options?: Record<string, any>): void;
+  unregisterWindowActor(name: string): void;
+  registerProcessActor(name: string, options?: Record<string, any>): void;
+  unregisterProcessActor(name: string): void;
+  readonly domProcessChild: any;
+  getAllDOMProcesses(): any[];
+  ensureHeadlessContentProcess(remoteType: string): Promise<any>;
+  requestProcInfo(): Promise<any>;
+  readonly currentProcessMemoryUsage: number;
+  readonly cpuTimeSinceProcessStart: number;
+  readonly aliveUtilityProcesses: number;
+  getAllPossibleUtilityActorNames(): string[];
   getClassName(obj: any, unwrap?: boolean): string;
-  isClassInfo(obj: any): boolean;
+  isDOMObject(obj: any, unwrap?: boolean): boolean;
+  isJSIdentifier(text: string): boolean;
+  isISOStyleDate(text: string): boolean;
+  shallowClone(obj: object, target?: object | null): any;
+  waiveXrays(val: any): any;
+  unwaiveXrays(val: any): any;
+  createError(message: string, stack?: object | null): any;
+  callFunctionAndLogException(targetGlobal: any, func: any): any;
+  getCallerLocation(principal: any): any;
+  getXPCOMErrorName(errorCode: number): string;
+  releaseAssert(condition: any, message?: string): void;
+  compileScript(url: string, options?: object): Promise<any>;
+  getCachedJavaScriptSource(key: string, uri: string, hintCharset: string): any;
+  clearResourceCache(options?: object): void;
+  invalidateResourceCache(): void;
+  clearBfcacheByPrincipal(principal: any): void;
+  clearMessagingLayerSecurityState(): void;
+  clearMessagingLayerSecurityStateByPrincipal(principal: any): void;
+  clearMessagingLayerSecurityStateBySite(schemelessSite: string, pattern?: object): void;
+  base64URLEncode(source: ArrayBuffer | ArrayBufferView, options: { pad: boolean }): string;
+  base64URLDecode(text: string, options: { padding: 'require' | 'ignore' | 'reject' }): ArrayBuffer;
+  encodeURIForSrcset(uri: string): string;
+  originAttributesToSuffix(originAttributes?: object): string;
+  originAttributesMatchPattern(originAttributes?: object, pattern?: object): boolean;
+  isOriginAttributesEqual(a?: object, b?: object): boolean;
+  fillNonDefaultOriginAttributes(originAttributes?: object): any;
+  createOriginAttributesFromOrigin(origin: string): any;
+  CreateOriginAttributesFromOriginSuffix(suffix: string): any;
+  getBaseDomainFromPartitionKey(partitionKey: string): string;
+  getPartitionKeyFromURL(topLevelUrl: string, subresourceUrl: string, foreignContext?: boolean): string;
   // Two WebIDL overloads (URI string or nsIURI) collapsed into one loose signature.
   predictRemoteTypeForURI(uri: string | object | null, options?: object): string | null;
+  isBlobURLValid(principal: any, uri: string): boolean;
+  validateServiceWorkerScope(principal: any, uri: any): void;
+  createCSPFromHeader(header: string, selfURI: any, loadingPrincipal: any): any;
+  hasReportingHeaderForOrigin(origin: string): boolean;
+  isClassifierBlockingErrorCode(error: number): boolean;
+  shouldResistFingerprinting(target: string, overriddenSettings: any, isPBM?: boolean): boolean;
+  getPopupControlState(): string;
+  lastExternalProtocolIframeAllowed(): number;
+  resetLastExternalProtocolIframeAllowed(): void;
+  endWheelTransaction(window: any): Promise<void>;
+  getGlobalWindowCommandEnabled(name: string): boolean | null;
+  fetchDecodedImage(uri: any, channel: any): Promise<any>;
+  isDarkBackground(element: any): boolean;
+  getFormAutofillConfidences(elements: any[]): any[];
+  consumeInteractionData(): Record<string, any>;
+  collectScrollingData(): Promise<any>;
+  setPerfStatsFeatures(metrics: string[]): void;
+  enableAllPerfStatsFeatures(): void;
+  collectPerfStats(): Promise<string>;
+  vsyncEnabled(): boolean;
+  isDevToolsOpened(): boolean;
+  notifyDevToolsOpened(): void;
+  notifyDevToolsClosed(): void;
+  getObjectNodeId(obj: object): number;
+  saveHeapSnapshot(boundaries?: object): string;
+  saveHeapSnapshotGetId(boundaries?: object): string;
+  readHeapSnapshot(filePath: string): any;
+  nondeterministicGetWeakMapKeys(map: any): any;
+  nondeterministicGetWeakSetKeys(set: any): any;
+  getLastOOMStackTrace(): string;
+  privateNoteIntentionalCrash(): void;
+  ensureJSOracleStarted(): void;
+  // Members only some platforms have.
+  getLibcConstants(): any;
+  getWMFContentDecryptionModuleInformation(): Promise<any[]>;
+  getGMPContentDecryptionModuleInformation(): Promise<any[]>;
+  androidMoveTaskToBack(): void;
 }
 declare var ChromeUtils: ChromeUtilsShim;
 // Components.utils (js/xpconnect/idl/xpccomponents.idl, nsIXPCComponents_Utils).
@@ -167,20 +257,25 @@ interface LocalizationShim {
 declare var Localization: LocalizationShim;
 
 // Shorthand ambient modules: imports of URLs no file resolves are typed any.
-declare module 'resource:*';
-declare module 'chrome:*';
+declare module 'resource:*' with { type?: undefined };
+declare module 'chrome:*' with { type?: undefined };
 
 `;
 
 /**
- * Loose test-harness globals (mochitest browser-chrome, xpcshell), appended
- * after the project's test shim, whose typed declarations come first and win.
+ * Loose test-harness globals (mochitest browser-chrome, xpcshell), for the
+ * names the project's test shim leaves undeclared. One declaration per line:
+ * a line whose name the project declares is left out, since two functions of
+ * one name merge as overloads and the loose one would accept every call.
  */
 export const TEST_HARNESS_SHIM = `
 // ── FireForge test-harness shim (loose baseline) ──
 declare var TestUtils: any;
 declare var BrowserTestUtils: any;
 declare var SpecialPowers: any;
+declare var ContentTask: any;
+declare var ExtensionTestUtils: any;
+declare var AccessibilityUtils: any;
 declare var EventUtils: any;
 declare var SimpleTest: any;
 declare var Assert: any;
@@ -203,10 +298,42 @@ declare function todo_is(actual: any, expected: any, message?: string): void;
 declare function todo_isnot(actual: any, expected: any, message?: string): void;
 declare function info(message: string): void;
 declare function registerCleanupFunction(callback: (...args: any[]) => any): void;
+declare function executeSoon(callback: (...args: any[]) => any, name?: string): void;
+// Browser tests (testing/mochitest/browser-test.js, chrome-harness.js).
 declare function waitForExplicitFinish(): void;
 declare function finish(): void;
-declare function do_get_profile(): any;
+declare function requestLongerTimeout(factor: number): void;
+declare function waitForFocus(callback: (...args: any[]) => any, target?: any, expectBlankPage?: boolean): void;
+declare function waitForClipboard(expected: any, setup: any, success: any, failure?: any, flavor?: string, timeout?: number, expectFailure?: boolean, keepClipboard?: boolean): void;
+declare function expectUncaughtException(expecting?: boolean): void;
+declare function ignoreAllUncaughtExceptions(ignoring?: boolean): void;
+declare function getRootDirectory(path: string, chromeURI?: any): string;
+declare function getTestFilePath(path: string): string;
+// xpcshell (testing/xpcshell/head.js), with the members of Assert it makes global.
 declare function run_test(): any;
+declare function add_test(test: (...args: any[]) => any): any;
+declare function add_test(properties: XpcshellTaskPropertiesShim, test: (...args: any[]) => any): any;
+declare function run_next_test(): void;
+declare function do_get_profile(notifyProfileAfterChange?: boolean): any;
+declare function do_get_file(path: string, allowNonexistent?: boolean): any;
+declare function do_get_cwd(): any;
+declare function do_get_tempdir(): any;
+declare function do_timeout(delay: number, callback: (...args: any[]) => any): void;
+declare function do_test_pending(name?: string): void;
+declare function do_test_finished(name?: string): void;
+declare function do_throw(error: any, stack?: any): never;
+declare function equal(actual: any, expected: any, message?: string): void;
+declare function notEqual(actual: any, expected: any, message?: string): void;
+declare function deepEqual(actual: any, expected: any, message?: string): void;
+declare function notDeepEqual(actual: any, expected: any, message?: string): void;
+declare function strictEqual(actual: any, expected: any, message?: string): void;
+declare function notStrictEqual(actual: any, expected: any, message?: string): void;
+declare function greater(lhs: any, rhs: any, message?: string): void;
+declare function greaterOrEqual(lhs: any, rhs: any, message?: string): void;
+declare function less(lhs: any, rhs: any, message?: string): void;
+declare function lessOrEqual(lhs: any, rhs: any, message?: string): void;
+declare function throws(block: () => any, expected?: any, message?: string): void;
+declare function rejects(promise: any, expected?: any, message?: string): Promise<void>;
 
 `;
 

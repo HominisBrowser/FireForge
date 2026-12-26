@@ -29,11 +29,13 @@ describe('file-too-large', () => {
       ['file-too-large'],
       [
         { path: 'browser/tests/browser_a.js', after: linesOf(1201) },
+        { path: 'browser/tests/browser/head.js', after: linesOf(1201) },
         { path: 'browser/B.sys.mjs', before: '', after: linesOf(2000) },
         { path: 'browser/c.css', after: linesOf(2000) },
       ]
     );
     expect(findings.map((f) => [f.path, f.severity])).toEqual([
+      ['browser/tests/browser/head.js', 'notice'],
       ['browser/tests/browser_a.js', 'notice'],
     ]);
   });

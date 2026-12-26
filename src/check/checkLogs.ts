@@ -75,7 +75,7 @@ async function openRun(project: Project): Promise<string> {
 
 /**
  * The logs of a check that is starting. Nothing is created until a step
- * writes one, so a passing check leaves no directory.
+ * writes one.
  *
  * @param project - The project
  */
@@ -94,7 +94,7 @@ export function checkLogs(project: Project): CheckLogs {
       } catch (error: unknown) {
         if (!warned) {
           warned = true;
-          warn(`The output of a failed check step could not be kept: ${toError(error).message}`);
+          warn(`The output of a check step could not be kept: ${toError(error).message}`);
         }
         return undefined;
       }

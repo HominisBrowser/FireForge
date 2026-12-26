@@ -8,28 +8,23 @@
  * and what a pass never stands for: a sibling commit, `--all-lanes`, a passes
  * blob a later FireForge wrote.
  */
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { redStore } from '../check/gatePasses.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import {
-  makeEngineProject,
-  makeSourceProject,
-  seedPristine,
-  useMachSandbox,
-} from '../testing/engine.js';
+import { cliJson as json, type CliResult } from '../testing/cli.js';
+import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
 import { type MachScript, readMachLog } from '../testing/firefox.js';
+import { entry, refAt, tests, useGateHost, verdict } from '../testing/gate.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
 import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
 import { paintPng } from '../testing/png.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const VERIFIED = 'refs/fireforge/verified';
@@ -37,22 +32,13 @@ const PASSES = 'refs/fireforge/passes';
 
 type Project = { root: string; engine: string };
 
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
-
-const refAt = async (project: { root: string }, ref: string): Promise<string> =>
-  (await git(project.root, ['rev-parse', '--verify', '--quiet', ref]).catch(() => '')).trim();
-
 const harness = (): MachScript => ({
   byArg: { [A]: harnessScript([A]), [B]: harnessScript([B]) },
 });
 
 /**
- * The validator of lane `a`: red while `tools/a/state.txt` says so. When
+ * The validator of lane `a`: red while `tools/a/state.txt` says so, and while
+ * `.fireforge/flake` is there, as a lane that is red now and then. When
  * `.fireforge/move-verified` names a commit it first moves the verified ref
  * there, as another gate that verified that commit while this one ran would.
  */
@@ -64,6 +50,7 @@ const JUDGE = [
   `  execFileSync("git", ["update-ref", "${VERIFIED}", readFileSync(move, "utf8").trim()]);`,
   '  rmSync(move);',
   '}',
+  'if (existsSync(".fireforge/flake")) process.exit(1);',
   'process.exit(readFileSync("tools/a/state.txt", "utf8").trim() === "red" ? 1 : 0);',
   '',
 ].join('\n');
@@ -112,11 +99,6 @@ async function commit(
   return commitAll(at.root, Object.keys(files).join(', '));
 }
 
-const tests = async (engine: string): Promise<string[]> =>
-  (await readMachLog(engine)).flatMap((call) =>
-    (call.args[0] === 'mochitest' ? [A, B] : []).filter((file) => call.args.includes(file))
-  );
-
 /** The tests a command ran, by the calls the stand-in logged while it did. */
 async function ranBy(at: Project, run: () => Promise<CliResult>): Promise<[CliResult, string[]]> {
   const before = (await tests(at.engine)).length;
@@ -125,9 +107,6 @@ async function ranBy(at: Project, run: () => Promise<CliResult>): Promise<[CliRe
 }
 
 type Entry = Record<string, unknown> & { id: string; status: string };
-const entry = (result: CliResult, id: string): Entry | undefined =>
-  (json(result)['entries'] as Entry[]).find((candidate) => candidate.id === id);
-
 type Lane = { id: string; state: string; why: string; commit?: string };
 const lanes = async (at: Project): Promise<Lane[]> =>
   json(await cli(at, 'gate', 'status', '--json'))['lanes'] as Lane[];
@@ -740,6 +719,270 @@ describe('fireforge gate and which runs record a pass', () => {
     expect(ended.exitCode).toBe(ExitCode.INCONCLUSIVE);
     expect(json(ended)).toMatchObject({ code: 'gate-tree-moved' });
     expect(await passesOf(at, 'lane:b')).not.toContain(moved);
+  }, 300_000);
+});
+
+describe('fireforge gate and a lane that was red since it passed', () => {
+  const flake = (at: Project, red: boolean): Promise<void> => {
+    const path = join(at.root, '.fireforge', 'flake');
+    return red ? writeFile(path, '') : rm(path);
+  };
+
+  it('runs it on the same commit and on later ones until it passes, whatever excused it before', async () => {
+    const at = await project({ lanes: LANES, documents: ['docs/**'] });
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+    const passedAt = await commit(at, { 'tools/a/state.txt': greenAgain() });
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.SUCCESS);
+
+    // A pass at an ancestor whose inputs did not change, and a red of a feedback run after it.
+    const redAt = await commit(at, { 'tools/other.mjs': 'export {};\n' });
+    expect(await lanes(at)).toContainEqual(
+      expect.objectContaining({ id: 'lane:a', state: 'stood', commit: passedAt })
+    );
+    await flake(at, true);
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(await lanes(at)).toContainEqual(
+      expect.objectContaining({ id: 'lane:a', state: 'owed' })
+    );
+    const [red, redRan] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(entry(red, 'lane:a')).toMatchObject({ status: 'fail' });
+    expect(redRan).toContain(A);
+
+    // A document on top settles nothing: neither the pass before the red nor the check alone answers.
+    await commit(at, { 'docs/notes.md': 'words\n' });
+    const [gated, ran] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(gated)).toMatchObject({ outcome: 'failed', basis: 'run' });
+    expect(ran).toContain(A);
+    await flake(at, false);
+    const [fixed, fixedRan] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(fixed)).toMatchObject({ outcome: 'verified' });
+    expect(fixedRan).toContain(A);
+    expect(await refAt(at, VERIFIED)).not.toBe(redAt);
+  }, 300_000);
+
+  it('runs a lane the change does not owe, and one a resumed run passed, when it was red there since', async () => {
+    const judged = { ...LANES[1], validate: { command: ['node', 'tools/b/judge.mjs'] } };
+    const at = await project(
+      { lanes: [LANES[0], judged] },
+      {
+        'tools/b/judge.mjs':
+          'import { readFileSync } from "node:fs";\n' +
+          'process.exit(readFileSync("tools/b/note.txt", "utf8").trim() === "red" ? 1 : 0);\n',
+      }
+    );
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+    await commit(at, { 'tools/b/note.txt': 'two\n' });
+    expect(await lanes(at)).toContainEqual(
+      expect.objectContaining({ id: 'lane:a', state: 'not-owed' })
+    );
+    await flake(at, true);
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.BUILD_ERROR);
+    const head = await refAt(at, 'HEAD');
+    expect(await lanes(at)).toContainEqual({
+      id: 'lane:a',
+      state: 'owed',
+      why: `it was red at ${head.slice(0, 12)} and has not passed since`,
+    });
+    await flake(at, false);
+    const [gated, ran] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(gated)).toMatchObject({ outcome: 'verified' });
+    expect(ran).toContain(A);
+
+    // Lane a passes in a gate that lane b makes red, and is red itself before that run is resumed.
+    await commit(at, { 'tools/a/state.txt': greenAgain(), 'tools/b/note.txt': 'red\n' });
+    const failed = await cli(at, 'gate', '--json');
+    expect(entry(failed, 'lane:a')).toMatchObject({ status: 'pass' });
+    expect(entry(failed, 'lane:b')).toMatchObject({ status: 'fail' });
+    expect(entry(await cli(at, 'gate', '--resume', '--json'), 'lane:a')).toMatchObject({
+      reused: true,
+    });
+    await flake(at, true);
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.BUILD_ERROR);
+    await flake(at, false);
+    const resumed = await cli(at, 'gate', '--resume', '--json');
+    expect(entry(resumed, 'lane:a')).toMatchObject({ status: 'pass' });
+    expect(entry(resumed, 'lane:a')?.['reused']).toBeUndefined();
+  }, 300_000);
+
+  it('runs it at a commit that was verified before the red, and after that commit', async () => {
+    const at = await project({ lanes: LANES.slice(0, 2), documents: ['docs/**'] });
+    const verified = await refAt(at, 'HEAD');
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+    await flake(at, true);
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.BUILD_ERROR);
+    const why = `it was red at ${verified.slice(0, 12)} and has not passed since`;
+    expect(await lanes(at)).toContainEqual({ id: 'lane:a', state: 'owed', why });
+    expect((await cli(at, 'gate', 'status')).stdout).toContain(
+      'A gate of HEAD runs 1 of 2 lane(s): lane:a.'
+    );
+    const [same, sameRan] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(same)).toMatchObject({ outcome: 'failed', basis: 'run' });
+    expect(same.stderr).toContain(`Owed a run whatever changed: lane:a (${why}).`);
+    expect(sameRan).toEqual([A]);
+    expect(await refAt(at, VERIFIED)).toBe(verified);
+
+    await commit(at, { 'docs/notes.md': 'words\n' });
+    const [later, laterRan] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(later)).toMatchObject({ outcome: 'failed', basis: 'run' });
+    expect(laterRan).toEqual([A]);
+
+    // A pass in a feedback run settles it as well: the check alone decides the documents again.
+    await flake(at, false);
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({
+      outcome: 'verified',
+      basis: 'documents',
+    });
+  }, 300_000);
+
+  it('runs it after a red of another machine that is older than the verified commit', async () => {
+    const at = await project({ lanes: LANES.slice(0, 2) });
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+    const redAt = await commit(at, { 'tools/one.mjs': 'export {};\n' });
+    const verified = await commit(at, { 'tools/two.mjs': 'export {};\n' });
+    const [landed, landedRan] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(landed)).toMatchObject({ outcome: 'verified' });
+    expect(landedRan).toEqual([]);
+    // As an import brings it: made before the commit that landed, whose gate left the lane out.
+    const red = {
+      commit: redAt,
+      tree: await refAt(at, 'HEAD~1^{tree}'),
+      tool: 'other',
+      platform: 'other',
+      arch: 'other',
+      at: new Date(Date.now() - 60_000).toISOString(),
+    };
+    expect(await redStore.merge(at.root, { 'lane:a': [red] })).toBe(true);
+    const [again, ran] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(again)).toMatchObject({ outcome: 'verified', basis: 'run', commit: verified });
+    expect(ran).toEqual([A]);
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ basis: 'already-verified' });
+  }, 300_000);
+
+  it('runs one that stood in the recorded pass of the commit, when it was red in between since', async () => {
+    const at = await project({ lanes: LANES.slice(0, 2) });
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+    await commit(at, { 'tools/a/state.txt': greenAgain() });
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.SUCCESS);
+    const between = await commit(at, { 'tools/one.mjs': 'export {};\n' });
+    await commit(at, { 'tools/two.mjs': 'export {};\n' });
+    const stood = await cli(at, 'gate', '--json');
+    expect(json(stood)).toMatchObject({ outcome: 'verified' });
+    expect(entry(stood, 'lane:a')?.['stood']).toBeDefined();
+
+    await git(at.root, ['checkout', '--quiet', between]);
+    await flake(at, true);
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.BUILD_ERROR);
+    await flake(at, false);
+    await git(at.root, ['checkout', '--quiet', 'main']);
+    const [again, ran] = await ranBy(at, () => cli(at, 'gate', '--json'));
+    expect(json(again)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(again.stderr).toContain('does not answer this gate: lane:a was red since.');
+    expect(ran).toEqual([A]);
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ basis: 'already-verified' });
+  }, 300_000);
+
+  it('runs it in the next deep run when the red deep run could not record the red of the lane', async () => {
+    const at = await project({ lanes: LANES.slice(0, 2) });
+    expect((await cli(at, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.SUCCESS);
+    // Git can write no red while another process holds the ref.
+    const lock = join(at.root, '.git/refs/fireforge/reds.lock');
+    await writeFile(lock, '');
+    await flake(at, true);
+    const red = await cli(at, 'gate', '--deep', '--all-lanes', '--json');
+    expect(json(red)).toMatchObject({ outcome: 'failed' });
+    expect(json(red)).not.toHaveProperty('unrecorded');
+    expect(red.stderr).toContain('The red of lane:a was not recorded');
+    await rm(lock);
+    await flake(at, false);
+    const [deep, ran] = await ranBy(at, () => cli(at, 'gate', '--deep', '--json'));
+    expect(json(deep)).toMatchObject({ outcome: 'verified', basis: 'run' });
+    expect(ran).toContain(A);
+  }, 300_000);
+
+  it('is recorded as the lane ends, for a feedback run that is stopped after it', async () => {
+    const at = await project(
+      {
+        lanes: [
+          LANES[0],
+          {
+            id: 'b',
+            files: [B],
+            validate: { command: ['node', 'tools/recorded.mjs'] },
+          },
+        ],
+      },
+      {
+        'tools/a/state.txt': 'red\n',
+        'tools/recorded.mjs':
+          'import { execFileSync } from "node:child_process";\n' +
+          'execFileSync("git", ["rev-parse", "--verify", "--quiet", "refs/fireforge/reds"]);\n',
+      }
+    );
+    const feedback = await cli(at, 'gate', '--lane', 'a', '--lane', 'b', '--json');
+    expect(entry(feedback, 'lane:a')).toMatchObject({ status: 'fail' });
+    expect(entry(feedback, 'lane:b')).toMatchObject({ status: 'pass' });
+  }, 300_000);
+});
+
+/** Switches the checkout to the commit `.fireforge/switch-<name>` names, once. */
+const SWITCH = [
+  'import { execFileSync } from "node:child_process";',
+  'import { existsSync, readFileSync, rmSync } from "node:fs";',
+  'const to = `.fireforge/switch-${process.argv[2]}`;',
+  'if (existsSync(to)) {',
+  '  const commit = readFileSync(to, "utf8").trim();',
+  '  rmSync(to);',
+  '  execFileSync("git", ["checkout", "--quiet", commit]);',
+  '}',
+  '',
+].join('\n');
+
+describe('fireforge gate --lane and the passes it shares', () => {
+  it('withholds the pass of a lane that ended while the checkout was at another commit', async () => {
+    const switching = (id: string, file: string): Record<string, unknown> => ({
+      id,
+      files: [file],
+      paths: [`tools/${id}/**`],
+      validate: { command: ['node', 'tools/switch.mjs', id] },
+    });
+    const at = await project(
+      { lanes: [switching('a', A), switching('b', B)] },
+      { 'tools/switch.mjs': SWITCH }
+    );
+    const other = await refAt(at, 'HEAD');
+    const head = await commit(at, { 'tools/other.mjs': 'export {};\n' });
+    // Lane a's validator leaves for the other commit, lane b's comes back.
+    await writeFile(join(at.root, '.fireforge', 'switch-a'), other);
+    await writeFile(join(at.root, '.fireforge', 'switch-b'), head);
+    const feedback = await cli(at, 'gate', '--lane', 'a', '--lane', 'b');
+    expect(feedback.exitCode).toBe(ExitCode.SUCCESS);
+    expect(feedback.stdout).toMatch(/^lane:a +pass /m);
+    expect(feedback.stderr).toContain(
+      `The checkout was not found at ${head.slice(0, 12)} when lane:a ended, so its pass was not shared.`
+    );
+    expect(feedback.stderr).toContain('Shared 1 passing feedback pass(es)');
+    expect(Object.keys((await readPasses(at)).passes)).toEqual(['lane:b']);
+
+    // One that never comes back shares nothing, and says where the checkout is.
+    await git(at.root, ['update-ref', '-d', PASSES]);
+    await git(at.root, ['checkout', '--quiet', 'main']);
+    await writeFile(join(at.root, '.fireforge', 'switch-a'), other);
+    const gone = await cli(at, 'gate', '--lane', 'a');
+    expect(gone.exitCode).toBe(ExitCode.SUCCESS);
+    expect(gone.stderr).toContain(`HEAD is at ${other.slice(0, 12)}, not ${head.slice(0, 12)}.`);
+    expect(gone.stderr).toContain('No proof or pass of this feedback run was shared.');
+    expect(await refAt(at, PASSES)).toBe('');
+  }, 300_000);
+
+  it('says how many passes it could not store', async () => {
+    const at = await project();
+    await writeTree(at.root, { '.git/refs/fireforge/passes.lock': '' });
+    const feedback = await cli(at, 'gate', '--lane', 'a');
+    expect(feedback.exitCode).toBe(ExitCode.SUCCESS);
+    expect(feedback.stderr).toContain('1 passing feedback pass(es) could not be stored');
+    expect(feedback.stderr).not.toContain('Shared ');
   }, 300_000);
 });
 

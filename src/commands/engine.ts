@@ -78,7 +78,8 @@ export const rebase = defineCommand({
   summary: 'Move a source-mode project to a new Firefox version',
   description:
     'Downloads the new Firefox version, updates fireforge.json, and merges every owned file ' +
-    'three ways on a committed tree; conflicts are left as markers.',
+    'three ways on a committed tree. Lines that both sides changed are left with conflict ' +
+    'markers; every other conflict is named, and your version of the file stays.',
   group: 'Project',
   options: {
     to: opt.string('The Firefox version to move to, such as 153.8.0esr', {
@@ -102,11 +103,8 @@ export const rebase = defineCommand({
       onProgress: step,
     });
     for (const entry of report.entries) {
-      if (entry.outcome !== 'kept' && entry.outcome !== 'applied') {
-        ctx.out.line(`${entry.outcome}  ${entry.subject}`);
-      }
+      if (entry.outcome !== 'kept') ctx.out.line(`${entry.outcome}  ${entry.subject}`);
     }
-    for (const conflict of report.conflicts) ctx.out.line(`conflict  ${conflict}`);
     ctx.out.line(`Rebase ${report.status}: Firefox ${report.pin.version} (${report.pin.product}).`);
     ctx.out.json({ ...report });
     if (report.conflicts.length > 0) {
@@ -115,7 +113,7 @@ export const rebase = defineCommand({
         `${report.conflicts.length} conflict(s) need resolving.`,
         {
           exitCode: ExitCode.RESOLUTION_ERROR,
-          hint: 'Resolve the conflict markers in the listed files, then commit.',
+          hint: 'Settle each file listed as a conflict, "git add" it, then commit. Only overlapping lines of a text file have conflict markers; any other conflict keeps your version of the file.',
         }
       );
     }

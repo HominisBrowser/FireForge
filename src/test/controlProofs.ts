@@ -7,7 +7,7 @@
  *
  * A proof says what was proven and on what: the diff by content, the test
  * and the expected labels, whether the test ran with a window, the tree, the
- * FireForge build and the pinned Firefox. Whether it still stands for
+ * rules it was judged by and the pinned Firefox. Whether it still stands for
  * another tree is judged where the gate reads it. A checkout's own record of
  * every run, caught or not, is `controls.json` (`controlRecord.ts`).
  *
@@ -16,6 +16,8 @@
  * together both keep what they proved.
  */
 import { createRefStore } from '../git/refStore.js';
+import { toError } from '../kernel/errors.js';
+import { warn } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
 
 /** The ref holding the shared proofs. */
@@ -30,8 +32,6 @@ export const controlProofSchema = s.object({
   assertions: s.array(s.string()),
   /** The labels of reds it allowed without requiring them; absent reads as none. */
   allowed: s.array(s.string()).optional(),
-  /** Whether the control expected a process crash rather than named assertions. */
-  expectCrash: s.boolean().optional(),
   /** Whether the test ran with a window. */
   headed: s.boolean(),
   /** What the run took from the lane its control names; absent for a control that names none. */
@@ -39,7 +39,7 @@ export const controlProofSchema = s.object({
   /** The committed tree it was caught on. */
   tree: s.string({ min: 1 }),
   commit: s.string().optional(),
-  /** The FireForge build that judged it, as `fireforge version` prints it. */
+  /** The rules it was judged by: what `proofSemanticsVersion` returned. */
   tool: s.string(),
   /** The pinned Firefox it ran on. */
   pin: s.string(),
@@ -64,7 +64,6 @@ const proofStore = createRefStore<ControlProof>({
       proof.test,
       [...proof.assertions].sort(),
       [...(proof.allowed ?? [])].sort(),
-      proof.expectCrash === true,
       proof.headed,
       proof.tree,
       proof.tool,
@@ -73,15 +72,16 @@ const proofStore = createRefStore<ControlProof>({
 });
 
 /**
- * The shared proofs by control ID, each list newest first. A missing or
- * unreadable ref reads as none.
+ * The shared proofs by control ID, each list newest first. A missing ref
+ * reads as none, and so does one that cannot be read, with a warning.
  *
  * @param repository - The repository's top directory
  */
 export async function readControlProofs(repository: string): Promise<Proofs> {
   try {
     return (await proofStore.read(repository)).entries;
-  } catch {
+  } catch (error: unknown) {
+    warn(`${CONTROLS_REF} was not read, so no shared proof stands: ${toError(error).message}`);
     return {};
   }
 }

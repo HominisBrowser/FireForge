@@ -14,26 +14,17 @@
  * the driver merges the empty ancestor as given, which is git's own add/add
  * conflict.
  */
-import { isAbsolute, join, relative } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { join, relative } from 'node:path';
 
 import type { Pristine } from '../engine/pristine.js';
 import { mergeFile } from '../git/apply.js';
 import { listTree, readBlobs } from '../git/objects.js';
-import {
-  getConfig,
-  listWorktrees,
-  matchConfig,
-  removeConfigSection,
-  resolveRevision,
-  setConfig,
-} from '../git/repo.js';
+import { getConfig, resolveRevision, setConfig } from '../git/repo.js';
 import { git } from '../git/run.js';
 import { toError } from '../kernel/errors.js';
-import { exists, readBytes, readTextIfExists, toPosixPath, writeFile } from '../kernel/fs.js';
-import { isRecord, parseJson, stringifyJson } from '../kernel/json.js';
+import { readBytes, toPosixPath, writeFile } from '../kernel/fs.js';
+import { parseJson } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
-import { escapeRegExp } from '../kernel/text.js';
 import { textContent } from '../project/changes.js';
 import type { SourceProject } from '../project/project.js';
 import { readPristineBlobs } from './objects.js';
@@ -142,106 +133,19 @@ export function mergeDriverCommand(project: SourceProject): string {
   return `sh -c '${DRIVER_SCRIPT}' fireforge-merge-driver ${quoted} %O %A %B %P %S`;
 }
 
-/**
- * A merge driver in the repository's configuration that runs FireForge and is
- * not the one this FireForge configures: one an earlier format named
- * differently, or one written with the path of a checkout.
- */
-export interface StaleMergeDriver {
-  /** The driver's name: its setting is `merge.<name>.driver`. */
-  readonly name: string;
-  /** The command line git would run. */
-  readonly command: string;
-  /** A program the command names by absolute path that does not exist. */
-  readonly missing?: string;
-  /** The `.gitattributes` files of the repository's worktrees that route files through it. */
-  readonly usedBy: readonly string[];
-}
-
-/** The words of a driver command line, quotes removed. */
-function commandWords(command: string): string[] {
-  return (command.match(/(?:[^\s'"]+|'[^']*'|"[^"]*")+/g) ?? []).map((word) =>
-    word.replace(/'([^']*)'|"([^"]*)"/g, '$1$2')
-  );
-}
-
-/**
- * A program a driver command line names by absolute path that is not there:
- * the command itself, or a FireForge it hands to an interpreter.
- *
- * @param command - The driver command line
- */
-export async function missingDriverProgram(command: string): Promise<string | undefined> {
-  const words = commandWords(command);
-  const programs = words.filter(
-    (word, index) => isAbsolute(word) && (index === 0 || /fireforge/i.test(word))
-  );
-  for (const program of programs) if (!(await exists(program))) return program;
-  return undefined;
-}
-
-/** The `.gitattributes` files of every worktree that send files to the driver `name`. */
-async function attributeUsers(project: SourceProject, name: string): Promise<string[]> {
-  const { worktree } = layoutOf(project);
-  const source = relative(worktree, project.paths.source);
-  const uses = new RegExp(`(?:^|\\s)merge=${escapeRegExp(name)}(?=\\s|$)`, 'm');
-  const users: string[] = [];
-  for (const entry of await listWorktrees(worktree)) {
-    if (entry.bare || entry.prunable) continue;
-    for (const file of new Set([
-      join(entry.path, '.gitattributes'),
-      join(entry.path, source, '.gitattributes'),
-    ])) {
-      const text = await readTextIfExists(file).catch(() => undefined);
-      if (text !== undefined && uses.test(text)) users.push(file);
-    }
-  }
-  return users;
-}
-
-/**
- * The FireForge merge drivers of the repository's configuration other than
- * the one this FireForge configures, each with the program it names that is
- * gone and the attribute files that still use it.
- *
- * @param project - A source-mode project
- */
-export async function staleMergeDrivers(project: SourceProject): Promise<StaleMergeDriver[]> {
-  const { worktree } = layoutOf(project);
-  const stale: StaleMergeDriver[] = [];
-  for (const { key, value } of await matchConfig(worktree, '^merge\\..*\\.driver$')) {
-    const name = key.slice('merge.'.length, -'.driver'.length);
-    if (name === MERGE_DRIVER || !/fireforge/i.test(`${name} ${value}`)) continue;
-    const missing = await missingDriverProgram(value);
-    stale.push({
-      name,
-      command: value,
-      ...(missing === undefined ? {} : { missing }),
-      usedBy: await attributeUsers(project, name),
-    });
-  }
-  return stale;
-}
-
 /** What {@link installMergeDriver} did. */
 export interface DriverInstall {
   /** The driver command line as configured. */
   readonly driver: string;
-  /** False when the driver was already configured so and nothing was removed. */
+  /** False when the driver was already configured so. */
   readonly changed: boolean;
   /** Whether this git passes the ancestor label; without it first touches conflict. */
   readonly labelSupported: boolean;
-  /** The names of the stale FireForge drivers taken out of the configuration. */
-  readonly removed: readonly string[];
 }
 
 /**
  * Configures the merge driver in the repository's own configuration, shared
- * by all its worktrees, replacing any other command configured for it. A
- * stale FireForge driver (see {@link staleMergeDrivers}) is removed when the
- * program it names is gone or no worktree's attributes use it; files that
- * still name a removed driver merge as plain text. One that still runs and
- * is still used, by a checkout not yet upgraded, stays.
+ * by all its worktrees, replacing any other command configured for it.
  *
  * @param project - A source-mode project
  */
@@ -250,18 +154,12 @@ export async function installMergeDriver(project: SourceProject): Promise<Driver
   const key = `merge.${MERGE_DRIVER}.driver`;
   const labelSupported = await gitPassesAncestorLabel(worktree);
   const driver = mergeDriverCommand(project);
-  const removed: string[] = [];
-  for (const stale of await staleMergeDrivers(project)) {
-    if (stale.missing === undefined && stale.usedBy.length > 0) continue;
-    await removeConfigSection(worktree, `merge.${stale.name}`);
-    removed.push(stale.name);
+  const changed = (await getConfig(worktree, key)) !== driver;
+  if (changed) {
+    await setConfig(worktree, `merge.${MERGE_DRIVER}.name`, 'FireForge owned source');
+    await setConfig(worktree, key, driver);
   }
-  if ((await getConfig(worktree, key)) === driver) {
-    return { driver, changed: removed.length > 0, labelSupported, removed };
-  }
-  await setConfig(worktree, `merge.${MERGE_DRIVER}.name`, 'FireForge owned source');
-  await setConfig(worktree, key, driver);
-  return { driver, changed: true, labelSupported, removed };
+  return { driver, changed, labelSupported };
 }
 
 /** The commit `name` resolves to, or undefined. */
@@ -367,143 +265,15 @@ export interface DriverInput {
  * @param input - What git passed
  * @returns True for a clean merge, false for a conflict (the driver's exit status)
  */
-/**
- * Performs a 3-way structured JSON merge of `fireforge.json` when both sides
- * diverge only in `gate.controls` (unions additions by control `id`, applies
- * single-side edits/deletions, and refuses conflicting edits or duplicate IDs
- * with differing content). Returns undefined when the files should fall back
- * to standard text merge.
- */
-export function mergeFireforgeConfigControls(
-  baseText: string,
-  oursText: string,
-  theirsText: string
-): { clean: true; content: string } | { clean: false; conflict: string } | undefined {
-  let baseDoc: unknown;
-  let oursDoc: unknown;
-  let theirsDoc: unknown;
-  try {
-    baseDoc = parseJson(baseText, { source: 'base:fireforge.json' });
-    oursDoc = parseJson(oursText, { source: 'ours:fireforge.json' });
-    theirsDoc = parseJson(theirsText, { source: 'theirs:fireforge.json' });
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(baseDoc) || !isRecord(oursDoc) || !isRecord(theirsDoc)) return undefined;
-  const split = (
-    doc: Record<string, unknown>
-  ): { rest: Record<string, unknown>; controls: Record<string, unknown>[] } | undefined => {
-    if (!isRecord(doc['gate']) || !Array.isArray(doc['gate']['controls'])) return undefined;
-    const raw = doc['gate']['controls'];
-    if (
-      !raw.every(
-        (item): item is Record<string, unknown> => isRecord(item) && typeof item['id'] === 'string'
-      )
-    ) {
-      return undefined;
-    }
-    const gateRest: Record<string, unknown> = { ...doc['gate'] };
-    delete gateRest['controls'];
-    return { rest: { ...doc, gate: gateRest }, controls: raw };
-  };
-  const b = split(baseDoc);
-  const o = split(oursDoc);
-  const t = split(theirsDoc);
-  if (b === undefined || o === undefined || t === undefined) return undefined;
-  // Choose merged outer config when at least one side left non-controls unchanged.
-  let mergedRest: Record<string, unknown>;
-  if (isDeepStrictEqual(o.rest, t.rest) || isDeepStrictEqual(t.rest, b.rest)) {
-    mergedRest = o.rest;
-  } else if (isDeepStrictEqual(o.rest, b.rest)) {
-    mergedRest = t.rest;
-  } else {
-    return undefined;
-  }
-  const indexById = (
-    list: readonly Record<string, unknown>[]
-  ): Map<string, Record<string, unknown>> | undefined => {
-    const map = new Map<string, Record<string, unknown>>();
-    for (const item of list) {
-      const id = item['id'] as string;
-      if (map.has(id)) return undefined;
-      map.set(id, item);
-    }
-    return map;
-  };
-  const bMap = indexById(b.controls);
-  const oMap = indexById(o.controls);
-  const tMap = indexById(t.controls);
-  if (bMap === undefined || oMap === undefined || tMap === undefined) return undefined;
-
-  const mergedControls: Record<string, unknown>[] = [];
-  const handled = new Set<string>();
-  const orderedIds = [
-    ...o.controls.map((c) => c['id'] as string),
-    ...t.controls.map((c) => c['id'] as string),
-    ...b.controls.map((c) => c['id'] as string),
-  ];
-  for (const id of orderedIds) {
-    if (handled.has(id)) continue;
-    handled.add(id);
-    const bv = bMap.get(id);
-    const ov = oMap.get(id);
-    const tv = tMap.get(id);
-    if (isDeepStrictEqual(ov, tv)) {
-      if (ov !== undefined) mergedControls.push(ov);
-    } else if (isDeepStrictEqual(ov, bv)) {
-      if (tv !== undefined) mergedControls.push(tv);
-    } else if (isDeepStrictEqual(tv, bv)) {
-      if (ov !== undefined) mergedControls.push(ov);
-    } else {
-      return { clean: false, conflict: `conflicting gate.controls entry "${id}"` };
-    }
-  }
-  const gate = isRecord(mergedRest['gate']) ? mergedRest['gate'] : {};
-  const combined = { ...mergedRest, gate: { ...gate, controls: mergedControls } };
-  return { clean: true, content: stringifyJson(combined) };
-}
-
-/** Runs the FireForge git merge driver on one file (including 3-way `gate.controls` merge for `fireforge.json`). */
 export async function runMergeDriver(
   project: SourceProject,
   pristine: () => Promise<Pristine>,
   input: DriverInput
 ): Promise<boolean> {
   const worktree = layoutOf(project).worktree;
-  const configRel = toPosixPath(relative(worktree, project.paths.config));
-  const inputRel = toPosixPath(input.path);
   let ancestor = await readBytes(input.base);
   const oursBytes = await readBytes(input.ours);
   const theirsBytes = await readBytes(input.theirs);
-  if (inputRel === configRel && ancestor.length > 0) {
-    const result = mergeFireforgeConfigControls(
-      ancestor.toString('utf8'),
-      oursBytes.toString('utf8'),
-      theirsBytes.toString('utf8')
-    );
-    if (result?.clean === true) {
-      await writeFile(input.ours, Buffer.from(result.content, 'utf8'), { durable: false });
-      return true;
-    }
-    if (result?.clean === false) {
-      warn(`fireforge.json merge conflict: ${result.conflict}.`);
-      // Never allow line-based merge to silently succeed on a semantic same-ID control conflict.
-      const fallback = await mergeContent(
-        worktree,
-        { base: ancestor, ours: oursBytes, theirs: theirsBytes },
-        { ours: 'ours', base: 'base', theirs: 'theirs' }
-      );
-      const conflictText =
-        !fallback.clean && fallback.markers !== undefined
-          ? fallback.markers
-          : Buffer.from(
-              `<<<<<<< ours (${result.conflict})\n${oursBytes.toString('utf8')}=======\n${theirsBytes.toString('utf8')}>>>>>>> theirs\n`,
-              'utf8'
-            );
-      await writeFile(input.ours, conflictText, { durable: false });
-      return false;
-    }
-  }
   if (ancestor.length === 0) {
     try {
       const label = input.label ?? '';

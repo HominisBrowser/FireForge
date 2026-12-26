@@ -161,6 +161,33 @@ describe('planQueueExport', () => {
   });
 });
 
+describe('two directories whose names differ only in a separator', () => {
+  const planned = async (name: string, groups: object[]): Promise<QueueExportPlan> => {
+    const value = await createSourceFixture(join(dir(), name), {
+      config: { exportQueue: { groups, maxGroupBytes: 30 } },
+    });
+    await value.write({
+      'src/browser/components-x/a.js': 'export const a = 1;\n',
+      'src/browser/components/x/b.js': 'export const b = 1;\n',
+      'src/browser/components/y/c.js': 'export const c = 1;\n',
+    });
+    return plan(value);
+  };
+
+  it('are refused, and a named group for one of them, as the hint says, settles it', async () => {
+    await expect(planned('clash', [])).rejects.toMatchObject({
+      code: 'source-group-name-collision',
+      hint: expect.stringContaining('exportQueue.groups entry of its own') as unknown,
+    });
+    const queue = await planned('named', [{ name: 'ui-x', paths: ['browser/components-x/**'] }]);
+    expect(queue.patches.map((patch) => patch.files)).toEqual([
+      ['browser/components/x/b.js'],
+      ['browser/components/y/c.js'],
+      ['browser/components-x/a.js'],
+    ]);
+  });
+});
+
 describe('exportedPatchName', () => {
   it.each([
     ['ui-sidebar', 'ui-sidebar'],

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { rm } from 'node:fs/promises';
+import { chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
 import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog, scriptMach } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { machFailure, runMach } from './mach.js';
-import { machPythonRange } from './python.js';
+import { machPython, machPythonRange } from './python.js';
 import type { Workspace } from './workspace.js';
 
 const dir = useTempDir();
@@ -27,7 +27,7 @@ describe('runMach', () => {
     expect(call?.args).toEqual(['build', 'faster']);
     expect(call?.env['EXTRA']).toBe('yes');
     // The resource guard reaches mach before any virtualenv exists.
-    expect(call?.env['PYTHONPATH']).toContain('fireforge-mach-guard');
+    expect(call?.env['PYTHONPATH']).toBe(join(ws.project.host.cache, 'mach-guard'));
   });
 
   it('hands every raw line to the caller and shows it on stderr, never stdout', async () => {
@@ -106,5 +106,26 @@ describe('machPythonRange', () => {
     ['', { major: 3, min: 8, max: 12 }],
   ])('reads the range mach declares from %j', (source, expected) => {
     expect(machPythonRange(source)).toEqual(expected);
+  });
+});
+
+describe('machPython', () => {
+  it('does not call a Python missing that is there and could not be asked', async () => {
+    // No host has a Python 3.40, so only the stand-in below could answer for it.
+    const range = 'MIN_PYTHON_VERSION = (3, 40)\nMAX_PYTHON_VERSION_TO_CONSIDER = (3, 40)\n';
+    await writeTree(dir(), { 'engine/mach': range, 'bin/python3.40': '#!/nonexistent/sh\n' });
+    const engine = join(dir(), 'engine');
+    await expect(machPython(engine)).rejects.toMatchObject({ code: 'python-not-found' });
+
+    await chmod(join(dir(), 'bin/python3.40'), 0o755);
+    vi.stubEnv('PATH', `${join(dir(), 'bin')}:${process.env['PATH'] ?? ''}`);
+    await expect(machPython(engine)).rejects.toMatchObject({
+      code: 'python-unanswered',
+      exitCode: ExitCode.INCONCLUSIVE,
+      message: expect.stringContaining('python3.40') as unknown,
+    });
+    // One that ends well and says nothing was not heard, which tells nothing of its version.
+    await writeTree(dir(), { 'bin/python3.40': '#!/bin/sh\nexit 0\n' });
+    await expect(machPython(engine)).rejects.toMatchObject({ code: 'python-unanswered' });
   });
 });

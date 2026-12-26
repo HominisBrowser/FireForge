@@ -132,7 +132,34 @@ describe('gateFailure', () => {
   });
 });
 
+describe('gateVerdict', () => {
+  it('gives the reason the command ends with: a red check alone is not a red lane', () => {
+    const alone = report(
+      entry('check', { status: 'fail' }),
+      entry('lane:a', { status: 'fail', blocked: 'inconclusive' })
+    );
+    expect(gateVerdict(alone, gateFailure(alone))).toMatchObject({
+      reason: 'gate-check-failed',
+      failed: 'check,lane:a',
+      blocked: 'lane:a',
+    });
+  });
+});
+
 describe('renderGate', () => {
+  it('names the gate that takes a pending pass on: a deep run ends with a deep run', () => {
+    const pending = {
+      ...report(entry('check')),
+      outcome: 'pending' as const,
+      pending: ['visual'],
+    };
+    const [plain, deep] = [false, true].map((ran) =>
+      renderGate({ ...pending, deep: { ran } }).join('\n')
+    );
+    expect(plain).toContain('Then run "fireforge gate" again');
+    expect(deep).toContain('Then run "fireforge gate --deep" again');
+  });
+
   it('shows a blocked entry as blocked, with its hint, and the controls owed', () => {
     const lines = renderGate({
       ...report(
@@ -149,39 +176,25 @@ describe('renderGate', () => {
     expect(lines).toContain('lane:a: Wait longer.');
     expect(lines.some((line) => line.startsWith('Gate could not judge '))).toBe(true);
     expect(lines).toContain('  control:guard  missed: the last run stayed green');
-    expect(lines).toContain('Run them with: fireforge gate --lane control:owed');
   });
 
-  it('points to fireforge gate --deep when every owed control is deep-only', () => {
-    const lines = renderGate({
-      ...report(entry('check')),
-      outcome: 'verified',
-      owed: [{ id: 'deep-guard', reason: 'never-run', detail: 'no run on record', deep: true }],
-    });
-    expect(lines).toContain(
-      'Run them with: fireforge gate --deep (or fireforge gate --lane control:owed --deep for feedback)'
-    );
-  });
-
-  it('counts the owed controls the change does not affect directly, and names the others', () => {
+  it('counts the owed controls and names those whose last run did not catch the mutation', () => {
     const owed = [
       { id: 'own', reason: 'never-run' as const, detail: 'no run on record' },
-      { id: 'far', reason: 'tree-changed' as const, detail: 'head.js', deferred: true as const },
-      { id: 'farther', reason: 'missed' as const, detail: 'green', deferred: true as const },
+      { id: 'far', reason: 'tree-changed' as const, detail: 'head.js' },
+      { id: 'green', reason: 'missed' as const, detail: 'stayed green' },
+      { id: 'other', reason: 'wrong-red' as const, detail: 'red elsewhere' },
     ];
     const verified = { ...report(entry('check')), outcome: 'verified' as const, owed };
     const text = renderGate(verified).join('\n');
-    expect(text).toContain('Controls owed a run (1):\n  control:own  never-run');
-    expect(text).toContain('2 more control(s) are owed a run for a change that does not affect');
-    expect(text).not.toContain('control:far ');
+    expect(text).toContain('4 negative control(s) are owed a run: "fireforge gate --deep"');
+    expect(text).not.toMatch(/control:(?:own|far) /);
     expect(text).toContain(
-      'the last run of 1 did not catch the mutation:\n  control:farther  missed'
+      'The last run of 2 of them did not catch the mutation:\n  control:green  missed: stayed green\n  control:other  wrong-red'
     );
-    expect(gateVerdict(verified, undefined)).toMatchObject({
-      'controls-owed': 'own',
-      'controls-deferred': 2,
-    });
-    expect(owedJson(owed).map((control) => control['deferred'])).toEqual([false, true, true]);
+    expect(gateVerdict(verified, undefined)).toMatchObject({ 'controls-owed': 'own,far,green,+1' });
+    expect(owedJson(owed)).toContainEqual({ id: 'far', reason: 'tree-changed', detail: 'head.js' });
+    expect(renderGate({ ...verified, owed: [] }).join('\n')).not.toContain('owed a run');
   });
 });
 
@@ -604,7 +617,9 @@ describe('renderLanes and renderDeep', () => {
       'deep      stress:soak: left to a deep run',
     ]);
     expect(renderLanes(lanes.slice(1), 'ahead')[0]).toBe('A gate of HEAD runs 0 of 2 lane(s).');
-    expect(renderLanes(lanes, 'verified')).toEqual([]);
+    // At the verified commit only a lane that was red since is owed.
+    expect(renderLanes(lanes, 'verified')[0]).toBe('A gate of HEAD runs 1 of 3 lane(s): lane:a.');
+    expect(renderLanes(lanes.slice(1), 'verified')).toEqual([]);
     expect(renderLanes([], 'ahead')).toEqual([]);
   });
 

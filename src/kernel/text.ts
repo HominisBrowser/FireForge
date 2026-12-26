@@ -5,8 +5,19 @@
  *
  * @param text - Literal text to match
  */
+// eslint-disable-next-line no-restricted-syntax -- the one place that escapes
 export function escapeRegExp(text: string): string {
+  // eslint-disable-next-line no-restricted-syntax -- as above
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * A path folded as a case-insensitive file system compares it.
+ *
+ * @param path - Any path
+ */
+export function foldCase(path: string): string {
+  return path.normalize('NFC').toLocaleLowerCase('en-US');
 }
 
 /**

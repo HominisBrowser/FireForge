@@ -44,8 +44,6 @@ describe('defaults', () => {
     expect(config.patchLint.undefinedIdentifiers).toBe('warning');
     expect(config.check.failOnSkipped).toBe(false);
     expect(config.exportQueue.maxGroupBytes).toBe(1_048_576);
-    expect(config.wire.subscriptDir).toBe('browser/base/content');
-    expect(config.wire.domTarget).toBe('browser/base/content/browser.xhtml');
     expect(config.workspace).toEqual({ renew: 'auto' });
     expect(config.worktree).toEqual({ clear: 'manual' });
     expect(config.license).toBe(DEFAULT_LICENSE);
@@ -350,8 +348,7 @@ describe('patchLint', () => {
 });
 
 describe('patchPolicy', () => {
-  const ranges = [{ from: 1, to: 99, category: 'branding' }];
-  const policy = (fields: Doc): string[] => issuesWith({ patchPolicy: { ranges, ...fields } });
+  const policy = (fields: Doc): string[] => issuesWith({ patchPolicy: fields });
 
   it('accepts the registration-only rules', () => {
     expect(
@@ -362,29 +359,14 @@ describe('patchPolicy', () => {
           { path: '**/jar.mn', addOnly: true, retiredPaths: ['a.svg'] },
         ],
         scopeRules: [{ group: '-tests\\.patch$', files: ['**/test/**'] }],
-        reservedRanges: [
-          { from: 900, to: 999, allowed: [{ filename: '900-x.patch', adr: 'docs/adr/1.md' }] },
-        ],
+        reservedRanges: [{ allowed: [{ filename: '900-x.patch', adr: 'docs/adr/1.md' }] }],
         verifyDocumentPaths: true,
       })
     ).toEqual([]);
   });
 
   it.each([
-    [{ ranges: [] }, 'patchPolicy.ranges: must have a length of at least 1 (got 0)'],
-    [
-      { ranges: [...ranges, { from: 50, to: 120, category: 'ui' }] },
-      'patchPolicy.ranges: must not overlap (1-99 overlaps 50-120)',
-    ],
-    [
-      { ranges: [{ from: 9, to: 5, category: 'ui' }] },
-      'patchPolicy.ranges[0]: must have "to" (5) at or above "from" (9)',
-    ],
-    [
-      { ranges: [{ from: 1, to: 5, category: 'UI' }] },
-      'patchPolicy.ranges[0].category: must be a lowercase category identifier (letters, digits, hyphens) (got "UI")',
-    ],
-    [{ filenamePattern: '(' }, 'patchPolicy.filenamePattern: must be a valid regular expression'],
+    [{ scopeRules: [{ group: '(', files: ['a'] }] }, 'must be a valid regular expression'],
     [
       { upstreamAllowlist: [{ path: 'a', addOnly: true }] },
       'patchPolicy: sets addOnly on upstreamAllowlist[0] without a marker: set its marker or addOnlyMarker',
@@ -395,7 +377,7 @@ describe('patchPolicy', () => {
     ],
     [{ scopeRules: [{ files: ['a/**'] }] }, 'patchPolicy.scopeRules[0].group: is required'],
     [
-      { reservedRanges: [{ from: 1, to: 2, allowed: [{ filename: 'x', adr: '../adr.md' }] }] },
+      { reservedRanges: [{ allowed: [{ filename: 'x', adr: '../adr.md' }] }] },
       'patchPolicy.reservedRanges[0].allowed[0].adr: must be a project-relative path inside the project',
     ],
   ])('refuses %j', (fields, expected) => {
@@ -437,9 +419,8 @@ describe('check', () => {
   it('accepts steps ordered after built-in and extra steps', () => {
     expect(
       check({
-        skip: ['token-coverage', 'token-lint'],
+        skip: ['furnace-validate', 'token-lint'],
         status: { failOn: ['unmanaged'], allow: ['unapplied'] },
-        minTokenCoverage: 80,
         extraSteps: [
           { name: 'a', command: ['node', 'x.mjs'], after: ['typecheck'] },
           { name: 'b', command: ['tools/y'], after: ['a'], engine: true, timeout: 30 },
@@ -459,7 +440,6 @@ describe('check', () => {
       { extraSteps: [{ name: 'a', command: ['x'], timeout: 0 }] },
       'check.extraSteps[0].timeout: must be an integer of at least 1 (got 0)',
     ],
-    [{ minTokenCoverage: 101 }, 'check.minTokenCoverage: must be an integer'],
     [
       { extraSteps: [{ name: 'lint', command: ['x'] }] },
       'check.extraSteps[0].name: must not reuse the built-in step "lint"',
@@ -680,6 +660,7 @@ describe('gate', () => {
       { runs: [{ id: 'smoke', smokeExit: 1, deep: true }] },
       'gate.runs[0].deep: is not a known key.',
     ],
+    [{ controls: [{ id: 'guard', diff: 'g.diff', deep: true }] }, 'gate.controls[0].deep: is not'],
     [
       { runs: [{ id: 'smoke', smokeExit: 1, paths: ['a/**'] }] },
       'gate.runs[0].paths: is not a known key.',
@@ -746,54 +727,13 @@ describe('gate', () => {
       {
         controls: [
           {
-            id: 'crash-with-assertions',
-            diff: 'controls/a.diff',
-            test: 'browser/a/browser_a.js',
-            expectCrash: true,
-            assertions: ['holds'],
-          },
-        ],
-      },
-      'expectCrash cannot be combined with assertions or allowed',
-    ],
-    [
-      {
-        controls: [
-          {
-            id: 'crash-with-allowed',
-            diff: 'controls/a.diff',
-            test: 'browser/a/browser_a.js',
-            expectCrash: true,
-            allowed: ['extra'],
-          },
-        ],
-      },
-      'expectCrash cannot be combined with assertions or allowed',
-    ],
-    [
-      {
-        controls: [
-          {
-            id: 'crash-gtest',
-            diff: 'controls/a.diff',
-            gtest: 'Suite.*',
-            expectCrash: true,
-          },
-        ],
-      },
-      'a gtest control cannot set expectCrash',
-    ],
-    [
-      {
-        controls: [
-          {
             id: 'missing-assertions',
             diff: 'controls/a.diff',
             test: 'browser/a/browser_a.js',
           },
         ],
       },
-      'must name at least one assertion unless expectCrash is true',
+      'must name at least one assertion',
     ],
     [
       {
@@ -806,7 +746,7 @@ describe('gate', () => {
           },
         ],
       },
-      'must name at least one assertion unless expectCrash is true',
+      'must name at least one assertion',
     ],
   ])('refuses %j', (fields, expected) => {
     expect(gate(fields)).toEqual([expect.stringContaining(expected) as string]);
@@ -823,7 +763,6 @@ describe('gate', () => {
           diff: 'tools/guard.diff',
           test: 'browser/a/browser_a.js',
           assertions: ['holds'],
-          deep: true,
         },
       ],
       controlWorkers: 3,
@@ -837,38 +776,8 @@ describe('gate', () => {
     expect(parsed?.deep).toEqual(fields.deep);
     expect(parsed?.stress?.[0]).toMatchObject({ deep: true, paths: ['browser/tiles/**'] });
     expect(parsed?.gtest?.[0]?.deep).toBe(true);
-    expect(parsed?.controls?.[0]?.deep).toBe(true);
     expect(parsed?.lanes?.[0]).toMatchObject({ deep: false, paths: ['browser/tiles/**', '*.css'] });
     expect(gate({ deep: {} })).toEqual([]);
-    // Crash-expecting controls omit assertions and keep expectCrash optional on ordinary controls.
-    expect(
-      gate({
-        controls: [
-          {
-            id: 'crash-guard',
-            diff: 'tools/crash.diff',
-            test: 'browser/a/browser_a.js',
-            expectCrash: true,
-          },
-        ],
-      })
-    ).toEqual([]);
-    const parsedCrash = configSchema.parse({
-      ...MINIMAL,
-      gate: {
-        controls: [
-          {
-            id: 'crash-guard',
-            diff: 'tools/crash.diff',
-            test: 'browser/a/browser_a.js',
-            expectCrash: true,
-          },
-        ],
-      },
-    }).gate?.controls?.[0];
-    expect(parsedCrash?.expectCrash).toBe(true);
-    expect(parsedCrash?.assertions).toBeUndefined();
-    expect(parsed?.controls?.[0]?.expectCrash).toBeUndefined();
   });
 });
 
@@ -1060,13 +969,10 @@ describe('other sections', () => {
       'externalToolchains[0].tools: must have a length of at least 1 (got 0)',
     ],
     [
-      { wire: { subscriptDir: '/abs' } },
-      'wire.subscriptDir: must be an engine-relative path inside the engine',
+      { test: { runAlone: ['/abs'] } },
+      'test.runAlone[0]: must be an engine-relative path inside the engine',
     ],
-    [
-      { patchPolicy: { ranges: [{ from: 1, to: 9, category: 'ui' }], mutationMode: 'force' } },
-      'patchPolicy.mutationMode',
-    ],
+    [{ patchPolicy: { mutationMode: 'force' } }, 'patchPolicy.mutationMode'],
     [{ history: { path: '.fireforge/history.jsonl' } }, 'history'],
     [
       { workspace: { renew: 'always' } },

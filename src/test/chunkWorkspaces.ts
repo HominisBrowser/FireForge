@@ -28,7 +28,6 @@ export interface ChunkWorkspacePool {
 /** Verified state of one helper workspace that ran at least one chunk of a spread lane. */
 export interface HelperWorkspaceState {
   workspace: Workspace;
-  tree: string;
   reaped: number;
 }
 
@@ -38,8 +37,6 @@ export interface HelperWorkspaces {
   prepareChunk: (workspace: Workspace) => Promise<{ ended: () => void }>;
   /** Marks a helper workspace as quarantined for this run so it is not re-attempted. */
   quarantine: (workspace: Workspace) => void;
-  /** Whether a helper workspace was already quarantined in this run. */
-  isQuarantined: (workspace: Workspace) => boolean;
   /** Returns every verified helper workspace that participated in this run. */
   used: () => HelperWorkspaceState[];
 }
@@ -56,7 +53,7 @@ const isInterruptError = (error: unknown): boolean =>
  * Creates a helper-workspace tracker for one `runTests` invocation.
  *
  * @param primaryTree - Engine tree hash of the owner workspace that helpers must match before running
- * @param prepare - Prepares a helper engine and registers a per-chunk harness handle (`buildVerified` is true after first verification)
+ * @param prepare - Prepares a helper engine and registers a per-chunk harness handle (`buildVerified` is true after first verification); gives the helper's own engine tree when it has captured it
  * @param hostOptions - Options forwarded to `prepareHostAndTree` on a helper's first chunk
  */
 export function createHelperWorkspaces(
@@ -64,24 +61,31 @@ export function createHelperWorkspaces(
   prepare: (
     workspace: Workspace,
     options: { buildVerified: boolean }
-  ) => Promise<{ ended: () => void }>,
-  hostOptions: { knownEngineTree?: string; skipLeftovers?: boolean }
+  ) => Promise<{ ended: () => void; tree?: string | undefined }>,
+  hostOptions: { skipLeftovers?: boolean }
 ): HelperWorkspaces {
   const verified = new Map<string, Promise<HelperWorkspaceState>>();
   const ready = new Map<string, HelperWorkspaceState>();
   const quarantined = new Set<string>();
 
-  const verifyOnce = (helperWs: Workspace): Promise<HelperWorkspaceState> => {
+  const verifyOnce = (
+    helperWs: Workspace,
+    known: string | undefined
+  ): Promise<HelperWorkspaceState> => {
     const existing = verified.get(helperWs.engineDir);
     if (existing !== undefined) return existing;
     const pending = (async (): Promise<HelperWorkspaceState> => {
-      const { reaped, tree } = await prepareHostAndTree(helperWs, hostOptions);
+      const { reaped, tree } = await prepareHostAndTree(helperWs, {
+        ...(hostOptions.skipLeftovers === true ? { skipLeftovers: true } : {}),
+        // The helper's own: the tree the caller knows is the one it is compared with.
+        knownEngineTree: known,
+      });
       if (tree !== primaryTree) {
         throw new Error(
           `helper workspace "${helperWs.name}" engine tree (${tree.slice(0, 12)}) does not match primary (${primaryTree.slice(0, 12)})`
         );
       }
-      const state: HelperWorkspaceState = { workspace: helperWs, tree, reaped };
+      const state: HelperWorkspaceState = { workspace: helperWs, reaped };
       ready.set(helperWs.engineDir, state);
       return state;
     })();
@@ -99,7 +103,7 @@ export function createHelperWorkspaces(
     const alreadyVerified = ready.has(helperWs.engineDir);
     const prepared = await prepare(helperWs, { buildVerified: alreadyVerified });
     try {
-      await verifyOnce(helperWs);
+      await verifyOnce(helperWs, prepared.tree);
       return { ended: prepared.ended };
     } catch (error: unknown) {
       prepared.ended();
@@ -112,31 +116,20 @@ export function createHelperWorkspaces(
     quarantine: (helperWs) => {
       quarantined.add(helperWs.engineDir);
     },
-    isQuarantined: (helperWs) => quarantined.has(helperWs.engineDir),
     used: () => [...ready.values()],
   };
 }
 
-/** Checks post-run engine drift across the primary workspace and any helper workspaces that ran chunks. */
+/** Checks post-run engine drift across the primary workspace and any helper workspaces that ran chunks, all of which held `tree`. */
 export async function detectAllEngineMoves(
   workspace: Workspace,
   tree: string,
-  helpers: readonly HelperWorkspaceState[],
-  skipPostTreeCheck: boolean
+  helpers: readonly HelperWorkspaceState[]
 ): Promise<string[] | undefined> {
-  if (skipPostTreeCheck) return undefined;
-  const moved: string[] = [];
-  const ownMoved = await detectEngineMove(workspace, tree);
-  if (ownMoved !== undefined) moved.push(...ownMoved);
-  for (const helper of helpers) {
-    if (helper.tree !== tree) {
-      moved.push(`${helper.workspace.name}:tree-mismatch`);
-      continue;
-    }
-    const helperMoved = await detectEngineMove(helper.workspace, helper.tree);
-    if (helperMoved !== undefined) moved.push(...helperMoved);
-  }
-  return moved.length === 0 ? undefined : [...new Set(moved)];
+  const workspaces = [workspace, ...helpers.map((helper) => helper.workspace)];
+  const moved = await Promise.all(workspaces.map((each) => detectEngineMove(each, tree)));
+  const paths = new Set(moved.flatMap((found) => found ?? []));
+  return paths.size === 0 ? undefined : [...paths];
 }
 
 /**

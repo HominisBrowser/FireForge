@@ -15,12 +15,7 @@ import { git } from '../git/run.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import type { PatchProject, Project, SourceProject } from '../project/project.js';
-import {
-  MERGE_DRIVER,
-  mergeDriverCommand,
-  missingDriverProgram,
-  staleMergeDrivers,
-} from '../source/merge.js';
+import { MERGE_DRIVER, mergeDriverCommand } from '../source/merge.js';
 import { pinnedPristine } from './pristine.js';
 import { verify } from './report.js';
 
@@ -74,7 +69,7 @@ async function patchEngine(project: PatchProject, pristine: Pristine): Promise<A
     return {
       status: 'fail',
       detail: `engine/ is a checkout of ${head ?? 'nothing'}, and the pinned source is ${pristine.commit}`,
-      fix: 'Run "fireforge rebase" to move the queue onto what engine/ holds, or "fireforge download --force" to replace engine/ with the pin.',
+      fix: 'Run "fireforge download --force" to replace engine/ with the pin.',
     };
   }
   return { status: 'ok', detail: `engine/ is a checkout of ${pinKey(project.config.firefox)}` };
@@ -84,6 +79,7 @@ async function deployment(project: PatchProject): Promise<Answer> {
   const status = await deploymentStatus(project, {
     engineDir: project.paths.engine,
     stateDir: project.paths.stateDir,
+    checkout: undefined,
   });
   const stale = status.components.filter((component) => component.status !== 'current');
   return stale.length === 0
@@ -113,47 +109,15 @@ async function mergeDriver(project: SourceProject): Promise<Answer> {
       fix: install,
     };
   }
-  // What git would run is judged, not that a setting exists: a driver whose program is gone
-  // fails every merge it is asked for, and git then reports each file as a conflict.
-  const problems: { status: 'warn' | 'fail'; detail: string; fix: string }[] = [];
+  // A driver whose program is gone fails every merge, which git reports as a conflict per file.
   if (driver !== mergeDriverCommand(project)) {
-    const missing = await missingDriverProgram(driver);
-    problems.push({
-      status: missing === undefined ? 'warn' : 'fail',
-      detail:
-        `merge.${MERGE_DRIVER}.driver is not the command this FireForge configures` +
-        (missing === undefined ? '' : ` and runs ${missing}, which does not exist`) +
-        `: ${driver}`,
+    return {
+      status: 'fail',
+      detail: `merge.${MERGE_DRIVER}.driver is not the command this FireForge configures: ${driver}`,
       fix: install,
-    });
+    };
   }
-  for (const stale of await staleMergeDrivers(project)) {
-    const used =
-      stale.usedBy.length === 0 ? 'no worktree names it' : `named by ${stale.usedBy.join(', ')}`;
-    if (stale.missing !== undefined) {
-      problems.push({
-        status: 'fail',
-        detail: `merge.${stale.name}.driver runs ${stale.missing}, which does not exist (${used})`,
-        fix: `${install.slice(0, -1)}, which removes it; update any .gitattributes still naming it to merge=${MERGE_DRIVER}.`,
-      });
-    } else {
-      problems.push({
-        status: 'warn',
-        detail: `merge.${stale.name}.driver is a FireForge driver this version does not configure (${used}): ${stale.command}`,
-        fix:
-          stale.usedBy.length === 0
-            ? `${install.slice(0, -1)}, which removes it.`
-            : `Update .gitattributes in those checkouts to merge=${MERGE_DRIVER}, then run "fireforge merge-driver install", which removes it.`,
-      });
-    }
-  }
-  if (problems.length === 0) return { status: 'ok', detail: 'Configured' };
-  const worst = problems.find((problem) => problem.status === 'fail') ?? problems[0];
-  return {
-    status: worst?.status ?? 'warn',
-    detail: problems.map((problem) => problem.detail).join('; '),
-    fix: worst?.fix ?? install,
-  };
+  return { status: 'ok', detail: 'Configured' };
 }
 
 async function pool(project: SourceProject, pristine: Pristine): Promise<Answer> {
@@ -167,7 +131,7 @@ async function pool(project: SourceProject, pristine: Pristine): Promise<Answer>
       : {
           status: 'warn' as const,
           detail: `this FireForge cannot read the record of ${unreadable.map((workspace) => `"${workspace.name}"`).join(', ')} and uses none of them (${unreadable[0]?.reason ?? ''})`,
-          fix: 'Another FireForge version probably wrote it: use the same version in every checkout on this host. "fireforge workspace remove <name>" deletes such a workspace, "fireforge workspace repair <name>" keeps its build and drops what this version cannot read.',
+          fix: 'Another FireForge version probably wrote it: use the same version in every checkout on this host. "fireforge workspace remove <name>" deletes such a workspace.',
         };
   if (workspaces.length === 0) {
     return skipped ?? { status: 'ok', detail: `None on ${key} yet; the first build creates one` };

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -77,6 +78,29 @@ describe('otherRuns', () => {
       await gate.release();
       await test.release();
     }
+  });
+
+  it('counts a run from a test copy, whose workspace another command may hold', async () => {
+    const { host } = await makeEngineProject(dir(), { source: true });
+    await mkdir(join(host.copies, '1'), { recursive: true });
+    const lock = await acquireLock(join(host.locks, 'copy-1'), {
+      groups: false,
+      info: { checkout: '/work/other', command: 'test', workspace: 'w3' },
+    });
+    const run = {
+      pid: process.pid,
+      command: 'test',
+      workspace: 'w3 (copy)',
+      checkout: '/work/other',
+    };
+    try {
+      expect(await runningTests(host)).toEqual([]);
+      expect(await runningTests(host, 1)).toEqual([run]);
+      expect(await otherRuns(host, 1)).toEqual([run]);
+    } finally {
+      await lock.release();
+    }
+    expect(await runningTests(host, 1)).toEqual([]);
   });
 
   it('names every workspace a gate holds for its lanes or its controls', async () => {

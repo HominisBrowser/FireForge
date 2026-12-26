@@ -169,7 +169,6 @@ describe('the quality helpers in a source-mode project', () => {
     const project = await makeSourceProject(dir(), {
       files: {
         'furnace.json': JSON.stringify({
-          componentPrefix: 'moz-',
           custom: {
             'moz-thing': {
               description: 'A thing',

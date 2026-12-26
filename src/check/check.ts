@@ -8,8 +8,9 @@
  *
  * Steps that work in an engine (typecheck, component validation, an extra
  * step declaring `engine`) share one workspace for the whole check, taken
- * when the first of them starts. Steps run side by side unless one is
- * ordered after another.
+ * when the first of them starts. A patch-mode engine is taken before any
+ * step, and every step reads under that one hold. Steps run side by side
+ * unless one is ordered after another.
  */
 import { join } from 'node:path';
 
@@ -17,6 +18,7 @@ import { usageError } from '../cli/command.js';
 import { CHECK_STEPS, type CheckExtraStep, type CheckStep } from '../config/schema/sections.js';
 import type { Workspace } from '../engine/workspace.js';
 import { loadFurnaceConfig } from '../furnace/config.js';
+import { type DeploymentResult, hasDeployment, isUndeployable } from '../furnace/deploy.js';
 import { validateComponents, validationPasses } from '../furnace/validate.js';
 import { git } from '../git/run.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
@@ -30,24 +32,20 @@ import { formatDuration } from '../kernel/time.js';
 import { lintReportJson, lintVerdict, renderLintReport } from '../lint/report.js';
 import type { Finding } from '../lint/rule.js';
 import { runLint } from '../lint/run.js';
-import {
-  lintSubject,
-  ownedChanges,
-  type OwnedFiles,
-  ownedFiles,
-  typeCacheDir,
-} from '../mode/changes.js';
+import { lintSubject, ownedChanges, ownedFiles, typeCacheDir } from '../mode/changes.js';
 import { status, verify } from '../mode/report.js';
 import { trackedFiles } from '../mode/tracked.js';
 import {
   deployComponents,
+  furnaceWorkspace,
   requireCurrentTyping,
   withOwnedRead,
+  withWorkspace,
   withWorkspaceOnDemand,
 } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
-import { lintTokens, measureCoverage } from '../tokens/lint.js';
-import { type TokenSettings, tokenSettings } from '../tokens/model.js';
+import { lintTokens } from '../tokens/lint.js';
+import { tokenSettings } from '../tokens/model.js';
 import { renderTypecheckReport, runTypecheck, typecheckVerdict } from '../typecheck/typecheck.js';
 import { type CheckLogs, checkLogs } from './checkLogs.js';
 import { judgeControls } from './controls.js';
@@ -56,7 +54,7 @@ import { attributeLoad, hostLoad, renderLoad } from './load.js';
 
 /** Steps in flight at once. Most are bound by one thread or one disk, so more buys nothing. */
 const CONCURRENCY = 4;
-/** What a lease reports when its workspace holds what a killed command left and it could not undo it. */
+/** What preparing a workspace reports when it holds what a killed command left and that cannot be undone. */
 const UNPREPARED = new Set([
   'journal-conflict',
   'journal-busy',
@@ -71,7 +69,10 @@ const OUTPUT_TAIL = 30;
 export interface StepResult {
   name: string;
   kind: 'builtin' | 'extra';
-  /** `inconclusive`: the step ended on its timeout while the host was overloaded, which says nothing about the project. */
+  /**
+   * `inconclusive`: the step said nothing about the project. It ended on its timeout while the host
+   * was overloaded, exited 14, or its output could not be read whole.
+   */
   status: 'pass' | 'fail' | 'inconclusive' | 'skipped';
   /** One line: the counts of a judged step, the refusal of a failed one, why a skipped one did not run. */
   detail: string;
@@ -80,7 +81,7 @@ export interface StepResult {
   skipped?: 'config' | 'unavailable';
   /** What a failed step reported, for a person: all of it, but for an extra step, whose last lines. */
   output: string[];
-  /** The file holding the whole output of a failed or inconclusive step that reported any. */
+  /** The file holding the whole output of a step that reported any; a built-in step has it only when it did not pass. */
   log?: string;
 }
 
@@ -127,14 +128,18 @@ interface Step {
   name: string;
   kind: 'builtin' | 'extra';
   after: readonly string[];
-  run: () => Promise<Outcome>;
+  /** Whether it works in the engine with the components deployed. */
+  engine: (project: Project) => boolean | Promise<boolean>;
+  run: (shared: Shared) => Promise<Outcome>;
 }
 
 /** What the steps of one check share, each computed at most once. */
 interface Shared {
   project: Project;
-  /** Runs a read of the owned changes while nothing changes them (the shared engine lock in patch mode). */
+  /** Runs a read of the owned changes while nothing changes them (the engine held shared in patch mode). */
   read: <T>(body: () => Promise<T>) => Promise<T>;
+  /** The workspace, with whatever components are deployed there. */
+  workspace: () => Promise<Workspace>;
   /** The workspace, with the project's components deployed. */
   engine: () => Promise<Workspace>;
   /** Engine paths the project owns and still holds. */
@@ -254,10 +259,15 @@ async function typecheckStep({ project, engine, ownedFindings }: Shared): Promis
   };
 }
 
-async function furnaceStep({ project, engine }: Shared): Promise<Outcome> {
+async function furnaceStep({ project, workspace, engine }: Shared): Promise<Outcome> {
   if (!(await exists(project.paths.furnace))) return { unavailable: 'no furnace.json' };
+  const judged = await engine().catch((error: unknown) => {
+    // Components that cannot be deployed are what this step reports.
+    if (isUndeployable(error)) return workspace();
+    throw error;
+  });
   const report = await validateComponents(project, await trackedFiles(project), {
-    workspace: await engine(),
+    workspace: furnaceWorkspace(judged),
   });
   return {
     pass: validationPasses(report, project.config.check.maxWarnings?.furnace),
@@ -269,44 +279,16 @@ async function furnaceStep({ project, engine }: Shared): Promise<Outcome> {
 }
 
 /** Judges the token file with the project's conventions over the owned stylesheets, held still. */
-async function judgeTokens(
-  { project, read }: Shared,
-  judge: (owned: OwnedFiles, settings: TokenSettings) => Promise<Outcome>
-): Promise<Outcome> {
+async function tokenLintStep({ project, read }: Shared): Promise<Outcome> {
   const furnace = (await exists(project.paths.furnace))
     ? await loadFurnaceConfig(project)
     : undefined;
   const settings = tokenSettings(furnace, project.config.binaryName);
   return read(async () => {
     const owned = await ownedFiles(project);
-    return (await owned.read(settings.file)) === undefined
-      ? { unavailable: `the project has no token file (${settings.file})` }
-      : judge(owned, settings);
-  });
-}
-
-function tokenCoverageStep(shared: Shared): Promise<Outcome> {
-  return judgeTokens(shared, async (owned, settings) => {
-    const report = await measureCoverage(settings.file, owned, settings);
-    const floor = shared.project.config.check.minTokenCoverage;
-    const pass = floor === undefined || report.percent >= floor;
-    return {
-      pass,
-      detail: `coverage ${report.percent}%${pass ? '' : `, below ${String(floor)}%`}`,
-      output: pass
-        ? []
-        : report.files
-            .filter((file) => file.rawColors + file.unknownVars > 0)
-            .map(
-              (file) =>
-                `${file.file}  raw colors ${file.rawColors} | unknown variables ${file.unknownVars}`
-            ),
-    };
-  });
-}
-
-function tokenLintStep(shared: Shared): Promise<Outcome> {
-  return judgeTokens(shared, async (owned, settings) => {
+    if ((await owned.read(settings.file)) === undefined) {
+      return { unavailable: `the project has no token file (${settings.file})` };
+    }
     const { filesScanned, findings } = await lintTokens(settings.file, owned, settings);
     return {
       pass: findings.length === 0,
@@ -326,7 +308,7 @@ async function controlsStep({ project }: Shared): Promise<Outcome> {
   const { judged, findings, engine } = await judgeControls(project);
   const unread = engine
     ? ''
-    : '; hunks, tests and labels not judged: the engine this checkout builds cannot be read here';
+    : '; hunks and tests not judged: the engine this checkout builds cannot be read here';
   return {
     pass: findings.length === 0,
     detail: `${plural(judged, 'control')}, ${plural(findings.length, 'finding')}${unread}`,
@@ -334,16 +316,23 @@ async function controlsStep({ project }: Shared): Promise<Outcome> {
   };
 }
 
+/** Whether the project has components, or the engine still holds some to take away. */
+const hasComponents = async (project: Project): Promise<boolean> =>
+  (await exists(project.paths.furnace)) || (await hasDeployment(project.paths));
+
 const BUILTIN: Readonly<
-  Record<CheckStep, { after?: readonly CheckStep[]; run: (shared: Shared) => Promise<Outcome> }>
+  Record<CheckStep, Pick<Step, 'run'> & Partial<Pick<Step, 'after' | 'engine'>>>
 > = {
   status: { run: statusStep },
   verify: { run: verifyStep },
   lint: { run: lintStep },
   // Both type passes write one result cache.
-  typecheck: { after: ['lint'], run: typecheckStep },
-  'furnace-validate': { run: furnaceStep },
-  'token-coverage': { run: tokenCoverageStep },
+  typecheck: {
+    after: ['lint'],
+    engine: (project) => project.config.typecheck !== undefined,
+    run: typecheckStep,
+  },
+  'furnace-validate': { engine: hasComponents, run: furnaceStep },
   'token-lint': { run: tokenLintStep },
   controls: { run: controlsStep },
 };
@@ -408,7 +397,6 @@ async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome>
 /** The steps the invocation selected, and the rows of those it left out by name. */
 function selectSteps(
   project: Project,
-  shared: Shared,
   options: CheckOptions
 ): { steps: Step[]; excluded: StepResult[] } {
   const extras = project.config.check.extraSteps ?? [];
@@ -417,13 +405,15 @@ function selectSteps(
       name,
       kind: 'builtin',
       after: BUILTIN[name].after ?? [],
-      run: () => BUILTIN[name].run(shared),
+      engine: BUILTIN[name].engine ?? (() => false),
+      run: BUILTIN[name].run,
     })),
     ...extras.map((step): Step => ({
       name: step.name,
       kind: 'extra',
       after: step.after ?? [],
-      run: () => extraStep(shared, step),
+      engine: () => step.engine,
+      run: (shared) => extraStep(shared, step),
     })),
   ];
   const known = new Set(all.map((step) => step.name));
@@ -482,12 +472,13 @@ async function withLog(result: StepResult, logs: CheckLogs, full?: string): Prom
   return log === undefined ? result : { ...result, log };
 }
 
-async function runStep(step: Step, logs: CheckLogs, project: Project): Promise<StepResult> {
+async function runStep(step: Step, logs: CheckLogs, shared: Shared): Promise<StepResult> {
+  const { project } = shared;
   const startedAt = Date.now();
   const startLoad = sampleLoad();
   const base = { name: step.name, kind: step.kind };
   try {
-    const outcome = await step.run();
+    const outcome = await step.run(shared);
     const durationMs = Date.now() - startedAt;
     if ('unavailable' in outcome) {
       return {
@@ -565,7 +556,7 @@ async function runStep(step: Step, logs: CheckLogs, project: Project): Promise<S
 async function runSteps(
   steps: readonly Step[],
   logs: CheckLogs,
-  project: Project,
+  shared: Shared,
   done: (result: StepResult) => void
 ): Promise<StepResult[]> {
   const selected = new Set(steps.map((step) => step.name));
@@ -583,7 +574,7 @@ async function runSteps(
       if (idx < 0) break;
       const [step] = pending.splice(idx, 1);
       if (step === undefined) break;
-      const task = runStep(step, logs, project)
+      const task = runStep(step, logs, shared)
         .then(
           (result) => {
             finished.set(result.name, result);
@@ -609,6 +600,28 @@ async function runSteps(
   return steps.flatMap((step) => finished.get(step.name) ?? []);
 }
 
+async function usesEngine(project: Project, steps: readonly Step[]): Promise<boolean> {
+  for (const step of steps) if (await step.engine(project)) return true;
+  return false;
+}
+
+/**
+ * Brings the components of a patch-mode engine in line before the check shares
+ * it with other commands. Only a deployment that changes the engine takes it
+ * for itself, so checks with nothing to deploy run side by side.
+ */
+async function deployAlone(
+  project: Project,
+  wait: { command: string; waitMs: number | undefined }
+): Promise<void> {
+  if (!(await hasComponents(project))) return;
+  const deploy = (dryRun: boolean): Promise<DeploymentResult> =>
+    withWorkspace(project, { ...wait, write: !dryRun }, (engine) =>
+      deployComponents(engine, { dryRun, waitMs: wait.waitMs })
+    );
+  if ((await deploy(true)).changed) await deploy(false);
+}
+
 /**
  * Runs the composed static check.
  *
@@ -621,18 +634,30 @@ async function runSteps(
  */
 export async function runCheck(project: Project, options: CheckOptions = {}): Promise<CheckReport> {
   const startedAt = Date.now();
+  const { held } = options;
+  const { steps, excluded } = selectSteps(project, options);
+  // The check takes a patch-mode engine itself, beside other commands that read it.
+  const sharesEngine = held === undefined && project.mode === 'patches';
   const body = async (workspace: () => Promise<Workspace>): Promise<CheckReport> => {
-    // A caller holding the workspace (the gate) already keeps the owned changes still.
-    const read = <R>(run: () => Promise<R>): Promise<R> =>
-      options.held === undefined
-        ? withOwnedRead(project, { command: 'check', waitMs: options.waitMs }, run)
-        : run();
+    const holdsEngine = sharesEngine && (await usesEngine(project, steps));
+    const wait = { command: 'check', waitMs: options.waitMs };
     const shared: Shared = {
       project,
-      read,
+      // Whoever holds the workspace, a caller (the gate) or this check, keeps the owned changes still. One
+      // more hold of a patch-mode engine would wait behind a writer that itself waits for that one.
+      read: (run) =>
+        held !== undefined || holdsEngine ? run() : withOwnedRead(project, wait, run),
+      workspace,
       engine: once(async () => {
-        const leased = await workspace().catch((error: unknown) => {
-          // A workspace that holds what a killed command left, and that the lease could not undo, judged nothing of the project.
+        try {
+          if (sharesEngine) await deployAlone(project, wait);
+          const leased = await workspace();
+          if (!sharesEngine && (held === undefined || project.mode === 'patches')) {
+            await deployComponents(leased, { waitMs: options.waitMs });
+          }
+          return leased;
+        } catch (error: unknown) {
+          // A workspace that holds what a killed command left, and that could not be put right, judged nothing of the project.
           if (error instanceof FireForgeError && UNPREPARED.has(error.code)) {
             throw new FireForgeError(error.code, error.message, {
               exitCode: ExitCode.INCONCLUSIVE,
@@ -641,25 +666,27 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
             });
           }
           throw error;
-        });
-        if (options.held === undefined || project.mode === 'patches') {
-          await deployComponents(leased, { waitMs: options.waitMs });
         }
-        return leased;
       }),
       ownedPaths: once(async () =>
-        (await read(() => ownedChanges(project)))
+        (await shared.read(() => ownedChanges(project)))
           .net()
           .filter((change) => change.kind !== 'delete')
           .map((change) => change.path)
       ),
     };
-    const { steps, excluded } = selectSteps(project, shared, options);
     const width = rowWidth([...steps, ...excluded]);
     const report = (result: StepResult): void =>
       options.onStep?.(renderStep(result, width, options.verbose === true));
     for (const row of excluded) report(row);
-    const results = [...(await runSteps(steps, checkLogs(project), project, report)), ...excluded];
+    if (holdsEngine) {
+      await shared.engine().catch((error: unknown) => {
+        // Components that cannot be deployed are what the steps that work with them report.
+        if (!isUndeployable(error)) throw error;
+      });
+      await workspace();
+    }
+    const results = [...(await runSteps(steps, checkLogs(project), shared, report)), ...excluded];
     const order = new Map(
       [...CHECK_STEPS, ...(project.config.check.extraSteps ?? []).map((step) => step.name)].map(
         (name, index) => [name, index]
@@ -681,9 +708,8 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
       durationMs: Date.now() - startedAt,
     };
   };
-  const { held } = options;
   if (held !== undefined) return body(() => Promise.resolve(held));
-  // Every step only reads the engine; one that needs it takes it shared when it starts.
+  // Every step only reads the engine, so a patch-mode one is taken shared.
   return withWorkspaceOnDemand(
     project,
     {
@@ -692,6 +718,7 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
       workspace: options.workspace,
       write: false,
       needs: 'source',
+      deploy: false,
     },
     body
   );

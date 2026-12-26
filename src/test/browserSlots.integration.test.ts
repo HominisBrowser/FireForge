@@ -115,7 +115,7 @@ describe('the browser slots of a host under test runs', () => {
     let beside: unknown;
     const quiet = await withQuiet(
       one.project.host,
-      { mode: 'exclusive', waitMs: 0, info: { command: 'gate', entry: 'lane:calm' } },
+      { waitMs: 0, info: { command: 'gate', entry: 'lane:calm' } },
       async () => {
         // Two browsers at once on a host of two slots: the quiet run uses both while locking out other commands.
         const result = await runRequest(one, { paths: [FORK], browsers: 2 }, { waitMs: 0 });

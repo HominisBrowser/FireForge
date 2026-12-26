@@ -19,9 +19,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
 import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli, startCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import type { MachScript } from '../testing/firefox.js';
 import { commitAll, git } from '../testing/git.js';
 import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -81,9 +83,12 @@ const recorded = async (
  * A source project whose first commit is verified, and two worktrees of it:
  * `a` one commit ahead with a tool change, so its gate runs the lane that
  * holds until told to go and then lane b; `b` one commit ahead with a
- * document only, so its gate runs the check alone.
+ * document only, so its gate runs the check alone. `harness` adds to what the
+ * harness of that lane does.
  */
-async function twoWorktrees(options: { parent?: boolean } = {}): Promise<{
+async function twoWorktrees(
+  options: { parent?: boolean; harness?: Partial<MachScript> } = {}
+): Promise<{
   verified: string;
   a: { root: string; commit: string; lane: string };
   b: { root: string; commit: string };
@@ -92,7 +97,7 @@ async function twoWorktrees(options: { parent?: boolean } = {}): Promise<{
   await seedPristine(host(), {
     ...TEST_ENGINE_FILES,
     '.mach-state/script-mochitest.json': JSON.stringify({
-      byArg: { [A]: harnessScript([A]), [B]: harnessScript([B]) },
+      byArg: { [A]: { ...harnessScript([A]), ...options.harness }, [B]: harnessScript([B]) },
     }),
   });
   const hold = {
@@ -332,14 +337,28 @@ describe('fireforge gate from two worktrees of one repository', () => {
 
   // A process killed outright is a POSIX signal; Windows ends a process another way, which this does not model.
   it.skipIf(process.platform === 'win32')(
-    'lets the next gate take the turn a gate killed with SIGKILL still held',
+    'lets the next gate take the turn of a gate killed with SIGKILL while the harness it left still runs',
     async () => {
-      const { a, b } = await twoWorktrees();
+      const ready = join(dir(), 'harness-ready');
+      const go = join(dir(), 'harness-go');
+      const { a, b, turn } = await twoWorktrees({
+        harness: { writes: { [ready]: 'ready' }, waitFor: go },
+      });
+      const leased = async (): Promise<boolean[]> =>
+        (
+          json(await cli(b.root, 'workspace', 'list', '--json')) as {
+            workspaces: { leased: boolean }[];
+          }
+        ).workspaces.map((workspace) => workspace.leased);
       const child = startCli(['gate'], { cwd: a.root, env: { FIREFORGE_HOME: host().root } });
       try {
-        await waitUntil(() => exists(join(a.lane, 'ready')), 'the killed gate to reach its lane');
+        await waitUntil(() => exists(ready), 'the killed gate to start its harness');
         child.kill('SIGKILL');
         await child.result;
+        // The harness is still at work: the workspace it runs in stays leased, and nothing else does.
+        expect(await leased()).toEqual([true]);
+        expect((await readLockStatus(turn)).holders).toEqual([]);
+        expect((await readLockStatus(join(host().locks, 'landing'))).holders).toEqual([]);
         const next = await cli(b.root, 'gate', '--wait-lock', '0', '--json');
         expect(next.stderr).not.toContain('is running from');
         expect(next.exitCode).toBe(ExitCode.SUCCESS);
@@ -347,8 +366,44 @@ describe('fireforge gate from two worktrees of one repository', () => {
         expect(await refAt(b.root)).toBe(b.commit);
       } finally {
         child.kill('SIGKILL');
-        // The killed gate's validator outlives it; let it end.
+        await writeFile(go, '');
+        await waitUntil(async () => !(await leased()).includes(true), 'the harness to end');
+      }
+    },
+    180_000
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'gates again after a gate killed with SIGKILL whose harness left a server running, and ends the server',
+    async () => {
+      const go = join(dir(), 'harness-go');
+      const pidFile = join(dir(), 'server.pid');
+      const serve =
+        'if (!require("node:fs").existsSync(process.argv[1])) {' +
+        'require("node:fs").writeFileSync(process.argv[1], String(process.pid));' +
+        'setInterval(() => {}, 1000); }';
+      const { a } = await twoWorktrees({
+        harness: { helper: [process.execPath, '-e', serve, pidFile], waitFor: go },
+      });
+      const child = startCli(['gate'], { cwd: a.root, env: { FIREFORGE_HOME: host().root } });
+      try {
+        await waitUntil(() => exists(pidFile), 'the killed gate to start its harness');
+        const server = Number(await readFile(pidFile, 'utf8'));
+        child.kill('SIGKILL');
+        await child.result;
+        await writeFile(go, '');
+        const again = cli(a.root, 'gate', '--wait-lock', '30', '--json');
+        await Promise.race([again, waitUntil(() => exists(join(a.lane, 'ready')), 'its lane')]);
         await writeFile(join(a.lane, 'go'), '');
+        const next = await again;
+        expect(next.stderr).toContain('an earlier test run of this workspace left behind');
+        expect(next.exitCode).toBe(ExitCode.SUCCESS);
+        expect(isProcessAlive(server)).toBe(false);
+      } finally {
+        child.kill('SIGKILL');
+        await writeFile(go, '');
+        const left = Number(await readFile(pidFile, 'utf8').catch(() => '0'));
+        if (left > 0 && isProcessAlive(left)) process.kill(left, 'SIGKILL');
       }
     },
     180_000

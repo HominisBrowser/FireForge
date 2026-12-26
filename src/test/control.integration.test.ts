@@ -9,8 +9,10 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { readHostLocks } from '../engine/hostLocks.js';
 import type { Workspace } from '../engine/workspace.js';
 import { diskReader } from '../kernel/disk.js';
+import { acquireLock } from '../kernel/lock.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { readMachLog, scriptMach } from '../testing/firefox.js';
 import {
@@ -19,7 +21,8 @@ import {
   TEST_PATHS,
   writeScriptMutation,
 } from '../testing/harness.js';
-import { useTempDir } from '../testing/temp.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { controlSession, proveBaselines, runControl, settleControls } from './control.js';
 import { planTests } from './plan.js';
 import { runTests } from './run.js';
@@ -154,6 +157,33 @@ describe('controls through a session', () => {
     expect(await settleControls(ws, session)).toBe('done');
     expect(await count(ws, 'build')).toBe(builds + 1);
   });
+
+  it('owes no build once a run finds the build fresh after a control that ended before its build', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: { [A]: harnessScript([A]), [B]: harnessScript([B], { [B]: 'boom' }) },
+    });
+    const added = join(dir(), 'added.diff');
+    await writeFile(
+      added,
+      ['--- /dev/null', '+++ b/dom/base/Thing.cpp', '@@ -0,0 +1 @@', '+int thing;', ''].join('\n')
+    );
+    const planA = await planTests(ws.engineDir, { paths: [A] });
+    const planB = await planTests(ws.engineDir, { paths: [B] });
+    const session = controlSession();
+    // The mutation needs a compile, which waits for the quiet lock another command holds.
+    const quiet = await acquireLock(join(ws.project.host.locks, 'quiet'));
+    await expect(
+      runControl(ws, planA, { diff: added, expect: ['x'] }, { waitMs: 50 }, session)
+    ).rejects.toMatchObject({ code: 'lock-timeout' });
+    await quiet.release();
+    expect(session.restoreOwed).toBe(true);
+
+    const next = await runControl(ws, planB, { diff: added, expect: ['x'] }, {}, session);
+    expect(next.outcome).toBe('baseline-red');
+    expect(next.baseline?.built).toBeUndefined();
+    expect(session.restoreOwed).toBe(false);
+  });
 });
 
 describe('a control diff in the forms tools write it', () => {
@@ -199,6 +229,37 @@ describe('a control diff in the forms tools write it', () => {
       message: expect.stringContaining('names no file to change') as string,
       hint: expect.stringContaining('engine-relative') as string,
     });
+  });
+});
+
+describe('an engine edited while the build of the unmutated run waits', () => {
+  it('is what the mutation is made from: a diff that no longer fits it is refused, and the edit stays', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const diff = join(dir(), 'control.diff');
+    await writeFile(diff, uiDiff('mutated'));
+    const plan = await planTests(ws.engineDir, { paths: [A] });
+    // A compile, which waits for the quiet lock another command holds.
+    await writeTree(ws.engineDir, { 'dom/base/Thing.cpp': 'int thing;\n' });
+    const quiet = await acquireLock(join(ws.project.host.locks, 'quiet'));
+    const control = runControl(ws, plan, { diff, expect: ['x'] }, { build: true, waitMs: 30_000 });
+    const edited = 'export const browserTitle = "edited";\n';
+    try {
+      await waitUntil(
+        async () => (await readHostLocks(ws.project.host)).quiet.waiting === 1,
+        'the build to wait for the quiet lock'
+      );
+      await writeTree(ws.engineDir, { [BROWSER_JS]: edited });
+    } finally {
+      await quiet.release();
+    }
+    await expect(control).rejects.toMatchObject({
+      code: 'negative-control',
+      message: expect.stringContaining(`does not apply to ${BROWSER_JS}`) as string,
+    });
+    // The tests ran on the edited engine, and never with the mutation.
+    expect(await count(ws, 'mochitest')).toBe(1);
+    expect(await readFile(join(ws.engineDir, BROWSER_JS), 'utf8')).toBe(edited);
   });
 });
 
@@ -262,6 +323,33 @@ describe('what a control reports and when it holds back', () => {
     await expect(
       runControl(ws, plan, { diff, expect: ['the guard holds'], allow: ['the guard holds'] })
     ).rejects.toThrow(/either expected or allowed, not both: "the guard holds"/);
+  });
+
+  it('cannot judge a mutated run of which a part never started, whatever else is red', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: { [A]: harnessScript([A]), [B]: harnessScript([B]) },
+    });
+    const plan = await planTests(ws.engineDir, { paths: [A, B] });
+    const server = 'RuntimeError: could not start server on port 8888';
+    const addOn = 'Could not install Add-on: ERROR_FILE_ACCESS: undefined';
+    const red = harnessScript([A], { [A]: 'the guard holds' });
+    // The harness starts a server for each manifest, so one can fail behind the red.
+    const behind = { ...red, stdout: [` 0:01.00 TEST_START: ${A}`, server] };
+    for (const [line, first, second] of [
+      [server, red, { stdout: [server], exit: 1 }],
+      [addOn, red, { stdout: [addOn], exit: 1 }],
+      [server, behind, harnessScript([B])],
+    ] as const) {
+      const diff = join(dir(), 'control.diff');
+      const after = { byArg: { [A]: first, [B]: second } };
+      await writeScriptMutation(ws.engineDir, 'mochitest', after, diff);
+      const result = await runControl(ws, plan, { diff, expect: ['the guard holds'] });
+      expect(result.mutated?.reason).toBe('test-failures');
+      expect(result.outcome).toBe('inconclusive');
+      expect(result.why).toContain(line);
+      expect(controlReport(result).failure).toMatchObject({ exitCode: 14 });
+    }
   });
 
   it('applies no mutation while the volume is below the floor, and ends inconclusive', async () => {

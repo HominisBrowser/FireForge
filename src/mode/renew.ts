@@ -17,11 +17,10 @@ import {
   removeOldWorkspaces,
 } from '../engine/poolRenew.js';
 import { findPristine } from '../engine/pristine.js';
-import { unaccountedByDeployment } from '../furnace/deploy.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { formatDuration } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
-import { unaccountedByLedger } from '../source/materialize.js';
+import { unaccounted } from './foreign.js';
 import { buildNewWorkspace } from './workspace.js';
 
 /**
@@ -31,12 +30,9 @@ import { buildNewWorkspace } from './workspace.js';
  * when every changed engine path is one of these. Loading this module
  * registers the judgement with the pool.
  */
-explainEngineChangesWith(async (workspace, paths) => {
-  const target = { engineDir: workspace.engineDir, stateDir: workspace.dir };
-  const left = new Set(await unaccountedByLedger(target, paths));
-  const deployed = await unaccountedByDeployment(target, paths);
-  return deployed.filter((path) => left.has(path));
-});
+explainEngineChangesWith((workspace, paths) =>
+  unaccounted({ engineDir: workspace.engineDir, stateDir: workspace.dir }, paths)
+);
 
 /** How {@link renewWorkspaces} works. */
 export interface RenewOptions {
@@ -85,9 +81,17 @@ const kindOf = (workspace: PoolWorkspace): string =>
 /** Refusals of `workspace add` that mean the host allows no further workspace, not that something broke. */
 const LIMITS = new Set(['workspace-limit', 'disk-low', 'workspace-exists']);
 
+/** What brings back the replacements a failure left out, or undefined when none is due. */
+function stillDue(replaced: readonly PoolWorkspace[]): string | undefined {
+  const names = replaced.map((workspace) => workspace.name);
+  return names.length === 0
+    ? undefined
+    : `Not created yet: ${names.join(', ')}; add each with "fireforge workspace add <name> --build".`;
+}
+
 /**
- * Creates and builds the replacements, one after another. A build that
- * fails stops the rest and names what is still to be added.
+ * Creates and builds the replacements, one after another. A creation or a
+ * build that fails stops the rest and names what is still to be added.
  */
 async function replace(
   project: Project,
@@ -106,7 +110,14 @@ async function replace(
         waitMs: options.waitMs,
       });
     } catch (error: unknown) {
-      if (!(error instanceof FireForgeError) || !LIMITS.has(error.code)) throw error;
+      if (!(error instanceof FireForgeError)) throw error;
+      if (!LIMITS.has(error.code)) {
+        throw new FireForgeError(error.code, error.message, {
+          exitCode: error.exitCode,
+          hint: [error.hint, stillDue(replaced.slice(index))].filter(Boolean).join(' '),
+          cause: error,
+        });
+      }
       report.notCreated.push({ name: old.name, reason: error.message });
       say(`Not created "${old.name}": ${error.message}.`);
       continue;
@@ -117,15 +128,10 @@ async function replace(
       say(`It needs a full build: "fireforge build --workspace ${created.name}".`);
       continue;
     }
-    const rest = replaced.slice(index + 1).map((workspace) => workspace.name);
     const built = await buildNewWorkspace(project, created.name, {
       command: 'workspace renew',
       waitMs: options.waitMs,
-      ...(rest.length === 0
-        ? {}
-        : {
-            after: `Not created yet: ${rest.join(', ')}; add each with "fireforge workspace add <name> --build".`,
-          }),
+      after: stillDue(replaced.slice(index + 1)),
     });
     report.created.push({
       name: created.name,

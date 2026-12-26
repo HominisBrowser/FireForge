@@ -15,7 +15,7 @@ import {
   type GateLane,
   LANE_PLACEHOLDER,
 } from '../config/schema/gate.js';
-import { readHostConfig, withQuiet } from '../engine/hostLocks.js';
+import { withQuiet } from '../engine/hostLocks.js';
 import { runBrowser } from '../engine/run.js';
 import type { Workspace } from '../engine/workspace.js';
 import { copyFile, ensureDir, exists, move, readTextIfExists, remove } from '../kernel/fs.js';
@@ -24,7 +24,12 @@ import type { InTurn } from '../kernel/turns.js';
 import type { EngineReader } from '../lint/rule.js';
 import { checkoutEngine, mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
-import { type ControlSession, greenDispatches, runControl } from '../test/control.js';
+import {
+  type ControlSession,
+  greenDispatches,
+  type GreenRun,
+  runControl,
+} from '../test/control.js';
 import { preflightControl } from '../test/controlDiff.js';
 import { type ControlRun, type ControlRunInput, recordControlRun } from '../test/controlRecord.js';
 import { readTestDurations } from '../test/durations.js';
@@ -36,7 +41,7 @@ import {
   runGtestControl,
 } from '../test/gtest.js';
 import { runValidator, type Validated } from '../test/host.js';
-import { type PlannedDispatch, planTests, type TestPlan, type TestRequest } from '../test/plan.js';
+import { planDispatches, planTests, type TestPlan, type TestRequest } from '../test/plan.js';
 import { describeLostPref, lostPrefs } from '../test/prefPins.js';
 import {
   buildIdentity,
@@ -45,31 +50,27 @@ import {
   holdsPortsExclusively,
   lastFailure,
   runTests,
+  skippedFiles,
   type TestRunResult,
 } from '../test/run.js';
+import { copyRefusal } from '../test/testCopy.js';
 import { controlReport, runReport, writeResults } from '../test/verdict.js';
-import { recordGreen } from './gateBaselines.js';
-import { recoverFlakyLane } from './gateFlakes.js';
+import { recordGreens } from './gateBaselines.js';
+import { excuseReds, type RerunBudget } from './gateFlakes.js';
 import { compareLaneScenes, compareRedLaneScenes, scenesDir, sceneSuffix } from './gateScenes.js';
 import type { PeakLoad } from './hostLoad.js';
 import type { Failed } from './hostWatch.js';
 import { type ControlWay, controlWay } from './proofs.js';
 import { type Blocked, type GateEntry, type RunRecorder } from './record.js';
 
-/** What the entries of one gate take turns in, whichever workspaces they run in. */
+/** What the entries of one gate share, whichever workspaces they run in. */
 export interface Turns {
   /** The validators: they run one at a time, so no two read or write the same scratch path at once. */
   validator: InTurn;
   /** The runs that need the host's ports as they are: they follow each other before a host lock is asked. */
   ports: InTurn;
-}
-
-/** Collects passing overlay control runs to commit atomically once the worker verifies its engine tree. */
-export interface ControlWaveBatch {
-  /** Queues a passing overlay control run for batched recording at wave verification. */
-  deferRecord: (input: ControlRunInput, onRecorded?: (run: ControlRun) => void) => void;
-  /** Marks an entry ID whose gate pass should be persisted only after wave verification. */
-  markProvisional: (id: string) => void;
+  /** How many red test files of its lanes the gate may still run again. */
+  reruns: RerunBudget;
 }
 
 /** What the entries of one run share. */
@@ -110,19 +111,18 @@ export interface RunContext {
    * quiet entry measures a host the check keeps busy.
    */
   afterCheck?: ((who: string) => Promise<GateEntry | undefined>) | undefined;
-  /**
-   * In a workspace other than the gate's own: the engine tree the gate's own
-   * workspace holds after its build, which a control must have run against.
-   */
+  /** The engine tree the gate's own workspace holds after its build, which a control must have run against. */
   reference?: string | undefined;
   /** Reads the highest mid-entry host load observed so far during this entry. */
   peakLoad?: (() => PeakLoad | undefined) | undefined;
-  /** Defers recording of passing overlay controls until the worker verifies its engine tree. */
-  waveBatch?: ControlWaveBatch | undefined;
   /** Optional scene baseline override (commit or directory) for feedback `--lane` runs. */
   against?: string | undefined;
   /** Optional multi-workspace chunk pool so idle wave workspaces can help run chunks of a split lane. */
   chunkWorkspaces?: ChunkWorkspacePool | undefined;
+  /** The browser slots of the host (`browserSlots` of `host.json`), when it sets them. */
+  browserSlots?: number | undefined;
+  /** Hears that a browser of a lane has its slot of the host. */
+  onBrowser?: (() => void) | undefined;
 }
 
 /** How one declared entry came out. */
@@ -131,8 +131,6 @@ export interface Judged {
   detail: string;
   /** Set on a red that says nothing about the commit. */
   blocked?: Blocked | undefined;
-  /** True when a passing overlay control awaits wave-end engine-tree verification before persistence. */
-  provisional?: boolean | undefined;
   /** A negative control's outcome. */
   control?: GateEntry['control'];
   /** Where the green of a control's unmutated tests came from. */
@@ -141,7 +139,7 @@ export interface Judged {
   via?: GateEntry['via'];
   /** What a lane's scenes came to. */
   scenes?: GateEntry['scenes'];
-  /** Untouched test files that failed under high host load (> 2x CPUs) and passed in isolation. */
+  /** The red test files a lane passed with, as they were green when run by themselves. */
   flaky?: readonly string[] | undefined;
   /** What a validator that rejected the run's output found. */
   findings?: readonly string[] | undefined;
@@ -182,30 +180,25 @@ export interface Declared {
    * (may exceed per-workspace `gate.browsers` when multiple workspaces run).
    */
   spreadBrowsers?: number | undefined;
-  /** For a control: true when statically known to require engine mutation rather than an app-bundle overlay. */
-  engineOnly?: (() => Promise<boolean>) | undefined;
+  /**
+   * For a lane or a stress run: plans it in the workspace, writing into
+   * `artifacts`, before it runs there or from a test copy of the workspace's
+   * build. The copy holds the planned tests alone, so nothing is planned there.
+   */
+  fromCopy?: (
+    workspace: Workspace,
+    artifacts: string,
+    browserSlots?: number
+  ) => Promise<CopiedLane>;
 }
 
-/** Paths that can never travel via a symlinked app-bundle overlay (compiled sources, build defs, test harnesses/files). */
-const STATIC_ENGINE_ONLY_PATH =
-  /(?:\.(?:c|cc|cpp|cxx|h|hh|hpp|m|mm|rs|idl|webidl|ipdl|toml|ini)$|(?:^|\/)moz\.build$|(?:^|\/)(?:browser_|test_|head_|head\.)[^/]*\.m?js$)/i;
-
-/** Returns true when a control's diff statically targets only/any non-overlayable file (or runs gtest). */
-async function isStaticallyEngineOnly(
-  project: Project,
-  entry: NonNullable<GateConfig['controls']>[number]
-): Promise<boolean> {
-  if (entry.gtest !== undefined) return true;
-  const text = await readTextIfExists(join(project.root, entry.diff)).catch(() => undefined);
-  if (text === undefined) return false;
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^(?:\+\+\+|---) (?:[ab]\/)?(.+)$/.exec(line);
-    const target = match?.[1]?.trim();
-    if (target !== undefined && target !== '/dev/null' && STATIC_ENGINE_ONLY_PATH.test(target)) {
-      return true;
-    }
-  }
-  return false;
+/** A lane planned before it is known whether it runs from a test copy. */
+export interface CopiedLane {
+  plan: TestPlan;
+  /** Runs it as planned, given the workspace or the copy's. */
+  run: Declared['run'];
+  /** Why it can only run in the workspace, as the end of a sentence; undefined when it can run from a copy. */
+  refusal?: string | undefined;
 }
 
 /**
@@ -215,6 +208,10 @@ async function isStaticallyEngineOnly(
  */
 const expand = (value: string, artifacts: string, lane = artifacts): string =>
   value.replaceAll(ARTIFACTS_PLACEHOLDER, artifacts).replaceAll(LANE_PLACEHOLDER, lane);
+
+/** Whether a declared value names an output directory, which only a run of the entry has. */
+const namesOutput = (value: string): boolean =>
+  value.includes(ARTIFACTS_PLACEHOLDER) || value.includes(LANE_PLACEHOLDER);
 
 const expandEnv = (
   env: Readonly<Record<string, string>> | undefined,
@@ -245,8 +242,9 @@ const validator = (
  * sharding), whichever is lower. A lane whose output is judged (a validator,
  * scenes) is split only when it says so itself: a chunk's output directory
  * is not the lane's, and what reads it must be declared for that. Undefined
- * for a headed lane (a window holds the display) or a quiet lane that did
- * not explicitly opt into multiple browsers.
+ * for a lane that has its workspace to itself: a headed one (a window holds
+ * the display), or a quiet one that does not name its browsers. A quiet lane
+ * that names them, be it one, shares the workspace with the gate's others.
  *
  * @param gate - The gate's declaration
  * @param declared - The lane
@@ -259,7 +257,7 @@ export function laneBrowsers(
   browserSlots?: number
 ): number | undefined {
   if (declared.headed) return undefined;
-  if (declared.quiet && (declared.browsers ?? 1) < 2) return undefined;
+  if (declared.quiet && declared.browsers === undefined) return undefined;
   const most = gate?.browsers ?? 1;
   const rawCap = most * Math.max(1, workers);
   const cap = browserSlots === undefined ? rawCap : Math.min(rawCap, browserSlots);
@@ -268,6 +266,23 @@ export function laneBrowsers(
   return judged ? 1 : Math.min(most, cap);
 }
 
+/** What a lane says of the tests it runs, beside how each of them is run ({@link dispatchOf}). */
+const laneRequest = (
+  project: Project,
+  declared: GateLane,
+  shuffle: number | undefined
+): Pick<TestRequest, 'paths' | 'headed' | 'runAlone' | 'shuffle' | 'exclude' | 'repeat'> => {
+  const { runAlone } = project.config.test;
+  return {
+    paths: declared.files,
+    headed: declared.headed,
+    ...(runAlone === undefined ? {} : { runAlone }),
+    ...(shuffle === undefined ? {} : { shuffle }),
+    ...(declared.exclude === undefined ? {} : { exclude: declared.exclude }),
+    ...(declared.repeat === undefined ? {} : { repeat: declared.repeat }),
+  };
+};
+
 /** The tests of a lane cut over the browsers it may have, weighted by recorded file durations when available. */
 const laneCut = async (
   workspace: Workspace,
@@ -275,22 +290,14 @@ const laneCut = async (
   browsers: number,
   shuffle?: number
 ): Promise<TestPlan> => {
-  const weights =
-    browsers >= 2
-      ? await readTestDurations(workspace.project.host, workspace.project.checkout.key)
-      : undefined;
-  const runAlone = workspace.project.config.test.runAlone;
-  return planTests(workspace.engineDir, {
-    paths: declared.files,
-    headed: declared.headed,
+  const { project, engineDir } = workspace;
+  const weights = browsers >= 2 ? await readTestDurations(project) : undefined;
+  return planTests(engineDir, {
+    ...laneRequest(project, declared, shuffle),
     browsers,
     dispatch: declared.dispatch,
-    ...(runAlone === undefined ? {} : { runAlone }),
     ...(weights === undefined || weights.size === 0 ? {} : { weights }),
-    ...(shuffle === undefined ? {} : { shuffle }),
     ...(declared.machArgs === undefined ? {} : { machArgs: declared.machArgs }),
-    ...(declared.exclude === undefined ? {} : { exclude: declared.exclude }),
-    ...(declared.repeat === undefined ? {} : { repeat: declared.repeat }),
   });
 };
 
@@ -309,26 +316,19 @@ async function lanePlan(
   workspace: Workspace,
   declared: GateLane,
   artifacts: string,
-  options: { shuffle?: number | undefined; workers?: number } = {}
+  options: {
+    shuffle: number | undefined;
+    workers: number;
+    browserSlots: number | undefined;
+  }
 ): Promise<TestPlan> {
-  const { shuffle, workers = 1 } = options;
-  const host = (project as { host?: typeof project.host }).host;
-  const browserSlots =
-    host === undefined
-      ? undefined
-      : (await readHostConfig(host).catch(() => undefined))?.browserSlots;
+  const { shuffle, workers, browserSlots } = options;
   const browsers = laneBrowsers(project.config.gate, declared, workers, browserSlots) ?? 1;
-  const runAlone = project.config.test.runAlone;
   const whole = (): Promise<TestPlan> =>
     dispatchOf(declared, artifacts).then((dispatch) =>
       planTests(workspace.engineDir, {
-        paths: declared.files,
-        headed: declared.headed,
+        ...laneRequest(project, declared, shuffle),
         ...dispatch,
-        ...(runAlone === undefined ? {} : { runAlone }),
-        ...(shuffle === undefined ? {} : { shuffle }),
-        ...(declared.exclude === undefined ? {} : { exclude: declared.exclude }),
-        ...(declared.repeat === undefined ? {} : { repeat: declared.repeat }),
         ...(declared.validate === undefined
           ? {}
           : { validate: validator(project, declared.validate, artifacts) }),
@@ -442,10 +442,9 @@ async function dispatchOf(declared: GateLane, artifacts: string): Promise<Partia
   };
 }
 
-/** Whether how a lane runs a test names its output directory, which only a run of the entry has. */
+/** Whether how a lane runs a test needs the output directory of the run. */
 const usesArtifacts = (declared: GateLane): boolean =>
-  declared.uploadDir ||
-  Object.values(declared.env ?? {}).some((value) => value.includes(ARTIFACTS_PLACEHOLDER));
+  declared.uploadDir || Object.values(declared.env ?? {}).some(namesOutput);
 
 /**
  * What a lane's line says of the prefs it sets in vain. A pref the lane sets
@@ -464,6 +463,12 @@ async function pinnedPrefs(
   return `, pref-pinned=${[...new Set(lost.map((pref) => pref.name))].join(',')}`;
 }
 
+/** A judged run of a lane, and what its detail says of its red chunks. */
+interface LaneRun {
+  result: TestRunResult;
+  redChunks: string;
+}
+
 /** Compares scene captures for a lane, with optional single re-capture on changed-only pixel diffs. */
 async function judgeLaneScenes(
   project: Project,
@@ -474,9 +479,9 @@ async function judgeLaneScenes(
     artifacts: string;
     head: { commit: string; tree: string } | undefined;
     against?: string | undefined;
-    rerun: () => Promise<TestRunResult>;
+    rerun: () => Promise<LaneRun>;
   }
-): Promise<{ scenes: GateEntry['scenes']; retryResult?: TestRunResult }> {
+): Promise<{ scenes: GateEntry['scenes']; rerun?: LaneRun }> {
   if (!context.passed) {
     // A red lane still wrote its captures, and the comparison is what one reads to judge the red.
     await compareRedLaneScenes(project, sceneLane, context.artifacts, context.against);
@@ -518,10 +523,10 @@ async function judgeLaneScenes(
       await move(targetDir, aside);
     }
     await ensureDir(targetDir);
-    const retry = await context.rerun();
-    if (!retry.pass) {
+    const rerun = await context.rerun();
+    if (!rerun.result.pass) {
       await compareRedLaneScenes(project, sceneLane, context.artifacts, context.against);
-      return { scenes: undefined, retryResult: retry };
+      return { scenes: undefined, rerun };
     }
     scenes = await compareLaneScenes(
       project,
@@ -530,7 +535,7 @@ async function judgeLaneScenes(
       context.head,
       context.against
     );
-    return { scenes, retryResult: retry };
+    return { scenes, rerun };
   }
   return { scenes };
 }
@@ -540,19 +545,24 @@ function judgeLaneResult(params: {
   result: TestRunResult;
   plan: TestPlan;
   declared: GateLane;
-  shuffleSeed: number | undefined;
   pinned: string;
   redChunks: string;
   scenes: GateEntry['scenes'];
   flaky: string[] | undefined;
-  flakeNote: string;
+  note: string;
+  findings: string[] | undefined;
 }): Judged {
-  const { result, plan, declared, shuffleSeed, pinned, redChunks, scenes, flaky, flakeNote } =
-    params;
+  const { result, plan, declared, pinned, redChunks, scenes, flaky, note, findings } = params;
   const passed = result.pass || flaky !== undefined;
   const spread = result.chunks === undefined ? '' : ` in ${result.chunks.length} browsers`;
-  const shuffled = shuffleSeed === undefined ? '' : `, shuffle=${shuffleSeed}`;
-  const files = `${plan.tests.length} test file(s)${plan.repeat > 1 ? ` x ${plan.repeat}` : ''}${spread}${shuffled}${pinned}`;
+  const shuffled = plan.shuffle === undefined ? '' : `, shuffle=${plan.shuffle}`;
+  const skipped = [...new Set(skippedFiles({ plan, dispatches: result.dispatches }).skipped)];
+  const rest = skipped.length > 3 ? ` and ${skipped.length - 3} more` : '';
+  const notRun =
+    skipped.length === 0
+      ? ''
+      : `, ${skipped.length} skipped: ${skipped.slice(0, 3).join(', ')}${rest}`;
+  const files = `${plan.tests.length + (plan.leftOut?.length ?? 0)} test file(s)${plan.repeat > 1 ? ` x ${plan.repeat}` : ''}${spread}${shuffled}${pinned}${notRun}`;
   const alsoJudged =
     result.reason !== 'test-failures' || result.validateExit === undefined
       ? ''
@@ -564,11 +574,11 @@ function judgeLaneResult(params: {
   const compared = declared.scenes === undefined ? '' : sceneSuffix(scenes);
   return {
     pass: passed,
-    detail: passed ? `${files}${compared}${flakeNote}` : `${files}, ${why}${redChunks}${flakeNote}`,
+    detail: passed ? `${files}${compared}${note}` : `${files}, ${why}${redChunks}${note}`,
     ...(inconclusive ? { blocked: 'inconclusive' as const } : {}),
     ...(flaky === undefined ? {} : { flaky }),
     ...(scenes === undefined ? {} : { scenes }),
-    ...(passed ? {} : { findings: result.validateFindings }),
+    ...(passed ? {} : { findings }),
     tree: result.tree,
     failed: passed ? undefined : lastFailure(result),
   };
@@ -586,98 +596,181 @@ async function ensureChunkDirs(
   }
 }
 
-/** Extracts owner-workspace green dispatches for `green.json`, excluding flake-recovered files and helper chunks. */
-function primaryGreenDispatches(
+/**
+ * What a run of a lane passed in each workspace that ran tests of it. A chunk
+ * another workspace helped with tested the build of that one, so it stands
+ * for controls there as a lane of that workspace does, and what ran from a
+ * test copy tested the build of the workspace the copy was made from.
+ */
+async function laneGreens(
+  id: string,
+  own: { workspace: Workspace; build: string },
+  plan: TestPlan,
   result: TestRunResult,
-  neutral: GateLane['neutral'],
-  flaky: readonly string[] | undefined
-): PlannedDispatch[] {
-  const flakySet = new Set(flaky ?? []);
-  const primaryResult =
-    result.helperChunks === undefined
-      ? result
-      : {
-          ...result,
-          dispatches: result.dispatches.filter(
-            (dispatch) => dispatch.chunk === undefined || !result.helperChunks?.has(dispatch.chunk)
-          ),
-        };
-  return greenDispatches(primaryResult, neutral).filter(
-    (dispatch) => !dispatch.paths.some((path) => flakySet.has(path))
-  );
+  neutral: GateLane['neutral']
+): Promise<GreenRun[]> {
+  const greens: GreenRun[] = [];
+  const ranIn = (chunk: number | undefined): Workspace =>
+    (chunk === undefined ? undefined : result.helperChunks?.get(chunk)) ?? own.workspace;
+  for (const where of new Set([own.workspace, ...(result.helperChunks?.values() ?? [])])) {
+    const dispatches = greenDispatches(
+      { ...result, dispatches: result.dispatches.filter(({ chunk }) => ranIn(chunk) === where) },
+      neutral
+    );
+    if (dispatches.length === 0) continue;
+    greens.push({
+      from: id,
+      engineDir: (where.copy?.workspace ?? where).engineDir,
+      tree: result.tree,
+      headed: plan.headed,
+      build: where === own.workspace ? own.build : await buildIdentity(where),
+      dispatches,
+    });
+  }
+  return greens;
 }
 
-function lane(project: Project, id: string, declared: GateLane): Declared['run'] {
-  return async (
-    { workspace, waitMs, source, head, turns, peakLoad, against, chunkWorkspaces },
-    artifacts
-  ) => {
-    const shuffleSeed = declared.shuffle ? Math.floor(Math.random() * 0x7ffffffe) + 1 : undefined;
-    const plan = await lanePlan(project, workspace, declared, artifacts, {
-      shuffle: shuffleSeed,
-      workers: chunkWorkspaces?.maxWorkspaces ?? 1,
-    });
-    const pinned = await pinnedPrefs(workspace, id, declared, plan);
+/** What a lane takes from the engine before its tests run: its plan, and what its line says of it. */
+interface PlannedLane {
+  plan: TestPlan;
+  pinned: string;
+}
+
+async function planLane(
+  project: Project,
+  context: Pick<RunContext, 'workspace' | 'chunkWorkspaces' | 'browserSlots'>,
+  id: string,
+  declared: GateLane,
+  artifacts: string
+): Promise<PlannedLane> {
+  const { workspace, chunkWorkspaces, browserSlots } = context;
+  const plan = await lanePlan(project, workspace, declared, artifacts, {
+    shuffle: declared.shuffle ? Math.floor(Math.random() * 0x7ffffffe) + 1 : undefined,
+    workers: chunkWorkspaces?.maxWorkspaces ?? 1,
+    browserSlots,
+  });
+  return { plan, pinned: await pinnedPrefs(workspace, id, declared, plan) };
+}
+
+/**
+ * Why the validator of a lane needs the workspace, as the end of a sentence:
+ * it judges something else than what the lane wrote, or that as well.
+ */
+async function validatorRefusal(
+  project: Project,
+  { validate }: GateLane
+): Promise<string | undefined> {
+  if (validate === undefined) return undefined;
+  if (!validate.command.some(namesOutput)) {
+    return 'its validator names no output of the lane, so it may judge the engine or the build';
+  }
+  for (const word of validate.command) {
+    const script = await readTextIfExists(join(project.root, word)).catch(() => undefined);
+    if (script?.includes('FIREFORGE_ENGINE') === true)
+      return `its validator ${word} reads the engine`;
+  }
+  return undefined;
+}
+
+/** Plans a lane before it runs ({@link Declared.fromCopy}). */
+function copiedLane(
+  project: Project,
+  id: string,
+  declared: GateLane
+): NonNullable<Declared['fromCopy']> {
+  return async (workspace, artifacts, browserSlots) => {
+    const planned = await planLane(project, { workspace, browserSlots }, id, declared, artifacts);
+    return {
+      plan: planned.plan,
+      run: lane(project, id, declared, planned),
+      refusal:
+        (await validatorRefusal(project, declared)) ?? (await copyRefusal(workspace, planned.plan)),
+    };
+  };
+}
+
+/** How a lane runs; `made` is its plan when that was made before. */
+function lane(
+  project: Project,
+  id: string,
+  declared: GateLane,
+  made?: PlannedLane
+): Declared['run'] {
+  return async (context, artifacts) => {
+    const { workspace, waitMs, source, head, turns, peakLoad, against, chunkWorkspaces } = context;
+    const { plan, pinned } = made ?? (await planLane(project, context, id, declared, artifacts));
+    // The output directory is cleared right before the entry runs, after a plan that was made before.
+    await ensureChunkDirs(artifacts, plan, declared.uploadDir);
     // The gate built before its entries: a lane tests that build and never starts a compile of its own.
     const build = await buildIdentity(workspace);
     const options = {
       build: false,
       keepLog: join(artifacts, 'output.log'),
       validating: turns.validator,
+      toTheLastFile: true,
       // Another entry may be at work in this workspace.
       beside: (project.config.gate?.browsers ?? 1) > 1,
       ...(waitMs === undefined ? {} : { waitMs }),
       ...(chunkWorkspaces === undefined ? {} : { chunkWorkspaces }),
+      onBrowser: context.onBrowser,
     };
-    const test = (): Promise<TestRunResult> =>
-      declared.quiet
-        ? withQuiet(
-            project.host,
-            {
-              mode: 'exclusive',
-              waitMs,
-              info: { command: 'gate', entry: id, checkout: project.root },
-            },
-            () => runTests(workspace, plan, options)
-          )
-        : runTests(workspace, plan, options);
-    const runOne = async (): Promise<TestRunResult> =>
-      (await holdsPortsExclusively(workspace, plan)) ? turns.ports(test) : test();
     // Runs that need the ports as they are follow each other here, before a host lock is asked for them.
-    let result = await runOne();
-    // Tests that ran to their end and were red leave what the validator judges: both reds are found in one run.
-    if (result.reason === 'test-failures') {
-      result = withValidated(
-        result,
-        await validateRed({ workspace, turns }, plan, result.helperChunks)
-      );
-    }
-    let redChunks = await keepChunkLogs(result, artifacts);
-    await writeResults(join(artifacts, 'results.json'), runReport(result).document);
-    // Recover isolated high-load flakes before comparing scenes so regenerated captures are included.
-    const recovery = await recoverFlakyLane({
-      project,
-      id,
-      declared,
-      result,
-      plan,
-      source,
-      workspace,
-      artifacts,
-      head,
-      peakLoad,
-      beside: options.beside,
-      waitMs,
-      portsTurn: turns.ports,
-      dispatchOf,
-      validateOnce: () => validateRed({ workspace, turns }, plan, result.helperChunks),
-    });
-    let { flaky, flakeNote } = recovery;
-    // What the validator said once the flaked files had run again stands for what it said before.
-    if (recovery.rejected !== undefined) {
-      result = withValidated(result, recovery.rejected);
+    const hold = async <T>(body: () => Promise<T>): Promise<T> => {
+      const info = { command: 'gate', entry: id, checkout: project.root };
+      const atRest = (): Promise<T> =>
+        declared.quiet ? withQuiet(project.host, { waitMs, info }, body) : body();
+      return (await holdsPortsExclusively(workspace, plan)) ? turns.ports(atRest) : atRest();
+    };
+    const run = async (): Promise<LaneRun> => {
+      let result = await hold(() => runTests(workspace, plan, options));
+      // Tests that ran to their end and were red leave what the validator judges: both reds are found in one run.
+      if (result.reason === 'test-failures') {
+        result = withValidated(
+          result,
+          await validateRed({ workspace, turns }, plan, result.helperChunks)
+        );
+      }
+      const redChunks = await keepChunkLogs(result, artifacts);
       await writeResults(join(artifacts, 'results.json'), runReport(result).document);
-    }
+      return { result, redChunks };
+    };
+    let { result, redChunks } = await run();
+    // What a red file captured is part of a lane with scenes, so its red is no matter of the file alone.
+    const excusable =
+      source === 'gate' && id.startsWith('lane:') && declared.scenes === undefined && !result.pass;
+    const { flaky, note, findings } =
+      excusable && head !== undefined
+        ? await excuseReds({
+            project,
+            id,
+            workspace,
+            plan,
+            result,
+            artifacts,
+            commit: head.commit,
+            peak: peakLoad?.(),
+            budget: turns.reruns,
+            planFiles: async ({ test, paths }, output) => {
+              const tests = plan.tests.filter(({ path }) => paths.includes(path));
+              const { runAlone } = project.config.test;
+              return {
+                ...(await dispatchOf(declared, output)),
+                paths,
+                tests,
+                dispatches: planDispatches(tests, declared.dispatch, runAlone),
+                repeat: 1,
+                headed: plan.headed,
+                ...(declared.validate === undefined
+                  ? {}
+                  : {
+                      validate: { ...validator(project, declared.validate, output), rerun: test },
+                    }),
+              };
+            },
+            hold,
+            options,
+          })
+        : { note: '', findings: undefined };
     // Only a full gate compares for its commit; a feedback run compares the working tree.
     let scenes: GateEntry['scenes'];
     if (declared.scenes !== undefined) {
@@ -686,54 +779,36 @@ function lane(project: Project, id: string, declared: GateLane): Declared['run']
         id,
         { id: declared.id, scenes: declared.scenes },
         {
-          passed: result.pass || (flaky !== undefined && flaky.length > 0),
+          passed: result.pass,
           artifacts,
           head: source === 'gate' ? head : undefined,
           against: source === 'feedback' ? against : undefined,
           rerun: async () => {
             await ensureChunkDirs(artifacts, plan, declared.uploadDir);
-            return runOne();
+            return run();
           },
         }
       );
       scenes = judged.scenes;
-      if (judged.retryResult !== undefined) {
-        result = judged.retryResult;
-        // The full recheck retry supersedes any prior flake recovery so a red retry is never masked as pass.
-        flaky = undefined;
-        flakeNote = '';
-        if (result.reason === 'test-failures') {
-          result = withValidated(
-            result,
-            await validateRed({ workspace, turns }, plan, result.helperChunks)
-          );
-        }
-        redChunks = await keepChunkLogs(result, artifacts);
-        await writeResults(join(artifacts, 'results.json'), runReport(result).document);
-      }
+      if (judged.rerun !== undefined) ({ result, redChunks } = judged.rerun);
     }
-    // What a full gate's lane passed stands as the unmutated run of the controls that follow.
-    // Exclude flake-recovered files and helper-executed chunks so recorded baselines match `workspace`'s build.
+    // What a full gate's lane passed stands as the unmutated run of the controls that follow; an excused red never does.
     if (source === 'gate') {
-      await recordGreen(artifacts, {
-        from: id,
-        engineDir: workspace.engineDir,
-        tree: result.tree,
-        headed: plan.headed,
-        build,
-        dispatches: primaryGreenDispatches(result, declared.neutral, flaky),
-      });
+      await recordGreens(
+        artifacts,
+        await laneGreens(id, { workspace, build }, plan, result, declared.neutral)
+      );
     }
     return judgeLaneResult({
       result,
       plan,
       declared,
-      shuffleSeed,
       pinned,
       redChunks,
       scenes,
       flaky,
-      flakeNote,
+      note,
+      findings: findings ?? result.validateFindings,
     });
   };
 }
@@ -780,66 +855,98 @@ const controlPlan = async (
     ...(way.lane === undefined ? {} : await dispatchOf(way.lane, artifacts)),
   });
 
-function gtestControl(project: Project, declared: Control): Declared['run'] {
-  return async ({ workspace, waitMs, session, source, head, proofs, reference }, artifacts) => {
-    const filter = declared.gtest ?? '';
-    const diff = join(project.root, declared.diff);
-    const turn: InTurn = session?.engineTurn ?? ((body) => body());
-    const result = await turn(async () => {
-      try {
-        return await runGtestControl(
-          workspace,
-          { filters: [filter] },
-          {
-            diff,
-            expect: declared.assertions ?? [],
-            ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
-            roots: await mutationRoots(project),
-          },
-          {
-            build: false,
-            keepLog: join(artifacts, 'output.log'),
-            ...(waitMs === undefined ? {} : { waitMs }),
-          }
-        );
-      } finally {
-        if (session !== undefined) {
-          session.buildFreshFor = undefined;
-          session.buildIdentity = undefined;
-        }
-      }
-    });
-    if (reference !== undefined && result.engine !== undefined && result.engine !== reference) {
-      return {
-        pass: false,
-        detail: `the engine of workspace "${workspace.name}" was not the gate's own when control:${declared.id} ran in it, so the run says nothing about the commit`,
-        blocked: 'inconclusive',
-      };
-    }
-    const recorded = await recordControlRun(project, {
-      source,
-      id: declared.id,
-      diff,
-      tests: [controlTarget(declared)],
-      expect: declared.assertions ?? [],
-      allow: declared.allowed,
-      result,
-      against: head,
-      share: proofs === undefined ? 'now' : 'later',
-    });
-    if (recorded !== undefined) proofs?.push(recorded);
-    await writeResults(join(artifacts, 'results.json'), gtestControlReport(result).document);
-    return {
-      pass: result.outcome === 'caught',
-      detail: result.why === undefined ? result.outcome : `${result.outcome}: ${result.why}`,
-      control: result.outcome,
-      ...(result.outcome === 'inconclusive' ? { blocked: 'inconclusive' as const } : {}),
-    };
-  };
+/**
+ * What stands for an entry that ran in a workspace whose engine was not the
+ * one the gate built: nothing about the commit.
+ *
+ * @param where - The workspace it ran in
+ * @param id - The entry
+ */
+export const otherEngine = (where: Workspace, id: string): Judged => ({
+  pass: false,
+  detail: `the engine of workspace "${where.name}" was not the one the gate built when ${id} ran in it, so the run says nothing about the commit`,
+  blocked: 'inconclusive',
+});
+
+/** A control's run, whichever harness its test has. */
+interface RanControl {
+  result: ControlRunInput['result'];
+  document: Parameters<typeof writeResults>[1];
+  /** What only a control of a browser test says. */
+  extra?: Pick<ControlRunInput, 'lane'> & Pick<Judged, 'baseline' | 'via' | 'failed'>;
 }
 
-function controlOverlayMode(project: Project, session: ControlSession | undefined): 'off' | 'on' {
-  return session?.forceEngine === true ? 'off' : (project.config.gate?.controlOverlay ?? 'off');
+/** Runs a control whose test is a native one. */
+async function runNativeControl(
+  project: Project,
+  declared: Control,
+  { workspace, waitMs, session }: RunContext,
+  artifacts: string
+): Promise<RanControl> {
+  const turn: InTurn = session?.engineTurn ?? ((body) => body());
+  const result = await turn(async () => {
+    try {
+      const ran = await runGtestControl(
+        workspace,
+        { filters: [declared.gtest ?? ''] },
+        {
+          diff: join(project.root, declared.diff),
+          expect: declared.assertions ?? [],
+          ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
+          roots: await mutationRoots(project),
+        },
+        {
+          // An engine control before it may have left the build behind its restored engine.
+          build: session?.restoreOwed === true,
+          keepLog: join(artifacts, 'output.log'),
+          ...(waitMs === undefined ? {} : { waitMs }),
+        }
+      );
+      if (session !== undefined && ran.restoreBuild !== undefined) {
+        session.restoreOwed = ran.restoreBuild === 'failed';
+      }
+      return ran;
+    } finally {
+      if (session !== undefined) {
+        session.buildFreshFor = undefined;
+        session.buildIdentity = undefined;
+      }
+    }
+  });
+  return { result, document: gtestControlReport(result).document };
+}
+
+/** Runs a control whose test is one of a browser harness, the way the lane it names runs it. */
+async function runBrowserControl(
+  project: Project,
+  declared: Control,
+  lane: string | undefined,
+  plan: TestPlan,
+  { workspace, waitMs, session }: RunContext
+): Promise<RanControl> {
+  const result = await runControl(
+    workspace,
+    plan,
+    {
+      diff: join(project.root, declared.diff),
+      expect: declared.assertions ?? [],
+      ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
+      roots: await mutationRoots(project),
+      overlay: project.config.gate?.controlOverlay ?? 'off',
+    },
+    waitMs === undefined ? {} : { waitMs },
+    session
+  );
+  return {
+    result,
+    document: controlReport(result).document,
+    extra: {
+      lane,
+      ...(result.baselineFrom === undefined ? {} : { baseline: result.baselineFrom }),
+      ...(result.via === undefined ? {} : { via: result.via }),
+      failed: lastFailure(result.outcome === 'baseline-red' ? result.baseline : result.mutated),
+    },
+  };
 }
 
 function control(
@@ -848,74 +955,39 @@ function control(
   way: ControlWay,
   cachedPlan?: (workspace: Workspace) => Promise<TestPlan>
 ): Declared['run'] {
-  if (declared.gtest !== undefined) return gtestControl(project, declared);
-  const expect = declared.assertions ?? [];
-  const expectCrash = declared.expectCrash === true;
-  return async (
-    { workspace, waitMs, session, source, head, proofs, reference, waveBatch },
-    artifacts
-  ) => {
-    const plan =
-      cachedPlan !== undefined
-        ? await cachedPlan(workspace)
-        : await controlPlan(workspace, way, declared, artifacts);
-    const diff = join(project.root, declared.diff);
-    const result = await runControl(
-      workspace,
-      plan,
-      {
-        diff,
-        expect,
-        ...(declared.allowed === undefined ? {} : { allow: declared.allowed }),
-        ...(expectCrash ? { expectCrash: true } : {}),
-        roots: await mutationRoots(project),
-        overlay: controlOverlayMode(project, session),
-      },
-      waitMs === undefined ? {} : { waitMs },
-      session
-    );
-    // A control in another workspace proves something only on the gate's own engine: nothing else is recorded.
+  return async (context, artifacts) => {
+    const { workspace, source, head, proofs, reference } = context;
+    const planned = (): Promise<TestPlan> =>
+      cachedPlan?.(workspace) ?? controlPlan(workspace, way, declared, artifacts);
+    const { result, document, extra } =
+      declared.gtest === undefined
+        ? await runBrowserControl(project, declared, way.key, await planned(), context)
+        : await runNativeControl(project, declared, context, artifacts);
+    // A control proves something only on the engine the gate built: nothing else is recorded.
     if (reference !== undefined && result.engine !== undefined && result.engine !== reference) {
-      return {
-        pass: false,
-        detail: `the engine of workspace "${workspace.name}" was not the gate's own when control:${declared.id} ran in it, so the run says nothing about the commit`,
-        blocked: 'inconclusive',
-      };
+      return otherEngine(workspace, `control:${declared.id}`);
     }
-    const recordInput: ControlRunInput = {
+    const { lane, ...judged } = extra ?? {};
+    const recorded = await recordControlRun(project, {
       source,
       id: declared.id,
-      diff,
+      diff: join(project.root, declared.diff),
       tests: [controlTarget(declared)],
-      expect,
+      expect: declared.assertions ?? [],
       allow: declared.allowed,
-      ...(expectCrash ? { expectCrash: true } : {}),
-      lane: way.key,
+      lane,
       result,
       against: head,
       share: proofs === undefined ? 'now' : 'later',
-    };
-    const provisional =
-      waveBatch !== undefined && result.via === 'overlay' && result.outcome === 'caught';
-    if (provisional) {
-      waveBatch.deferRecord(recordInput, (recorded) => {
-        proofs?.push(recorded);
-      });
-      waveBatch.markProvisional(`control:${declared.id}`);
-    } else {
-      const recorded = await recordControlRun(project, recordInput);
-      if (recorded !== undefined) proofs?.push(recorded);
-    }
-    await writeResults(join(artifacts, 'results.json'), controlReport(result).document);
+    });
+    if (recorded !== undefined) proofs?.push(recorded);
+    await writeResults(join(artifacts, 'results.json'), document);
     return {
       pass: result.outcome === 'caught',
       detail: result.why === undefined ? result.outcome : `${result.outcome}: ${result.why}`,
       control: result.outcome,
-      ...(provisional ? { provisional: true } : {}),
-      ...(result.baselineFrom === undefined ? {} : { baseline: result.baselineFrom }),
-      ...(result.via === undefined ? {} : { via: result.via }),
       ...(result.outcome === 'inconclusive' ? { blocked: 'inconclusive' as const } : {}),
-      failed: lastFailure(result.outcome === 'baseline-red' ? result.baseline : result.mutated),
+      ...judged,
     };
   };
 }
@@ -985,6 +1057,7 @@ export function declaredEntries(project: Project): Declared[] {
     entries.map((entry) => ({
       id: `${kind}:${entry.id}`,
       run: lane(project, `${kind}:${entry.id}`, entry),
+      fromCopy: copiedLane(project, `${kind}:${entry.id}`, entry),
       deep: entry.deep,
       paths: entry.paths,
       tests: entry.files,
@@ -1019,12 +1092,11 @@ export function declaredEntries(project: Project): Declared[] {
         : undefined;
       return {
         id: `control:${entry.id}`,
-        deep: entry.deep,
+        deep: false,
         ...(way.headed ? { headed: true } : {}),
         run: control(project, entry, way, cachedPlan),
         // A plan that names the control's output directory (or a gtest control) is made only when the control runs.
         ...(cachedPlan === undefined ? {} : { plan: cachedPlan }),
-        engineOnly: () => isStaticallyEngineOnly(project, entry),
         preflight: async () => {
           if (entry.gtest !== undefined) planGtest({ filters: [entry.gtest] });
           engine ??= checkoutEngine(project).catch((error: unknown) => {
@@ -1039,7 +1111,6 @@ export function declaredEntries(project: Project): Declared[] {
             diff: entry.diff,
             expect: entry.assertions ?? [],
             allow: entry.allowed,
-            expectCrash: entry.expectCrash === true,
             tests: entry.test === undefined ? [] : [entry.test],
             roots: await roots,
             engine: await engine,
@@ -1058,9 +1129,9 @@ export function declaredEntries(project: Project): Declared[] {
 
 /**
  * The controls a run judges before it waits for a workspace: every declared
- * one, deep ones included, so the landing that moves the lines a deep
- * control's diff patches is refused, and not the deep run after it. A
- * feedback run that names no control judges none.
+ * one, so the landing that moves the lines a control's diff patches is
+ * refused, and not the deep run after it. A feedback run that names no
+ * control judges none.
  *
  * @param project - The project
  * @param named - The entries a feedback run names; absent for a gate of the commit

@@ -4,12 +4,22 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { findExecutable } from '../kernel/process/spawn.js';
 import { initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { git, gitBytes, gitResult, withPrivateIndex } from './run.js';
+import { git, gitBytes, gitProgram, gitResult, withPrivateIndex } from './run.js';
 import { chunkPaths, nulFields } from './run.js';
 
 const dir = useTempDir();
+
+describe('the git program', () => {
+  it('is the one the macOS stand-in would start, and any other git as it is found', async () => {
+    const standIn =
+      process.platform === 'darwin' && (await findExecutable('git')) === '/usr/bin/git';
+    const direct = join((await git(['--exec-path'], { cwd: dir() })).trim(), 'git');
+    expect(await gitProgram()).toBe(standIn ? direct : 'git');
+  });
+});
 
 describe('git runner', () => {
   const saved = { ...process.env };

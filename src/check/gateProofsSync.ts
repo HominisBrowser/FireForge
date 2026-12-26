@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * Portable proof export and import across machines (`gate export-proofs` /
- * `gate import-proofs`). Transfers `refs/fireforge/passes`, `refs/fireforge/controls`,
- * `refs/fireforge/accepted/*`, and optionally fast-forwards `refs/fireforge/verified`
- * and `refs/fireforge/deep` via a single JSON archive, avoiding raw git-blob ref
- * pushes that tree-checking pre-push hooks reject.
+ * `gate import-proofs`). Transfers `refs/fireforge/passes` with the reds that
+ * outweigh them (`refs/fireforge/reds`), `refs/fireforge/controls`,
+ * `refs/fireforge/accepted/*` and the red deep runs (`refs/fireforge/deep-state`),
+ * and optionally fast-forwards `refs/fireforge/verified` and `refs/fireforge/deep`
+ * via a single JSON archive, avoiding raw git-blob ref pushes that tree-checking
+ * pre-push hooks reject.
  */
 import { resolve } from 'node:path';
 
-import { updateRef } from '../git/refs.js';
+import { listRefs, updateRef } from '../git/refs.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
-import { git } from '../git/run.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
 import {
   type ControlProof,
@@ -21,11 +23,16 @@ import {
   readControlProofs,
   shareControlProofs,
 } from '../test/controlProofs.js';
+import { deepStateSchema, mergeDeepReds, readDeepState, recordDeepPass } from './gateDeep.js';
 import {
   type EntryPass,
   entryPassSchema,
-  mergeStoredPasses,
+  type EntryRed,
+  entryRedSchema,
+  passStore,
   readStoredPasses,
+  readStoredReds,
+  redStore,
 } from './gatePasses.js';
 import {
   type Acceptance,
@@ -38,11 +45,15 @@ import {
 } from './record.js';
 
 const proofArchiveSchema = s.object({
-  schemaVersion: s.literal(1),
+  schemaVersion: s.literal(3),
   exportedAt: s.string(),
   verified: s.union(s.string(), s.literal(null)),
   deep: s.union(s.string(), s.literal(null)),
+  /** When the deep run of `deep` passed, and the red ones no pass followed. */
+  deepState: deepStateSchema,
   passes: s.record(s.array(entryPassSchema)),
+  /** The reds that outweigh earlier passes of the same entries. */
+  reds: s.record(s.array(entryRedSchema)),
   controls: s.record(s.array(controlProofSchema)),
   accepted: s.record(acceptancesSchema),
 });
@@ -55,6 +66,7 @@ export interface ExportProofsResult {
   deep: string | null;
   lanes: number;
   passCount: number;
+  redCount: number;
   controls: number;
   controlProofCount: number;
   acceptedTrees: number;
@@ -63,6 +75,7 @@ export interface ExportProofsResult {
 export interface ImportProofsResult {
   file: string;
   passesImported: number;
+  redsImported: number;
   controlsImported: number;
   acceptancesImported: number;
   skippedMissingCommits: number;
@@ -78,13 +91,8 @@ function repoOf(project: Project): string {
 async function readAllAcceptances(
   repository: string
 ): Promise<Record<string, Record<string, Acceptance>>> {
-  const raw = await git(['for-each-ref', '--format=%(refname)', ACCEPTED_REF_PREFIX], {
-    cwd: repository,
-  }).catch(() => '');
   const result: Record<string, Record<string, Acceptance>> = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const ref = line.trim();
-    if (!ref.startsWith(ACCEPTED_REF_PREFIX)) continue;
+  for (const { ref } of await listRefs(repository, ACCEPTED_REF_PREFIX).catch(() => [])) {
     const tree = ref.slice(ACCEPTED_REF_PREFIX.length);
     if (tree === '') continue;
     const accepted = await readAcceptances(repository, tree).catch(() => ({}));
@@ -100,19 +108,23 @@ export async function exportGateProofs(
 ): Promise<ExportProofsResult> {
   const repository = repoOf(project);
   const file = resolve(project.root, outPath);
-  const [verified, deep, passes, controls, accepted] = await Promise.all([
+  const [verified, deep, deepState, passes, reds, controls, accepted] = await Promise.all([
     resolveRevision(repository, VERIFIED_REF, 'commit'),
     resolveRevision(repository, DEEP_REF, 'commit'),
+    readDeepState(repository),
     readStoredPasses(repository),
+    readStoredReds(repository),
     readControlProofs(repository),
     readAllAcceptances(repository),
   ]);
   const archive: ProofArchive = {
-    schemaVersion: 1,
+    schemaVersion: 3,
     exportedAt: new Date().toISOString(),
     verified: verified ?? null,
     deep: deep ?? null,
+    deepState,
     passes,
+    reds,
     controls,
     accepted,
   };
@@ -125,6 +137,7 @@ export async function exportGateProofs(
     deep: archive.deep,
     lanes: Object.keys(passes).length,
     passCount,
+    redCount: Object.values(reds).flat().length,
     controls: Object.keys(controls).length,
     controlProofCount,
     acceptedTrees: Object.keys(accepted).length,
@@ -135,7 +148,9 @@ export async function exportGateProofs(
 async function maybeAdvanceRef(
   repository: string,
   ref: string,
-  target: string | null
+  target: string | null,
+  move = (before: string | undefined): Promise<boolean> =>
+    updateRef(repository, ref, target, { expect: before ?? null })
 ): Promise<string | null> {
   if (target === null) return null;
   if ((await resolveRevision(repository, target, 'commit')) !== target) return null;
@@ -147,8 +162,7 @@ async function maybeAdvanceRef(
   ) {
     return null;
   }
-  const moved = await updateRef(repository, ref, target, { expect: current ?? null });
-  return moved ? target : null;
+  return (await move(current)) ? target : null;
 }
 
 /** Resolves and caches the tree SHA of a local commit (undefined if commit does not exist locally). */
@@ -233,9 +247,20 @@ async function filterPortableProofs(
   };
 }
 
+/** Ends the import when a store did not take what the archive holds. */
+function taken(merged: boolean, what: string, ref: string): void {
+  if (merged) return;
+  throw new FireForgeError(
+    'gate-import-failed',
+    `Could not merge the imported ${what} into refs/fireforge/${ref}.`,
+    { exitCode: ExitCode.GIT_ERROR }
+  );
+}
+
 /**
  * Merges proofs from a portable archive into this repository's `refs/fireforge/*`
- * stores, keeping only proofs whose commits/trees exist locally.
+ * stores, keeping only proofs whose commits/trees exist locally, and every
+ * red but one whose commit has another tree here.
  */
 export async function importGateProofs(
   project: Project,
@@ -254,19 +279,28 @@ export async function importGateProofs(
   const filtered = await filterPortableProofs(repository, archive, commitTree);
   let { skippedMissingCommits } = filtered;
   const { passesToMerge, passesImported, controlsToMerge, controlsImported } = filtered;
-  if (passesImported > 0 && !(await mergeStoredPasses(repository, passesToMerge))) {
-    throw new FireForgeError(
-      'gate-import-failed',
-      'Could not merge imported lane passes into refs/fireforge/passes.',
-      { exitCode: ExitCode.GIT_ERROR }
+  // Before the passes: no pass may stand here for a moment without the red that outweighs it.
+  taken(await mergeDeepReds(repository, archive.deepState), 'red deep runs', 'deep-state');
+  const reds: Record<string, EntryRed[]> = {};
+  for (const [id, list] of Object.entries(archive.reds)) {
+    // One whose commit is missing here still counts for its tree.
+    const counts = await mapLimit(
+      list,
+      8,
+      async (red) => ((await commitTree(red.commit)) ?? red.tree) === red.tree
     );
+    // Without the passes it names: what answers a red here is a run on this kind of host.
+    const kept = list.flatMap(({ commit, tree, tool, platform, arch, at }, index) =>
+      counts[index] === true ? [{ commit, tree, tool, platform, arch, at }] : []
+    );
+    if (kept.length > 0) reds[id] = kept;
   }
-  if (controlsImported > 0 && !(await shareControlProofs(repository, controlsToMerge))) {
-    throw new FireForgeError(
-      'gate-import-failed',
-      'Could not merge imported control proofs into refs/fireforge/controls.',
-      { exitCode: ExitCode.GIT_ERROR }
-    );
+  if (Object.keys(reds).length > 0) taken(await redStore.merge(repository, reds), 'reds', 'reds');
+  if (passesImported > 0) {
+    taken(await passStore.merge(repository, passesToMerge), 'lane passes', 'passes');
+  }
+  if (controlsImported > 0) {
+    taken(await shareControlProofs(repository, controlsToMerge), 'control proofs', 'controls');
   }
   let acceptancesImported = 0;
   for (const [tree, incoming] of Object.entries(archive.accepted)) {
@@ -285,21 +319,32 @@ export async function importGateProofs(
     ? await maybeAdvanceRef(repository, VERIFIED_REF, archive.verified)
     : null;
   let deepMoved: string | null = null;
-  if (options.refs && archive.deep !== null) {
+  const { deep, deepState } = archive;
+  if (options.refs && deep !== null) {
     const effectiveVerified =
       verifiedMoved ??
       (await resolveRevision(repository, VERIFIED_REF, 'commit').catch(() => undefined));
+    // The deep ref never names a commit that is not verified.
     const deepConsistent =
-      effectiveVerified === undefined ||
-      archive.deep === effectiveVerified ||
-      (await isAncestor(repository, archive.deep, effectiveVerified).catch(() => false));
+      effectiveVerified !== undefined &&
+      (deep === effectiveVerified ||
+        (await isAncestor(repository, deep, effectiveVerified).catch(() => false)));
     if (deepConsistent) {
-      deepMoved = await maybeAdvanceRef(repository, DEEP_REF, archive.deep);
+      const { passed } = deepState;
+      const withItsTime = (before: string | undefined): Promise<boolean> =>
+        recordDeepPass({ repository, commit: deep }, before, passed?.at);
+      deepMoved = await maybeAdvanceRef(
+        repository,
+        DEEP_REF,
+        deep,
+        passed?.commit === deep ? withItsTime : undefined
+      );
     }
   }
   return {
     file,
     passesImported,
+    redsImported: Object.values(reds).flat().length,
     controlsImported,
     acceptancesImported,
     skippedMissingCommits,

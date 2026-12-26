@@ -23,10 +23,12 @@ export interface TokenSettings {
 
 /** Files by engine-relative path, for the commands that only read. */
 export interface OwnedFiles {
-  /** Engine paths the project owns (creates or changes). */
+  /** Engine paths the project supplies: its own files and those its components deploy. */
   paths: readonly string[];
   /** A file's text, or undefined when it does not exist. */
   read(path: string): Promise<string | undefined>;
+  /** Engine paths by jar target, for files packaged without a line in an owned manifest. */
+  packaged?: ReadonlyMap<string, string>;
 }
 
 /** The engine path of the project's token file. */
@@ -79,10 +81,6 @@ export const tokenSettingsKeys = {
   runtimeVariables: s
     .array(cssVariable)
     .describe('Runtime state channels set from script')
-    .optional(),
-  tokenHostDocuments: s
-    .array(relativePath)
-    .describe('Accepted and not read: it changes no check')
     .optional(),
   tokenSiblingSheets: s
     .record(s.array(relativePath, { min: 1 }))

@@ -1,24 +1,27 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * Build-manifest and reference rules. Over the final state: moz.build lists
- * mozbuild keeps sorted, created modules a resource URL imports but no
- * moz.build installs, and manifest entries the owned changes add that name a
- * file nothing provides. Over the order of sequential groups (a patch
- * queue): an import or manifest entry that names a file only a later group
- * creates, unless the group declares that staged dependency.
+ * mozbuild keeps sorted, created modules that no moz.build installs where a
+ * resource URL imports them from, and manifest entries the owned changes add
+ * that name a file nothing provides. Over the order of sequential groups (a
+ * patch queue): an import or manifest entry that names a file only a later
+ * group creates, unless the group declares that staged dependency.
  *
  * A staged dependency is declared in the group's meta as
  * `stagedDependencies: [{ file, creates }]`: `file` (in this group) may
  * reference `creates` (created by a later group).
  */
+import { posix } from 'node:path';
+
 import { isRecord } from '../../kernel/json.js';
-import { mozBuildSortViolations } from '../../mozbuild/mozbuild.js';
+import { mozBuildInstalls, mozBuildSortViolations } from '../../mozbuild/mozbuild.js';
 import { manifestKind } from '../../mozbuild/paths.js';
 import { manifestReferences } from '../../mozbuild/references.js';
 import type { ChangeGroup, OwnedChange } from '../../project/changes.js';
 import { textContent } from '../../project/changes.js';
 import { importSpecifiers } from '../../syntax/js.js';
 import { basename, type Draft, isJsFile, type Rule, type RuleContext } from '../rule.js';
+import { jsFacts } from './javascript.js';
 
 const sortedLists: Rule = {
   id: 'mozbuild-unsorted-list',
@@ -39,11 +42,18 @@ const sortedLists: Rule = {
   },
 };
 
-/** The `/modules/…` install path a `resource:///modules/` or `resource://gre/modules/` URL names. */
+/** The `modules/…` install path a `resource:///modules/` or `resource://gre/modules/` URL names. */
 function installedModulePath(specifier: string): string | undefined {
   const cleaned = specifier.split(/[?#]/)[0] ?? specifier;
   const match = /^resource:\/\/(?:\/|gre\/)modules\/(.+\.sys\.mjs)$/.exec(cleaned);
-  return match?.[1] === undefined ? undefined : `/modules/${match[1]}`;
+  return match?.[1] === undefined ? undefined : `modules/${match[1]}`;
+}
+
+/** The moz.build list that installs into a directory: `EXTRA_JS_MODULES.mine` for `modules/mine`. */
+function moduleList(directory: string): string {
+  const [, ...parts] = directory.split('/');
+  const keys = parts.map((part) => (/^[A-Za-z_]\w*$/.test(part) ? `.${part}` : `["${part}"]`));
+  return `EXTRA_JS_MODULES${keys.join('')}`;
 }
 
 /** The text a change introduces: a created file whole, a modified file's added lines. */
@@ -63,30 +73,39 @@ const unregisteredModule: Rule = {
   async check(context) {
     const imported = new Set<string>();
     for (const file of context.owned.all()) {
-      if (!isJsFile(file.path)) continue;
-      const text = await introducedText(context, file.change);
-      for (const { specifier } of importSpecifiers(text ?? '')) {
+      if (!isJsFile(file.path) || file.text === undefined) continue;
+      const specifiers = file.created
+        ? jsFacts(context, file).specifiers
+        : importSpecifiers((await introducedText(context, file.change)) ?? '');
+      for (const { specifier } of specifiers) {
         const installed = installedModulePath(specifier);
         if (installed !== undefined) imported.add(installed);
       }
     }
-    const listed = context.owned
+    const installs = context.owned
       .all()
       .filter((file) => manifestKind(file.path) === 'moz-build')
-      .flatMap((file) => manifestReferences(file.path, file.text ?? ''));
+      .flatMap((file) => mozBuildInstalls(file.path, file.text ?? ''));
     return context.owned.all().flatMap((file): Draft[] => {
       if (!file.created || !file.path.endsWith('.sys.mjs')) return [];
-      if (![...imported].some((suffix) => file.path.endsWith(suffix))) return [];
-      if (listed.some((reference) => reference.matcher.matches(file.path))) return [];
-      const leaf = basename(file.path);
+      const wanted = [...imported].find((path) => file.path.endsWith(`/${path}`));
+      if (wanted === undefined) return [];
+      const installed = installs.some(
+        ({ directory, files }) =>
+          files.matches(file.path) &&
+          // A pattern keeps the directories it matches, below that of its list.
+          (files.exact === undefined || imported.has(posix.join(directory, basename(file.path))))
+      );
+      if (installed) return [];
+      const directory = posix.dirname(wanted);
       return [
         {
           path: file.path,
           group: file.group,
           message:
-            `The module is imported by resource URL, but no owned moz.build lists ${leaf}. Add it ` +
-            'to EXTRA_JS_MODULES (or its namespaced list): source checks resolve the file, the ' +
-            'packaged browser does not.',
+            `The module is imported by resource URL, but no owned moz.build installs it in ${directory}/. ` +
+            `Add it to ${moduleList(directory)}: source checks resolve the file, the packaged ` +
+            'browser does not.',
         },
       ];
     });

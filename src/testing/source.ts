@@ -9,10 +9,17 @@ import { chmod, mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import type { Pristine } from '../engine/pristine.js';
-import { hostPaths, loadProject, type SourceProject } from '../project/project.js';
+import {
+  hostPaths,
+  JOURNALS,
+  loadProject,
+  type ProjectPaths,
+  type SourceProject,
+} from '../project/project.js';
 import { MINIMAL_CONFIG } from './config.js';
 import { storePristine } from './engine.js';
 import { commitAll, git, initRepo } from './git.js';
+import { sourceUrl, startScript } from './script.js';
 import { type FileTree, writeTree } from './temp.js';
 
 /** The upstream files of the pristine repository. */
@@ -53,6 +60,36 @@ export interface SourceFixture {
    * the host pristine store keeps a downloaded pin.
    */
   hostEnv(): Promise<Record<string, string>>;
+}
+
+/**
+ * Leaves a checkout as a command does that was killed while it changed owned
+ * files: with these steps taken, and with the journal that undoes them.
+ *
+ * @param project - The project
+ * @param steps - The new content by project-relative path, or null for a file that was removed
+ * @param journal - The name of the journal the command kept
+ */
+export async function leaveHalfDone(
+  project: { readonly paths: Pick<ProjectPaths, 'root' | 'stateDir'> },
+  steps: Readonly<Record<string, string | null>>,
+  journal: string = JOURNALS.sourceEdit
+): Promise<void> {
+  const { root, stateDir } = project.paths;
+  const taken = Object.entries(steps).map(([path, content]) => {
+    const file = JSON.stringify(join(root, path));
+    return content === null
+      ? `await tx.remove(${file});`
+      : `await tx.write(${file}, ${JSON.stringify(content)});`;
+  });
+  const script = `import { transaction } from '${sourceUrl('kernel/journal.ts')}';
+await transaction(${JSON.stringify(join(stateDir, journal))}, 'a killed command', async (tx) => {
+  ${taken.join('\n  ')}
+  process.kill(process.pid, 'SIGKILL');
+});
+`;
+  await writeTree(stateDir, { 'killed.mts': script });
+  await startScript(join(stateDir, 'killed.mts'), [], { cwd: root }).result;
 }
 
 async function chmodAll(root: string, paths: readonly string[]): Promise<void> {

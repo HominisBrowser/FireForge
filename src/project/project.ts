@@ -3,8 +3,7 @@
  * The project every command starts from: where it is, its validated
  * configuration, its mode, and every well-known location named once.
  */
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 import { CONFIG_FILE, loadConfig } from '../config/load.js';
 import type { FireForgeConfig } from '../config/schema/index.js';
@@ -12,6 +11,7 @@ import type { SourceConfig } from '../config/schema/sections.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, pathInfo, readTextIfExists, realPath, toPosixPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
+import { hostRoot } from '../kernel/home.js';
 import type { Transaction } from '../kernel/journal.js';
 
 /** Locations inside the project directory that both modes have. */
@@ -56,9 +56,11 @@ export interface HostPaths {
   readonly pristine: string;
   /** The workspace pool. */
   readonly workspaces: string;
+  /** Test copies of built workspaces, each for the run that made it. */
+  readonly copies: string;
   /** Host locks (display, build). */
   readonly locks: string;
-  /** Downloaded archives. */
+  /** Downloaded archives, the compiled engine scanner, and the guard mach imports. */
   readonly cache: string;
   /** The screenshots of verified commits, per repository. */
   readonly scenes: string;
@@ -116,20 +118,12 @@ export function projectPaths(root: string): ProjectPaths {
  * @throws `fireforge-home-invalid` (exit code 2) when it is set to a relative path
  */
 export function hostPaths(env: Environment = process.env): HostPaths {
-  const configured = env['FIREFORGE_HOME'];
-  if (configured !== undefined && configured !== '' && !isAbsolute(configured)) {
-    throw new FireForgeError(
-      'fireforge-home-invalid',
-      `FIREFORGE_HOME must be an absolute path (got "${configured}")`,
-      { exitCode: ExitCode.CONFIG_ERROR, hint: 'Set it to an absolute directory, or unset it.' }
-    );
-  }
-  const root =
-    configured === undefined || configured === '' ? join(homedir(), '.fireforge') : configured;
+  const root = hostRoot(env);
   return {
     root,
     pristine: join(root, 'pristine'),
     workspaces: join(root, 'workspaces'),
+    copies: join(root, 'copies'),
     locks: join(root, 'locks'),
     cache: join(root, 'cache'),
     scenes: join(root, 'scenes'),
@@ -246,8 +240,6 @@ export function configuredPath(path: string): ConfiguredPath {
 /** Well-known journal filenames shared by transaction writers and `doctor --recover`. */
 export const JOURNALS = {
   engine: 'engine.journal',
-  queue: 'queue.journal',
-  trackedEdit: 'tracked-edit.journal',
   sourceEdit: 'source.journal',
   sourceMaterialize: 'source-materialize.journal',
   furnaceEdit: 'furnace-edit.journal',
@@ -256,9 +248,7 @@ export const JOURNALS = {
 
 /** Well-known lock filenames matching {@link JOURNALS} so `doctor` cannot drift from writers. */
 export const LOCKS = {
-  trackedEdit: 'tracked-edit.lock',
   sourceEdit: 'source.lock',
-  furnaceEdit: 'furnace-edit.lock',
   furnaceDeploy: 'furnace.lock',
 } as const;
 
@@ -335,30 +325,23 @@ export async function readCheckout(projectRoot: string): Promise<Checkout> {
   };
 }
 
-/**
- * Engine files the project tracks. Writes and removals go through the
- * caller's journal transaction, so an edit of several files lands whole or
- * not at all.
- */
+/** Engine files the project tracks. */
 export interface TrackedFiles {
   /** The tracked text of an engine file, or undefined when there is none. */
   read(enginePath: string): Promise<string | undefined>;
-  /** Whether the engine has the file, as text or not. */
-  exists(enginePath: string): Promise<boolean>;
   /**
-   * Writes an engine file's tracked copy as part of `tx`, recording whatever the mode needs.
-   * With `expected`, the write is refused (`tracked-file-moved`) unless the
-   * file still holds that text (null: unless it does not exist), so an edit
-   * planned over a read never erases a change made after it.
+   * Changes tracked files in one transaction, as their only writer: all of
+   * the changes land or none does. What a killed change left half done is
+   * undone first, so `body` itself reads the files it decides by. `label`
+   * names the change in messages; `waitMs` is how long to wait for another
+   * writer.
    */
-  write(
-    tx: Transaction,
-    enginePath: string,
-    content: string,
-    options?: { expected?: string | null }
-  ): Promise<void>;
-  /** Removes an engine file the project added, as part of `tx`. */
-  remove(tx: Transaction, enginePath: string): Promise<void>;
+  change<T>(
+    change: { label: string; waitMs?: number | undefined },
+    body: (tx: Transaction) => Promise<T>
+  ): Promise<T>;
+  /** Writes an engine file's tracked copy in a {@link change}, recording whatever the mode needs. */
+  write(tx: Transaction, enginePath: string, content: string): Promise<void>;
   /** The absolute path of the tracked copy, for paths written relative to it. */
   locate(enginePath: string): string;
 }

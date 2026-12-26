@@ -22,7 +22,9 @@ import { loadFurnaceConfig } from '../furnace/config.js';
 import {
   applyComponents,
   type ApplyOptions,
+  deployedDigests,
   type DeploymentResult,
+  type FurnaceWorkspace,
   hasDeployment,
   undoInterruptedDeployment,
 } from '../furnace/deploy.js';
@@ -33,13 +35,10 @@ import { recoverJournal } from '../kernel/journal.js';
 import { type LockStatus, readLockStatus } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
-import type { HostPaths, Project } from '../project/project.js';
-import {
-  materialize,
-  type PendingChange,
-  planMaterializeChanges,
-  recordDeployment,
-} from '../source/materialize.js';
+import { type HostPaths, JOURNALS, type Project } from '../project/project.js';
+import { readSourceFiles } from '../source/edit.js';
+import { materialize } from '../source/materialize.js';
+import { reapLeftovers } from '../test/host.js';
 import { pinnedPristine } from './pristine.js';
 import { trackedFiles } from './tracked.js';
 
@@ -65,15 +64,10 @@ export interface WorkspaceOptions {
   /**
    * Source mode: false leases and materializes the owned files without
    * deploying the components, for a command that inspects or plans the
-   * deployment and must find the workspace as it stands (default true).
+   * deployment and must find the workspace as it stands, or that deploys
+   * itself (default true).
    */
   deploy?: boolean | undefined;
-  /**
-   * Source mode: false leases the workspace without materializing owned files
-   * or deploying components, for overlay-build runs that lay front-end diffs
-   * onto a CoW application clone before falling back to materialization.
-   */
-  materialize?: boolean | undefined;
   /**
    * Runs right before the workspace is prepared from the checkout, once the
    * lease is held: a command that judges one commit checks here that the
@@ -99,7 +93,8 @@ export interface WorkspaceOptions {
  *
  * @param project - The project
  * @param options - See {@link WorkspaceOptions}
- * @param body - The command's work
+ * @param body - The command's work; `release` gives a pool workspace back for
+ *   good, as {@link leaseWorkspace} describes it. Patch mode has none
  * @throws `engine-missing` or `pristine-missing` before `download`,
  *   `lock-timeout` (exit code 15), `materialize-drift` when the leased
  *   engine was changed by something other than FireForge,
@@ -108,7 +103,7 @@ export interface WorkspaceOptions {
 export async function withWorkspace<T>(
   project: Project,
   options: WorkspaceOptions,
-  body: (workspace: Workspace) => Promise<T>
+  body: (workspace: Workspace, release?: () => Promise<boolean>) => Promise<T>
 ): Promise<T> {
   const wait = { command: options.command, waitMs: options.waitMs };
   if (project.mode === 'patches') {
@@ -139,11 +134,6 @@ export async function withWorkspace<T>(
       giveBack: options.giveBack,
       prepare: async (workspace) => {
         await options.before?.();
-        if (options.materialize === false) {
-          await undoInterrupted(workspace);
-          await setUpWorkspace(workspace);
-          return;
-        }
         await (options.deploy === false ? materializeAndSetUp : bringToCheckout)(workspace);
       },
     },
@@ -212,7 +202,6 @@ export async function withSpareWorkspace<T>(
         except: options.except,
         ...(options.onWait === undefined ? {} : { onWait: options.onWait }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
-        accept: (workspace) => workspace.built && !options.except.includes(workspace.name),
         prepare: async (workspace) => {
           checkAborted();
           lease.name = workspace.name;
@@ -270,67 +259,48 @@ async function bringToCheckout(workspace: Workspace): Promise<void> {
 /**
  * Undoes what a command that died left applied in the workspace's engine: a
  * journal under `journals/` is a change whose owner promised to take it back
- * (a negative control's mutation), and a component deployment cut short left
- * some of its files written. The caller holds the workspace, so no live
- * command owns either. It runs before anything judges the engine, so what
+ * (a negative control's mutation), and a component deployment, or in patch
+ * mode an import, cut short left some of its files written. The browser and
+ * the servers of a killed test run are ended first, since they do not keep the
+ * workspace from the next command. The caller holds the workspace, so no live
+ * command owns any of it. It runs before anything judges the engine, so what
  * was left behind is put back instead of being read as drift or built.
  *
  * @param workspace - The workspace, held for writing by the caller
  * @throws `journal-conflict` when a file the change wrote was edited since
  */
 async function undoInterrupted(workspace: Workspace): Promise<void> {
+  await reapLeftovers(workspace);
   const directory = join(workspace.stateDir, 'journals');
   for (const entry of await listDir(directory)) {
     if (entry.kind === 'file') await recoverJournal(join(directory, entry.name));
   }
   await undoInterruptedDeployment(workspace);
+  await recoverJournal(join(workspace.stateDir, JOURNALS.engine));
 }
 
 /** States of a leased engine that only putting it back to pristine resolves. */
 const NEEDS_REPAIR = new Set(['materialize-drift', 'journal-conflict', 'materialize-pin-mismatch']);
 
 /**
- * Computes pending checkout-to-workspace engine differences without mutating
- * the workspace, returning a refusal if the project is in patch mode, has
- * pending Furnace component deployments, or cannot plan materialization cleanly.
- */
-export async function pendingCheckoutOverlay(
-  workspace: Workspace
-): Promise<{ files: PendingChange[] } | { refused: string }> {
-  const { project } = workspace;
-  if (project.mode !== 'source') {
-    return { refused: 'overlay-build is only available in source mode' };
-  }
-  const components = await deployComponents(workspace, { dryRun: true });
-  if (components.changed) {
-    return { refused: 'Furnace component deployments have pending changes' };
-  }
-  try {
-    const files = await planMaterializeChanges(project, await pinnedPristine(project), workspace);
-    return { files };
-  } catch (error: unknown) {
-    return { refused: toError(error).message };
-  }
-}
-
-/**
  * Brings a source-mode project's pool workspace to the checkout's owned
  * files.
  *
  * @param workspace - A pool workspace of a source-mode project, held by the caller
- * @returns How many engine files changed
  * @throws What materialization throws, with the repair command for a
  *   workspace only a repair can bring back
  */
-export async function materializeIn(workspace: Workspace): Promise<number> {
+async function materializeIn(workspace: Workspace): Promise<void> {
   const { project } = workspace;
-  if (project.mode !== 'source') return 0;
+  if (project.mode !== 'source') return;
   try {
     await undoInterrupted(workspace);
-    const result = await materialize(project, await pinnedPristine(project), workspace);
+    const result = await materialize(project, await pinnedPristine(project), {
+      ...workspace,
+      deployed: await deployedDigests(workspace),
+    });
     const changed = result.written.length + result.restored.length + result.removed.length;
     verbose(`Workspace "${workspace.name}": ${changed} file(s) brought to this checkout.`);
-    return changed;
   } catch (error: unknown) {
     if (!(error instanceof FireForgeError) || !NEEDS_REPAIR.has(error.code)) throw error;
     const repair =
@@ -486,6 +456,22 @@ export function withOwnedRead<T>(
 }
 
 /**
+ * A workspace as the component deployment sees it. A source-mode checkout says
+ * what lies under its components; a patch-mode engine is itself the project's.
+ *
+ * @param workspace - The workspace
+ */
+export function furnaceWorkspace(workspace: Workspace): FurnaceWorkspace {
+  const { project, engineDir, stateDir } = workspace;
+  const checkout =
+    project.mode === 'source'
+      ? async (paths: readonly string[]): Promise<Map<string, Buffer>> =>
+          readSourceFiles(project, await pinnedPristine(project), paths)
+      : undefined;
+  return { engineDir, stateDir, checkout };
+}
+
+/**
  * The deployments this process makes into one engine, one at a time: a gate
  * runs its check beside its build, and both begin with one.
  */
@@ -493,8 +479,7 @@ const deploying = new Map<string, InTurn>();
 
 /**
  * Brings the components deployed in a workspace's engine in line with the
- * project's: what every build, run and test of the workspace starts with.
- * A source-mode workspace's ledger records what the deployment wrote. Two
+ * project's: what every build, run and test of the workspace starts with. Two
  * calls of one process for one workspace follow each other, so the second
  * finds what the first wrote instead of waiting for its lock.
  *
@@ -521,15 +506,8 @@ async function deployInTurn(
   if (!(await exists(project.paths.furnace)) && !(await hasDeployment(workspace))) {
     return { changed: false, components: [], written: [], removed: [] };
   }
-  const result = await applyComponents(project, workspace, options);
+  const result = await applyComponents(project, furnaceWorkspace(workspace), options);
   if (options.dryRun === true) return result;
-  // Deployment edits registration files a source-mode checkout may own.
-  if (project.mode === 'source' && workspace.kind === 'pool') {
-    await recordDeployment(await pinnedPristine(project), workspace, [
-      ...result.written,
-      ...result.removed,
-    ]);
-  }
   const changed = result.components
     .filter((component) => component.status !== 'current')
     .map((component) => component.name);

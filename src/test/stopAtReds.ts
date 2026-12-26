@@ -12,19 +12,10 @@
 import { readTextIfExists } from '../kernel/fs.js';
 import type { HarnessVerdict } from './classify.js';
 import type { PlannedDispatch } from './plan.js';
-import { type AssertionFailure, parseRawTestLog, type RawTestLog } from './rawLog.js';
+import { type AssertionFailure, parseRawTestLog, type RawTestLog, sameTest } from './rawLog.js';
 
 /** Whether the reds a running test file has shown are all its caller waits for. */
 export type StopAtReds = (reds: readonly AssertionFailure[]) => boolean;
-
-/**
- * Whether a harness's test id names a planned path.
- *
- * @param id - The id, as the harness logs it
- * @param path - The engine-relative path
- */
-export const sameTest = (id: string, path: string): boolean =>
-  id === path || id.endsWith(`/${path}`) || path.endsWith(`/${id}`);
 
 /**
  * What asks whether a dispatch has shown the reds its caller waits for, or

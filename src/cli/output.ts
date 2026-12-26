@@ -5,7 +5,7 @@
  *  - Without `--json`: the lines a command writes, optionally ending in one
  *    `FIREFORGE-VERDICT:` line that nothing may follow.
  *  - With `--json`: exactly one JSON document carrying `schemaVersion`. On
- *    failure that document is `{ schemaVersion, error, code }`.
+ *    failure that document is `{ schemaVersion, error, code, hint? }`.
  *
  * Progress and diagnostics go to stderr through `kernel/log.ts`.
  */
@@ -14,7 +14,11 @@ import type { JsonObject } from '../kernel/json.js';
 import { info } from '../kernel/log.js';
 import { onShutdown } from '../kernel/signals.js';
 
-/** Version of the `--json` envelope. Adding a key keeps it; removing or retyping one raises it. */
+/**
+ * Version of the `--json` envelope: one document per command, and the one of
+ * a failure. It says nothing about the keys of a command's document: one that
+ * is removed or changes its type is named in CHANGELOG.md.
+ */
 const SCHEMA_VERSION = 1;
 
 /** Prefix of the line that ends the stdout of a pass/fail command. */

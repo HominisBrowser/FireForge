@@ -2,17 +2,15 @@
 /**
  * A project with Furnace components beside a synthetic engine: the project
  * directory, the engine (a git repository whose `HEAD` is the synthetic
- * Firefox tree), the workspace Furnace deploys into, and a tracked-file
- * writer that stores tracked engine files in the engine, as patch mode does.
+ * Firefox tree), the workspace Furnace deploys into, and the project's
+ * tracked files, which are the engine's in patch mode.
  */
 import { join } from 'node:path';
 
-import { configSchema } from '../config/schema/index.js';
 import type { FurnaceProject } from '../furnace/config.js';
 import type { FurnaceWorkspace } from '../furnace/deploy.js';
-import { exists, readTextIfExists } from '../kernel/fs.js';
-import type { TrackedFiles } from '../project/project.js';
-import { projectPaths } from '../project/project.js';
+import { trackedFiles } from '../mode/tracked.js';
+import { loadProject, type TrackedFiles } from '../project/project.js';
 import { writeSyntheticFirefox } from './firefox.js';
 import { initRepo } from './git.js';
 import { type FileTree, writeTree } from './temp.js';
@@ -66,18 +64,12 @@ export async function makeFurnaceFixture(
       : { 'furnace.json': `${JSON.stringify(options.furnace, null, 2)}\n` }),
     ...options.files,
   });
-  const paths = projectPaths(root);
+  const project = await loadProject(root, { FIREFORGE_HOME: join(root, 'home') });
   return {
     root,
     engineDir,
-    project: { paths, config: configSchema.parse(FURNACE_PROJECT_CONFIG) },
-    workspace: { engineDir, stateDir: paths.stateDir },
-    tracked: {
-      read: (path) => readTextIfExists(join(engineDir, path)),
-      exists: (path) => exists(join(engineDir, path)),
-      write: (tx, path, content) => tx.write(join(engineDir, path), content),
-      remove: (tx, path) => tx.remove(join(engineDir, path)),
-      locate: (path) => join(engineDir, path),
-    },
+    project,
+    workspace: { engineDir, stateDir: project.paths.stateDir, checkout: undefined },
+    tracked: await trackedFiles(project),
   };
 }

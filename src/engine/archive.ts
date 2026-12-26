@@ -12,7 +12,7 @@
  */
 import { basename, dirname, join } from 'node:path';
 
-import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { errnoCode, ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import {
   appendFileFromStream,
   ensureDir,
@@ -94,6 +94,25 @@ function downloadError(
 }
 
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+
+/** An error's message and that of its cause, which holds what `fetch failed` leaves out. */
+function withCause(error: unknown): string {
+  const { message, cause } = toError(error);
+  if (!(cause instanceof Error)) return message;
+  const why = cause.message === '' ? errnoCode(cause) : cause.message;
+  return why === undefined || message.includes(why) ? message : `${message} (${why})`;
+}
+
+const PROXY_VARIABLES = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'];
+
+/** What to do about a connection that failed: Node's `fetch` reads the proxy variables only when told to. */
+function connectionHint(env: NodeJS.ProcessEnv = process.env): string {
+  const proxy = PROXY_VARIABLES.find((name) => (env[name] ?? '') !== '');
+  return proxy === undefined || env['NODE_USE_ENV_PROXY'] === '1'
+    ? 'Check the network connection and retry.'
+    : `${proxy} is set, but Node uses it only with NODE_USE_ENV_PROXY=1: set that too and retry.`;
+}
+
 const ATTEMPTS = 3;
 
 /** Timing of {@link fetchWithRetry}. */
@@ -161,8 +180,8 @@ export async function fetchWithRetry<T>(
   }
   throw downloadError(
     'download-failed',
-    `Could not fetch ${url}: ${toError(failure).message}`,
-    'Check the network connection and retry.',
+    `Could not fetch ${url}: ${withCause(failure)}`,
+    connectionHint(),
     failure
   );
 }
@@ -423,8 +442,19 @@ function mismatch(
   );
 }
 
+const VERIFICATIONS = ['pinned', 'published', 'unverified'] as const;
+
 /** How an archive's digest was authenticated. */
-type Verification = 'pinned' | 'published' | 'unverified';
+type Verification = (typeof VERIFICATIONS)[number];
+
+/** What is known of an archive's bytes: their digest, and how that was authenticated. */
+export const ArchiveEvidence = s.object(
+  {
+    sha256: s.string({ pattern: /^[a-f0-9]{64}$/ }),
+    verification: s.enum(VERIFICATIONS).optional(),
+  },
+  { unknownKeys: 'keep' }
+);
 
 /** Holds a digest to the project's pin, or else to the published one. */
 async function verifyDigest(
@@ -463,7 +493,7 @@ const ArchiveRecord = s.object({
   url: s.string(),
   size: s.int({ min: 0 }),
   sha256: s.string({ pattern: /^[a-f0-9]{64}$/ }),
-  verification: s.enum(['pinned', 'published', 'unverified']),
+  verification: s.enum(VERIFICATIONS),
   downloadedAt: s.string(),
 });
 type ArchiveRecord = Infer<typeof ArchiveRecord>;
@@ -486,6 +516,13 @@ async function validCacheEntry(
   return (await hashFile(path)) === record.sha256 ? record : undefined;
 }
 
+/** A verified source archive in the host cache. */
+export interface CachedArchive {
+  path: string;
+  sha256: string;
+  verification: Verification;
+}
+
 /**
  * The pin's source archive in the host cache, downloaded if it is not there
  * and verified either way. Callers serialise per pin; `ensurePristine` does.
@@ -493,7 +530,7 @@ async function validCacheEntry(
  * @param host - The host locations
  * @param pin - The pin
  * @param options - See {@link DownloadOptions}
- * @returns The archive's path
+ * @returns Where it is, its digest, and what that was held to
  * @throws `version-not-found`, `download-failed`, `checksum-mismatch` or
  *   `checksum-unavailable` (exit code 3)
  */
@@ -501,21 +538,23 @@ export async function ensureArchive(
   host: Pick<HostPaths, 'cache'>,
   pin: FirefoxPin,
   options: DownloadOptions = {}
-): Promise<string> {
+): Promise<CachedArchive> {
   const archive = sourceArchive(pin);
   const path = join(host.cache, archive.filename);
   const cached = await validCacheEntry(archive, path);
   if (cached !== undefined) {
+    const { sha256 } = cached;
+    let { verification } = cached;
     // A pin is checked on every use; a published digest once. An entry that
     // was accepted unverified is held to the current rule again.
-    if (pin.sha256 !== undefined || cached.verification !== 'published') {
-      const verification = await verifyDigest(archive, pin, cached.sha256, options);
+    if (pin.sha256 !== undefined || verification !== 'published') {
+      verification = await verifyDigest(archive, pin, sha256, options);
       if (verification !== cached.verification) {
         await writeJson(`${path}.json`, { ...cached, verification });
       }
     }
     options.onProgress?.(`Using the cached ${archive.filename}`);
-    return path;
+    return { path, sha256, verification };
   }
   await discardArchive(path);
   await ensureDir(host.cache);
@@ -532,11 +571,11 @@ export async function ensureArchive(
       downloadedAt: new Date().toISOString(),
     };
     await writeJson(`${path}.json`, record);
+    return { path, sha256, verification };
   } catch (error: unknown) {
     await discardArchive(path);
     throw error;
   }
-  return path;
 }
 
 /**
@@ -549,47 +588,23 @@ async function discardArchive(path: string): Promise<void> {
   await remove(`${path}.json`);
 }
 
-function escapes(path: string): boolean {
-  if (path.startsWith('/') || path.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(path)) return true;
-  return path.split(/[\\/]/).includes('..');
-}
+/** A `..` or `.git` segment, or the start of an absolute path, anywhere in a line. */
+const UNSAFE = /(?:^|[\s/\\])(?:\.\.|\.git)(?:$|[\s/\\])|(?:^|\s)(?:\/|\\\\|[a-z]:[/\\])/i;
 
 /**
- * Why a member name from a `tar -tf` listing must not be extracted, or
- * undefined: an absolute or `..` path lands outside the extraction root, and
- * a `.git` segment at any depth would seed configuration or hooks into the
- * repository the tree is about to become.
+ * Whether a line of a `tar -tvf` listing names a member or a link that must
+ * not be extracted: one that is absolute or climbs with `..` can land outside
+ * the extraction root, and a `.git` segment at any depth would seed
+ * configuration or hooks into the repository the tree is about to become.
  *
- * @param name - One listing line
- */
-export function unsafeArchiveMember(name: string): string | undefined {
-  const member = name.trim();
-  if (member === '') return undefined;
-  if (escapes(member)) return `member ${member} leaves the extraction root`;
-  return member.split(/[\\/]/).some((segment) => segment.toLowerCase() === '.git')
-    ? `member ${member} would seed a .git directory`
-    : undefined;
-}
-
-/**
- * Why a line of a `tar -tvf` listing names a link that must not be
- * extracted, or undefined: a symlink (` -> target`) or hard link
- * (` link to target`) whose target is absolute or climbs with `..`.
+ * The line is searched whole and not parsed: an archive controls its owner
+ * columns too, and what it writes there can only get it refused. No Firefox
+ * source archive holds a name this refuses.
  *
  * @param line - One verbose listing line
  */
-export function unsafeArchiveLink(line: string): string | undefined {
-  const arrow = line.startsWith('l') ? line.lastIndexOf(' -> ') : -1;
-  const hard = line.lastIndexOf(' link to ');
-  const target =
-    arrow !== -1
-      ? line.slice(arrow + 4).trim()
-      : hard !== -1
-        ? line.slice(hard + 9).trim()
-        : undefined;
-  return target !== undefined && escapes(target)
-    ? `link target ${target} leaves the extraction root`
-    : undefined;
+export function unsafeArchiveLine(line: string): boolean {
+  return UNSAFE.test(line);
 }
 
 function extractError(archivePath: string, why: string, hint?: string): FireForgeError {
@@ -600,39 +615,44 @@ function extractError(archivePath: string, why: string, hint?: string): FireForg
   );
 }
 
-/**
- * Scans one listing of the archive. Member names come from `-tf`, where the
- * whole line is the name; link targets only appear in `-tvf`. Names are never
- * parsed out of the verbose columns, whose owner fields an archive controls.
- */
-async function scanListing(
-  archivePath: string,
-  flag: '-tf' | '-tvf',
-  check: (line: string) => string | undefined
-): Promise<void> {
-  let unsafe: string | undefined;
-  const listing = await run('tar', [flag, archivePath], {
-    env: { LC_ALL: 'C', LANG: 'C' },
-    onLine: (line, stream) => {
-      if (stream === 'stdout') unsafe ??= check(line);
-    },
-  });
-  if (listing.exitCode !== 0) {
-    const tail = tailLines(listing.stderr, 5).join('\n');
-    throw extractError(archivePath, `tar ${flag} exited ${listing.exitCode}\n${tail}`);
-  }
-  if (unsafe !== undefined) throw extractError(archivePath, `the archive is refused: ${unsafe}`);
-}
-
 const ENVIRONMENTAL = /No space left on device|Permission denied|Disk quota exceeded/i;
+
+/**
+ * Runs tar on the archive. A failure that is tar's own verdict removes the
+ * archive from the cache. One of the environment, or a tar that a signal
+ * ended (its status is then 128 or more), says nothing about the archive.
+ */
+async function runTar(
+  archivePath: string,
+  args: readonly string[],
+  onLine?: (line: string, stream: 'stdout' | 'stderr') => void
+): Promise<void> {
+  // The messages are read below, so they are asked for in English.
+  const env = { LC_ALL: 'C', LANG: 'C' };
+  const result = await run('tar', args, { env, ...(onLine === undefined ? {} : { onLine }) });
+  if (result.exitCode === 0) return;
+  const why = `tar ${args[0] ?? ''} exited ${result.exitCode}\n${tailLines(result.stderr, 5).join('\n')}`;
+  if (ENVIRONMENTAL.test(result.stderr)) {
+    throw extractError(
+      archivePath,
+      why,
+      'Free disk space or fix the permissions, then retry; the downloaded archive is kept.'
+    );
+  }
+  if (result.exitCode >= 128) {
+    throw extractError(archivePath, why, 'Retry the command; the downloaded archive is kept.');
+  }
+  await discardArchive(archivePath);
+  throw extractError(archivePath, why);
+}
 
 /**
  * Extracts a source archive so that `destination` becomes the source tree:
  * the archive's single `firefox-*` directory, or its root when it has none.
  * Every member is checked first, so nothing can be written outside the tree
  * and no `.git` can be planted in it. A failure that indicts the archive
- * removes it from the cache; one of the environment (a full disk, a missing
- * `tar`) keeps it for the retry.
+ * removes it from the cache; any other (a full disk, a missing `tar`, an
+ * interrupt) keeps it for the retry.
  *
  * @param archivePath - The archive, in the host cache
  * @param destination - The directory to create; must not exist
@@ -647,30 +667,18 @@ export async function extractArchive(archivePath: string, destination: string): 
   }
   const staging = await makeTempDir(`${basename(destination)}.extract-`, dirname(destination));
   try {
-    // Each listing decompresses the whole archive, so the two run side by side;
-    // both have ended before the archive is discarded or the lock released.
-    const scans = await Promise.allSettled([
-      scanListing(archivePath, '-tf', unsafeArchiveMember),
-      scanListing(archivePath, '-tvf', unsafeArchiveLink),
-    ]);
-    const failed = scans.find((scan) => scan.status === 'rejected');
-    if (failed !== undefined) {
+    let unsafe: string | undefined;
+    await runTar(archivePath, ['-tvf', archivePath], (line, stream) => {
+      if (stream === 'stdout' && unsafeArchiveLine(line)) unsafe ??= line;
+    });
+    if (unsafe !== undefined) {
       await discardArchive(archivePath);
-      throw failed.reason;
+      throw extractError(
+        archivePath,
+        `the archive is refused: "${unsafe}" leaves the source tree or would seed a .git directory in it`
+      );
     }
-    const extracted = await run('tar', ['-xf', archivePath, '-C', staging]);
-    if (extracted.exitCode !== 0) {
-      const tail = tailLines(extracted.stderr, 5).join('\n');
-      if (ENVIRONMENTAL.test(extracted.stderr)) {
-        throw extractError(
-          archivePath,
-          `tar could not write the source tree\n${tail}`,
-          'Free disk space or fix the permissions, then retry; the downloaded archive is kept.'
-        );
-      }
-      await discardArchive(archivePath);
-      throw extractError(archivePath, `tar exited ${extracted.exitCode}\n${tail}`);
-    }
+    await runTar(archivePath, ['-xf', archivePath, '-C', staging]);
     const top = (await listDir(staging)).filter(
       (entry) => entry.kind === 'directory' && entry.name.startsWith('firefox-')
     );

@@ -1,71 +1,31 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * The TypeScript compiler API as both type passes use it: loading it, the
- * Firefox-globals shim, and which diagnostics count. Owned-file checkJs and
- * the whole-project typecheck share all of it, so a file cannot pass one and
- * fail the other for a reason the operator could not see.
+ * What both type passes share beside the compiler: the Firefox-globals shim
+ * and which diagnostics count. Owned-file checkJs and the whole-project
+ * typecheck share all of it, so a file cannot pass one and fail the other
+ * for a reason the operator could not see.
  */
 import { dirname, relative, resolve } from 'node:path';
 
-import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readTextIfExists, toPosixPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
+import { jsTokens } from '../syntax/js.js';
+import type { CompilerDiagnostic } from './compiler.js';
 import { FIREFOX_GLOBALS_SHIM, LIT_TYPES_SHIM, LOOSE_LIT_SHIM, TEST_HARNESS_SHIM } from './shim.js';
 
-/** The compiler API module. */
-export type TypeScript = typeof import('typescript');
+/** As the compiler reads it: the first thing in its comment, before which a line holds nothing but other comments. */
+const REFERENCE =
+  /(?:^|\*\/)\s*\/\/\/\s*<reference\s[^>\n]*?\bpath\s*=\s*(["'])((?:(?!\1).)+)\1/gim;
 
 /**
- * Packages tried for the compiler API, in order. TypeScript 7's `typescript`
- * ships no compiler API; a project on it installs `@typescript/typescript6`
- * beside it, or aliases `typescript` to that package.
- */
-const API_PACKAGES = ['typescript', '@typescript/typescript6'];
-
-const load = (name: string): Promise<unknown> => import(name);
-
-function isApi(candidate: unknown): candidate is TypeScript {
-  return (
-    typeof candidate === 'object' &&
-    candidate !== null &&
-    'createProgram' in candidate &&
-    typeof candidate.createProgram === 'function'
-  );
-}
-
-/**
- * Loads the compiler API: `typescript` when it carries it, else
- * `@typescript/typescript6`, resolved from where FireForge is installed (the
- * project's own dependencies).
+ * The paths that the `/// <reference path>` directives of a source name, as written.
  *
- * @throws FireForgeError `typescript-missing` when neither package carries it
+ * @param source - The text of a script or a declaration file
  */
-export async function loadTypeScript(): Promise<TypeScript> {
-  for (const name of API_PACKAGES) {
-    let loaded: unknown;
-    try {
-      loaded = await load(name);
-    } catch {
-      continue;
-    }
-    const candidate = isApi(loaded)
-      ? loaded
-      : typeof loaded === 'object' && loaded !== null && 'default' in loaded
-        ? loaded.default
-        : undefined;
-    if (isApi(candidate)) return candidate;
-  }
-  throw new FireForgeError(
-    'typescript-missing',
-    'No installed package carries the TypeScript compiler API.',
-    {
-      exitCode: ExitCode.MISSING_DEPENDENCY,
-      hint: 'Install "typescript" 6 or older in the project, or with TypeScript 7 also "@typescript/typescript6".',
-    }
-  );
+export function namedReferences(source: string): string[] {
+  return [...source.matchAll(REFERENCE)].map(([, , named = '']) => named);
 }
-
-const REFERENCE = /^\s*\/\/\/\s*<reference\s+path\s*=\s*["']([^"']+)["']\s*\/?>\s*$/;
 
 /** The shim files being inlined: where paths in errors are shown from, and the chain of references. */
 interface InlineScope {
@@ -89,11 +49,10 @@ async function inlineReferences(
 ): Promise<string> {
   const out: string[] = [];
   for (const line of source.split('\n')) {
-    const target = REFERENCE.exec(line)?.[1];
-    if (target === undefined) {
-      out.push(line);
-      continue;
-    }
+    // A directive stays as it is: amid the shim it is a comment like any other.
+    out.push(line);
+    const [target] = namedReferences(line);
+    if (target === undefined) continue;
     const absolute = resolve(directory, target);
     if (seen.has(absolute)) continue;
     seen.add(absolute);
@@ -123,7 +82,7 @@ async function inlineReferences(
 export interface ShimOptions {
   /** Type Lit's modules with closed member lists. */
   readonly litTypes: boolean;
-  /** Append the loose test-harness globals after the project shim. */
+  /** Append the loose test-harness globals the project shim does not declare. */
   readonly testHarness?: boolean;
 }
 
@@ -133,11 +92,46 @@ export interface Shim {
   readonly source: string;
 }
 
+const HARNESS_DECLARATION = /^declare (?:function|var) ([\w$]+)/;
+
+/** The functions and variables a declaration file declares at its top, outside every namespace and module. */
+function declaredNames(source: string): Set<string> {
+  const names = new Set<string>();
+  const tokens = jsTokens(source).map(({ label, start, end }) => ({
+    label,
+    text: source.slice(start, end),
+  }));
+  let depth = 0;
+  let inList = false;
+  for (const [index, { label, text }] of tokens.entries()) {
+    if (/^(?:[{([]|\$\{)$/.test(label)) depth++;
+    else if (/^[})\]]$/.test(label)) depth--;
+    else if (depth === 0) {
+      // The `const` of `<const T>` belongs to a type parameter.
+      const typeParameter = /^[<,]$/.test(tokens[index - 1]?.text ?? '');
+      const first = /^(?:function|var|let|const)$/.test(text) && !typeParameter;
+      if (first || text === ';') inList = first && text !== 'function';
+      // A further name of a list: `declare var a: A, b, c: C;`. The comma of `Map<A, B>` has none.
+      const further = inList && label === ',' && /^[:=,;]?$/.test(tokens[index + 2]?.label ?? '');
+      if (first || further) names.add(tokens[index + 1]?.text ?? '');
+    }
+  }
+  return names;
+}
+
+/** The loose harness globals but those the project's shim declares, whose types decide alone. */
+function looseHarness(project: string): string {
+  const typed = declaredNames(project);
+  return TEST_HARNESS_SHIM.split('\n')
+    .filter((line) => !typed.has(HARNESS_DECLARATION.exec(line)?.[1] ?? ''))
+    .join('\n');
+}
+
 /**
  * Composes the shim: the built-in Firefox globals, typed or loose Lit, the
  * project's `.d.ts` (which can merge members into the shim's interfaces),
- * then for tests the loose harness globals, which a typed declaration in the
- * project shim precedes and so wins over.
+ * then for tests the loose harness globals the project's `.d.ts` does not
+ * declare itself.
  *
  * @param projectRoot - Absolute project root
  * @param projectShim - Project-relative `.d.ts`, if configured
@@ -151,6 +145,7 @@ export async function composeShim(
   options: ShimOptions
 ): Promise<Shim> {
   const parts = [FIREFOX_GLOBALS_SHIM, options.litTypes ? LIT_TYPES_SHIM : LOOSE_LIT_SHIM];
+  let project = '';
   if (projectShim !== undefined) {
     const absolute = resolve(projectRoot, projectShim);
     const text = await readTextIfExists(absolute);
@@ -164,15 +159,13 @@ export async function composeShim(
         }
       );
     }
-    parts.push(
-      `// project shim: ${projectShim}`,
-      await inlineReferences(text, dirname(absolute), new Set([absolute]), {
-        projectRoot,
-        chain: [projectShim],
-      })
-    );
+    project = await inlineReferences(text, dirname(absolute), new Set([absolute]), {
+      projectRoot,
+      chain: [projectShim],
+    });
+    parts.push(`// project shim: ${projectShim}`, project);
   }
-  if (options.testHarness === true) parts.push(TEST_HARNESS_SHIM);
+  if (options.testHarness === true) parts.push(looseHarness(project));
   const source = parts.join('\n');
   return { fileName: `__fireforge_globals_${hash(source).slice(0, 12)}.d.ts`, source };
 }
@@ -205,21 +198,15 @@ export type UndefinedIdentifiers = 'off' | 'warning' | 'error';
 export interface JudgedDiagnostic {
   readonly severity: 'error' | 'warning';
   readonly message: string;
-  readonly code: number;
 }
 
-function importSpecifierAt(
-  ts: TypeScript,
-  file: import('typescript').SourceFile,
-  position: number
-): string | undefined {
-  const statement = file.statements.find(
-    (candidate) => position >= candidate.getStart(file) && position < candidate.end
+/** Whether a diagnostic lies in an import or export declaration whose specifier led to a file. */
+async function isOnResolvedImport(diagnostic: CompilerDiagnostic): Promise<boolean> {
+  const { start } = diagnostic;
+  return (await diagnostic.imports()).some(
+    ({ statement, resolved }) =>
+      resolved && statement !== undefined && start >= statement.start && start < statement.end
   );
-  if (statement === undefined) return undefined;
-  if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) return undefined;
-  const specifier = statement.moduleSpecifier;
-  return specifier !== undefined && ts.isStringLiteralLike(specifier) ? specifier.text : undefined;
 }
 
 /**
@@ -241,21 +228,8 @@ function specifierKind(specifier: string): SpecifierKind {
   return 'bare';
 }
 
-/** The specifier a "cannot find module" diagnostic is about. */
-function missingSpecifier(
-  ts: TypeScript,
-  diagnostic: import('typescript').Diagnostic
-): string | undefined {
-  const { file, start, length } = diagnostic;
-  if (file !== undefined && start !== undefined && length !== undefined) {
-    const text = file.text.slice(start, start + length);
-    const quoted = /^(["'`])(.*)\1$/s.exec(text);
-    if (quoted?.[2] !== undefined) return quoted[2];
-  }
-  return /module '([^']+)'/.exec(
-    ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')
-  )?.[1];
-}
+/** The specifier a "cannot find module" message is about. */
+const MISSING_SPECIFIER = /module '(.+?)'(?: or |\.)/s;
 
 /** How a specifier that resolved to no file is reported, by what it names: `off` drops it. */
 export interface MissingModulePolicy {
@@ -275,103 +249,43 @@ const MISSING_MODULE_HINTS: Record<'path' | 'bare', string> = {
 /**
  * Judges one diagnostic: dropped when it is resolution or shim noise (a
  * missing export of a module that did resolve still counts) or an undefined
- * identifier under `off`; otherwise its severity and flattened message.
+ * identifier under `off`; otherwise its severity and message.
  *
  * A specifier that resolved to no file is dropped when it is a URL, which
  * only the Firefox build resolves, and judged by `missingModules` when it
  * names a file path or a package. A "cannot find module" whose specifier
- * cannot be read from the diagnostic is dropped.
+ * cannot be read from the message is dropped.
  *
- * @param ts - The compiler API
  * @param diagnostic - The diagnostic
- * @param policy - Undefined-identifier severity, how a missing path or
- *   package is reported, and whether a specifier imported from a file
- *   resolved to a real file
+ * @param policy - Undefined-identifier severity, and how a missing path or
+ *   package is reported
  */
-export function judgeDiagnostic(
-  ts: TypeScript,
-  diagnostic: import('typescript').Diagnostic,
+export async function judgeDiagnostic(
+  diagnostic: CompilerDiagnostic,
   policy: {
     readonly undefinedIdentifiers: UndefinedIdentifiers;
     readonly missingModules: MissingModulePolicy;
-    isResolved(containingFile: string, specifier: string): boolean;
   }
-): JudgedDiagnostic | undefined {
-  const { code, file, start } = diagnostic;
-  const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
+): Promise<JudgedDiagnostic | undefined> {
+  const { code, message, severity } = diagnostic;
   if (MISSING_MODULE_CODES.has(code)) {
-    const specifier = missingSpecifier(ts, diagnostic);
+    const specifier = MISSING_SPECIFIER.exec(message)?.[1];
     const kind = specifier === undefined ? 'url' : specifierKind(specifier);
     if (kind === 'url') return undefined;
-    const severity = policy.missingModules[kind];
-    if (severity === 'off') return undefined;
-    return { severity, message: `${message} ${MISSING_MODULE_HINTS[kind]}`, code };
+    const missing = policy.missingModules[kind];
+    if (missing === 'off') return undefined;
+    return { severity: missing, message: `${message} ${MISSING_MODULE_HINTS[kind]}` };
   }
   if (SUPPRESSED_CODES.has(code)) {
-    const specifier =
-      RESOLVED_MEMBER_CODES.has(code) && file !== undefined && start !== undefined
-        ? importSpecifierAt(ts, file, start)
-        : undefined;
-    if (
-      specifier === undefined ||
-      file === undefined ||
-      !policy.isResolved(file.fileName, specifier)
-    ) {
+    if (!RESOLVED_MEMBER_CODES.has(code) || !(await isOnResolvedImport(diagnostic)))
       return undefined;
-    }
   }
   if (UNDEFINED_IDENTIFIER_CODES.has(code)) {
     if (policy.undefinedIdentifiers === 'off') return undefined;
     return {
       severity: policy.undefinedIdentifiers,
       message: `${message} ${UNDEFINED_IDENTIFIER_HINT}`,
-      code,
     };
   }
-  const severity = diagnostic.category === ts.DiagnosticCategory.Error ? 'error' : 'warning';
-  return { severity, message, code };
-}
-
-/**
- * The finding for a compiler that threw instead of answering, a stack
- * overflow on a type built from itself among the causes. It sits on the file
- * that was being checked, or on the program when none was.
- *
- * @param error - What the compiler threw
- * @param program - The program as the message names it
- */
-export function compilerFailure(error: unknown, program: string): string {
-  return (
-    `The TypeScript compiler failed here (${toError(error).message}), so the rest of ${program} was not checked. ` +
-    'A type that is built from itself without end does this: look at the last type-level edit.'
-  );
-}
-
-/**
- * Wraps a compiler host so `lib.dom.d.ts` declares Gecko's cross-compartment
- * `isInstance` predicate on every DOM constructor, and
- * `MouseEvent.MOZ_SOURCE_PEN`.
- *
- * @param ts - The compiler API
- * @param host - The host to wrap
- */
-export function withGeckoDomTypes(
-  ts: TypeScript,
-  host: import('typescript').CompilerHost
-): import('typescript').CompilerHost {
-  const original = host.getSourceFile.bind(host);
-  return {
-    ...host,
-    getSourceFile(fileName, languageVersion, ...rest) {
-      const file = original(fileName, languageVersion, ...rest);
-      if (file === undefined || !fileName.endsWith('/lib.dom.d.ts')) return file;
-      const source = file.text.replace(
-        /declare var (\w+): \{\s*prototype: (\w+);/g,
-        (declaration: string, name: string, instance: string) =>
-          `${declaration}\n    isInstance(value: unknown): value is ${instance};` +
-          (name === 'MouseEvent' ? '\n    readonly MOZ_SOURCE_PEN: number;' : '')
-      );
-      return ts.createSourceFile(fileName, source, languageVersion, true);
-    },
-  };
+  return { severity, message };
 }

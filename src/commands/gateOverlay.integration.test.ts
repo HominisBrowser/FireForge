@@ -11,22 +11,22 @@ import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { cliJson as json } from '../testing/cli.js';
+import { makeEngineProject, seedPristine } from '../testing/engine.js';
 import { installFile, type MachScript, readMachLog } from '../testing/firefox.js';
+import { entry, useGateHost } from '../testing/gate.js';
 import { git, initRepo } from '../testing/git.js';
 import { TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
-import { useTempDir } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const SCRIPT = '.mach-state/script-mochitest.json';
 const BROWSER_JS = 'browser/base/content/browser.js';
 const SERVICE = 'toolkit/components/example/service.sys.mjs';
 const PANEL = 'browser/base/content/panel.inc.xhtml';
+const FIRST = 'browser/base/first.ini';
+const SECOND = 'browser/base/second.ini';
 
 /** The stand-in harness reddens a test unless the application it was pointed at holds the text. */
 const HARNESS: MachScript = {
@@ -35,6 +35,8 @@ const HARNESS: MachScript = {
       { file: 'chrome/browser.js', holds: '"baseline"', test: A, red: 'the title holds' },
       { file: 'modules/service.sys.mjs', holds: 'version = 1', test: B, red: 'the version holds' },
       { file: 'chrome/panel.xhtml', holds: '"baseline"', test: B, red: 'the panel holds' },
+      { file: 'chrome/first.ini', holds: 'first=1', test: A, red: 'the first holds' },
+      { file: 'chrome/second.ini', holds: 'second=1', test: B, red: 'the second holds' },
     ],
   },
 };
@@ -42,10 +44,12 @@ const HARNESS: MachScript = {
 const ENGINE = {
   ...TEST_ENGINE_FILES,
   [PANEL]: '<panel title="baseline"/>\n',
+  [FIRST]: 'first=1\n',
+  [SECOND]: 'second=1\n',
   [SCRIPT]: JSON.stringify(HARNESS),
   ...installFile({
     links: { 'chrome/browser.js': BROWSER_JS, 'modules/service.sys.mjs': SERVICE },
-    copies: { 'chrome/panel.xhtml': PANEL },
+    copies: { 'chrome/panel.xhtml': PANEL, 'chrome/first.ini': FIRST, 'chrome/second.ini': SECOND },
   }),
 };
 
@@ -68,6 +72,8 @@ const DIFFS = {
   ),
   'tools/version.diff': lineDiff(SERVICE, 'export const version = 1;', 'export const version = 2;'),
   'tools/panel.diff': lineDiff(PANEL, '<panel title="baseline"/>', '<panel title="mutated"/>'),
+  'tools/first.diff': lineDiff(FIRST, 'first=1', 'first=2'),
+  'tools/second.diff': lineDiff(SECOND, 'second=1', 'second=2'),
 };
 
 const CONTROLS = [
@@ -75,15 +81,6 @@ const CONTROLS = [
   { id: 'version', diff: 'tools/version.diff', test: B, assertions: ['the version holds'] },
   { id: 'panel', diff: 'tools/panel.diff', test: B, assertions: ['the panel holds'] },
 ];
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-type Entry = Record<string, unknown> & { id: string };
-const entry = (result: CliResult, id: string): Entry | undefined =>
-  (json(result)['entries'] as Entry[]).find((candidate) => candidate.id === id);
 
 /** A committed patch-mode project with the diffs of its controls, and its engine. */
 async function project(gate: Record<string, unknown>): Promise<{ root: string; engine: string }> {
@@ -113,7 +110,7 @@ describe.skipIf(process.platform !== 'darwin')('fireforge gate with gate.control
       controlOverlay: 'on',
       browsers: 2,
     });
-    const full = await cli(made, 'gate', '--json');
+    const full = await cli(made, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(full)).toMatchObject({ outcome: 'verified' });
     expect(entry(full, 'control:title')).toMatchObject({ control: 'caught', via: 'overlay' });
@@ -155,9 +152,30 @@ describe.skipIf(process.platform !== 'darwin')('fireforge gate with gate.control
     );
   }, 400_000);
 
+  it('on: runs the unmutated tests of all controls that take the engine before the first mutation, so n of them cost n builds plus one', async () => {
+    const made = await project({
+      controls: [
+        { id: 'first', diff: 'tools/first.diff', test: A, assertions: ['the first holds'] },
+        { id: 'second', diff: 'tools/second.diff', test: B, assertions: ['the second holds'] },
+      ],
+      controlOverlay: 'on',
+      browsers: 2,
+    });
+    expect((await cli(made, 'build')).exitCode).toBe(ExitCode.SUCCESS);
+    const builds = async (): Promise<number> =>
+      (await readMachLog(made.engine)).filter((call) => call.args[0] === 'build').length;
+    const before = await builds();
+    const run = await cli(made, 'gate', '--lane', 'control:*', '--json');
+    expect(run.exitCode).toBe(ExitCode.SUCCESS);
+    for (const id of ['first', 'second']) {
+      expect(entry(run, `control:${id}`)).toMatchObject({ control: 'caught', via: 'engine' });
+    }
+    expect((await builds()) - before).toBe(3);
+  }, 400_000);
+
   it('off, the default: every control mutates the engine, and no record names a way', async () => {
     const made = await project({ lanes: [{ id: 'a', files: [A] }], controls: CONTROLS });
-    const full = await cli(made, 'gate', '--json');
+    const full = await cli(made, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     for (const id of ['title', 'version', 'panel']) {
       expect(entry(full, `control:${id}`)).toMatchObject({ control: 'caught' });
@@ -222,5 +240,5 @@ describe.skipIf(process.platform !== 'darwin')('fireforge test --control --overl
       expect((await cli(made, 'test', A, ...args)).exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     }
     expect(await pointedAt(made.engine)).toEqual([]);
-  }, 120_000);
+  });
 });

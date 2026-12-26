@@ -5,21 +5,20 @@
  * is left when that gate has ended. And a gate whose wait for running tests
  * is interrupted.
  */
-import { rm, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CancelledError, ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { readLockStatus } from '../kernel/lock.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { acquireLock, readLockStatus } from '../kernel/lock.js';
+import { cliJson as json, type CliResult } from '../testing/cli.js';
+import { makeSourceProject, seedPristine } from '../testing/engine.js';
 import type { MachScript } from '../testing/firefox.js';
-import { git } from '../testing/git.js';
+import { useGateHost } from '../testing/gate.js';
+import { commitAll, git } from '../testing/git.js';
 import { harnessScript, scratchMutation, TEST_ENGINE_FILES } from '../testing/harness.js';
-import { useTempDir } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 
 const state = vi.hoisted(() => ({
@@ -39,26 +38,19 @@ vi.mock('../check/hostBackpressure.js', async (original) => ({
   // The first wait is the one before the first stretch.
   waitForHostCapacity: async () => {
     if ((state.waits += 1) > 1) await state.betweenStretches?.();
-    return { waitedMs: 0, yieldedToGate: false, waitedForLoad: false };
   },
   waitForRunningTests: () =>
     state.interruptWait
       ? Promise.reject(new CancelledError('interrupted while waiting'))
-      : Promise.resolve(0),
+      : Promise.resolve(),
 }));
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const DIR = 'browser/base/content/test/own';
 const A = `${DIR}/browser_a.js`;
 const B = `${DIR}/browser_b.js`;
 const JS = '/* SPDX-License-Identifier: EUPL-1.2 */\n';
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
 
 const harness = (reds: Readonly<Record<string, string>> = {}): MachScript => ({
   byArg: { [A]: harnessScript([A], reds), [B]: harnessScript([B], reds) },
@@ -134,8 +126,8 @@ describe('a deep run of the verified commit', () => {
         lanes: [{ id: 'a', files: [A] }],
         controlWorkers: 1,
         controls: [
-          { id: 'one', diff: 'tools/one.diff', test: A, assertions: ['one holds'], deep: true },
-          { id: 'two', diff: 'tools/two.diff', test: B, assertions: ['two holds'], deep: true },
+          { id: 'one', diff: 'tools/one.diff', test: A, assertions: ['one holds'] },
+          { id: 'two', diff: 'tools/two.diff', test: B, assertions: ['two holds'] },
         ],
       },
       {
@@ -159,8 +151,12 @@ describe('a deep run of the verified commit', () => {
     expect(deep.exitCode).toBe(ExitCode.SUCCESS);
     expect(deep.stderr.match(/The deep run gives way to a landing gate/g)).toHaveLength(2);
     expect(deep.stderr).toContain('Continuing the unfinished run of');
-    const { outcome, entries } = json(deep) as {
+    // The first stretch started nothing; the check the second one passed is not repeated by the third.
+    expect(deep.stderr.match(/^> Gate: check$/gm)).toHaveLength(1);
+    expect(deep.stderr).toContain('not run again; the build and the rest run');
+    const { outcome, check, entries } = json(deep) as {
       outcome: string;
+      check: { pass: boolean } | null;
       entries: { id: string; status: string; reused?: boolean }[];
     };
     expect(outcome).toBe('verified');
@@ -170,18 +166,48 @@ describe('a deep run of the verified commit', () => {
     );
     // The landing gate passed the lane on this commit: no stretch of the deep run repeats it.
     expect(entries.find((entry) => entry.id === 'lane:a')?.reused).toBe(true);
+    expect(entries[0]).toMatchObject({ id: 'check', status: 'pass', reused: true });
+    expect(check).toMatchObject({ pass: true });
     expect(await owed()).toEqual([]);
   }, 240_000);
 
+  it.each(['refs/fireforge/deep-state', 'refs/fireforge/reds'])(
+    'goes on with its own passes while %s cannot be read',
+    async (name) => {
+      const at = await verifiedWithDeepLane();
+      const noRecord = (await git(at.root, ['rev-parse', 'HEAD:fireforge.json'])).trim();
+      await git(at.root, ['update-ref', name, noRecord]);
+      const lane = join(at.root, '.fireforge/gate', at.commit, 'lane-a');
+      await rm(lane, { recursive: true });
+      // A landing gate is at work once the deep run has passed the first lane.
+      state.landingWhen = async () => state.waits === 1 && (await exists(lane));
+      const deep = await cli(at, 'gate', '--deep');
+      expect(deep.exitCode).toBe(ExitCode.SUCCESS);
+      expect(deep.stderr.match(/gives way to a landing gate/g)).toHaveLength(1);
+      expect(deep.stderr.match(/^> Gate: lane:.*$/gm)).toEqual([
+        '> Gate: lane:a',
+        '> Gate: lane:b',
+      ]);
+    },
+    240_000
+  );
+
   it('moves the deep ref alone when a landing gate advanced the verified ref in between', async () => {
     const at = await verifiedWithDeepLane();
-    let later = '';
+    const other = join(dir(), 'other');
+    await git(at.root, ['worktree', 'add', '--quiet', other, '-b', 'other']);
+    await writeFile(join(other, 'notes.md'), 'words\n');
+    const later = await commitAll(other, 'a note');
+    let landing: CliResult | undefined;
     state.landings = [1];
     state.betweenStretches = async () => {
-      later = (await git(at.root, ['commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'x'])).trim();
-      await git(at.root, ['update-ref', VERIFIED, later]);
+      state.betweenStretches = undefined;
+      landing = await cli({ root: other }, 'gate');
     };
     const deep = await cli(at, 'gate', '--deep');
+    expect(landing?.stdout).toContain(`${VERIFIED} is now at ${later.slice(0, 12)}`);
+    // The deep run goes on with a commit the ref holds in its history: the landing did not reach it.
+    expect(landing?.stdout).not.toContain('other gate(s) of this repository');
     expect(deep.exitCode).toBe(ExitCode.SUCCESS);
     expect(await ref(at, VERIFIED)).toBe(later);
     expect(await ref(at, DEEP)).toBe(at.commit);
@@ -233,9 +259,7 @@ describe('a deep run of the verified commit', () => {
           { id: 'a', files: [A] },
           { id: 'b', files: [B], deep: true },
         ],
-        controls: [
-          { id: 'one', diff: 'tools/one.diff', test: A, assertions: ['one holds'], deep: true },
-        ],
+        controls: [{ id: 'one', diff: 'tools/one.diff', test: A, assertions: ['one holds'] }],
       },
       { reds, files: { 'tools/one.diff': await controlDiff(A, 'one holds', reds) } }
     );
@@ -288,7 +312,7 @@ describe('a deep run of the verified commit', () => {
     await waitUntil(() => exists(join(gates, commit, 'lane-b', 'ready')), 'the deep lane');
     const second = cli(at, 'gate', '--deep', '--json');
     await waitUntil(
-      async () => (await readLockStatus(join(gates, `.lock-${commit.slice(0, 2)}`))).waiting > 0,
+      async () => (await readLockStatus(join(gates, '.lock-run'))).waiting > 0,
       'the second deep run to wait'
     );
     await writeFile(join(gates, commit, 'lane-b', 'go'), '');
@@ -298,6 +322,53 @@ describe('a deep run of the verified commit', () => {
       basis: 'recorded',
       waited: true,
     });
+  }, 240_000);
+
+  it('needs no turn of the verified ref for every control, without --deep either', async () => {
+    const at = await project(
+      { controls: [{ id: 'one', diff: 'tools/one.diff', test: A, assertions: ['one holds'] }] },
+      { files: { 'tools/one.diff': await controlDiff(A, 'one holds') } }
+    );
+    expect((await cli(at, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
+    // As a landing gate of another worktree holds it.
+    const turn = await acquireLock(join(at.root, '.git', 'fireforge', 'gate-turn'), {
+      label: 'gate turn',
+    });
+    try {
+      const every = await cli(at, 'gate', '--all-controls', '--wait-lock', '0', '--json');
+      expect(every.exitCode).toBe(ExitCode.SUCCESS);
+      expect(json(every)).toMatchObject({ outcome: 'verified', basis: 'run' });
+      expect(await ref(at, DEEP)).toBe('');
+    } finally {
+      await turn.release();
+    }
+  }, 240_000);
+
+  it('waits for a lock of the host behind a landing gate, like a test run', async () => {
+    const at = await project({
+      lanes: [
+        { id: 'a', files: [A], headed: true },
+        { id: 'b', files: [B], headed: true, deep: true },
+      ],
+    });
+    const display = join(host().locks, 'display');
+    /** The priority a gate waits for the display with, which is let go of once it waits. */
+    const waitsAt = async (...args: string[]): Promise<unknown> => {
+      const held = await acquireLock(display, { label: 'display' });
+      const gate = cli(at, 'gate', ...args);
+      const tickets = async (): Promise<string[]> =>
+        readdir(join(display, 'waiters')).catch(() => []);
+      await waitUntil(async () => (await tickets()).length > 0, 'the gate to wait for the display');
+      const [ticket = ''] = await tickets();
+      const { priority } = JSON.parse(await readFile(join(display, 'waiters', ticket), 'utf8')) as {
+        priority?: string;
+      };
+      await held.release();
+      expect((await gate).exitCode).toBe(ExitCode.SUCCESS);
+      return priority;
+    };
+    expect(await waitsAt()).toBe('high');
+    expect(await waitsAt('--deep')).toBeUndefined();
   }, 240_000);
 
   it('waits for nothing once the deep ref is at the commit', async () => {

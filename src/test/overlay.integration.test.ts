@@ -7,7 +7,7 @@
  * its reds and from the mach log, never from elapsed time.
  */
 import { readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -16,10 +16,13 @@ import type { Workspace } from '../engine/workspace.js';
 import { captureWorktree } from '../git/capture.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo } from '../kernel/fs.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { installFile, type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
 import { makeTestWorkspace, TEST_PATHS } from '../testing/harness.js';
+import { countScans } from '../testing/scanner.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { controlSession, proveBaselines, runControl } from './control.js';
 import { appArguments, planOverlay, withOverlay } from './overlay.js';
 import { planTests, type TestPlan } from './plan.js';
@@ -174,6 +177,45 @@ describe.skipIf(process.platform !== 'darwin')(
       );
     });
 
+    it('ends the browser of the clone when it outlived its harness', async () => {
+      const { ws, diff } = await fixture({ harness: { reads: [READS.title], browser: true } });
+      const result = await runControl(ws, await plan(ws, A), {
+        diff: await diff('title', titleDiff('mutated')),
+        expect: [READS.title.red],
+        overlay: 'on',
+      });
+      const pids = (await readFile(join(ws.engineDir, '.mach-state', 'browsers'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map(Number);
+      const alive = pids.filter(isProcessAlive);
+      for (const pid of alive) process.kill(pid, 'SIGKILL');
+      expect(result).toMatchObject({ outcome: 'caught', via: 'overlay' });
+      // One browser of the built application, and one of the clone.
+      expect(pids).toHaveLength(2);
+      expect(alive).toEqual([]);
+      // The browser ends with its content processes, before it can replace one of them.
+      expect(logged()).not.toContain('Process cleanup is inconclusive');
+    });
+
+    it('looks at the engine once, and once more after each run of its tests', async () => {
+      const { ws, diff } = await fixture(harness(READS.title));
+      const tests = await plan(ws, A);
+      const request = {
+        diff: await diff('title', titleDiff('mutated')),
+        expect: [READS.title.red],
+        overlay: 'on' as const,
+      };
+      const scans = await countScans(dir());
+      const first = await runControl(ws, tests, request);
+      expect(first).toMatchObject({ outcome: 'caught', via: 'overlay', baseline: { pass: true } });
+      expect(await scans()).toBe(3);
+      const second = await runControl(ws, tests, request);
+      expect(second).toMatchObject({ outcome: 'caught', via: 'overlay' });
+      expect(second.baseline).toBeUndefined();
+      expect(await scans()).toBe(2);
+    });
+
     it('replaces every place the application holds the file at', async () => {
       const { ws, diff } = await fixture(harness(READS.twice, READS.twiceAgain));
       const result = await runControl(ws, await plan(ws, A, B), {
@@ -185,6 +227,28 @@ describe.skipIf(process.platform !== 'darwin')(
         overlay: 'on',
       });
       expect(result).toMatchObject({ outcome: 'caught', via: 'overlay' });
+    });
+
+    it('takes over the clone of the control before it without the mutation of that one', async () => {
+      const { ws, diff } = await fixture(harness(READS.title));
+      const tests = await plan(ws, A);
+      const session = controlSession(ws);
+      const control = async (name: string, text: string): ReturnType<typeof runControl> =>
+        runControl(
+          ws,
+          tests,
+          { diff: await diff(name, text), expect: [READS.title.red], overlay: 'on' },
+          {},
+          session
+        );
+      expect(await control('title', titleDiff('mutated'))).toMatchObject({ outcome: 'caught' });
+      const [left = ''] = await clones(ws);
+      // Nothing the test reads changes here, so only what the first control left could redden it.
+      expect(await control('version', versionDiff)).toMatchObject({ outcome: 'missed' });
+      expect(await clones(ws)).toEqual([left]);
+      expect((await pointedAt(ws)).map((app) => basename(dirname(app)))).toEqual([left, left]);
+      await session.overlayPool?.close();
+      expect(await clones(ws)).toEqual([]);
     });
 
     it('runs two controls of one workspace at once, each seeing only its own mutation, each with a browser slot', async () => {
@@ -252,6 +316,60 @@ describe.skipIf(process.platform !== 'darwin')(
       expect((await readHostLocks(ws.project.host)).browsers.holders).toEqual([]);
       expect(await clones(ws)).toEqual([]);
       expect(await captureWorktree(ws.engineDir)).toBe(tree);
+    });
+
+    it('judges nothing when the engine changed while the clone was tested, and mutates the changed engine no second time', async () => {
+      const { ws, diff } = await fixture(harness(READS.title));
+      const tests = await plan(ws, A);
+      const session = controlSession();
+      session.engineTurn = () => Promise.reject(new Error('the control asked for the engine'));
+      await proveBaselines(ws, [tests], session);
+      const tree = await captureWorktree(ws.engineDir);
+      await scriptMach(ws.engineDir, 'mochitest', { ...harness(READS.title), waitFor: GO });
+      const control = {
+        diff: await diff('title', titleDiff('mutated')),
+        expect: [READS.title.red],
+        overlay: 'on' as const,
+      };
+      const running = runControl(ws, tests, control, {}, session);
+      await waitUntil(async () => (await pointedAt(ws)).length === 1, 'the harness over the clone');
+      await writeTree(ws.engineDir, { [TWICE]: 'export const twice = 2;\n', [GO]: '' });
+
+      const result = await running;
+      expect(result).toMatchObject({ outcome: 'inconclusive', via: 'overlay', engine: tree });
+      expect(result.why).toContain('the engine changed');
+      // The next control of the session looks at the engine again instead of taking the tree it had.
+      expect(session.engineTree).toBeUndefined();
+      expect(session.buildFreshFor).toBeUndefined();
+    });
+
+    it('does not change an engine that changed while the control waited for its turn at it', async () => {
+      const { ws, diff } = await fixture(harness(READS.panel));
+      const tests = await plan(ws, A);
+      const session = controlSession();
+      session.engineTurn = async (change) => {
+        await writeTree(ws.engineDir, { [TWICE]: 'export const twice = 2;\n' });
+        return change();
+      };
+      await proveBaselines(ws, [tests], session);
+      const tree = await captureWorktree(ws.engineDir);
+      const calledBefore = (await readMachLog(ws.engineDir)).length;
+      const control = {
+        diff: await diff(
+          'panel',
+          lineDiff(PANEL, '<panel title="baseline"/>', '<panel title="mutated"/>')
+        ),
+        expect: [READS.panel.red],
+        overlay: 'on' as const,
+      };
+      const result = await runControl(ws, tests, control, {}, session);
+      expect(result).toMatchObject({ outcome: 'inconclusive', engine: tree });
+      expect(result.why).toContain('while the control waited for its turn');
+      expect(result.mutated).toBeUndefined();
+      expect(await readMachLog(ws.engineDir)).toHaveLength(calledBefore);
+      // The next control of the session looks at the engine again, and owes no build of it.
+      expect(session.engineTree).toBeUndefined();
+      expect(session.restoreOwed).toBe(false);
     });
 
     it('points an xpcshell harness at the clone`s own xpcshell', async () => {

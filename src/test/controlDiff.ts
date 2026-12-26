@@ -1,30 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * The mutation of a negative control, read from its diff: which engine files
- * it changes and how, and everything about a control that can be judged
- * before a workspace is leased.
+ * The mutation of a negative control, read from its diff: which engine files it changes and how,
+ * and whatever about a control can be judged before a workspace is leased. docs/testing.md says
+ * which forms and paths a diff may have.
  *
- * A diff is read in whatever form it was written ({@link parseLoosePatch}):
- * with git's prefixes, with them swapped as `git diff -R` writes them, with
- * none, or with no `diff --git` line. A path in it names an engine file:
- * engine-relative, under `engine/`, absolute inside an engine, or as the
- * checkout holds it under one of the mutation roots (the source root, a
- * component directory). Several sections for one file apply one after
- * another.
+ * A path under a directory of component sources names the source. Its hunks are read against the
+ * source as the checkout holds it, and the engine gets what a deployment of the changed source
+ * would write. Hunks that fit only the deployed copy are read against that.
  *
- * A path under a directory of component sources (a component's own
- * directory, or the shared fragments) names the source, and its hunks are
- * read against the source as the checkout holds it: what the engine gets is
- * what a deployment of the changed source would write, so a hunk may add,
- * drop or change an include directive, and a hunk on a fragment reaches
- * every stylesheet that includes it. A diff of a component file whose hunks
- * fit the deployed copy instead (the fragments inlined) is read against
- * that.
- *
- * A section whose two sides carry the same one-letter prefix (`--- a/x`,
- * `+++ a/x`) names `x` or `a/x`. Whoever can ask which of the two the engine
- * holds settles it; when the engine holds both or neither, the section is
- * refused with both readings.
+ * A section whose two sides carry the same one-letter prefix has two readings. Which one stands is
+ * asked of the engine; a section is refused when the engine holds both files or neither.
  */
 import { basename, relative, resolve, sep } from 'node:path';
 
@@ -106,8 +91,8 @@ const SOURCE_FORMS =
   'include of a shared fragment is one directive line, or against the file as deployed, with the ' +
   "fragment's text inlined. A diff of a shared fragment is read against the fragment.";
 
-/** Files a component deployment edits in the engine, so the checkout's copy is not what a workspace holds. */
-const DEPLOYMENT_EDITED = new Set(['jar.mn', 'customElements.js']);
+/** Files a component deployment edits in the engine, by name: the checkout's copy is not what a workspace holds. */
+export const DEPLOYMENT_EDITED: ReadonlySet<string> = new Set(['jar.mn', 'customElements.js']);
 
 const quoted = (values: readonly string[]): string =>
   values.map((value) => JSON.stringify(value)).join(', ');
@@ -138,10 +123,7 @@ function placeOf(
     if (engine === 'engine' && rest.length > 0) return { path: rest.join('/') };
   }
   const clean = written.replace(/^\.\//, '');
-  // The longest directory wins: a component directory may lie inside another root.
-  const root = [...places.roots]
-    .sort((a, b) => b.directory.length - a.directory.length)
-    .find((candidate) => clean.startsWith(`${candidate.directory}/`));
+  const root = places.roots.find((candidate) => clean.startsWith(`${candidate.directory}/`));
   if (root !== undefined) {
     const rest = clean.slice(root.directory.length + 1);
     return {
@@ -179,6 +161,13 @@ function diffSections(diff: string, bytes: Uint8Array, places: DiffPlaces): Sect
         : `the paths read from it are ${quoted(patch.named)}`;
     throw refusal('negative-control', `${diff} names no file to change: ${read}.`, PATH_FORMS);
   }
+  if (patch.stray !== undefined) {
+    throw refusal(
+      'negative-control',
+      `${diff} holds a line that starts like a hunk header and heads no hunk of a file: ${JSON.stringify(patch.stray)}.`,
+      'Correct the line, or write the diff with "git diff".'
+    );
+  }
   const sections: Section[] = [];
   for (const file of patch.files) {
     if (file.status === 'renamed' || file.status === 'copied' || file.binary !== undefined) {
@@ -191,6 +180,14 @@ function diffSections(diff: string, bytes: Uint8Array, places: DiffPlaces): Sect
       throw refusal(
         'negative-control',
         `${diff}: the section for ${file.path} holds no hunk, so it changes nothing.`
+      );
+    }
+    if (file.uncounted !== undefined) {
+      throw refusal(
+        'negative-control',
+        `${diff}: the section for ${file.path} holds a changed line that belongs to no hunk: ` +
+          `${JSON.stringify(file.uncounted)}. Its hunk header is missing or malformed, or the counts in the one above it are too small.`,
+        'Correct the header, or write the diff with "git diff".'
       );
     }
     const written = file.status === 'added' ? file.newPath : file.oldPath;
@@ -257,19 +254,6 @@ async function settled(
   return result;
 }
 
-/**
- * The engine files a control diff changes, each with its sections. A section
- * that reads two ways is read without its prefix.
- *
- * @param diff - The diff's path, for messages
- * @param bytes - Its content
- * @param places - See {@link DiffPlaces}
- * @throws `negative-control` when the diff names no file, or holds a rename, a copy, a binary change or a section without a hunk
- */
-export function diffTargets(diff: string, bytes: Uint8Array, places: DiffPlaces): DiffTarget[] {
-  return grouped(diffSections(diff, bytes, places));
-}
-
 /** The sections applied one after another to a text; undefined when they remove it. */
 function applied(
   sections: readonly FileDiff[],
@@ -312,6 +296,7 @@ async function prepareSourceEntry(
         SOURCE_FORMS
       );
     }
+    if (original !== undefined) refuseUnparseable(written, original, changed);
     return { written, form, file, hunks, original, changed, misfit: undefined };
   } catch (error: unknown) {
     if (error instanceof Error && 'code' in error && error.code === 'negative-control') throw error;
@@ -505,9 +490,9 @@ function refuseUnparseable(path: string, original: Uint8Array, changed: Uint8Arr
  */
 export function mutated(target: DiffTarget, original: Uint8Array | undefined): Buffer | undefined {
   if (target.deployed !== undefined) return target.deployed.content;
-  let content: Uint8Array | undefined = original;
+  let content: Uint8Array | undefined;
   try {
-    for (const section of target.sections) content = applyFileDiff(section, content);
+    content = applied(target.sections, original);
   } catch (error: unknown) {
     const named = target.written === target.path ? '' : ` (written as ${target.written})`;
     throw refusal(
@@ -569,8 +554,6 @@ export interface ControlPreflight {
   expect: readonly string[];
   /** The tests must stay green under the diff instead, so it names no label. */
   green?: boolean | undefined;
-  /** The mutation must crash the test process instead of failing named assertions. */
-  expectCrash?: boolean | undefined;
   /** Labels of reds the mutation may also produce. */
   allow?: readonly string[] | undefined;
   /** The tests as requested: engine-relative files, directories, manifests or globs. */
@@ -662,7 +645,7 @@ export async function preflightControl(
   project: Pick<Project, 'root' | 'host'>,
   request: ControlPreflight
 ): Promise<string[]> {
-  if (request.expect.length === 0 && request.green !== true && request.expectCrash !== true) {
+  if (request.expect.length === 0 && request.green !== true) {
     throw refusal('negative-control', 'A control names at least one expected assertion.');
   }
   const both = labelOverlap(request.expect, request.allow ?? []);
@@ -719,8 +702,10 @@ export async function preflightControl(
  * @param places - See {@link DiffPlaces}
  * @param holds - Which files the engine holds, to settle a section that reads two ways
  * @returns The targets, and the SHA-256 of the bytes they were read from
- * @throws `negative-control` when the diff cannot be read, when a section that
- *   reads two ways cannot be settled, and what {@link diffTargets} throws
+ * @throws `negative-control` when the diff cannot be read or names no file, when
+ *   it holds a rename, a copy, a binary change, a section without a hunk or a
+ *   change that belongs to no hunk, and when a section that reads two ways
+ *   cannot be settled
  */
 export async function readTargets(
   diff: string,

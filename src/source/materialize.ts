@@ -1,29 +1,16 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Materialization: bringing an engine checkout of the pristine commit to
- * exactly pristine plus the checkout's owned files, writing only what
- * differs. It runs before every build and test, so an unchanged run reads
- * no file content: the ledger remembers each owned file's signature (size,
- * mtime, ctime and inode) and what was written for it. A signature vouches
- * for content only for a file last modified well before the run that
- * recorded it started, so an edit within the same timestamp tick is never
- * mistaken for no edit; the ctime and inode catch a file replaced or
- * rewritten with its mtime preserved.
+ * Brings an engine checkout to exactly the pristine commit plus the checkout's owned files, and
+ * writes only what differs. It runs before every build and test, so the ledger keeps each file's
+ * signature and an unchanged run reads no file content.
  *
- * Ownership rule. Materialization owns exactly two sets of engine paths:
- * the paths its ledger records (what it wrote last time) and the paths the
- * checkout owns now. Every other engine path, including the build's output
- * and files other steps deploy after it (Furnace components), is never
- * read or written. Within its paths it changes an engine file only when the
- * file holds an image it can account for: what the ledger says it wrote,
- * what a later step deployed on top of that ({@link recordDeployment}), or,
- * for a path the ledger does not record, the pristine bytes (or absence,
- * for a path upstream lacks). Anything else is drift someone else made; it
- * is reported and nothing is changed.
+ * It changes only the paths its ledger records and the paths the checkout owns. There it changes a
+ * file only when it can account for what the file holds: what the ledger says it wrote, the
+ * pristine bytes, or what a component deployment left ({@link MaterializeInto.deployed}). Anything
+ * else is drift: it is reported, and nothing is changed.
  *
- * The engine writes and the ledger update run as one journal transaction,
- * so an error, a signal or a crash leaves the old state or the new one. An
- * interrupted run is undone before the next one looks at the engine.
+ * The writes and the ledger are one journal transaction, and an interrupted run is undone before
+ * the next one looks at the engine.
  */
 import { join } from 'node:path';
 
@@ -32,16 +19,18 @@ import { listTree } from '../git/objects.js';
 import { objectFormat, resolveRevision } from '../git/repo.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
+  type FileWrite,
   listDir,
   pathInfo,
   readBytes,
-  readBytesIfExists,
   walkFiles,
   writeFile,
 } from '../kernel/fs.js';
+import { hash } from '../kernel/hash.js';
 import { recoverJournal, transaction } from '../kernel/journal.js';
 import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { foldCase } from '../kernel/text.js';
 import { JOURNALS, type SourceProject } from '../project/project.js';
 import { blobId, type ObjectFormat, readPristineBlobs } from './objects.js';
 import { compareText, type RegularMode } from './records.js';
@@ -67,7 +56,7 @@ const ledgerSchema = s.object({
       engine: signatureSchema.optional(),
       /** The owned file's signature when `blob` was read from it. */
       source: signatureSchema.optional(),
-      /** The blob a later step (a component deployment) left at the path over `blob`. */
+      /** The blob a component deployment left at the path over `blob`, as last seen. */
       deployed: s.string().optional(),
     })
   ),
@@ -96,6 +85,12 @@ export interface MaterializeTarget {
   readonly engineDir: string;
   /** Where the ledger and journal of this engine live, outside it. */
   readonly stateDir: string;
+}
+
+/** An engine to materialize into, with what the step after it left there. */
+export interface MaterializeInto extends MaterializeTarget {
+  /** The SHA-256 of what a component deployment left at each engine path it wrote. */
+  readonly deployed: ReadonlyMap<string, string>;
 }
 
 const LEDGER = 'source-ledger.json';
@@ -132,9 +127,6 @@ function vouches(recorded: Signature | undefined, now: Signature, readAt: number
 const ledgerImage = (entry: LedgerEntry): Image =>
   entry.blob === null ? null : { blob: entry.blob, mode: entry.mode };
 
-const deployedImage = (entry: LedgerEntry): NonNullable<Image> | undefined =>
-  entry.deployed === undefined ? undefined : { blob: entry.deployed, mode: entry.mode };
-
 /** One path's plan: what it must hold, what it holds, and the bytes to write. */
 interface Step {
   readonly path: string;
@@ -151,12 +143,21 @@ class Planner {
   readonly ledger: Ledger;
 
   constructor(
-    readonly engine: string,
+    private readonly target: MaterializeInto,
     private readonly format: ObjectFormat,
     readonly previous: Ledger,
     next: { commit: string; readAt: number }
   ) {
     this.ledger = { pristineCommit: next.commit, readAt: next.readAt, files: {} };
+  }
+
+  get engine(): string {
+    return this.target.engineDir;
+  }
+
+  /** Whether the deployment that follows decides what the engine holds at a path. */
+  deploys(path: string): boolean {
+    return this.target.deployed.has(path);
   }
 
   /** The image an owned entry supplies, reading the file only when the ledger can vouch for none. */
@@ -176,27 +177,38 @@ class Planner {
     return { blob: blobId(bytes, this.format), mode: entry.file.mode };
   }
 
-  /** The engine's image at a path, or what is there instead of a file. */
+  /**
+   * The engine's image at a path and whether a deployment left it, or what is
+   * there instead of a file. `known` is the ledger's entry for the file.
+   */
   async actual(
-    path: string
-  ): Promise<{ image: Image; signature?: Signature } | 'directory' | 'other'> {
+    path: string,
+    known: LedgerEntry | undefined
+  ): Promise<{ image: Image; deployed: boolean; signature?: Signature } | 'directory' | 'other'> {
     const info = await pathInfo(join(this.engine, path));
-    if (info === undefined) return { image: null };
+    if (info === undefined) return { image: null, deployed: false };
     if (info.kind === 'directory') return 'directory';
     if (info.kind !== 'file') return 'other';
     const signature = signatureOf(info);
     const mode = (info.mode & 0o111) !== 0 ? '100755' : '100644';
-    const known = this.previous.files[path];
     if (
       known !== undefined &&
       known.blob !== null &&
       known.mode === mode &&
       vouches(known.engine, signature, this.previous.readAt)
     ) {
-      return { image: { blob: known.deployed ?? known.blob, mode }, signature };
+      const { blob, deployed } = known;
+      return {
+        image: { blob: deployed ?? blob, mode },
+        deployed: deployed !== undefined,
+        signature,
+      };
     }
     const bytes = await readBytes(join(this.engine, path));
-    return { image: { blob: blobId(bytes, this.format), mode }, signature };
+    const blob = blobId(bytes, this.format);
+    const digest = this.target.deployed.get(path);
+    const deployed = blob === known?.deployed || (digest !== undefined && digest === hash(bytes));
+    return { image: { blob, mode }, deployed, signature };
   }
 
   record(
@@ -263,61 +275,59 @@ async function readLedger(stateDir: string, pristine: Pristine): Promise<Ledger 
   return ledger;
 }
 
-/** Plans one path. */
+/**
+ * Plans one path. `former` is the name the ledger records the owned file
+ * under when it was renamed only in case: where the file system does not tell
+ * the two apart, the engine holds one file, which its former name accounts
+ * for and which leaves with that name before the owned one is written.
+ */
 async function planPath(
   planner: Planner,
   path: string,
   owned: { entry: SourceEntry; image: Image } | undefined,
-  pristine: Image,
-  removing: ReadonlySet<string>
+  context: { pristine: Image; removing: ReadonlySet<string>; former: string | undefined }
 ): Promise<Step> {
+  const { pristine, removing, former } = context;
   const target = owned === undefined ? pristine : owned.image;
-  const known = planner.previous.files[path];
-  const deployed = known === undefined ? undefined : deployedImage(known);
-  const accounted: Image[] =
-    known === undefined
-      ? [pristine]
-      : [ledgerImage(known), ...(deployed === undefined ? [] : [deployed])];
-  const actual = await planner.actual(path);
-  const entry = owned?.entry;
-  const action: Step['action'] =
-    owned !== undefined
-      ? target === null
-        ? 'remove'
-        : 'write'
-      : target === null
-        ? 'remove'
-        : 'restore';
-  if (actual === 'other') return { path, target, action, drift: true, ...(entry && { entry }) };
-  if (actual === 'directory') {
-    // A directory gives way to a file only when everything in it leaves in this run.
-    const inside = await walkFiles(join(planner.engine, path));
-    const clears = target !== null && inside.every((file) => removing.has(`${path}/${file}`));
-    return { path, target, action, drift: !clears, ...(entry && { entry }) };
-  }
-  const signature = actual.signature === undefined ? {} : { signature: actual.signature };
-  if (sameImage(actual.image, target)) {
-    if (owned !== undefined) planner.record(path, target, entry, signature);
-    return { path, target, action: 'keep', drift: false, ...(entry && { entry }) };
-  }
-  // The owned bytes are unchanged and the engine holds what a deployment made of them.
-  if (
-    owned !== undefined &&
-    known !== undefined &&
-    deployed !== undefined &&
-    sameImage(target, ledgerImage(known)) &&
-    sameImage(actual.image, deployed)
-  ) {
-    planner.record(path, target, entry, { ...signature, deployed: deployed.blob });
-    return { path, target, action: 'keep', drift: false, ...(entry && { entry }) };
-  }
-  return {
+  const change = target === null ? 'remove' : owned === undefined ? 'restore' : 'write';
+  const step = (action: Step['action'], drift: boolean): Step => ({
     path,
     target,
     action,
-    drift: !accounted.some((image) => sameImage(actual.image, image)),
-    ...(entry && { entry }),
-  };
+    drift,
+    ...(owned === undefined ? {} : { entry: owned.entry }),
+  });
+  const known = planner.previous.files[former ?? path];
+  const before = known === undefined ? pristine : ledgerImage(known);
+  const actual = await planner.actual(path, known);
+  if (actual === 'other') return step(change, true);
+  if (actual === 'directory') {
+    // A directory gives way to a file only when everything in it leaves in this run.
+    const inside = await walkFiles(join(planner.engine, path));
+    return step(
+      change,
+      target === null || !inside.every((file) => removing.has(`${path}/${file}`))
+    );
+  }
+  const { image, deployed, signature } = actual;
+  const drift = !deployed && !sameImage(image, before);
+  // The file goes away under its former name, so it is written even when its bytes are the same.
+  if (former !== undefined) return step(change, drift && image !== null);
+  const holds = sameImage(image, target);
+  // The bytes under a deployed file are unchanged: what it holds is the deployment's to decide.
+  const covered =
+    deployed &&
+    planner.deploys(path) &&
+    sameImage(target, before) &&
+    (target === null || target.mode === image?.mode);
+  if (!holds && !covered) return step(change, drift);
+  if (owned !== undefined) {
+    planner.record(path, target, owned.entry, {
+      ...(signature === undefined ? {} : { signature }),
+      ...(holds || image === null ? {} : { deployed: image.blob }),
+    });
+  }
+  return step('keep', false);
 }
 
 /** Removes the directories a removal left empty, deepest first, up to the engine root. */
@@ -340,18 +350,11 @@ async function emptiedDirectories(
   return ordered.filter((directory) => empty.has(directory));
 }
 
-/** One pending engine file difference between checkout owned files and an existing workspace engine. */
-export interface PendingChange {
-  readonly path: string;
-  readonly original: Uint8Array | undefined;
-  readonly mutated: Uint8Array | undefined;
-}
-
 /** Plans materialization steps without modifying the workspace or ledger. */
 async function prepareSteps(
   project: SourceProject,
   pristine: Pristine,
-  target: MaterializeTarget
+  target: MaterializeInto
 ): Promise<{ planner: Planner; steps: Step[] }> {
   const { engineDir, stateDir } = target;
   const readAt = Date.now();
@@ -369,7 +372,7 @@ async function prepareSteps(
     readAt: 0,
     files: {},
   };
-  const planner = new Planner(engineDir, await objectFormat(pristine.repo), previous, {
+  const planner = new Planner(target, await objectFormat(pristine.repo), previous, {
     commit: pristine.commit,
     readAt,
   });
@@ -386,10 +389,18 @@ async function prepareSteps(
     return supplied === undefined ? (upstream.get(path) ?? null) : supplied.image;
   };
   const removing = new Set(paths.filter((path) => targetOf(path) === null));
+  const former = new Map(
+    leaving.filter((path) => removing.has(path)).map((path) => [foldCase(path), path])
+  );
   const steps: Step[] = [];
   for (const path of paths) {
+    const supplied = owned.get(path);
     steps.push(
-      await planPath(planner, path, owned.get(path), upstream.get(path) ?? null, removing)
+      await planPath(planner, path, supplied, {
+        pristine: upstream.get(path) ?? null,
+        removing,
+        former: supplied?.entry.kind === 'create' ? former.get(foldCase(path)) : undefined,
+      })
     );
   }
   const drifted = steps.filter((step) => step.drift);
@@ -407,43 +418,6 @@ async function prepareSteps(
 }
 
 /**
- * Computes the pending file differences between the checkout and an existing
- * workspace engine without mutating the engine or ledger. Used by CoW overlay
- * test runs to lay front-end edits over a built bundle without rebuilding.
- */
-export async function planMaterializeChanges(
-  project: SourceProject,
-  pristine: Pristine,
-  target: MaterializeTarget
-): Promise<PendingChange[]> {
-  const { planner, steps } = await prepareSteps(project, pristine, target);
-  const changing = steps.filter((step) => step.action !== 'keep');
-  if (changing.length === 0) return [];
-  const restoredBlobs = changing.flatMap((step) =>
-    step.action === 'restore' && step.target !== null ? [step.target.blob] : []
-  );
-  const pristineBytes = await readPristineBlobs(pristine, restoredBlobs);
-  const changes: PendingChange[] = [];
-  for (const step of changing) {
-    const original = await readBytesIfExists(join(target.engineDir, step.path));
-    if (step.target === null) {
-      changes.push({ path: step.path, original, mutated: undefined });
-      continue;
-    }
-    const mutated =
-      step.entry === undefined
-        ? pristineBytes.get(step.target.blob)
-        : (planner.bytes.get(step.path) ?? (await readBytes(step.entry.file?.absolute ?? '')));
-    changes.push({
-      path: step.path,
-      original,
-      mutated: defined(mutated, () => `the content of ${step.path} was read`),
-    });
-  }
-  return changes;
-}
-
-/**
  * Brings an engine checkout of the pristine commit to exactly pristine plus
  * the checkout's owned files: writes owned files that differ, restores the
  * pristine bytes of upstream paths no longer owned, deletes tombstoned paths
@@ -453,7 +427,7 @@ export async function planMaterializeChanges(
  *
  * @param project - A source-mode project
  * @param pristine - The pinned pristine repository
- * @param target - The engine and where its ledger and journal live
+ * @param target - See {@link MaterializeInto}
  * @throws `source-invalid` when an owned path is undefined, `materialize-drift`
  *   when an engine file changed outside FireForge, `materialize-pin-mismatch`,
  *   `materialize-wrong-engine`, and the journal recovery errors
@@ -461,7 +435,7 @@ export async function planMaterializeChanges(
 export async function materialize(
   project: SourceProject,
   pristine: Pristine,
-  target: MaterializeTarget
+  target: MaterializeInto
 ): Promise<MaterializeResult> {
   const { engineDir, stateDir } = target;
   await recoverJournal(join(stateDir, JOURNAL));
@@ -499,21 +473,21 @@ async function apply(
     )) {
       await tx.remove(join(engineDir, directory));
     }
+    const files: FileWrite[] = [];
     for (const step of writes) {
-      const target = join(engineDir, step.path);
-      if ((await pathInfo(target))?.kind === 'directory') await tx.remove(target);
+      const path = join(engineDir, step.path);
+      if ((await pathInfo(path))?.kind === 'directory') await tx.remove(path);
       const bytes =
         step.entry === undefined
           ? pristineBytes.get(step.target?.blob ?? '')
           : (planner.bytes.get(step.path) ?? (await readBytes(step.entry.file?.absolute ?? '')));
-      await tx.write(
-        target,
-        defined(bytes, () => `the content of ${step.path} was read`),
-        {
-          mode: step.target?.mode === '100755' ? 0o755 : 0o644,
-        }
-      );
+      files.push({
+        path,
+        content: defined(bytes, () => `the content of ${step.path} was read`),
+        mode: step.target?.mode === '100755' ? 0o755 : 0o644,
+      });
     }
+    await tx.writeFiles(files);
     for (const step of changing) {
       if (step.entry === undefined) continue;
       const info = step.target === null ? undefined : await pathInfo(join(engineDir, step.path));
@@ -561,42 +535,6 @@ export async function readMaterialized(target: MaterializeTarget): Promise<
 }
 
 /**
- * Accepts what a step after materialization (a component deployment) wrote
- * at owned paths of an engine, so the next materialization counts those
- * bytes as accounted for rather than as drift. Paths the ledger does not
- * record are not materialization's and are left out.
- *
- * @param pristine - The pinned pristine repository
- * @param target - The engine and where its ledger lives
- * @param paths - Engine paths the step wrote or removed
- */
-export async function recordDeployment(
-  pristine: Pristine,
-  target: MaterializeTarget,
-  paths: readonly string[]
-): Promise<void> {
-  const ledger = await readLedger(target.stateDir, pristine);
-  if (ledger === undefined) return;
-  const format = await objectFormat(pristine.repo);
-  let changed = false;
-  for (const path of paths) {
-    const entry = ledger.files[path];
-    const absolute = join(target.engineDir, path);
-    const info = await pathInfo(absolute);
-    if (entry === undefined || entry.blob === null || info?.kind !== 'file') continue;
-    const blob = blobId(await readBytes(absolute), format);
-    const next: LedgerEntry = { ...entry, engine: signatureOf(info) };
-    if (blob === entry.blob) delete next.deployed;
-    else next.deployed = blob;
-    ledger.files[path] = next;
-    changed = true;
-  }
-  if (changed) {
-    await writeFile(join(target.stateDir, LEDGER), stringifyJson(ledger, { sortKeys: true }));
-  }
-}
-
-/**
  * Which of the engine paths the ledger does not account for. A path is
  * accounted for when the ledger records it and the engine holds what
  * materialization wrote there or a deployment left on top of it (or nothing,
@@ -604,7 +542,7 @@ export async function recordDeployment(
  * ledger that cannot be read accounts for nothing.
  *
  * @param target - The engine and where its ledger lives
- * @param paths - Engine paths that differ from the pinned commit
+ * @param paths - Engine paths
  * @returns The paths the ledger does not account for
  */
 export async function unaccountedByLedger(

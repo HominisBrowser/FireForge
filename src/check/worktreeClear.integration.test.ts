@@ -179,7 +179,24 @@ describe('fireforge worktree clear', () => {
       'main',
       'unmerged-loose',
     ]);
-  }, 120_000);
+  });
+
+  it('keeps a worktree with an edit that git was told not to report', async () => {
+    const repo = await repository();
+    const { main } = repo;
+    const landed = await repo.add('landed');
+    await work(landed, 'landed');
+    await git(main, ['merge', '--quiet', '--ff-only', 'landed']);
+    const file = 'src/browser/base/content/landed.js';
+    await git(landed, ['update-index', '--skip-worktree', file]);
+    await writeFile(join(landed, file), '// not committed\n');
+    expect(await git(landed, ['status', '--porcelain'])).toBe('');
+    const cleared = json(await repo.cli(main, 'worktree', 'clear', '--idle-for', '0s', '--json'));
+    expect(cleared).toMatchObject({
+      worktrees: { removed: [], left: [{ path: main }, { path: landed, reasons: ['dirty'] }] },
+    });
+    expect(await readFile(join(landed, file), 'utf8')).toBe('// not committed\n');
+  });
 
   it('changes nothing in a dry run, and says what it would remove and leave', async () => {
     const repo = await repository();
@@ -223,7 +240,7 @@ describe('fireforge worktree clear', () => {
       'Removed 1 worktree(s) and 2 branch(es); left 2 worktree(s) and 2 branch(es).'
     );
     expect(await branches(main)).toEqual(['ahead', 'main']);
-  }, 120_000);
+  });
 
   it('leaves a worktree that was used within the idle window, by each record it reads', async () => {
     const repo = await repository();
@@ -265,7 +282,7 @@ describe('fireforge worktree clear', () => {
     await backdate(main, done);
     expect(leftDone(await clear())).toMatchObject(kept);
     expect(await exists(done)).toBe(true);
-  }, 120_000);
+  });
 
   // The processes that run from a worktree are read from the process table, which FireForge
   // lists with `ps` on macOS and Linux and cannot list on Windows.
@@ -334,7 +351,7 @@ describe('fireforge worktree clear', () => {
       branches: { removed: [] },
     });
     for (const kept of [main, done, holder]) expect(await exists(kept)).toBe(true);
-  }, 120_000);
+  });
 
   it('judges a branch merged against the default branch, whatever its upstream says', async () => {
     const repo = await repository();
@@ -368,7 +385,7 @@ describe('fireforge worktree clear', () => {
       await git(main, ['config', '--get-regexp', '^branch\\.a-tracking\\.']).catch(() => '')
     ).toBe('');
     expect((await git(main, ['rev-parse', 'refs/remotes/origin/a-tracking'])).trim()).toBe(initial);
-  }, 120_000);
+  });
 
   it('reports what git refuses for one branch and still deletes the next', async () => {
     const repo = await repository();
@@ -389,7 +406,7 @@ describe('fireforge worktree clear', () => {
       },
     });
     expect(await branches(main)).toEqual(['a-locked', 'main']);
-  }, 120_000);
+  });
 
   it('judges a worktree again right before removing it, and keeps one that changed meanwhile', async () => {
     const repo = await repository();
@@ -434,7 +451,7 @@ describe('fireforge worktree clear', () => {
     for (const kept of [committed, switched, started]) expect(await exists(kept)).toBe(true);
     expect(await exists(stays)).toBe(false);
     expect(await branches(main)).toEqual(['committed', 'main', 'other', 'started', 'switched']);
-  }, 120_000);
+  });
 
   it('keeps a worktree that holds another, in the first listing and in the one before removal', async () => {
     const repo = await repository();
@@ -467,7 +484,7 @@ describe('fireforge worktree clear', () => {
     });
     expect(await exists(join(inner, 'notes.txt'))).toBe(true);
     expect(await exists(late)).toBe(true);
-  }, 120_000);
+  });
 
   it('judges a branch against the default branch as it is when the branch is deleted', async () => {
     const repo = await repository();
@@ -497,7 +514,7 @@ describe('fireforge worktree clear', () => {
       detail: '1 ahead of main',
     });
     expect(await branches(main)).toEqual(['done', 'loose', 'main']);
-  }, 120_000);
+  });
 
   it('keeps a worktree with a rebase, a bisect or a merge under way, and the branch they work on', async () => {
     const repo = await repository();
@@ -561,7 +578,7 @@ describe('fireforge worktree clear', () => {
       expect(await exists(kept)).toBe(true);
     }
     expect(await branches(main)).toEqual(expect.arrayContaining(['rebasing', 'probing']));
-  }, 120_000);
+  });
 
   it('refuses a project outside git and a repository without a default branch', async () => {
     const loose = await makeEngineProject(dir(), {}, 'loose');
@@ -583,15 +600,16 @@ describe('fireforge worktree clear', () => {
     const bad = await repo.cli(repo.main, 'worktree', 'clear', '--idle-for', 'soon');
     expect(bad.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(bad.stderr).toContain('--idle-for must be a number with a unit');
-  }, 120_000);
+  });
 });
 
 describe('fireforge gate with worktree.clear set to after-gate', () => {
   const { browserA: A } = TEST_PATHS;
-  const gate = { lanes: [{ id: 'a', files: [A] }] };
-
   /** A repository whose pin holds a passing test file, with a landed worktree `done` unused for two days. */
-  async function gated(clear: string | undefined): Promise<Repository & { done: string }> {
+  async function gated(
+    clear: string | undefined,
+    gate: Record<string, unknown> = {}
+  ): Promise<Repository & { done: string }> {
     await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
       ...TEST_ENGINE_FILES,
       '.mach-state/script-mochitest.json': JSON.stringify({
@@ -600,7 +618,7 @@ describe('fireforge gate with worktree.clear set to after-gate', () => {
     });
     const repo = await repository({
       test: { mochitestPorts: 'auto' },
-      gate,
+      gate: { lanes: [{ id: 'a', files: [A] }], ...gate },
       ...(clear === undefined ? {} : { worktree: { clear } }),
     });
     const done = await repo.add('done');
@@ -629,7 +647,23 @@ describe('fireforge gate with worktree.clear set to after-gate', () => {
       outcome: 'verified',
       cleared: { dryRun: false, defaultBranch: 'main', worktrees: { removed: [] } },
     });
-  }, 120_000);
+  });
+
+  it('clears after "gate accept --verify" verified the commit, as after any gate', async () => {
+    const acceptance = [{ id: 'visual', reason: 'Look at lane a', evidence: ['lane:a'] }];
+    const repo = await gated('after-gate', { acceptance });
+    const pending = await repo.cli(repo.main, 'gate', '--json');
+    expect(json(pending)).toMatchObject({ outcome: 'pending', cleared: null });
+    expect(await exists(repo.done)).toBe(true);
+    const accepted = await repo.cli(
+      repo.main,
+      ...['gate', 'accept', 'visual', '--note', 'ok', '--verify']
+    );
+    expect(accepted.exitCode).toBe(ExitCode.SUCCESS);
+    expect(accepted.stdout).toContain(`Removed worktree ${repo.done} (done, `);
+    expect(await exists(repo.done)).toBe(false);
+    expect(await branches(repo.main)).toEqual(['main']);
+  });
 
   it('clears nothing with the default, and a clearing that cannot run leaves the verdict alone', async () => {
     const manual = await gated(undefined);
@@ -654,5 +688,5 @@ describe('fireforge gate with worktree.clear set to after-gate', () => {
     );
     expect(verified.stderr).toContain('The worktrees and branches were not cleared:');
     expect(await exists(manual.done)).toBe(true);
-  }, 120_000);
+  });
 });

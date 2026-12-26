@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Suppression: a group's `lintIgnore` entries waive findings on its work.
+ * Suppression: a group's waivers (its `lintIgnore` entries) drop findings on its work.
  *
  * A bare rule ID waives the rule's findings at any size. A ceiling
  * `{ rule, max, reason, share? }` waives a measured finding only while its
@@ -77,7 +77,7 @@ function entryFor(entries: readonly LintIgnoreEntry[], finding: Finding): Narrow
 
 function exceededText(ceiling: Narrowed): string {
   const share = ceiling.share === undefined ? '' : ` (${ceiling.share} share)`;
-  return `This exceeds the lintIgnore ceiling for ${ceiling.rule}${share} (max ${ceiling.max ?? 0}: ${ceiling.reason}).`;
+  return `This exceeds the waiver's ceiling for ${ceiling.rule}${share} (max ${ceiling.max ?? 0}: ${ceiling.reason}).`;
 }
 
 /** The groups whose waivers apply to a finding. */
@@ -157,7 +157,7 @@ function removableText(waiver: WaiverStatus, paths: readonly string[]): string |
   const { files } = waiver;
   if (files !== undefined && !paths.some((path) => namesFile(files, path))) {
     return (
-      `The lintIgnore waiver for ${waiver.rule} names files (${quoted(files)}) that match no file of ${waiver.group}. ` +
+      `The waiver for ${waiver.rule} names files (${quoted(files)}) that match no file of ${waiver.group}. ` +
       'Correct the globs or remove it.'
     );
   }
@@ -169,7 +169,7 @@ function removableText(waiver: WaiverStatus, paths: readonly string[]): string |
   ].join(', ');
   const where = files === undefined ? waiver.group : `those files of ${waiver.group}`;
   return (
-    `The lintIgnore ceiling for ${waiver.rule} (${scope}) ` +
+    `The waiver's ceiling for ${waiver.rule} (${scope}) ` +
     `is no longer needed: the rule reports nothing at warning or error on ${where}. Remove it.`
   );
 }

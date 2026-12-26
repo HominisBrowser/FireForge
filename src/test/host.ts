@@ -25,6 +25,7 @@
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 
+import type { Workspace } from '../engine/workspace.js';
 import {
   acquireLock,
   type HeldLock,
@@ -44,6 +45,7 @@ import { run } from '../kernel/process/spawn.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import type { InTurn } from '../kernel/turns.js';
 import { refusal, type Validator } from './plan.js';
+import { clip } from './rawLog.js';
 
 /** Environment variable naming the run a harness process belongs to. */
 export const RUN_MARKER = 'FIREFORGE_TEST_RUN';
@@ -56,6 +58,8 @@ const GRACE_MS = 1_500;
 export interface HostWorkspace {
   engineDir: string;
   objDir: string;
+  /** The application a run starts in place of the object directory's: an overlay's. */
+  appDir?: string | undefined;
 }
 
 /** A process as a decision about it saw it. */
@@ -102,7 +106,9 @@ export function carriesMarker(listing: string, name: string, value: string): boo
 }
 
 const namesWorkspace = (command: string, workspace: HostWorkspace): boolean =>
-  commandNamesRoot(command, workspace.engineDir) || commandNamesRoot(command, workspace.objDir);
+  commandNamesRoot(command, workspace.engineDir) ||
+  commandNamesRoot(command, workspace.objDir) ||
+  commandNamesRoot(command, workspace.appDir);
 
 /** This process and its ancestors, which are never leftovers. */
 function ancestors(parents: ReadonlyMap<number, number>): Set<number> {
@@ -241,17 +247,14 @@ export async function reapLeftovers(workspace: HostWorkspace): Promise<number> {
 
 /**
  * Terminates what this run started that outlived its harness: processes
- * carrying the run's marker whose command line names the workspace. Then
- * checks that nothing carrying the marker survives.
+ * carrying the run's marker whose command line names the workspace. Warns of
+ * every other process with the marker, and of one that would not end.
  *
- * @param workspace - The engine and object directory
+ * @param workspace - The engine and object directory, and the run's own application
  * @param runId - The run's marker value
- * @returns How many were terminated, and the survivors
+ * @returns How many were terminated
  */
-export async function sweepRun(
-  workspace: HostWorkspace,
-  runId: string
-): Promise<{ reaped: number; survivors: HostProcess[] }> {
+export async function sweepRun(workspace: HostWorkspace, runId: string): Promise<number> {
   const ours = (entry: { environment: string }): boolean =>
     carriesMarker(entry.environment, RUN_MARKER, runId);
   const matched = (await selectProcesses(ours, workspace)) ?? [];
@@ -262,16 +265,13 @@ export async function sweepRun(
       `Terminated ${signalled.length} harness helper(s) that outlived the harness: PID ${signalled.map((entry) => entry.pid).join(', ')}.`
     );
   }
-  const left =
-    strays.length === 0
-      ? matched.filter((entry) => !namesWorkspace(entry.command, workspace))
-      : ((await selectProcesses(ours, workspace)) ?? []);
-  for (const entry of left) {
+  const alive = new Set(survivors.map((entry) => entry.pid));
+  for (const entry of matched.filter((one) => alive.has(one.pid) || !strays.includes(one))) {
     warn(
       `A process of this test run is still alive: PID ${entry.pid} (${entry.command.slice(0, 120)}).`
     );
   }
-  return { reaped: signalled.length - survivors.length, survivors: left };
+  return signalled.filter((entry) => !alive.has(entry.pid)).length;
 }
 
 /** Marionette's default control port, which a harness FireForge gives no port of its own binds. */
@@ -339,16 +339,11 @@ async function portHolder(port: number): Promise<HostProcess | undefined> {
 }
 
 /** Whether the engine's mochitest harness moves a busy server port to a free one by itself. */
-export function harnessFallsBack(runtests: string | undefined): {
-  servers: boolean;
-  marionette: boolean;
-} {
-  const fallsBack = runtests !== undefined && /falling back to port/.test(runtests);
-  return {
-    servers: fallsBack && /\("httpPort",/.test(runtests) && /_port_in_use\(port\)/.test(runtests),
-    marionette: fallsBack && /_port_in_use\(marionette_port\)/.test(runtests),
-  };
-}
+export const harnessFallsBack = (runtests: string | undefined): boolean =>
+  runtests !== undefined &&
+  /falling back to port/.test(runtests) &&
+  /\("httpPort",/.test(runtests) &&
+  /_port_in_use\(port\)/.test(runtests);
 
 /** Whether a loopback TCP port can be bound right now. */
 export async function portIsFree(port: number): Promise<boolean> {
@@ -365,31 +360,12 @@ export async function portIsFree(port: number): Promise<boolean> {
   });
 }
 
-/** A free loopback TCP port, chosen by the kernel. */
-export async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address !== null ? address.port : 0;
-      server.close(() => {
-        resolve(port);
-      });
-    });
-  });
-}
-
 /** How {@link preparePorts} treats a port another process holds. */
 export interface PortOptions {
-  /** `auto`: step aside for a foreign holder of a server port where the harness can move. */
+  /** `test.mochitestPorts`, for the advice of a refusal. */
   ports: 'fixed' | 'auto';
-  /** What the engine's harness can move by itself. */
-  fallback: { servers: boolean; marionette: boolean };
   /** How long to wait for a foreign holder to let go, in milliseconds. */
   waitMs: number;
-  /** The ports to check, in order; the mochitest server ports by default. */
-  checkPorts?: readonly number[];
 }
 
 /** Terminates a leftover that holds a port; the processes that survived. */
@@ -410,20 +386,24 @@ async function isOwnedLeftover(holder: HostProcess, workspace: HostWorkspace): P
 }
 
 /**
- * Makes ports a browser harness binds usable: a leftover of this workspace
- * is terminated, and a foreign holder is waited for or, under `auto` where
- * the harness falls back by itself, stepped around.
+ * Makes ports a browser harness binds as they are usable: a leftover of this
+ * workspace is terminated, and a foreign holder is waited for.
  *
  * @param workspace - The engine and object directory
+ * @param ports - The ports, in the order they are looked at
  * @param options - See {@link PortOptions}
  * @throws `port-busy` naming the holder when the wait expires, or when a leftover
  *   of this workspace holding a port could not be terminated
  */
-export async function preparePorts(workspace: HostWorkspace, options: PortOptions): Promise<void> {
+export async function preparePorts(
+  workspace: HostWorkspace,
+  ports: readonly number[],
+  options: PortOptions
+): Promise<void> {
   const startedAt = Date.now();
   const deadline = startedAt + options.waitMs;
   let lastProgress = startedAt;
-  for (const port of options.checkPorts ?? SERVER_PORTS) {
+  for (const port of ports) {
     let terminations = 0;
     for (;;) {
       const holder = await portHolder(port);
@@ -441,12 +421,6 @@ export async function preparePorts(workspace: HostWorkspace, options: PortOption
           `Port ${port} is held by PID ${holder.pid}, a leftover of this workspace that could not be cleared: ${holder.command.slice(0, 200)}`,
           'Stop it by hand.'
         );
-      }
-      if (options.ports === 'auto' && options.fallback.servers) {
-        info(
-          `Port ${port} is held by PID ${holder.pid}; the harness moves this run to a free port.`
-        );
-        break;
       }
       if (Date.now() >= deadline) {
         throw refusal(
@@ -586,9 +560,11 @@ export async function leaseServerPorts(
 }
 
 /** What a run tells {@link openRunPorts}. */
-export interface RunPortOptions extends Omit<PortOptions, 'checkPorts'> {
+export interface RunPortOptions extends PortOptions {
   /** The host's lock directory. */
   locks: string;
+  /** Whether the engine's harness moves its servers by itself ({@link harnessFallsBack}). */
+  harnessMoves: boolean;
   /** Whether the run has mochitest dispatches, which get a Marionette port of their own. */
   mochitest: boolean;
   /** Whether the run has `mach test` dispatches, whose harness binds Marionette's default port. */
@@ -662,7 +638,7 @@ export async function openRunPorts(
     for (const lock of held.splice(0).reverse()) await lock.release();
   };
   const usual = options.harnessPorts ?? { marionette: MARIONETTE_PORT, servers: SERVER_PORTS };
-  const moves = options.ports === 'auto' && options.fallback.servers;
+  const moves = options.ports === 'auto' && options.harnessMoves;
   const taken: { port: number; mode: 'exclusive' | 'shared' }[] = [
     ...(options.generic ? [{ port: usual.marionette, mode: 'exclusive' as const }] : []),
     // A run that moves holds the default ports shared: it keeps a run that needs them as they are out, and no other.
@@ -682,11 +658,9 @@ export async function openRunPorts(
         })
       );
     }
-    // The Marionette port of a mach test run is waited for whatever the project allows.
-    if (options.generic) {
-      await preparePorts(workspace, { ...options, ports: 'fixed', checkPorts: [usual.marionette] });
-    }
-    await preparePorts(workspace, { ...options, checkPorts: usual.servers });
+    if (options.generic) await preparePorts(workspace, [usual.marionette], options);
+    // A run that moves steps around whatever holds a default server port, so only one that stays looks at them.
+    if (!moves) await preparePorts(workspace, usual.servers, options);
     if (options.mochitest) {
       lease = await leaseMarionettePort(options.locks, leasing);
       if (moves) serverLease = await leaseServerPorts(options.locks, leasing);
@@ -772,12 +746,8 @@ async function guardStart(
     });
     if ((await firstHeld(needed)) !== undefined) {
       await lock.release();
-      await preparePorts(workspace, {
-        ...options,
-        ports: 'fixed',
-        waitMs: Math.max(0, portDeadline - Date.now()),
-        checkPorts: needed,
-      });
+      const waitMs = Math.max(0, portDeadline - Date.now());
+      await preparePorts(workspace, needed, { ...options, waitMs });
       continue;
     }
     let done = false;
@@ -800,10 +770,9 @@ export interface Validated {
   findings: string[];
 }
 
-/** Most lines of a validator a result keeps, the last lines it keeps when none is marked as a finding, and the longest one. */
+/** Most lines of a validator a result keeps, and the last lines it keeps when none is marked as a finding. */
 const FINDINGS_LIMIT = 20;
 const LAST_LINES = 10;
-const FINDING_TEXT = 400;
 
 /** How a line that names a finding begins, among the notes a validator prints. */
 const FINDING = /^\s*(?:red|fail(?:ed|ure)?|error|not ok)\b/i;
@@ -819,17 +788,16 @@ export function validatorFindings(lines: readonly string[]): string[] {
   const marked = lines.filter((line) => FINDING.test(line));
   const picked =
     marked.length > 0 ? marked : lines.filter((line) => line.trim() !== '').slice(-LAST_LINES);
-  const shown = picked
-    .slice(0, FINDINGS_LIMIT)
-    .map((line) => line.trim())
-    .map((line) => (line.length <= FINDING_TEXT ? line : `${line.slice(0, FINDING_TEXT)}…`));
+  const shown = picked.slice(0, FINDINGS_LIMIT).map((line) => clip(line.trim()));
   const rest = picked.length - shown.length;
   return rest > 0 ? [...shown, `and ${rest} more`] : shown;
 }
 
 /**
  * Runs a validator command against a workspace's harness output, optionally
- * serialized through `validating`, and returns how it judged.
+ * serialized through `validating`, and returns how it judged. For a run from a
+ * test copy it is told of no engine: the copy holds a part of one, where a
+ * validator could look for something in vain and accept.
  *
  * @param workspace - The workspace (project root and engine directory)
  * @param validate - The validator command and working directory
@@ -838,7 +806,7 @@ export function validatorFindings(lines: readonly string[]): string[] {
  * @param validating - Optional turn lock serializing concurrent validators
  */
 export async function runValidator(
-  workspace: { engineDir: string; project: { root: string } },
+  workspace: Pick<Workspace, 'engineDir' | 'copy'> & { project: { root: string } },
   validate: Validator | undefined,
   env: Readonly<Record<string, string>>,
   what: string,
@@ -855,7 +823,8 @@ export async function runValidator(
       env: {
         ...env,
         FIREFORGE_PROJECT_ROOT: workspace.project.root,
-        FIREFORGE_ENGINE: workspace.engineDir,
+        FIREFORGE_ENGINE: workspace.copy === undefined ? workspace.engineDir : undefined,
+        FIREFORGE_RERUN: validate.rerun,
       },
       onLine: (line) => {
         printed.push(line);

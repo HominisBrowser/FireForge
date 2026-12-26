@@ -5,25 +5,15 @@ on:
     branches: [main]
   push:
     branches: [main]
-  # A merge queue candidate runs the same gate its pull request did: the
-  # ruleset's merge queue waits for these exact check contexts.
-  merge_group:
   workflow_dispatch:
-  # The release workflow runs the same gate before it publishes.
-  workflow_call:
-    inputs:
-      smoke:
-        description: 'Also run the smoke and node-floor jobs.'
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
-# Overlapping pushes cancel the older run.
+# A new push to a pull request cancels the older run. On main each commit keeps
+# its own run, because a release waits for the run of its commit (release.yml).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -34,9 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # Full history: `whitespace:check` diffs the PR range, which needs the
-      # base commit present. A depth-1 checkout would silently degrade it to
-      # the tip-commit form.
+      # Full history: `whitespace:check` compares the commits of the pull
+      # request or the push, which needs their base commit.
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -61,7 +50,7 @@ jobs:
       - run: npm run format:check
       - run: npm run whitespace:check
         env:
-          WHITESPACE_CHECK_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+          WHITESPACE_CHECK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - run: npm run lint:ci
       - run: npm run typecheck
       - run: npm run deadcode:check
@@ -89,96 +78,26 @@ jobs:
           npm install -g "npm@${NPM_VERSION}"
       - run: npm ci
       - run: npm run test:coverage
-      - run: npm run pack:dry-run
-      - run: npm run build
       - run: npm run pack:verify
 
-  quality:
-    # Stable name: the branch-protection ruleset requires this exact check
-    # context (scripts/setup-rulesets.sh), so it must not embed a Node
-    # version. It runs whatever the jobs before it did and fails unless they
-    # passed, so a skipped job can never stand in for a passed one.
-    name: quality (ubuntu)
-    needs: [static, tests]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require the static checks and the tests to have passed
-        if: ${{ needs.static.result != 'success' || needs.tests.result != 'success' }}
-        run: |
-          echo "static: ${{ needs.static.result }}, tests: ${{ needs.tests.result }}" >&2
-          exit 1
-      - run: echo "static and tests passed"
-
-  smoke:
-    # Stable names, for the same reason as `quality (ubuntu)`: the ruleset
-    # requires these exact check contexts.
-    name: smoke (${{ matrix.os }})
+  # Where else the suite has to pass, for the commits of main only: macOS, the
+  # lowest Node `engines.node` admits (`floor`) and the next LTS line.
+  platforms:
+    name: ${{ matrix.os }}, Node ${{ matrix.node }}
     needs: static
-    # `inputs.smoke` is empty on a push, a pull request and a manual run, and
-    # an empty value compares equal to false, so the test is on its text.
-    if: ${{ format('{0}', inputs.smoke) != 'false' }}
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.2.0
-        with:
-          node-version-file: '.nvmrc'
-          cache: 'npm'
-      - name: Pin npm to the packageManager version
-        shell: bash
-        run: |
-          NPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')[1]")"
-          npm install -g "npm@${NPM_VERSION}"
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
-      # The built CLI, from outside the repository: it must find its
-      # templates and write a patch-mode project, which needs no network.
-      - name: Create a project with the built CLI
-        shell: bash
-        run: |
-          CLI="$PWD/dist/bin/fireforge.js"
-          node "$CLI" --version
-          PROJECT="$RUNNER_TEMP/smoke-project"
-          mkdir -p "$PROJECT"
-          cd "$PROJECT"
-          FIREFORGE_HOME="$RUNNER_TEMP/fireforge-home" node "$CLI" setup \
-            --name Smoke --vendor Smoke --firefox-version 140.0esr --mode patches
-          test -f fireforge.json
-          test -f configs/common.mozconfig
-          FIREFORGE_HOME="$RUNNER_TEMP/fireforge-home" node "$CLI" config get firefox.version
-      # The whole suite on macOS, for platform-specific code paths; on Ubuntu
-      # the `tests` job runs it.
-      - run: npm test
-        if: ${{ matrix.os == 'macos-latest' }}
-
-  # Node-version axis, Ubuntu only. A separate job rather than a wider
-  # `smoke` matrix: the ruleset requires the two `smoke (<os>)` contexts by
-  # exact name, and a second matrix dimension would rename them. `floor` is
-  # the lowest version `engines.node` admits, so the floor is exercised
-  # instead of only claimed; `24` is the next LTS line. The pinned `.nvmrc`
-  # version is the one `tests` runs.
-  node-floor:
-    name: node-floor (${{ matrix.node }})
-    needs: static
-    # `inputs.smoke` is empty on a push, a pull request and a manual run, and
-    # an empty value compares equal to false, so the test is on its text.
-    if: ${{ format('{0}', inputs.smoke) != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ['floor', '24']
+        include:
+          - os: macos-latest
+            node: pinned
+          - os: ubuntu-latest
+            node: floor
+          - os: ubuntu-latest
+            node: '24'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -188,11 +107,11 @@ jobs:
         env:
           REQUESTED: ${{ matrix.node }}
         run: |
-          if [ "$REQUESTED" = floor ]; then
-            VERSION="$(node -p "require('./package.json').engines.node.replace(/^>=\s*/, '')")"
-          else
-            VERSION="$REQUESTED"
-          fi
+          case "$REQUESTED" in
+            pinned) VERSION="$(cat .nvmrc)" ;;
+            floor) VERSION="$(node -p "require('./package.json').engines.node.replace(/^>=\s*/, '')")" ;;
+            *) VERSION="$REQUESTED" ;;
+          esac
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v7.2.0
         with:
@@ -205,5 +124,7 @@ jobs:
           NPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')[1]")"
           npx --yes "npm@${NPM_VERSION}" install -g "npm@${NPM_VERSION}"
       - run: npm ci
-      - run: npm run typecheck
       - run: npm test
+      # The `tests` job verifies the package on Ubuntu.
+      - run: npm run pack:verify
+        if: ${{ matrix.os == 'macos-latest' }}

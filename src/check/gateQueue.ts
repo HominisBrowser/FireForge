@@ -1,53 +1,21 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Running the lanes, stress runs and native test entries of a gate, in the
- * workspace the gate holds and in further built workspaces of the pool that
- * are free.
+ * Runs the lanes, stress runs and native tests of a gate, in its own workspace and in the spare
+ * ones that are ready. There are two waves: `quiet` entries start once every other entry has ended,
+ * because they hold the host's browser slots exclusively.
  *
- * The entries run in up to two waves: non-quiet entries first (so they
- * overlap with `check` and never contend with `withQuiet()`'s exclusive hold
- * on host browser slots), followed by quiet entries once the non-quiet wave
- * finishes. Because the wave barrier waits for every non-quiet entry before
- * starting quiet entries, an idle workspace waits out the tail of the
- * non-quiet wave rather than starting a quiet entry early. Within each wave,
- * a workspace has `gate.browsers` browsers to give, one by default. It takes
- * the first entry of the wave that fits the browsers it has free, so nothing
- * is dealt in advance and a slow entry holds back no other: a lane or a
- * stress run takes as many as it may spread its files over, and an entry that
- * runs alone (a headed or quiet one, a native test entry) takes them all. A
- * workspace that passes over such an entry because it is not idle starts
- * nothing further and runs it once its entries at work have ended, unless
- * another workspace was idle first, so the entries that fit beside others
- * never keep it waiting to the end. Where one entry runs at a time in one
- * workspace each wave keeps the order declared; otherwise the entries that
- * took longest when they last ran come first, so the longest does not start
- * last and run alone at the end. A spare workspace takes
- * entries only once it is prepared from the gate's commit as the spare of
- * the controls is (`gateSpares.ts`); with none ready the entries run in turn
- * in the gate's own, as they do with `gate.laneWorkers` at 1 and in a
- * patch-mode project, which has one engine.
- *
- * A red entry does not stop the others. An interrupt does: no workspace
- * takes another entry, whether or not a sibling has recorded the interrupt
- * yet, and the gate ends once every entry at work has ended.
- * The host locks apply as they do in turn: a headed entry holds the display,
- * so headed entries follow each other whichever workspace runs them; the
- * quiet entries of the gate share the quiet lock, and a compile waits for
- * the last of them.
- *
- * While more than one entry can run at once, the output of each entry is
- * held back and printed whole when the entry ends. What the harness and the
- * builds of the entry printed is held only up to a limit: an entry that
- * prints more shows the lines the gate itself wrote, and one line naming the
- * file in the entry's output directory that holds all of what was printed
- * since the entry began, the build and the set-up of the test backend
- * included, which the harness log does not have.
+ * Within a wave a workspace takes the first entry that fits its free browsers (`gate.browsers`).
+ * The entries that took longest when they last ran come first; where one runs at a time, the
+ * declared order stands. An entry that needs the whole workspace is not overtaken: a workspace that
+ * passes it over starts nothing more until it is idle. A red entry stops nothing. An interrupt
+ * keeps every workspace from taking another entry. The output of entries that run side by side is
+ * held and printed whole, up to a limit.
  */
-import { readHostConfig } from '../engine/hostLocks.js';
 import type { Workspace } from '../engine/workspace.js';
 import { toError } from '../kernel/errors.js';
 import { info, logWhole } from '../kernel/log.js';
-import { isShuttingDown, onShutdown } from '../kernel/signals.js';
+import { isShuttingDown } from '../kernel/signals.js';
+import type { Project } from '../project/project.js';
 import type { ChunkWorkspacePool } from '../test/run.js';
 import type { Declared } from './gateEntries.js';
 import { type SpareRun, withSpares } from './gateSpares.js';
@@ -72,8 +40,16 @@ export interface QueueRun extends SpareRun {
   ) => Promise<GateEntry>;
   /** The file, in the entry's output directory, that keeps the output cut from the held lines. */
   keptAt: (entry: Declared) => string;
+  /** The browser slots of the host (`browserSlots` of `host.json`), when it sets them. */
+  browserSlots?: number | undefined;
   /** How long each entry took when it last ran, in milliseconds, by entry ID, where a result says. */
   durations?: ReadonlyMap<string, number> | undefined;
+  /**
+   * Waited for before the first quiet entry starts, once the others have
+   * ended. Set when the gate has another queue at work beside this one, in
+   * another place: the output of every entry is then printed whole.
+   */
+  beforeQuiet?: (() => Promise<void>) | undefined;
 }
 
 /** The entries with the longest recorded time first; one without a time keeps its declared place after them. */
@@ -86,33 +62,35 @@ function longestFirst(entries: readonly Declared[], times: QueueRun['durations']
 }
 
 /**
- * How many workspaces the entries may run in: `gate.laneWorkers`, and one
- * where the gate builds in full, since a spare is not given the full build
- * the gate's own workspace gets. A lane that requests more browsers than one
- * workspace's `gate.browsers` demands multiple workspaces even when alone.
+ * Whether further workspaces are no use to the lanes: the gate builds in
+ * full, and a spare is not given the full build the gate's own workspace gets.
+ *
+ * @param project - The project
  */
-function workersWanted(
-  options: QueueRun,
+export const buildsInFull = (project: Project): boolean =>
+  project.config.gate?.build === 'full' && project.mode === 'source';
+
+/**
+ * How many workspaces the entries ask for, up to `gate.laneWorkers`. A lane
+ * that requests more browsers than one workspace's `gate.browsers` asks for
+ * several even when alone.
+ *
+ * @param project - The project
+ * @param entries - The entries to run
+ * @param browserSlots - The browser slots of the host, when it sets them
+ */
+export function laneWorkers(
+  project: Project,
   entries: readonly Declared[],
-  browserSlots?: number
+  browserSlots: number | undefined
 ): number {
-  const gate = options.project.config.gate;
+  const gate = project.config.gate;
   const perWorkspace = Math.max(1, gate?.browsers ?? 1);
   const demand = entries.reduce((sum, entry) => {
-    const spread =
-      browserSlots === undefined
-        ? (entry.spreadBrowsers ?? 1)
-        : Math.min(entry.spreadBrowsers ?? 1, browserSlots);
+    const spread = Math.min(entry.spreadBrowsers ?? 1, browserSlots ?? Infinity);
     return sum + Math.max(1, Math.ceil(spread / perWorkspace));
   }, 0);
-  const wanted = Math.min(gate?.laneWorkers ?? 1, demand);
-  if (wanted > 1 && gate?.build === 'full' && options.project.mode === 'source') {
-    info(
-      'Gate: the lanes run in turn in the workspace of the gate: gate.build is "full", and a further workspace is not given a full build.'
-    );
-    return 1;
-  }
-  return wanted;
+  return Math.min(gate?.laneWorkers ?? 1, demand);
 }
 
 /**
@@ -158,8 +136,6 @@ interface ChunkStealer {
   waitSignal: () => Promise<void>;
   /** Wakes idle helpers and rejects pending chunk waiters when the wave stops. */
   stop: () => void;
-  /** Wakes idle helpers without stopping. */
-  wake: () => void;
 }
 
 /** Resolves one waiting chunk onto a helper workspace and returns a promise settled on release. */
@@ -368,7 +344,6 @@ function createChunkStealer(
     stealOne,
     waitSignal,
     stop,
-    wake,
   };
 }
 
@@ -472,7 +447,7 @@ async function workWaveWorkspace(params: {
       await stealer.waitSignal();
       continue;
     }
-    if (free > 0 && waiting === undefined && canHelp) {
+    if (free > 0) {
       await Promise.race([...atWork, stealer.waitSignal()]);
     } else {
       await Promise.race(atWork);
@@ -516,11 +491,6 @@ async function executeWave(params: {
   const stealer = createChunkStealer(() => state.stopped, maxWorkspaces, maxInFlight);
   const running = new Set<Promise<void>>();
   let waveFailure: unknown;
-  const unsubShutdown = onShutdown('stop', () => {
-    state.stopped = true;
-    waveFailure ??= interrupted();
-    stealer.stop();
-  });
   const add = (workspace: Workspace): void => {
     const task = workWaveWorkspace({
       workspace,
@@ -547,7 +517,6 @@ async function executeWave(params: {
   try {
     while (running.size > 0) await Promise.all([...running]);
   } finally {
-    unsubShutdown();
     state.addWorkspace = undefined;
   }
   if (waveFailure !== undefined) throw toError(waveFailure);
@@ -570,12 +539,15 @@ export async function runQueue(
 ): Promise<Map<string, GateEntry>> {
   const done = new Map<string, GateEntry>();
   if (entries.length === 0) return done;
-  const host = (options.project as { host?: typeof options.project.host }).host;
-  const maxInFlight =
-    host === undefined
-      ? undefined
-      : (await readHostConfig(host).catch(() => undefined))?.browserSlots;
-  const wanted = workersWanted(options, entries, maxInFlight);
+  const { browserSlots: maxInFlight, project } = options;
+  const asked = laneWorkers(project, entries, maxInFlight);
+  const inTurn = asked > 1 && buildsInFull(project);
+  if (inTurn) {
+    info(
+      'Gate: the lanes run in turn in the workspace of the gate: gate.build is "full", and a further workspace is not given a full build.'
+    );
+  }
+  const wanted = inTurn ? 1 : asked;
   const maxPossible =
     options.maxSpares === undefined ? wanted : Math.min(wanted, options.maxSpares + 1);
   await withSpares(options, wanted - 1, 'lanes', async (spares, late) => {
@@ -603,7 +575,11 @@ export async function runQueue(
     const maySpread = (): boolean => workspaces.length > 1 || late.waiting;
     const maxWorkspaces = (): number =>
       late.waiting ? Math.max(workspaces.length, maxPossible) : workspaces.length;
-    const together = workspaces.length > 1 || late.waiting || (browsers > 1 && entries.length > 1);
+    const together =
+      options.beforeQuiet !== undefined ||
+      workspaces.length > 1 ||
+      late.waiting ||
+      (browsers > 1 && entries.length > 1);
     if (workspaces.length > 1 || (browsers > 1 && entries.length > 1)) {
       const names = workspaces.map((workspace) => `"${workspace.name}"`).join(', ');
       const where =
@@ -639,6 +615,7 @@ export async function runQueue(
     };
     try {
       for (const wave of waves) {
+        if (wave[0]?.quiet === true) await options.beforeQuiet?.();
         if (isShuttingDown()) throw interrupted();
         await executeWave({
           queue: wave,

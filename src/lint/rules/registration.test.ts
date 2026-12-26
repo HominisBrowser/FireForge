@@ -19,6 +19,21 @@ describe('mozbuild-unsorted-list', () => {
       ],
     ]);
   });
+
+  it('judges each list of a nested name on its own', async () => {
+    const text = [
+      'EXPORTS.mozilla.widget += ["Z.h"]',
+      'EXPORTS.mozilla.widget += ["A.h"]',
+      'EXTRA_JS_MODULES.foo.bar += ["B.sys.mjs", "A.sys.mjs"]\n',
+    ].join('\n');
+    const findings = await lintSteps(
+      ['mozbuild-unsorted-list'],
+      [{ path: 'browser/moz.build', before: '', after: text }]
+    );
+    expect(findings.map((f) => [f.line, f.message.split(':')[0]])).toEqual([
+      [3, 'moz.build list EXTRA_JS_MODULES.foo.bar is not sorted'],
+    ]);
+  });
 });
 
 describe('unregistered-system-module', () => {
@@ -34,6 +49,15 @@ describe('unregistered-system-module', () => {
     expect(findings.map((f) => f.path)).toEqual([module.path]);
   });
 
+  it('counts a re-export as an import', async () => {
+    const barrel = {
+      path: 'browser/modules/mine/Barrel.sys.mjs',
+      after: 'export { x } from "resource:///modules/mine/Thing.sys.mjs";\n',
+    };
+    const findings = await lintSteps(['unregistered-system-module'], [module, barrel]);
+    expect(findings.map((f) => f.path)).toEqual([module.path]);
+  });
+
   it('does not count the name in a comment or in a moz.build of another directory', async () => {
     const elsewhere = [
       { path: 'browser/modules/mine/moz.build', after: '# "Thing.sys.mjs" is added later\n' },
@@ -46,14 +70,58 @@ describe('unregistered-system-module', () => {
     expect(findings.map((f) => f.path)).toEqual([module.path]);
   });
 
-  it('accepts the moz.build list that installs the file, and ignores modules nothing imports', async () => {
+  it.each([
+    ['EXTRA_JS_MODULES.mine', 'mine'],
+    ['EXTRA_PP_JS_MODULES.mine', 'mine'],
+    ['FINAL_TARGET_FILES.modules.mine', 'mine'],
+    ['EXTRA_JS_MODULES.mine.own', 'mine/own'],
+    ['EXTRA_JS_MODULES["mine-own"].deep', 'mine-own/deep'],
+    ['EXTRA_JS_MODULES["mine/own"]', 'mine/own'],
+  ])('accepts %s for an import from modules/%s/', async (list, directory) => {
+    const steps = [
+      { path: `browser/modules/${directory}/Thing.sys.mjs`, after: module.after },
+      { path: importer.path, after: importer.after.replace('mine/', `${directory}/`) },
+      { path: `browser/modules/${directory}/moz.build`, after: `${list} += ["Thing.sys.mjs"]\n` },
+    ];
+    expect(await lintSteps(['unregistered-system-module'], steps)).toEqual([]);
+  });
+
+  it.each([
+    'EXTRA_JS_MODULES',
+    'EXTRA_JS_MODULES.mine.own',
+    'EXPORTS.mozilla.mine',
+    'TESTING_JS_MODULES.mine',
+    'MOZ_SRC_FILES',
+  ])('does not take %s for the list that installs the file in modules/mine/', async (list) => {
     const mozBuild = {
       path: 'browser/modules/mine/moz.build',
-      after: 'EXTRA_JS_MODULES.mine += ["Thing.sys.mjs"]\n',
+      after: `${list} += ["Thing.sys.mjs"]\n`,
     };
-    expect(await lintSteps(['unregistered-system-module'], [module, importer, mozBuild])).toEqual(
-      []
-    );
+    const findings = await lintSteps(['unregistered-system-module'], [module, importer, mozBuild]);
+    expect(findings.map((f) => [f.path, f.message.split(':')[0]])).toEqual([
+      [
+        module.path,
+        'The module is imported by resource URL, but no owned moz.build installs it in modules/mine/. Add it to EXTRA_JS_MODULES.mine',
+      ],
+    ]);
+  });
+
+  it('takes a module for the one its list installs, not for one of Firefox with the same name', async () => {
+    const steps = [
+      { path: 'browser/components/mine/modules/Thing.sys.mjs', after: module.after },
+      {
+        path: 'browser/components/mine/modules/moz.build',
+        after: 'EXTRA_JS_MODULES.mine += ["Thing.sys.mjs"]\n',
+      },
+      {
+        path: importer.path,
+        after: `${importer.after}import("resource:///modules/Thing.sys.mjs");\n`,
+      },
+    ];
+    expect(await lintSteps(['unregistered-system-module'], steps)).toEqual([]);
+  });
+
+  it('ignores a module nothing imports', async () => {
     expect(await lintSteps(['unregistered-system-module'], [module])).toEqual([]);
   });
 });
@@ -122,6 +190,15 @@ describe('forward references between sequential groups', () => {
     ]);
   });
 
+  it('flags a re-export as it does an import', async () => {
+    const barrel = { ...importer, after: 'export * from "resource:///modules/B.sys.mjs";\n' };
+    const findings = await lintSteps(rules, [barrel, created], {
+      groups: groups(),
+      sequential: true,
+    });
+    expect(findings.map((f) => [f.rule, f.line])).toEqual([['forward-import', 1]]);
+  });
+
   it('says nothing for an earlier creator, or when the groups do not apply in sequence', async () => {
     const reversed = [
       { ...importer, group: '002-b.patch' },
@@ -140,6 +217,20 @@ describe('forward references between sequential groups', () => {
         after: '[DEFAULT]\nsupport-files = ["head.js"]\n',
       },
       { path: 'browser/tests/head.js', group: '002-b.patch', after: 'x\n' },
+    ];
+    const findings = await lintSteps(rules, steps, { groups: groups(), sequential: true });
+    expect(findings.map((f) => [f.rule, f.line])).toEqual([['forward-registration', 2]]);
+  });
+
+  it('flags a module an earlier group lists under a nested name', async () => {
+    const steps = [
+      {
+        path: 'browser/modules/moz.build',
+        group: '001-a.patch',
+        before: '',
+        after: 'EXTRA_JS_MODULES.foo.bar += [\n    "B.sys.mjs",\n]\n',
+      },
+      created,
     ];
     const findings = await lintSteps(rules, steps, { groups: groups(), sequential: true });
     expect(findings.map((f) => [f.rule, f.line])).toEqual([['forward-registration', 2]]);

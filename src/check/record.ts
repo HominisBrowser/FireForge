@@ -15,11 +15,11 @@ import { basename, join } from 'node:path';
 
 import { cliVersion } from '../cli/version.js';
 import { readHostConfig } from '../engine/hostLocks.js';
-import { readBlobs, writeBlobs } from '../git/objects.js';
+import { writeBlobs } from '../git/objects.js';
 import { updateRef } from '../git/refs.js';
-import { resolveRevision } from '../git/repo.js';
+import { readRefBlob } from '../git/refStore.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { listDir, pathInfo, readTextIfExists, remove } from '../kernel/fs.js';
+import { listDir, pathInfo, readTextIfExists, remove, writeFile } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { parseJson, readJsonIfExists, stringifyJson, writeJson } from '../kernel/json.js';
 import {
@@ -198,7 +198,7 @@ const entrySchema = s.object({
     .optional(),
   /** What the host did during the run a `blocked: host` entry reports. */
   disturbed: s.array(disturbanceSchema).optional(),
-  /** Untouched test files that failed under high host load (> 2x CPUs) and passed on a single isolated rerun. */
+  /** The test files that were red in the lane and green each time they ran by themselves, which excused the red. */
   flaky: s.array(s.string()).optional(),
   /**
    * Set on a red entry that was not run again though the host was disturbed:
@@ -232,10 +232,8 @@ const notRunSchema = s.object({
   /**
    * `not-owed`: a lane whose `paths` no change since the commit that proved
    * it matches. `deep`: an entry a landing gate leaves to a deep run.
-   * `deferred`: a control owed a run that the change does not affect
-   * directly, which a landing gate leaves to the deep run.
    */
-  state: s.enum(['not-owed', 'deep', 'deferred']),
+  state: s.enum(['not-owed', 'deep']),
   why: s.string(),
 });
 
@@ -352,12 +350,10 @@ const runSchema = s.object({
   /** The process running the gate. */
   pid: s.int({ min: 1 }),
   startedAt: s.string(),
-  /** Whether the run does all the gate's work; a run of changed controls only is not one to resume. */
+  /** Whether the run does all the gate's work; a feedback run does not, and is not one to resume. */
   full: s.boolean(),
   /** Entries the run does, the check and the build included. */
   total: s.int({ min: 0 }),
-  /** The entry the run is on, read from a record that has no `running`; a gate writes `running`. */
-  current: s.object({ id: s.string(), position: s.int({ min: 1 }), since: s.string() }).optional(),
   /** Every entry at work, in the order they started, each with the workspace it runs in. */
   running: s
     .array(
@@ -400,8 +396,6 @@ export interface RunRecorder {
   begin(id: string, workspace?: string): Promise<void>;
   /** This entry ended. */
   complete(entry: GateEntry): Promise<void>;
-  /** Several verified entries ended as one batch, written in one progress save. */
-  completeMany?(entries: readonly GateEntry[]): Promise<void>;
   /** An interrupt ended the entry it was on. */
   interrupted(id: string, load: GateLoad | undefined): Promise<void>;
   /** The run ended and its result is recorded: the record of the work in flight goes. */
@@ -493,17 +487,6 @@ export async function openRunRecord(
       const existing = record.entries.findIndex((other) => other.id === entry.id);
       if (existing === -1) record.entries.push(entry);
       else record.entries[existing] = entry;
-      await save();
-    },
-    async completeMany(entries) {
-      if (entries.length === 0) return;
-      for (const entry of entries) {
-        running.delete(entry.id);
-        const existing = record.entries.findIndex((other) => other.id === entry.id);
-        if (existing === -1) record.entries.push(entry);
-        else record.entries[existing] = entry;
-      }
-      show();
       await save();
     },
     async interrupted(id, load) {
@@ -613,10 +596,8 @@ async function readRunState(
     () => undefined
   );
   if (record?.pid !== pid || record.commit !== commit) return { entries: [], reds: [] };
-  // A record that names only the entry it is on names one entry.
-  const running = record.running ?? (record.current === undefined ? [] : [record.current]);
   return {
-    entries: running.map((entry) => ({ ...entry, total: record.total })),
+    entries: (record.running ?? []).map((entry) => ({ ...entry, total: record.total })),
     reds: record.entries.filter((entry) => entry.status === 'fail' && entry.blocked === undefined),
   };
 }
@@ -653,7 +634,7 @@ export async function readEndedRun(
   if ((await pathInfo(join(gateDir(project, commit), 'result.json'))) !== undefined) {
     return undefined;
   }
-  const atWork = record.running ?? (record.current === undefined ? [] : [record.current]);
+  const atWork = record.running ?? [];
   const interrupted = record.interrupted === undefined ? [] : [record.interrupted.id];
   return {
     pid: record.pid,
@@ -739,46 +720,71 @@ export async function dropResult(project: Project, commit: string): Promise<void
   await remove(join(gateDir(project, commit), 'result.json'));
 }
 
-const GATE_LOCK_PREFIX = '.lock-';
 /** Directories a feedback run can write at once; the first is `feedback/`. */
 const FEEDBACK_SLOTS = 4;
 const feedbackName = (slot: number): string => (slot === 0 ? 'feedback' : `feedback-${slot}`);
 
 const gateRoot = (project: Project): string => join(project.paths.stateDir, 'gate');
+/** The run slot: one gate of a commit runs in a checkout at a time, since the checkout is at one commit. */
+const runLock = (project: Project): string => join(gateRoot(project), '.lock-run');
+const feedbackLock = (project: Project, slot: number): string =>
+  join(gateRoot(project), `.lock-${feedbackName(slot)}`);
 
-/** Where the last gate started detached in the checkout is named until it holds its run slot. */
-export const detachedPidFile = (project: Project): string =>
-  join(gateRoot(project), 'detached.pid');
+/** Where each gate started detached in the checkout has a line until it holds its run slot. */
+const detachedPidFile = (project: Project): string => join(gateRoot(project), 'detached.pid');
 
 /** The lock over the start of a detached gate: its log and {@link detachedPidFile}. */
 export const detachedLock = (project: Project): string => join(gateRoot(project), 'detached.lock');
 
-/** Parses a `detached.pid` file (`<pid> <start>` or legacy `<pid>`). */
-export function parseDetachedPid(text: string): { pid: number; start?: string } | undefined {
-  const trimmed = text.trim();
-  if (trimmed === '') return undefined;
-  const space = trimmed.indexOf(' ');
-  const pidText = space < 0 ? trimmed : trimmed.slice(0, space);
-  const start = space < 0 ? undefined : trimmed.slice(space + 1).trim() || undefined;
-  const pid = Number(pidText);
-  if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  return start === undefined ? { pid } : { pid, start };
+/** A gate that {@link detachedPidFile} names; without `start` where the host does not say when it started. */
+export interface NamedDetached {
+  pid: number;
+  kind: 'full' | 'feedback';
+  start?: string;
 }
 
-/** Takes the gate `pid` out of {@link detachedPidFile} once it has started or ended; one started after it stays named. */
+/** The gates {@link detachedPidFile} names, the first started first. A line is `<pid> <kind> <start>`. */
+export async function readDetached(project: Project): Promise<NamedDetached[]> {
+  const text = (await readTextIfExists(detachedPidFile(project))) ?? '';
+  return text.split('\n').flatMap((line): NamedDetached[] => {
+    const [, pid, kind, start] =
+      /^([1-9]\d*)(?: (full|feedback))?(?: (.+))?$/.exec(line.trim()) ?? [];
+    if (pid === undefined) return [];
+    return [
+      {
+        pid: Number(pid),
+        kind: kind === 'feedback' ? kind : 'full',
+        ...(start === undefined ? {} : { start }),
+      },
+    ];
+  });
+}
+
+/** Makes {@link detachedPidFile} name these gates. The caller holds {@link detachedLock}. */
+export async function writeDetached(
+  project: Project,
+  gates: readonly NamedDetached[]
+): Promise<void> {
+  const path = detachedPidFile(project);
+  if (gates.length === 0) return remove(path);
+  const lines = gates.map(({ pid, kind, start }) => [pid, kind, start ?? ''].join(' ').trim());
+  await writeFile(path, `${lines.join('\n')}\n`);
+}
+
+/** Takes the gate `pid` out of {@link detachedPidFile} once it has started or ended; the others stay named. */
 export async function forgetDetached(project: Project, pid: number): Promise<void> {
   const path = detachedPidFile(project);
-  const names = async (): Promise<boolean> => {
-    const text = await readTextIfExists(path);
-    return text !== undefined && parseDetachedPid(text)?.pid === pid;
-  };
   try {
-    if (!(await names())) return;
+    if (!(await readDetached(project)).some((gate) => gate.pid === pid)) return;
     await withLock(
       detachedLock(project),
       { label: 'detached gate log', waitMs: 5_000 },
       async () => {
-        if (await names()) await remove(path);
+        const named = await readDetached(project);
+        await writeDetached(
+          project,
+          named.filter((gate) => gate.pid !== pid)
+        );
       }
     );
   } catch (error: unknown) {
@@ -786,13 +792,9 @@ export async function forgetDetached(project: Project, pid: number): Promise<voi
   }
 }
 
-/** The slot a commit's runs hold: a run of any commit with the same two leading characters shares it. */
-const commitLock = (project: Project, commit: string): string =>
-  join(gateRoot(project), `${GATE_LOCK_PREFIX}${commit.slice(0, 2)}`);
-
 /**
- * Runs `body` as the one gate run on a commit in this checkout. A second gate
- * on the same commit waits for the first, and then finds its recorded result,
+ * Runs `body` as the one run of a commit in this checkout. A second gate
+ * waits for the first; one on the same commit then finds its recorded result,
  * instead of erasing the logs the first is still writing.
  *
  * @param project - The project
@@ -807,7 +809,7 @@ export async function withGateRun<T>(
   waitMs: number | undefined,
   body: () => Promise<T>
 ): Promise<T> {
-  const slot = commitLock(project, commit);
+  const slot = runLock(project);
   const short = commit.slice(0, 12);
   const holder = (await readLockStatus(slot).catch(() => undefined))?.holders[0];
   let label = `gate run of ${short}`;
@@ -821,11 +823,11 @@ export async function withGateRun<T>(
     );
     label = same
       ? `running gate of this same commit (${short})`
-      : `running gate of ${other?.slice(0, 12) ?? 'another commit'}, which shares this commit's run slot`;
+      : `running gate of ${other?.slice(0, 12) ?? 'another commit'} in this checkout`;
     info(
       same
         ? `A gate of this commit is already running (${where}); waiting for it and then reading its recorded result.`
-        : `A gate of ${other?.slice(0, 12) ?? 'another commit'} is running (${where}) and shares this commit's run slot; waiting for it.`
+        : `A gate of ${other?.slice(0, 12) ?? 'another commit'} is running in this checkout (${where}); waiting for it.`
     );
   }
   const lock = await acquireLock(slot, {
@@ -843,7 +845,7 @@ export async function withGateRun<T>(
 
 /**
  * How a running gate reads in a message: its process, since when, and the
- * entries it is at work on.
+ * entries it is at work on, each with its workspace when there are several.
  *
  * @param pid - The process
  * @param since - When it asked for the run slot
@@ -852,10 +854,14 @@ export async function withGateRun<T>(
 export function describeRunning(
   pid: number,
   since: string,
-  entries: readonly RunPosition[]
+  entries: readonly RunningEntry[]
 ): string {
   const on = entries
-    .map((entry) => `${entry.id} (entry ${entry.position} of ${entry.total}, since ${entry.since})`)
+    .map(
+      (entry) =>
+        `${entry.id} (entry ${entry.position} of ${entry.total}, since ${entry.since}` +
+        (entries.length > 1 && entry.workspace !== undefined ? `, in ${entry.workspace})` : ')')
+    )
     .join(' and ');
   return `PID ${pid}, since ${since}${on === '' ? '' : `, on ${on}`}`;
 }
@@ -878,16 +884,13 @@ export interface RunningGate {
 }
 
 /**
- * How many gates wait in line for the run slot of `commit` in this checkout,
- * read without joining the line. The slot is shared by the commits with the
- * same two leading characters, and a ticket does not say its commit, so a
- * gate of such a commit counts too.
+ * How many gates wait in line for the run slot of this checkout, read
+ * without joining the line. A ticket does not say its commit.
  *
  * @param project - The project
- * @param commit - The commit
  */
-export async function queuedRuns(project: Project, commit: string): Promise<number> {
-  return (await readLockStatus(commitLock(project, commit))).waiting;
+export async function queuedRuns(project: Project): Promise<number> {
+  return (await readLockStatus(runLock(project))).waiting;
 }
 
 /** A running gate with the kernel birth identity recorded on its lock, when present. */
@@ -904,15 +907,19 @@ export interface RunningGateIdentity extends RunningGate {
  */
 export async function readRunningGateIdentities(project: Project): Promise<RunningGateIdentity[]> {
   const found: RunningGateIdentity[] = [];
-  for (const slot of await listDir(gateRoot(project))) {
-    if (slot.kind !== 'directory' || !slot.name.startsWith(GATE_LOCK_PREFIX)) continue;
-    const status = await readLockStatus(join(gateRoot(project), slot.name)).catch(() => undefined);
+  const slots = [
+    { path: runLock(project), feedback: undefined },
+    // A feedback run keeps its record in its directory of outputs.
+    ...Array.from({ length: FEEDBACK_SLOTS }, (_, slot) => ({
+      path: feedbackLock(project, slot),
+      feedback: feedbackName(slot),
+    })),
+  ];
+  for (const { path, feedback } of slots) {
+    const status = await readLockStatus(path).catch(() => undefined);
     for (const holder of status?.holders ?? []) {
-      if (holder.info['command'] !== 'gate') continue;
       const commit = holder.info['commit'];
-      const feedback = slot.name.startsWith(`${GATE_LOCK_PREFIX}feedback`);
-      // A feedback run keeps its record in its directory of outputs, which is named as its lock is.
-      const run = feedback ? slot.name.slice(GATE_LOCK_PREFIX.length) : commit;
+      const run = feedback ?? commit;
       const { entries, reds } =
         run === undefined
           ? { entries: [], reds: [] }
@@ -926,7 +933,7 @@ export async function readRunningGateIdentities(project: Project): Promise<Runni
         pid: holder.pid,
         ...(holder.start === undefined ? {} : { start: holder.start }),
         since: holder.requestedAt,
-        kind: feedback ? 'feedback' : 'full',
+        kind: feedback === undefined ? 'full' : 'feedback',
         ...(commit === undefined ? {} : { commit }),
         ...(entry === undefined ? {} : { entry }),
         entries,
@@ -968,18 +975,16 @@ export async function withFeedbackDir<T>(
   waitMs: number | undefined,
   body: (dir: string) => Promise<T>
 ): Promise<T> {
-  const lockOf = (slot: number): string =>
-    join(gateRoot(project), `${GATE_LOCK_PREFIX}feedback${slot === 0 ? '' : `-${slot}`}`);
   let held: { lock: HeldLock; slot: number } | undefined;
   for (let slot = 0; slot < FEEDBACK_SLOTS && held === undefined; slot += 1) {
-    const lock = await tryAcquireLock(lockOf(slot), {
+    const lock = await tryAcquireLock(feedbackLock(project, slot), {
       label: 'feedback outputs',
       info: { command: 'gate' },
     });
     if (lock !== undefined) held = { lock, slot };
   }
   held ??= {
-    lock: await acquireLock(lockOf(0), {
+    lock: await acquireLock(feedbackLock(project, 0), {
       label: 'feedback outputs',
       waitMs: waitMs ?? COMMAND_WAIT_MS,
       info: { command: 'gate' },
@@ -1032,7 +1037,7 @@ export async function readFeedbackEnds(project: Project): Promise<FeedbackEnd[]>
 /**
  * Empties the directory a run on `commit` writes to and drops the oldest
  * other runs past the number a checkout keeps. Call it inside
- * {@link withGateRun}; a run another gate still holds is never dropped.
+ * {@link withGateRun}, which no other run of the checkout is in.
  *
  * @param project - The project
  * @param commit - The commit about to be gated
@@ -1059,15 +1064,7 @@ export async function prepareGateDir(
   }
   // The run about to start counts as one of the kept.
   for (const stale of removable(dated, keepGateRuns - 1, keepRunsHours * HOUR_MS, Date.now())) {
-    const slot = commitLock(project, stale.name);
-    // The slot this run holds covers every commit sharing it; another is free only when it can be taken.
-    const lock = slot === commitLock(project, commit) ? undefined : await tryAcquireLock(slot);
-    if (lock === undefined && slot !== commitLock(project, commit)) continue;
-    try {
-      await remove(join(root, stale.name));
-    } finally {
-      await lock?.release();
-    }
+    await remove(join(root, stale.name));
   }
   if (options.keep !== true) await remove(gateDir(project, commit));
   return gateDir(project, commit);
@@ -1115,16 +1112,11 @@ async function readAcceptanceBlob(
   repository: string,
   tree: string
 ): Promise<{ blob: string | undefined; accepted: Record<string, Acceptance> }> {
-  const blob = await resolveRevision(repository, `${ACCEPTED_REF_PREFIX}${tree}`);
-  if (blob === undefined) return { blob, accepted: {} };
-  const content = (await readBlobs(repository, [blob])).get(blob);
   const source = `${ACCEPTED_REF_PREFIX}${tree}`;
-  return {
-    blob,
-    accepted: acceptancesSchema.parse(parseJson(content?.toString('utf8') ?? '{}', { source }), {
-      source,
-    }),
-  };
+  const held = await readRefBlob(repository, source);
+  if (held === undefined) return { blob: undefined, accepted: {} };
+  const document = parseJson(held.content.toString('utf8'), { source });
+  return { blob: held.id, accepted: acceptancesSchema.parse(document, { source }) };
 }
 
 /**

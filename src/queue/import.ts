@@ -7,7 +7,7 @@ import { saveRecoverySnapshot } from '../git/refs.js';
 import { ExitCode } from '../kernel/errors.js';
 import { transaction } from '../kernel/journal.js';
 import type { PatchProject } from '../project/project.js';
-import { replay, sparseTree, statesIn, type TreeState } from './apply.js';
+import { DOES_NOT_APPLY_HINT, replay, sparseTree, statesIn, type TreeState } from './apply.js';
 import {
   engineHead,
   engineJournal,
@@ -60,12 +60,12 @@ export async function importQueue(
 
   const start = await sparseTree(engine, base, allPaths);
   const replayed = await replay(engine, start, queue.patches);
-  const [failure] = replayed.failures;
+  const { failure } = replayed;
   if (failure !== undefined) {
     throw queueError(
       'patch-failed',
       `${failure.patch} does not apply cleanly to engine/: ${failure.message}`,
-      'Ensure engine/ matches the pinned Firefox version in fireforge.json, or re-export the patch queue from source mode.',
+      DOES_NOT_APPLY_HINT,
       ExitCode.PATCH_ERROR
     );
   }
@@ -90,7 +90,7 @@ export async function importQueue(
         ExitCode.PATCH_ERROR
       );
     }
-    await saveRecoverySnapshot(engine, { label: 'import' });
+    await saveRecoverySnapshot(engine, 'import');
   }
 
   const unaccountedSet = new Set(unaccounted);

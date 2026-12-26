@@ -11,11 +11,25 @@ describe('hasAssertion', () => {
     ['add_task(() => { ok(true, "fine"); });', true],
     ['add_task(() => { window.is(a, b); });', true],
     ['add_task(() => { SimpleTest.isDeeply(a, b); });', true],
+    ['add_task(() => { isDeeply(a, b); });', false],
+    ['add_task(() => { window.isDeeply(a, b); });', false],
     ['add_task(() => { /* Assert.equal(1, 1); */ });', false],
     ['add_task(() => { info("the tab is (not) loaded"); });', false],
     ['function is(a, b) {}\nadd_task(() => { is(1, 1); });', false],
     ['add_task(() => { SimpleTest.finish(); SpecialPowers.ok(1); });', false],
+    ['add_task(() => { Assert?.ok(1); });', true],
+    ['add_task(() => { window?.ok(1); });', true],
+    ['add_task(() => { ok?.(1); });', true],
+    ['add_task(() => { result?.ok(); });', false],
+    ['add_task(() => { this.result?.ok(); });', false],
+    ['add_task(() => { const { ok } = Assert; ok(1); });', true],
+    [
+      'async function up() { const { ok } = await fetch(gUrl); return ok; }\nadd_task(async () => { ok(await up()); });',
+      true,
+    ],
     ['#if X\nok(true);\n#endif', true],
+    ['#if X\nAssert?.ok(true);\n#endif', true],
+    ['#if X\nresult?.ok();\n#endif', false],
   ])('%j -> %s', (source, expected) => {
     expect(hasAssertion(source)).toBe(expected);
   });
@@ -107,12 +121,15 @@ describe('the JavaScript rules over owned changes', () => {
     ]);
   });
 
-  it('holds a modified browser test to the assertion floor too', async () => {
-    const findings = await lintSteps(
-      ['test-needs-assertion'],
-      [{ path: 'dom/tests/browser_x.js', before: 'ok(true);\n', after: 'info("x");\n' }],
-      { config: { patchLint: { rules: { 'test-needs-assertion': 'error' } } } }
-    );
-    expect(findings).toHaveLength(1);
-  });
+  it.each(['dom/tests/browser_x.js', 'tests/browser_x.js', 'test/browser_x.js'])(
+    'holds the modified browser test %s to the assertion floor too',
+    async (path) => {
+      const findings = await lintSteps(
+        ['test-needs-assertion'],
+        [{ path, before: 'ok(true);\n', after: 'info("x");\n' }],
+        { config: { patchLint: { rules: { 'test-needs-assertion': 'error' } } } }
+      );
+      expect(findings).toHaveLength(1);
+    }
+  );
 });

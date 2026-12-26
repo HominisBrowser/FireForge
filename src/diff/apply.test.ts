@@ -23,14 +23,10 @@ function hunk(lines: string[], oldStart: number, newStart: number): string[] {
   return [`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, ...lines];
 }
 
-function applyText(
-  file: FileDiff,
-  content: string | undefined,
-  reverse = false
-): string | undefined {
-  return applyFileDiff(file, content === undefined ? undefined : Buffer.from(content), {
-    reverse,
-  })?.toString('utf8');
+function applyText(file: FileDiff, content: string | undefined): string | undefined {
+  return applyFileDiff(file, content === undefined ? undefined : Buffer.from(content))?.toString(
+    'utf8'
+  );
 }
 
 describe('applyFileDiff', () => {
@@ -60,14 +56,10 @@ describe('applyFileDiff', () => {
       old: ['-same', '\\ No newline at end of file'],
       add: ['+same'],
     },
-  ])(
-    'keeps exact end-of-file newlines both ways: $before -> $after',
-    ({ before, after, old, add }) => {
-      const file = section(['@@ -1 +1 @@', ...old, ...add]);
-      expect(applyText(file, before)).toBe(after);
-      expect(applyText(file, after, true)).toBe(before);
-    }
-  );
+  ])('keeps exact end-of-file newlines: $before -> $after', ({ before, after, old, add }) => {
+    const file = section(['@@ -1 +1 @@', ...old, ...add]);
+    expect(applyText(file, before)).toBe(after);
+  });
 
   it('refuses content whose end-of-file newline the hunk does not expect', () => {
     const file = section(['@@ -1 +1 @@', '-old', '+new']);
@@ -89,9 +81,8 @@ describe('applyFileDiff', () => {
     expect(applyText(file, 'k\nv\nx\nk\nv\n')).toBe('k\nv\nx\nk\nw\n');
   });
 
-  it('reverses a hunk and refuses one whose lines are gone', () => {
+  it('refuses a hunk whose lines are gone', () => {
     const file = section(hunk([' a', '+n', ' b'], 1, 1));
-    expect(applyText(file, 'a\nn\nb\n', true)).toBe('a\nb\n');
     expect(() => applyText(file, 'q\n')).toThrow(/does not apply/);
   });
 
@@ -116,7 +107,6 @@ describe('applyFileDiff', () => {
     );
     expect(applyText(created, undefined)).toBe('export const a = 1;\na();\n');
     expect(() => applyText(created, 'x\n')).toThrow(/already exists/);
-    expect(applyText(created, 'export const a = 1;\na();\n', true)).toBeUndefined();
 
     const bare = section(
       ['@@ -0,0 +1 @@', '+bare', '\\ No newline at end of file'],

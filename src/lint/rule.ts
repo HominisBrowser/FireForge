@@ -127,12 +127,18 @@ export function isJsFile(path: string): boolean {
   return /\.(?:m?js|jsm)$/.test(path);
 }
 
+/** Whether an engine path lies under a `test/` or `tests/` directory. */
+export function isUnderTests(path: string): boolean {
+  return /(?:^|\/)tests?\//.test(path);
+}
+
 /**
  * The test class of the size rules and the strict typing of test scripts: a
- * path under `/test/`, or a `browser_`, `test_` or `xpcshell_` `.js` file.
+ * path under a `test/` or `tests/` directory, or a `browser_`, `test_` or
+ * `xpcshell_` `.js` file.
  */
 export function isTestFile(path: string): boolean {
-  if (path.includes('/test/')) return true;
+  if (isUnderTests(path)) return true;
   return /^(?:browser_|test_|xpcshell_).*\.js$/.test(basename(path));
 }
 

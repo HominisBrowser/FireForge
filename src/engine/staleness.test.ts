@@ -8,7 +8,7 @@ import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing
 import { scriptMach, SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
 import { commitAll } from '../testing/git.js';
 import { type FileTree, useTempDir, writeTree } from '../testing/temp.js';
-import { build } from './build.js';
+import { build, ensureBuilt } from './build.js';
 import { deliveryOf, readInstallIndex } from './installManifests.js';
 import {
   buildInputClass,
@@ -48,6 +48,26 @@ describe('buildInputClass', () => {
     ['build/moz.configure/toolchain.configure', 'full'],
     ['toolkit/toolkit.mozbuild', 'full'],
     ['config/Makefile.in', 'full'],
+    // Compiled in or read by configure, though their names look like data, scripts or text.
+    ['widget/cocoa/components-cocoa.conf', 'full'],
+    ['gfx/wr/webrender/res/base.glsl', 'full'],
+    ['extensions/spellcheck/hunspell/src/affentry.hxx', 'full'],
+    ['netwerk/dns/effective_tld_names.dat', 'full'],
+    ['security/manager/ssl/addons-public.pem', 'full'],
+    ['toolkit/mozapps/update/updater/release_primary.der', 'full'],
+    ['toolkit/components/telemetry/Histograms.json', 'full'],
+    ['layout/style/ServoBindings.toml', 'full'],
+    ['browser/confvars.sh', 'full'],
+    ['browser/config/version.txt', 'full'],
+    ['config/milestone.txt', 'full'],
+    ['CLOBBER', 'full'],
+    ['js/src/builtin/Array.js', 'full'],
+    ['third_party/rust/khronos_api/api/xml/gl.xml', 'full'],
+    ['mozilla-config.h.in', 'full'],
+    ['build/application.ini.in', 'full'],
+    ['js/src/jit-test/lib/asserts.js', undefined],
+    ['js/src/tests/shell.js', undefined],
+    ['js/src/README.md', undefined],
     ['browser/base/jar.mn', 'jar'],
     ['browser/base/content/browser.js', 'ui'],
     ['toolkit/components/example/service.sys.mjs', 'ui'],
@@ -108,7 +128,7 @@ describe('buildStaleness', () => {
       why: 'no build of this workspace is recorded',
     });
     await build(workspace);
-    expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
   });
 
   it('needs a UI build for a changed, added or deleted packaged file', async () => {
@@ -129,7 +149,7 @@ describe('buildStaleness', () => {
       [PATHS.serviceModule]: 'export const version = 1;\n',
     });
     await rm(join(workspace.engineDir, 'browser/base/content/added.js'));
-    expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
   });
 
   it('sees a change whether or not it was committed in the engine', async () => {
@@ -160,7 +180,7 @@ describe('buildStaleness', () => {
       paths: [PATHS.mozbuild, 'dom/base/Thing.cpp'],
     });
     await recordBuild(workspace, 'full', await snapshotEngine(workspace));
-    expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
   });
 
   it('needs a UI build that regenerates the backend for a moz.build that lists only other script modules or test manifests', async () => {
@@ -176,7 +196,7 @@ describe('buildStaleness', () => {
     const { recordBuild, snapshotEngine } = await import('./staleness.js');
     await recordBuild(workspace, 'ui', await snapshotEngine(workspace));
     // The UI build installed it: nothing is owed until the moz.build changes again.
-    expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
     await edit(workspace, {
       [PATHS.mozbuild]: `${listed}XPCSHELL_TESTS_MANIFESTS += ["test/xpcshell.toml"]\n`,
     });
@@ -217,7 +237,7 @@ describe('buildStaleness', () => {
       'dom/base/test/gtest/TestThing.cpp': 'int test;\n',
       'README.md': 'notes\n',
     });
-    expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
   });
 
   it('assumes a file it does not recognise is packaged, and one under branding compiled in', async () => {
@@ -282,7 +302,7 @@ describe('buildStaleness', () => {
       await recordBuild(workspace, 'ui', await snapshotEngine(workspace));
       expect(await buildStaleness(workspace)).toMatchObject({ needs: 'full' });
       await recordBuild(workspace, 'full', await snapshotEngine(workspace));
-      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
 
       await edit(workspace, {
         [PATHS.jarManifest]: `[localization] browser.jar:\n${ENTRY}`,
@@ -326,11 +346,65 @@ describe('buildStaleness', () => {
         { type: '2', destination: 'modules/service.sys.mjs', source: PATHS.serviceModule },
       ]);
       await edit(workspace, { [PATHS.browserScript]: '// live through the symlink\n' });
-      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
       await edit(workspace, { [PATHS.serviceModule]: '// copied at build time\n' });
       expect(await buildStaleness(workspace)).toMatchObject({
         needs: 'ui',
         paths: [PATHS.serviceModule],
+      });
+    });
+
+    it('counts a file a folder entry links as live, and a new one as not installed yet', async () => {
+      const ftl = 'browser/locales/en-US/browser/panel.ftl';
+      const workspace = await built({ [ftl]: 'title = One\n' });
+      const { engineDir, objDir } = workspace;
+      // The build writes the folder of such an entry with a trailing slash.
+      const entry = ['5', '', `${engineDir}/browser/locales/en-US/`, '**/*.ftl', 'localization'];
+      await writeTree(objDir, {
+        'faster/Makefile': 'INSTALL_MANIFESTS = dist/bin\n',
+        'faster/install_dist_bin': `5\n${entry.join('\x1f')}\n`,
+        'dist/bin/localization/browser/.keep': '',
+      });
+      await symlink(join(engineDir, ftl), join(objDir, 'dist/bin/localization/browser/panel.ftl'));
+      await edit(workspace, { [ftl]: 'title = Two\n' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
+      const added = 'browser/locales/en-US/browser/added.ftl';
+      await edit(workspace, { [added]: 'added = Added\n' });
+      expect(await buildStaleness(workspace)).toMatchObject({ needs: 'ui', paths: [added] });
+    });
+
+    it('counts a linked file the build generates others from', async () => {
+      const dump = 'services/settings/dumps/main/list.json';
+      const codes = 'toolkit/locales/en-US/toolkit/errors.ftl';
+      const workspace = await built({ [dump]: '{}\n', [codes]: 'code = One\n' });
+      const { engineDir, objDir } = workspace;
+      await install(workspace, [
+        { type: '1', destination: 'defaults/list.json', source: dump },
+        { type: '1', destination: 'localization/errors.ftl', source: codes },
+        { type: '1', destination: 'chrome/browser.js', source: PATHS.browserScript },
+        { type: '1', destination: 'modules/service.sys.mjs', source: PATHS.serviceModule },
+      ]);
+      await writeTree(objDir, {
+        // A preprocessed file that includes another one.
+        'faster/.deps/dist_bin_all.js': `../dist/bin/all.js: ${engineDir}/all.js ${engineDir}/${PATHS.serviceModule}\n`,
+        'faster/Makefile': [
+          'INSTALL_MANIFESTS = dist/bin',
+          'MDDEPDIR = .deps',
+          'EXTRA_MDDEPEND_FILES += $(TOPOBJDIR)/services/$(MDDEPDIR)/last_modified.json.pp',
+          `$(TOPOBJDIR)/toolkit/$(MDDEPDIR)/codes.js.stub: ${engineDir}/toolkit/gen.py $(TOPSRCDIR)/${codes}`,
+          '',
+        ].join('\n'),
+        'services/.deps/last_modified.json.pp': `services/.deps/last_modified.json.stub: ${engineDir}/gen.py ${engineDir}/${dump}\n${engineDir}/${dump}:\n`,
+      });
+      await edit(workspace, {
+        [dump]: '{"a":1}\n',
+        [codes]: 'code = Two\n',
+        [PATHS.serviceModule]: '// included elsewhere\n',
+        [PATHS.browserScript]: '// live and read by nothing else\n',
+      });
+      expect(await buildStaleness(workspace)).toMatchObject({
+        needs: 'ui',
+        paths: [dump, PATHS.serviceModule, codes],
       });
     });
 
@@ -361,12 +435,12 @@ describe('buildStaleness', () => {
     expect(full).toMatchObject({ kind: 'full' });
     expect(full?.tree).toBe(full?.fullTree);
     await edit(workspace, { [PATHS.browserScript]: '// edited\n' });
-    const result = await build(workspace, { ui: true });
-    expect(result.kind).toBe('ui');
+    const result = await ensureBuilt(workspace, { build: true });
+    expect(result?.kind).toBe('ui');
     const ui = await readBuildBaseline(workspace);
     expect(ui).toMatchObject({ kind: 'ui', fullTree: full?.fullTree });
     expect(ui?.tree).not.toBe(full?.tree);
-    expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
   });
 
   describe('a build that did not end successfully', () => {
@@ -374,14 +448,20 @@ describe('buildStaleness', () => {
       const workspace = await built();
       expect(await interruptedBuild(workspace)).toBeUndefined();
       await scriptMach(workspace.engineDir, 'build', { exit: 2 });
-      await expect(build(workspace, { ui: true })).rejects.toMatchObject({ code: 'build-failed' });
+      await edit(workspace, { [PATHS.browserScript]: '// taken back below\n' });
+      await expect(ensureBuilt(workspace, { build: true })).rejects.toMatchObject({
+        code: 'build-failed',
+      });
+      await edit(workspace, {
+        [PATHS.browserScript]: 'export const browserTitle = "baseline";\n',
+      });
       expect(await interruptedBuild(workspace)).toBe('ui');
       expect(await buildStaleness(workspace)).toMatchObject({ state: 'stale', needs: 'ui' });
       // A successful build records its baseline and clears the mark.
       await scriptMach(workspace.engineDir, 'build', { exit: 0 });
-      await build(workspace, { ui: true });
+      await ensureBuilt(workspace, { build: true });
       expect(await interruptedBuild(workspace)).toBeUndefined();
-      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
     });
 
     it('needs a full build after a failed full build, whatever the tree says', async () => {
@@ -389,10 +469,9 @@ describe('buildStaleness', () => {
       await scriptMach(workspace.engineDir, 'build', { exit: 1 });
       await expect(build(workspace)).rejects.toMatchObject({ code: 'build-failed' });
       expect(await buildStaleness(workspace)).toMatchObject({ state: 'stale', needs: 'full' });
-      // A UI build is asked for and runs in full.
       await scriptMach(workspace.engineDir, 'build', { exit: 0 });
-      expect(await build(workspace, { ui: true })).toMatchObject({ kind: 'full' });
-      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+      expect(await ensureBuilt(workspace, { build: true })).toMatchObject({ kind: 'full' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
     });
 
     it('takes the larger build when the tree needs more than the one that failed', async () => {

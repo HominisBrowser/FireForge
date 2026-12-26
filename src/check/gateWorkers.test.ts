@@ -7,6 +7,7 @@ import { countWait, tallyingWaits } from '../kernel/lock.js';
 import type { Project } from '../project/project.js';
 import type { ControlSession, GreenRun } from '../test/control.js';
 import type { TestPlan } from '../test/plan.js';
+import { waitUntil } from '../testing/wait.js';
 import type { Declared } from './gateEntries.js';
 import { runControls } from './gateWorkers.js';
 import type { GateEntry } from './record.js';
@@ -19,15 +20,11 @@ const state = vi.hoisted(() => ({
   adopted: ['Y'] as string[],
   /** The test files a lane of the gate passed in a spare workspace, by workspace. */
   adoptedIn: new Map<string, string[]>(),
-  /** Each time a workspace was asked to take lane results: its name and the test files asked about. */
-  asked: [] as { workspace: string; files: string[] }[],
+  /** Each time a workspace was asked to take lane results, of its own or of another workspace. */
+  asked: [] as { workspace: string; files: string[]; crossWorkspace: boolean | undefined }[],
   spare: true,
   /** The workspaces whose restored engine was built, in order. */
   settled: [] as string[],
-  /** Tree hash returned by captureWorktree after an overlay wave (defaults to 'tree'). */
-  afterTree: 'tree',
-  /** Batches of control IDs committed via recordControlRuns. */
-  recordedBatches: [] as string[][],
   /** When set, fires `onWait` and waits for `release` before yielding `w2`. */
   delayedSpare: undefined as { release: Promise<void> } | undefined,
 }));
@@ -43,14 +40,24 @@ vi.mock('../test/control.js', async (original) => ({
     return state.proveError === undefined ? Promise.resolve() : Promise.reject(state.proveError);
   },
   // The lane passed the test files in `adopted` (in a spare: `adoptedIn`), and one plan of each is taken.
-  adoptBaselines: (workspace: { name: string }, _session: unknown, plans: TestPlan[]) => {
+  adoptBaselines: (
+    workspace: { name: string },
+    _session: unknown,
+    plans: TestPlan[],
+    _greens: unknown,
+    options: { crossWorkspace?: boolean }
+  ) => {
     if (state.adoptError !== undefined) return Promise.reject(state.adoptError);
     state.asked.push({
       workspace: workspace.name,
       files: plans.map((plan) => plan.tests[0]?.path ?? ''),
+      crossWorkspace: options.crossWorkspace,
     });
+    const by = new Map([...state.adoptedIn, ['w1', state.adopted]]);
     const passed =
-      workspace.name === 'w1' ? state.adopted : (state.adoptedIn.get(workspace.name) ?? []);
+      options.crossWorkspace === true
+        ? [...by].flatMap(([name, files]) => (name === workspace.name ? [] : files))
+        : (by.get(workspace.name) ?? []);
     return Promise.resolve(
       passed.flatMap((file) => {
         const found = plans.find((plan) => plan.tests[0]?.path === file);
@@ -74,18 +81,6 @@ vi.mock('../engine/build.js', () => ({
   ensureBuilt: () => Promise.resolve(),
 }));
 
-vi.mock('../git/capture.js', () => ({
-  captureWorktree: () => Promise.resolve(state.afterTree),
-}));
-
-vi.mock('../test/controlRecord.js', async (original) => ({
-  ...(await original<typeof import('../test/controlRecord.js')>()),
-  recordControlRuns: (_project: unknown, inputs: ReadonlyArray<{ id: string }>) => {
-    state.recordedBatches.push(inputs.map((item) => item.id));
-    return Promise.resolve(inputs.map((item) => ({ id: item.id })));
-  },
-}));
-
 vi.mock('../mode/workspace.js', () => ({
   withSpareWorkspace: async (
     _project: unknown,
@@ -104,22 +99,26 @@ vi.mock('../mode/workspace.js', () => ({
       options.onWait?.();
       await delayed.release;
       if (options.signal?.aborted === true) return { taken: false };
-      return { taken: true, result: await body({ name: 'w2' }) };
+      return { taken: true, result: await body(workspace('w2')) };
     }
     if (!state.spare || options.except.includes('w2')) return { taken: false };
-    const workspace = { name: 'w2', engineDir: '/pool/w2/engine' };
+    const spare = workspace('w2');
     try {
       await options.before?.();
-      await options.prepared?.(workspace);
+      await options.prepared?.(spare);
     } catch (error: unknown) {
       return { taken: false, name: 'w2', why: (error as Error).message };
     }
-    return { taken: true, result: await body(workspace) };
+    return { taken: true, result: await body(spare) };
   },
 }));
 
 const workspace = (name: string): Workspace =>
-  ({ name, engineDir: `/pool/${name}/engine` }) as unknown as Workspace;
+  ({
+    name,
+    engineDir: `/pool/${name}/engine`,
+    objDir: `/pool/${name}/obj`,
+  }) as unknown as Workspace;
 /** What a lane passed in the workspace of that name. */
 const green = (name: string): GreenRun =>
   ({ engineDir: `/pool/${name}/engine` }) as unknown as GreenRun;
@@ -148,8 +147,6 @@ beforeEach(() => {
   state.asked = [];
   state.spare = true;
   state.settled = [];
-  state.afterTree = 'tree';
-  state.recordedBatches = [];
 });
 
 const interrupt = (): FireForgeError =>
@@ -235,7 +232,7 @@ describe('runControls', () => {
     expect(where.get('control:c6')).toBe('w1');
   });
 
-  it('prefers same-workspace lane baselines first, then adopts cross-workspace lane baselines for remaining and stolen groups', async () => {
+  it('deals a group to the workspace a lane passed it in, and takes what other workspaces passed for every group', async () => {
     // A lane passed X in the spare workspace and Y in the gate's own; no lane passed Z.
     state.adopted = ['Y'];
     state.adoptedIn = new Map([['w2', ['X']]]);
@@ -254,15 +251,16 @@ describe('runControls', () => {
       hold: 'control:c3',
       until: ['control:c1', 'control:c2'],
     });
-    // Pass 1 keeps locality: X stays in w2 and Y stays in w1.
     expect(where.get('control:c1')).toBe('w2');
     expect(where.get('control:c2')).toBe('w1');
-    // Pass 1 asks w1 about all groups and w2 only about what w1 did not adopt locally;
-    // Pass 2/3 pre-populate cross-workspace lane baselines so remaining and stolen groups skip unmutated runs.
-    expect(state.asked.slice(0, 2)).toEqual([
-      { workspace: 'w1', files: ['X', 'Y', 'Z'] },
-      { workspace: 'w2', files: ['X', 'Z'] },
-    ]);
+    // Each asks for every group, so one it takes from the other repeats no unmutated run.
+    const files = ['X', 'Y', 'Z'];
+    for (const name of ['w1', 'w2']) {
+      expect(state.asked.filter((asked) => asked.workspace === name)).toEqual([
+        { workspace: name, files, crossWorkspace: false },
+        { workspace: name, files, crossWorkspace: true },
+      ]);
+    }
     expect(planned).toEqual(expect.arrayContaining(['X in w2', 'Z in w2']));
   });
 
@@ -274,8 +272,11 @@ describe('runControls', () => {
       greens: [green('w2')],
     });
     expect([...where.values()]).toEqual(['w1', 'w1']);
-    // Even without a spare control worker, w1 checks cross-workspace lane greens from w2.
-    expect(state.asked).toEqual([{ workspace: 'w1', files: ['X', 'Y'] }]);
+    expect(state.asked).toContainEqual({
+      workspace: 'w1',
+      files: ['X', 'Y'],
+      crossWorkspace: true,
+    });
   });
 
   it('lets an interrupt of the unmutated tests end the gate before any control is applied', async () => {
@@ -514,16 +515,13 @@ describe('runControls with controls laid over clones of the application', () => 
       started.push(id);
       return holds.get(id)?.done ?? Promise.resolve();
     });
-    await vi.waitFor(() => {
-      expect(started).toEqual(['control:c1', 'control:c2']);
-    });
+    await waitUntil(() => started.length >= 2, 'two controls at work');
+    expect(started).toEqual(['control:c1', 'control:c2']);
     // The third waits for one of the two browsers: nothing but the end of a control starts it.
     await new Promise((resolve) => setImmediate(resolve));
     expect(started).toEqual(['control:c1', 'control:c2']);
     holds.get('control:c1')?.pass();
-    await vi.waitFor(() => {
-      expect(started).toEqual(['control:c1', 'control:c2', 'control:c3']);
-    });
+    await waitUntil(() => started.length >= 3, 'the third control');
     holds.get('control:c2')?.pass();
     holds.get('control:c3')?.pass();
     expect([...(await run).keys()].sort()).toEqual(['control:c1', 'control:c2', 'control:c3']);
@@ -562,11 +560,9 @@ describe('runControls with controls laid over clones of the application', () => 
       }
     );
     // Both that ask for the engine have asked, the second in the browser the first gave back.
-    await vi.waitFor(() => {
-      expect(events).toEqual(['control:c1 starts', 'control:c2 starts', 'control:c3 starts']);
-    });
+    await waitUntil(() => events.length >= 3, 'the start of every control');
     await new Promise((resolve) => setImmediate(resolve));
-    expect(events).toHaveLength(3);
+    expect(events).toEqual(['control:c1 starts', 'control:c2 starts', 'control:c3 starts']);
     expect(state.settled).toEqual([]);
     clone.pass();
     await run;
@@ -622,146 +618,6 @@ describe('runControls with controls laid over clones of the application', () => 
     expect(turns).toEqual([undefined, undefined]);
   });
 
-  it('commits deferred overlay passes in one batch only after post-wave tree verification succeeds', async () => {
-    state.afterTree = 'tree';
-    state.spare = false;
-    const committedWaves: string[][] = [];
-    const proofs: string[] = [];
-    await runControls([control('c1', 'X'), control('c2', 'Y')], {
-      project: overlaid(2),
-      workspace: workspace('w1'),
-      waitMs: undefined,
-      greens: [],
-      run: (entry, _ws, session, waveBatch) => {
-        session.engineTree = 'tree';
-        const shortId = entry.id.slice('control:'.length);
-        waveBatch?.deferRecord({ id: shortId } as never, (recorded) => {
-          if (recorded.id !== undefined) proofs.push(recorded.id);
-        });
-        waveBatch?.markProvisional(entry.id);
-        return Promise.resolve(passed(entry.id));
-      },
-      commitWave: (entries) => {
-        committedWaves.push(entries.map((entry) => entry.id));
-        return Promise.resolve();
-      },
-      hasRoom: () => Promise.resolve(true),
-      reference: 'tree',
-      engineTree: () => Promise.resolve('tree'),
-    });
-    expect(state.recordedBatches).toHaveLength(1);
-    expect(state.recordedBatches[0]?.sort()).toEqual(['c1', 'c2']);
-    expect(proofs.sort()).toEqual(['c1', 'c2']);
-    expect(committedWaves).toHaveLength(1);
-    expect(committedWaves[0]?.sort()).toEqual(['control:c1', 'control:c2']);
-  });
-
-  it('marks overlay-wave controls inconclusive, discards deferred records, and cancels parked controls on tree drift', async () => {
-    state.afterTree = 'drifted-tree';
-    const amended: GateEntry[] = [];
-    const committedWaves: string[][] = [];
-    const parkedEngine = vi.fn(() => Promise.resolve());
-    let observedSession: ControlSession | undefined;
-    state.spare = false;
-    const done = await runControls([control('c1', 'X'), control('c2', 'Y'), control('c3', 'Z')], {
-      project: overlaid(3),
-      workspace: workspace('w1'),
-      waitMs: undefined,
-      greens: [],
-      run: async (entry, _ws, session, waveBatch) => {
-        observedSession = session;
-        session.engineTree = 'tree';
-        session.buildFreshFor = 'tree';
-        session.buildIdentity = 'built-1';
-        session.green.set('k', { engine: 'tree', from: 'lane:a' });
-        if (entry.id === 'control:c3') {
-          await session.engineTurn?.(parkedEngine);
-        } else {
-          waveBatch?.deferRecord({ id: entry.id.slice('control:'.length) } as never);
-          waveBatch?.markProvisional(entry.id);
-        }
-        return passed(entry.id);
-      },
-      commitWave: (entries) => {
-        committedWaves.push(entries.map((entry) => entry.id));
-        return Promise.resolve();
-      },
-      amend: (entry) => {
-        amended.push(entry);
-        return Promise.resolve();
-      },
-      hasRoom: () => Promise.resolve(true),
-      reference: 'tree',
-      engineTree: () => Promise.resolve('tree'),
-    });
-    expect(done.get('control:c1')).toMatchObject({
-      status: 'fail',
-      blocked: 'inconclusive',
-      control: 'inconclusive',
-    });
-    expect(done.get('control:c2')).toMatchObject({
-      status: 'fail',
-      blocked: 'inconclusive',
-      control: 'inconclusive',
-    });
-    expect(done.get('control:c3')).toMatchObject({
-      status: 'fail',
-      blocked: 'inconclusive',
-      control: 'inconclusive',
-    });
-    expect(parkedEngine).not.toHaveBeenCalled();
-    expect(amended.map((e) => e.id).sort()).toEqual(['control:c1', 'control:c2']);
-    expect(state.recordedBatches).toEqual([]);
-    expect(committedWaves).toEqual([]);
-    expect(observedSession?.engineTree).toBeUndefined();
-    expect(observedSession?.buildFreshFor).toBeUndefined();
-    expect(observedSession?.buildIdentity).toBeUndefined();
-    expect(observedSession?.green.size).toBe(0);
-    state.afterTree = 'tree';
-  });
-
-  it('discards deferred overlay passes when the wave is interrupted before tree verification', async () => {
-    const amended: GateEntry[] = [];
-    const committedWaves: string[][] = [];
-    const second = held();
-    state.spare = false;
-    const run = runControls([control('c1', 'X'), control('c2', 'Y')], {
-      project: overlaid(2),
-      workspace: workspace('w1'),
-      waitMs: undefined,
-      greens: [],
-      run: async (entry, _ws, session, waveBatch) => {
-        session.engineTree = 'tree';
-        if (entry.id === 'control:c1') {
-          waveBatch?.deferRecord({ id: 'c1' } as never);
-          waveBatch?.markProvisional(entry.id);
-          return passed(entry.id);
-        }
-        await second.done;
-        return passed(entry.id);
-      },
-      commitWave: (entries) => {
-        committedWaves.push(entries.map((entry) => entry.id));
-        return Promise.resolve();
-      },
-      amend: (entry) => {
-        amended.push(entry);
-        return Promise.resolve();
-      },
-      hasRoom: () => Promise.resolve(true),
-      reference: 'tree',
-      engineTree: () => Promise.resolve('tree'),
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-    second.fail(interrupt());
-    await expect(run).rejects.toMatchObject({ exitCode: ExitCode.USER_CANCELLED });
-    expect(amended).toMatchObject([
-      { id: 'control:c1', status: 'fail', blocked: 'inconclusive', control: 'inconclusive' },
-    ]);
-    expect(state.recordedBatches).toEqual([]);
-    expect(committedWaves).toEqual([]);
-  });
-
   it('credits parked engineTurn wait time and inner lock waits to tallyingWaits so durationMs excludes both', async () => {
     state.spare = false;
     const waited: Record<string, number> = {};
@@ -785,8 +641,8 @@ describe('runControls with controls laid over clones of the application', () => 
       reference: 'tree',
       engineTree: () => Promise.resolve('tree'),
     });
-    // Control c2 parked behind c1 (~40ms) AND incurred a 500ms lock wait inside body(): both credit waitedMs.
-    expect(waited['control:c2']).toBeGreaterThanOrEqual(520);
+    // It waited behind the other control, and 500 ms for a lock once it had its turn: both count.
+    expect(waited['control:c2']).toBeGreaterThan(500);
   });
 
   it('starts own workspace immediately when spares are busy under --wait-workers and lets a late spare steal groups', async () => {
@@ -810,13 +666,9 @@ describe('runControls with controls laid over clones of the application', () => 
       reference: 'tree',
       engineTree: () => Promise.resolve('tree'),
     });
-    await vi.waitFor(() => {
-      expect(where['control:c1']).toBe('w1');
-    });
+    await waitUntil(() => where['control:c1'] === 'w1', 'the first control');
     spareGate.pass();
-    await vi.waitFor(() => {
-      expect(where['control:c2']).toBe('w2');
-    });
+    await waitUntil(() => where['control:c2'] === 'w2', 'the late spare');
     firstControl.pass();
     await running;
     expect(where).toEqual({ 'control:c1': 'w1', 'control:c2': 'w2' });

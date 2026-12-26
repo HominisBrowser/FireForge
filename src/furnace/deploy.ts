@@ -11,20 +11,23 @@
  * interrupted one before planning.
  *
  * The record (`furnace-deployment.json` in the workspace's state directory)
- * says what each component deployed. It describes the engine, not the
- * project, and serves one purpose the comparison cannot: knowing what to
- * take away. A file a component no longer has, or every file of a component
- * no longer configured, is removed; an override's file is put back to the
- * upstream bytes at the engine's `HEAD`. Everything else is decided from the
- * bytes on disk, so a reset engine, a hand edit or a lost record is repaired
- * by the next run, and an unchanged component costs a read and a hash.
+ * says what each component deployed and what the deployment left in the two
+ * files it registers components in. It describes the engine, not the
+ * project, and answers two questions the comparison cannot: what to take
+ * away, and which engine files hold a deployment's bytes rather than an edit
+ * ({@link deployedDigests}). A file no component has any more goes back to
+ * what lies under the components ({@link FurnaceWorkspace.checkout}), or away
+ * when nothing does. Everything else is decided from the bytes on disk, so a
+ * reset engine, a hand edit or a lost record is repaired by the next run, and
+ * an unchanged component costs a read and a hash.
  */
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 
 import { markerComment } from '../config/schema/sections.js';
 import { readBlobs } from '../git/objects.js';
-import { ExitCode, type FireForgeError } from '../kernel/errors.js';
+import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
+  type FileWrite,
   listDir,
   pathInfo,
   readBytes,
@@ -37,6 +40,7 @@ import { recoverJournal, transaction } from '../kernel/journal.js';
 import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { foldCase } from '../kernel/text.js';
 import { JOURNALS, LOCKS } from '../project/project.js';
 import {
   componentDir,
@@ -48,43 +52,60 @@ import {
   type FurnaceConfig,
   furnaceError,
   type FurnaceProject,
-  jarSourceDir,
+  jarSource,
   loadFurnaceConfig,
   type OverrideComponent,
   WIDGETS_JAR,
 } from './config.js';
-import { expandFragments } from './fragments.js';
+import { deployedContent } from './fragments.js';
 import {
   elementEntries,
   elementJarEntry,
   type JarFile,
+  jarFiles,
   missingJarFiles,
   planJar,
   registerElement,
   unregisterElement,
 } from './registration.js';
 
-/** The engine Furnace deploys into. */
-export interface FurnaceWorkspace {
+/** Where an engine and its deployment record live. */
+export interface DeployedEngine {
   /** The engine: a git work tree whose `HEAD` holds the upstream files. */
   readonly engineDir: string;
   /** Where the deployment record, its journal and its lock live. */
   readonly stateDir: string;
 }
 
-const DeployedComponent = s.object({
-  kind: s.enum(['custom', 'override']),
-  /** Engine path to the SHA-256 of the bytes deployed there. */
-  files: s.record(s.string()),
-  /** Listed in customElements.js. */
-  registered: s.boolean(),
-  /** The jar.mn source directory the component's lines point into. */
-  jarDir: s.string().optional(),
-});
+/** The engine Furnace deploys into. */
+export interface FurnaceWorkspace extends DeployedEngine {
+  /**
+   * Reads engine files as the checkout holds them without its components: its
+   * own copy, else upstream's; a path neither has is left out. Undefined
+   * where the engine is itself the project's copy (patch mode): upstream then
+   * lies under the components, and the two registration files are edited as
+   * they stand.
+   */
+  readonly checkout: ((paths: readonly string[]) => Promise<Map<string, Buffer>>) | undefined;
+}
+
+/** Fields it does not know are passed over: what to take away can still be read from the others. */
+const DeployedComponent = s.object(
+  {
+    kind: s.enum(['custom', 'override']),
+    /** Engine path to the SHA-256 of the bytes deployed there. */
+    files: s.record(s.string()),
+    /** Listed in customElements.js. */
+    registered: s.boolean(),
+  },
+  { unknownKeys: 'keep' }
+);
 
 const DeploymentRecord = s.object({
   version: s.literal(1),
   components: s.record(DeployedComponent),
+  /** `jar.mn` and `customElements.js`, where components are registered in them: the SHA-256 left there. */
+  registration: s.record(s.string()).optional(),
 });
 type DeploymentRecord = Infer<typeof DeploymentRecord>;
 type DeployedComponent = Infer<typeof DeployedComponent>;
@@ -110,7 +131,7 @@ export type DeploymentResult = {
   components: ComponentDeployment[];
   /** Engine paths written, including jar.mn and customElements.js. */
   written: string[];
-  /** Engine paths removed or put back to upstream. */
+  /** Engine paths removed or put back to what lies under the components. */
   removed: string[];
 };
 
@@ -120,18 +141,15 @@ interface Wanted {
   kind: ComponentKind;
   files: Map<string, Buffer>;
   registered: boolean;
-  jarDir?: string;
   jar: JarFile[];
 }
 
 interface Plan {
   writes: Map<string, Buffer>;
-  /** Engine path to the upstream bytes to put back, or null to delete. */
+  /** Engine path to the bytes to put back, or null to delete. */
   removals: Map<string, Buffer | null>;
-  /** The component each removed path belonged to. */
-  owners: Map<string, string>;
-  jar: string | undefined;
-  elements: string | undefined;
+  /** The registration files whose text changes, by engine path. */
+  registration: Map<string, string>;
   record: DeploymentRecord;
   recordChanged: boolean;
   components: ComponentDeployment[];
@@ -180,7 +198,8 @@ async function wantedOverride(
   const files = new Map<string, Buffer>();
   for (const file of names.filter((candidate) => overrideDeploys(entry.type, candidate))) {
     const target = file.endsWith('.ftl') ? ftlDir(config) : entry.basePath;
-    files.set(`${target}/${file}`, await readBytes(join(dir, file)));
+    const source = await readBytes(join(dir, file));
+    files.set(posix.join(target, file), await deployedContent(file, source, fragmentsDir(project)));
   }
   if (files.size === 0) {
     throw furnaceError(
@@ -200,24 +219,23 @@ async function wantedCustom(
   const dir = componentDir(project, 'custom', name);
   const names = await sourceFiles(dir);
   if (names === undefined) throw missingComponent('custom', name);
-  const jarDir = jarSourceDir(entry.targetPath);
   const files = new Map<string, Buffer>();
   const jar: JarFile[] = [];
   const deployed = names.filter((candidate) => customDeploys(name, entry, candidate));
   for (const file of deployed.filter((candidate) => !candidate.endsWith('.ftl'))) {
-    let content = await readBytes(join(dir, file));
-    if (file.endsWith('.css')) {
-      content = Buffer.from(await expandFragments(content.toString('utf8'), fragmentsDir(project)));
-    }
-    files.set(`${entry.targetPath}/${file}`, content);
-    jar.push(elementJarEntry(jarDir, file));
+    const source = await readBytes(join(dir, file));
+    files.set(
+      posix.join(entry.targetPath, file),
+      await deployedContent(file, source, fragmentsDir(project))
+    );
+    jar.push(elementJarEntry(jarSource(entry.targetPath), file));
   }
   for (const file of deployed.filter((candidate) => candidate.endsWith('.ftl'))) {
-    files.set(`${ftlDir(config)}/${file}`, await readBytes(join(dir, file)));
+    files.set(posix.join(ftlDir(config), file), await readBytes(join(dir, file)));
   }
   // Without its module the entry would name a script that does not exist.
   const registered = entry.register && names.includes(`${name}.mjs`);
-  return { name, kind: 'custom', files, registered, jarDir, jar };
+  return { name, kind: 'custom', files, registered, jar };
 }
 
 async function wantedComponents(project: FurnaceProject, config: FurnaceConfig): Promise<Wanted[]> {
@@ -228,6 +246,21 @@ async function wantedComponents(project: FurnaceProject, config: FurnaceConfig):
   for (const [name, entry] of Object.entries(config.custom)) {
     wanted.push(await wantedCustom(project, config, name, entry));
   }
+  // By folded path: names that differ only in case are one file on a disk that ignores case.
+  const owners = new Map<string, string>();
+  for (const { name, files } of wanted) {
+    for (const path of files.keys()) {
+      const other = owners.get(foldCase(path));
+      if (other !== undefined) {
+        throw furnaceError(
+          'furnace-component-overlap',
+          `Components "${other}" and "${name}" both deploy ${path}, so every deployment would replace the file of one with that of the other.`,
+          { hint: 'Take the file out of one of them, or correct its directory in furnace.json.' }
+        );
+      }
+      owners.set(foldCase(path), name);
+    }
+  }
   return wanted;
 }
 
@@ -237,23 +270,33 @@ async function wantedComponents(project: FurnaceProject, config: FurnaceConfig):
  *
  * @param project - The project
  * @param config - Its component configuration
- * @returns Per component, the content by engine path
- * @throws `furnace-component-missing` or `furnace-component-empty` (exit code 9)
+ * @returns Per component, the content by engine path and the jar.mn lines it needs
+ * @throws `furnace-component-missing`, `furnace-component-empty` or `furnace-component-overlap` (exit code 9)
  */
 export async function componentFiles(
   project: FurnaceProject,
   config: FurnaceConfig
-): Promise<{ name: string; files: Map<string, Buffer> }[]> {
-  return (await wantedComponents(project, config)).map(({ name, files }) => ({ name, files }));
+): Promise<{ name: string; files: Map<string, Buffer>; jar: JarFile[] }[]> {
+  return (await wantedComponents(project, config)).map(({ name, files, jar }) => ({
+    name,
+    files,
+    jar,
+  }));
 }
 
-async function readRecord(workspace: FurnaceWorkspace): Promise<DeploymentRecord> {
+async function readRecord(workspace: Pick<DeployedEngine, 'stateDir'>): Promise<DeploymentRecord> {
   const path = join(workspace.stateDir, RECORD_FILE);
   const record = await readJsonIfExists(path, DeploymentRecord, {
     code: 'furnace-deployment-invalid',
     exitCode: ExitCode.CONFIG_ERROR,
     hint: `Delete ${path} and run "fireforge furnace apply"; files of components removed since the last deployment then stay in the engine.`,
   });
+  // It can name a file of a `<dir>/` as `<dir>//<file>`, which would be taken away with `<dir>/<file>`.
+  for (const component of Object.values(record?.components ?? {})) {
+    component.files = Object.fromEntries(
+      Object.entries(component.files).map(([file, digest]) => [posix.normalize(file), digest])
+    );
+  }
   return record ?? { version: 1, components: {} };
 }
 
@@ -263,7 +306,7 @@ async function readRecord(workspace: FurnaceWorkspace): Promise<DeploymentRecord
  *
  * @param workspace - The engine's workspace
  */
-export async function hasDeployment(workspace: FurnaceWorkspace): Promise<boolean> {
+export async function hasDeployment(workspace: Pick<DeployedEngine, 'stateDir'>): Promise<boolean> {
   return Object.keys((await readRecord(workspace)).components).length > 0;
 }
 
@@ -294,40 +337,25 @@ async function planFiles(
   return { reasons, hashes };
 }
 
-/** A deployed engine path no component wants any more: its owner's kind and name. */
-interface Gone {
-  kind: ComponentKind;
-  owner: string;
-}
-
-/** Records the engine paths of a deployed component that are no longer wanted, with their owner. */
-function planRemovals(
-  name: string,
-  previous: DeployedComponent,
-  keep: ReadonlyMap<string, Buffer> | undefined,
-  gone: Map<string, Gone>
-): string[] {
-  const paths = Object.keys(previous.files).filter((path) => keep?.has(path) !== true);
-  for (const path of paths) gone.set(path, { kind: previous.kind, owner: name });
-  return paths;
-}
-
 /**
- * What to do with each path taken away: a custom component's file is
- * deleted, an override's is put back to upstream (deleted where upstream
- * has none). A path any component still wants is left alone: it is written
- * if the engine's bytes differ and kept if they already match.
+ * What to put at each path taken away: the bytes that lie under the
+ * components, or null to delete it. A path that holds them already is left
+ * alone, so moving a component's file into the checkout touches nothing.
  */
-async function resolveRemovals(
+async function planRemovals(
   workspace: FurnaceWorkspace,
-  gone: ReadonlyMap<string, Gone>,
-  desired: ReadonlySet<string>
+  gone: readonly string[],
+  beneath: ReadonlyMap<string, Buffer>
 ): Promise<Map<string, Buffer | null>> {
-  const paths = [...gone.keys()].filter((path) => !desired.has(path));
-  const restore = paths.filter((path) => gone.get(path)?.kind === 'override');
-  const upstream =
-    restore.length === 0 ? new Map<string, Buffer>() : await upstreamFiles(workspace, restore);
-  return new Map(paths.map((path) => [path, upstream.get(path) ?? null]));
+  const removals = new Map<string, Buffer | null>();
+  for (const path of gone) {
+    const engine = await readBytesIfExists(await resolveContained(workspace.engineDir, path));
+    const bytes = beneath.get(path);
+    if (bytes === undefined ? engine !== undefined : engine?.equals(bytes) !== true) {
+      removals.set(path, bytes ?? null);
+    }
+  }
+  return removals;
 }
 
 async function assertOverrideTargets(
@@ -346,64 +374,132 @@ async function assertOverrideTargets(
   }
 }
 
-async function readEngineFile(workspace: FurnaceWorkspace, path: string): Promise<string> {
-  const text = await readTextIfExists(join(workspace.engineDir, path));
-  if (text !== undefined) return text;
-  throw furnaceError('furnace-engine-incomplete', `The engine has no ${path}.`, {
-    hint: 'Components register in it; restore the engine from upstream.',
-  });
+/**
+ * Plans one registration file. `register` makes its text from the one the
+ * components are registered in: the checkout's, so a deployment gives the
+ * same file whatever an earlier one left, or the engine's own where that is
+ * the project's copy.
+ *
+ * @returns The engine's text and the new one, when they differ
+ */
+async function planRegistration(
+  workspace: FurnaceWorkspace,
+  plan: Plan,
+  file: { path: string; beneath: ReadonlyMap<string, Buffer>; holds: boolean },
+  register: (text: string) => string
+): Promise<{ engine: string; next: string } | undefined> {
+  const { path } = file;
+  const engine = await readTextIfExists(join(workspace.engineDir, path));
+  const text = workspace.checkout === undefined ? engine : file.beneath.get(path)?.toString('utf8');
+  if (text === undefined) {
+    throw furnaceError('furnace-engine-incomplete', `The engine has no ${path}.`, {
+      hint: 'Components register in it; restore the engine from upstream.',
+    });
+  }
+  const next = register(text);
+  if (file.holds) (plan.record.registration ??= {})[path] = hash(next);
+  if (next === engine) return undefined;
+  plan.registration.set(path, next);
+  return { engine: engine ?? '', next };
+}
+
+/**
+ * The lines the checkout's own jar.mn holds in a component's directory for a
+ * file that neither a component, the checkout nor upstream has: the file left
+ * the component, and a build would stop at its line.
+ */
+async function emptyLines(
+  workspace: FurnaceWorkspace,
+  under: readonly JarFile[],
+  wanted: readonly JarFile[]
+): Promise<JarFile[]> {
+  const directories = new Set(wanted.map((line) => posix.dirname(line.source)));
+  const deployed = new Set(wanted.map((line) => line.source));
+  const others = under.filter(
+    ({ source }) => directories.has(posix.dirname(source)) && !deployed.has(source)
+  );
+  if (others.length === 0 || workspace.checkout === undefined) return [];
+  const pathOf = ({ source }: JarFile): string => posix.join(posix.dirname(WIDGETS_JAR), source);
+  const held = await workspace.checkout(others.map(pathOf));
+  return others.filter((line) => !held.has(pathOf(line)));
 }
 
 /** Plans the jar.mn lines, attributing missing ones to their components. */
 async function planJarFile(
   workspace: FurnaceWorkspace,
-  wanted: readonly Wanted[],
-  ownedDirs: readonly string[],
-  reasons: Map<string, string[]>
-): Promise<string | undefined> {
-  const lines = wanted.flatMap((component) => component.jar);
-  if (lines.length === 0 && ownedDirs.length === 0) return undefined;
-  const text = await readEngineFile(workspace, WIDGETS_JAR);
-  const next = planJar(text, lines, ownedDirs);
-  if (next === text) return undefined;
-  for (const component of wanted) {
-    const missing = missingJarFiles(text, component.jar);
+  plan: Plan,
+  beneath: ReadonlyMap<string, Buffer>,
+  components: { wanted: readonly Wanted[]; recorded: readonly DeployedComponent[] },
+  reasons: ReadonlyMap<string, string[]>
+): Promise<void> {
+  const lines = components.wanted.flatMap((component) => component.jar);
+  const recorded = components.recorded
+    .filter((component) => component.kind === 'custom')
+    .flatMap((component) => Object.keys(component.files))
+    .filter((path) => !path.endsWith('.ftl'))
+    .map((path) => elementJarEntry(jarSource(posix.dirname(path)), posix.basename(path)));
+  if (lines.length === 0 && recorded.length === 0) return;
+  const under = beneath.get(WIDGETS_JAR)?.toString('utf8') ?? '';
+  const gone = [
+    // A line that lies under the components is not a deployment's to take away.
+    ...missingJarFiles(under, recorded),
+    ...(await emptyLines(workspace, jarFiles(under), lines)),
+  ];
+  const changed = await planRegistration(
+    workspace,
+    plan,
+    { path: WIDGETS_JAR, beneath, holds: lines.length > 0 },
+    (text) => planJar(text, lines, gone)
+  );
+  if (changed === undefined) return;
+  for (const component of components.wanted) {
+    const missing = missingJarFiles(changed.engine, component.jar);
     if (missing.length > 0) {
       reasons
         .get(component.name)
         ?.push(`${WIDGETS_JAR} lacks ${missing.map((file) => file.target).join(', ')}`);
     }
   }
-  return next;
 }
 
-/** Plans the customElements.js entries: owned tags no longer wanted go, wanted tags are listed. */
-async function planElements(
-  workspace: FurnaceWorkspace,
-  marker: string,
-  wantedTags: readonly string[],
-  ownedTags: readonly string[],
-  reasons: Map<string, string[]>
-): Promise<string | undefined> {
-  if (wantedTags.length === 0 && ownedTags.length === 0) return undefined;
-  const text = await readEngineFile(workspace, CUSTOM_ELEMENTS_JS);
-  let next = text;
-  for (const tag of ownedTags.filter((owned) => !wantedTags.includes(owned))) {
-    next = unregisterElement(next, tag);
-  }
-  const listed = new Set(
+const moduleTags = (text: string): Set<string> =>
+  new Set(
     elementEntries(text)
       .filter((entry) => entry.module)
       .map((entry) => entry.tag)
   );
-  for (const tag of wantedTags) {
-    const before = next;
-    next = registerElement(next, tag, marker);
-    if (!listed.has(tag) && next !== before) {
-      reasons.get(tag)?.push(`${CUSTOM_ELEMENTS_JS} does not list it as a module element`);
+
+/** Plans the customElements.js entries: recorded tags no longer wanted go, wanted tags are listed. */
+async function planElements(
+  workspace: FurnaceWorkspace,
+  plan: Plan,
+  beneath: ReadonlyMap<string, Buffer>,
+  tags: { wanted: readonly string[]; recorded: readonly string[]; marker: string },
+  reasons: ReadonlyMap<string, string[]>
+): Promise<void> {
+  if (tags.wanted.length === 0 && tags.recorded.length === 0) return;
+  const under = beneath.get(CUSTOM_ELEMENTS_JS)?.toString('utf8');
+  const gone = tags.recorded.filter((tag) => !tags.wanted.includes(tag));
+  const changed = await planRegistration(
+    workspace,
+    plan,
+    { path: CUSTOM_ELEMENTS_JS, beneath, holds: tags.wanted.length > 0 },
+    (text) => {
+      const kept = gone.reduce((next, tag) => unregisterElement(next, tag, under), text);
+      const listed = moduleTags(kept);
+      return tags.wanted
+        .filter((tag) => !listed.has(tag))
+        .reduce((next, tag) => registerElement(next, tag, tags.marker), kept);
     }
+  );
+  if (changed === undefined) return;
+  const [before, after] = [moduleTags(changed.engine), moduleTags(changed.next)];
+  // A component that is no longer configured has no reasons here; it is reported as removed.
+  for (const tag of [...tags.wanted, ...gone]) {
+    if (after.has(tag) === before.has(tag)) continue;
+    const verb = after.has(tag) ? 'does not list' : 'still lists';
+    reasons.get(tag)?.push(`${CUSTOM_ELEMENTS_JS} ${verb} it as a module element`);
   }
-  return next === text ? undefined : next;
 }
 
 async function makePlan(
@@ -417,58 +513,57 @@ async function makePlan(
   const plan: Plan = {
     writes: new Map(),
     removals: new Map(),
-    owners: new Map(),
-    jar: undefined,
-    elements: undefined,
+    registration: new Map(),
     record: { version: 1, components: {} },
     recordChanged: false,
     components: [],
   };
   const reasons = new Map<string, string[]>();
-  const gone = new Map<string, Gone>();
   for (const component of wanted) {
     const before = previous.components[component.name];
     const files = await planFiles(workspace, component, before, plan);
-    if (before !== undefined) {
-      const keep = before.kind === component.kind ? component.files : undefined;
-      const dropped = planRemovals(component.name, before, keep, gone);
-      files.reasons.push(...dropped.map((path) => `${path} is no longer part of it`));
-    }
+    const dropped = Object.keys(before?.files ?? {}).filter(
+      (path) => before?.kind !== component.kind || !component.files.has(path)
+    );
+    files.reasons.push(...dropped.map((path) => `${path} is no longer part of it`));
     reasons.set(component.name, files.reasons);
     plan.record.components[component.name] = {
       kind: component.kind,
       files: files.hashes,
       registered: component.registered,
-      ...(component.jarDir === undefined ? {} : { jarDir: component.jarDir }),
     };
   }
   const configured = new Set(wanted.map((component) => component.name));
-  const removed = Object.entries(previous.components).filter(([name]) => !configured.has(name));
-  for (const [name, before] of removed) planRemovals(name, before, undefined, gone);
+  const recorded = Object.entries(previous.components);
+  const removed = recorded.filter(([name]) => !configured.has(name));
+  // A path any component still wants is left alone, whichever component it moves from or to.
   const desired = new Set(wanted.flatMap((component) => [...component.files.keys()]));
-  plan.removals = await resolveRemovals(workspace, gone, desired);
-  for (const path of plan.removals.keys()) plan.owners.set(path, gone.get(path)?.owner ?? '');
-
-  const ownedDirs = [
-    ...new Set(
-      [
-        ...wanted.map((component) => component.jarDir),
-        ...Object.values(previous.components).map((c) => c.jarDir),
-      ].filter((dir): dir is string => dir !== undefined)
-    ),
-  ];
-  plan.jar = await planJarFile(workspace, wanted, ownedDirs, reasons);
-  const wantedTags = wanted
-    .filter((component) => component.registered)
-    .map((component) => component.name);
-  const ownedTags = Object.entries(previous.components)
-    .filter(([, before]) => before.registered)
-    .map(([name]) => name);
-  plan.elements = await planElements(
+  const deployed = new Set(recorded.flatMap(([, before]) => Object.keys(before.files)));
+  const gone = [...deployed].filter((path) => !desired.has(path));
+  const paths = [...gone, WIDGETS_JAR, CUSTOM_ELEMENTS_JS];
+  const beneath = await (workspace.checkout?.(paths) ?? upstreamFiles(workspace, paths));
+  plan.removals = await planRemovals(workspace, gone, beneath);
+  // A file renamed only in case may be one file under both names, which leaves with the former.
+  const leaving = new Set([...plan.removals.keys()].map(foldCase));
+  for (const [path, content] of wanted.flatMap((component) => [...component.files])) {
+    if (leaving.has(foldCase(path))) plan.writes.set(path, content);
+  }
+  await planJarFile(
     workspace,
-    markerComment(project.config),
-    wantedTags,
-    ownedTags,
+    plan,
+    beneath,
+    { wanted, recorded: Object.values(previous.components) },
+    reasons
+  );
+  await planElements(
+    workspace,
+    plan,
+    beneath,
+    {
+      wanted: wanted.filter((component) => component.registered).map((component) => component.name),
+      recorded: recorded.filter(([, before]) => before.registered).map(([name]) => name),
+      marker: markerComment(project.config),
+    },
     reasons
   );
 
@@ -494,12 +589,7 @@ async function makePlan(
 }
 
 function engineChanges(plan: Plan): boolean {
-  return (
-    plan.writes.size > 0 ||
-    plan.removals.size > 0 ||
-    plan.jar !== undefined ||
-    plan.elements !== undefined
-  );
+  return plan.writes.size > 0 || plan.removals.size > 0 || plan.registration.size > 0;
 }
 
 function summarize(plan: Plan): DeploymentResult {
@@ -509,8 +599,7 @@ function summarize(plan: Plan): DeploymentResult {
     written: [
       ...plan.writes.keys(),
       ...[...plan.removals].filter(([, bytes]) => bytes !== null).map(([path]) => path),
-      ...(plan.jar === undefined ? [] : [WIDGETS_JAR]),
-      ...(plan.elements === undefined ? [] : [CUSTOM_ELEMENTS_JS]),
+      ...plan.registration.keys(),
     ].sort(),
     removed: [...plan.removals.keys()].sort(),
   };
@@ -535,7 +624,7 @@ export interface ApplyOptions {
  * @param workspace - The engine to deploy into
  * @param options - See {@link ApplyOptions}
  * @throws `furnace-component-missing`, `furnace-override-target-missing`,
- *   `furnace-fragment-missing`, `furnace-engine-incomplete`, `manifest-invalid`
+ *   `furnace-fragment-missing`, `furnace-engine-incomplete`, `manifest-edit`
  *   (a jar.mn conflict) or `furnace-custom-elements-unreadable`; the engine is then unchanged
  */
 export async function applyComponents(
@@ -555,16 +644,20 @@ export async function applyComponents(
     if (options.dryRun === true || (!result.changed && !plan.recordChanged)) return result;
     await transaction(journal, 'the component deployment', async (tx) => {
       const at = (path: string): Promise<string> => resolveContained(workspace.engineDir, path);
-      for (const [path, content] of plan.writes) await tx.write(await at(path), content);
-      for (const [path, upstream] of plan.removals) {
-        if (upstream === null) await tx.remove(await at(path));
-        else await tx.write(await at(path), upstream);
+      const files: FileWrite[] = [];
+      for (const [path, content] of plan.writes) files.push({ path: await at(path), content });
+      for (const [path, bytes] of plan.removals) {
+        if (bytes === null) await tx.remove(await at(path));
+        else files.push({ path: await at(path), content: bytes });
       }
-      if (plan.jar !== undefined) await tx.write(join(workspace.engineDir, WIDGETS_JAR), plan.jar);
-      if (plan.elements !== undefined) {
-        await tx.write(join(workspace.engineDir, CUSTOM_ELEMENTS_JS), plan.elements);
+      for (const [path, text] of plan.registration) {
+        files.push({ path: join(workspace.engineDir, path), content: text });
       }
-      await tx.write(join(workspace.stateDir, RECORD_FILE), stringifyJson(plan.record));
+      files.push({
+        path: join(workspace.stateDir, RECORD_FILE),
+        content: stringifyJson(plan.record),
+      });
+      await tx.writeFiles(files);
     });
     return result;
   });
@@ -580,8 +673,23 @@ export async function applyComponents(
  * @throws `journal-busy` when its writer is still running, `journal-conflict`
  *   when a file it wrote was edited since
  */
-export function undoInterruptedDeployment(workspace: FurnaceWorkspace): Promise<boolean> {
+export function undoInterruptedDeployment(workspace: DeployedEngine): Promise<boolean> {
   return recoverJournal(join(workspace.stateDir, JOURNAL_FILE));
+}
+
+/**
+ * Whether an error of a deployment says that the components as the project
+ * has them cannot be deployed, rather than that the workspace or the host
+ * stood in the way. The engine is then as it was, and `furnace validate`
+ * reports the cause.
+ *
+ * @param error - What {@link applyComponents} or {@link deploymentStatus} threw
+ */
+export function isUndeployable(error: unknown): error is FireForgeError {
+  return (
+    error instanceof FireForgeError &&
+    (error.exitCode === ExitCode.FURNACE_ERROR || error.code === 'manifest-edit')
+  );
 }
 
 /** Whether a workspace's deployed components match the project. */
@@ -614,7 +722,7 @@ export async function deploymentStatus(
  * @returns Content by path; a path upstream does not have is absent
  */
 export async function upstreamFiles(
-  workspace: FurnaceWorkspace,
+  workspace: DeployedEngine,
   paths: readonly string[]
 ): Promise<Map<string, Buffer>> {
   const blobs = await readBlobs(
@@ -630,46 +738,44 @@ export async function upstreamFiles(
 }
 
 /**
- * Which of the engine paths a component deployment does not account for. A
- * path is accounted for when the deployment record lists it and the engine
- * holds the bytes the record's digest names. The two registration files a
- * deployment edits in place (`jar.mn` and `customElements.js`) are accounted
- * for as a whole while the record holds a component that registers lines in
- * them, since only the lines are the deployment's. A record that cannot be
- * read accounts for nothing.
+ * What the last deployment into an engine left at each path it wrote, the two
+ * registration files included. An engine file that holds these bytes holds
+ * the deployment's work and nobody's edit.
+ *
+ * @param workspace - The engine's workspace
+ * @returns The SHA-256 of the bytes by engine path
+ * @throws `furnace-deployment-invalid` for a record that cannot be read
+ */
+export async function deployedDigests(workspace: DeployedEngine): Promise<Map<string, string>> {
+  const { components, registration = {} } = await readRecord(workspace);
+  return new Map([
+    ...Object.values(components).flatMap((component) => Object.entries(component.files)),
+    ...Object.entries(registration),
+  ]);
+}
+
+/**
+ * Which of the engine paths a component deployment does not account for: the
+ * engine does not hold what {@link deployedDigests} says a deployment left
+ * there. A record that cannot be read accounts for nothing.
  *
  * @param workspace - The engine and the directory holding the record
- * @param paths - Engine paths that differ from the pinned commit
+ * @param paths - Engine paths
  * @returns The paths the deployment does not account for
  */
 export async function unaccountedByDeployment(
-  workspace: FurnaceWorkspace,
+  workspace: DeployedEngine,
   paths: readonly string[]
 ): Promise<string[]> {
-  let record: DeploymentRecord;
-  try {
-    record = await readRecord(workspace);
-  } catch {
-    return [...paths];
-  }
-  const digests = new Map<string, string>();
-  const registration = new Set<string>();
-  for (const component of Object.values(record.components)) {
-    for (const [path, digest] of Object.entries(component.files)) digests.set(path, digest);
-    if (component.registered) registration.add(CUSTOM_ELEMENTS_JS);
-    if (component.jarDir !== undefined) registration.add(WIDGETS_JAR);
-  }
+  const digests = await deployedDigests(workspace).catch(() => new Map<string, string>());
   const unaccounted: string[] = [];
   for (const path of paths) {
-    if (registration.has(path)) continue;
     const digest = digests.get(path);
     const bytes =
       digest === undefined
         ? undefined
         : await readBytesIfExists(await resolveContained(workspace.engineDir, path));
-    if (digest === undefined || bytes === undefined || hash(bytes) !== digest) {
-      unaccounted.push(path);
-    }
+    if (bytes === undefined || hash(bytes) !== digest) unaccounted.push(path);
   }
   return unaccounted;
 }

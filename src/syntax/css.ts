@@ -259,13 +259,75 @@ export function foreignVariables(
   );
 }
 
-const RAW_COLOR =
-  /(?<![\w-])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})(?![\w-])|\b(?:rgba?|hsla?)\s*\(/g;
+/**
+ * A pattern for text whose parentheses balance.
+ *
+ * @param depth - How deep they may nest
+ */
+export function balanced(depth: number): string {
+  return depth === 0 ? '[^()]*' : `(?:[^()]|\\(${balanced(depth - 1)}\\))*`;
+}
+
+/** A hex colour, or the start of a colour function with its name. */
+const COLOR =
+  /(?<![\w-])(?:#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})(?![\w-])|(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\()/gi;
 
 /**
- * The raw colours (hex, `rgb()`, `hsl()`) written in declaration values. A
- * `#` in a selector (`#add-button`), a string, a comment or a `url()` is
- * not a colour.
+ * The arguments of a colour function without its alpha, each with whatever its
+ * own parentheses hold. The alpha stands behind a `/`; between commas it is the
+ * fourth argument, or the second to a `var()` that holds all channels.
+ *
+ * @param text - Text with the function in it
+ * @param start - The offset behind the function's `(`
+ */
+function colorArguments(text: string, start: number): string[] {
+  const found = [''];
+  let depth = 0;
+  let commas = 0;
+  for (const char of text.slice(start)) {
+    if (depth === 0 && /[/)]/.test(char)) break;
+    if (depth === 0 && char === ',') commas++;
+    if (depth === 0 && /[\s,]/.test(char)) {
+      found.push('');
+      continue;
+    }
+    found.push(`${found.pop() ?? ''}${char}`);
+    if (char === '(') depth++;
+    // Nothing need stand between a `)` and the next argument.
+    else if (char === ')' && --depth === 0) found.push('');
+  }
+  const args = found.filter((argument) => argument !== '');
+  return commas === 1 || commas === 3 ? args.slice(0, -1) : args;
+}
+
+/** Whether an argument is a `var()`, or a function such as `calc()` with one in it. */
+function readsProperty(argument = ''): boolean {
+  return /^(?:[\w-]+\(.*)?(?<![\w-])var\(/is.test(argument);
+}
+
+/**
+ * Whether a colour function takes its colour from custom properties: every
+ * channel does, or the origin of a relative colour whose channels are not
+ * numbers alone.
+ */
+function isDerived(name: string, args: readonly string[]): boolean {
+  const relative = args[0]?.toLowerCase() === 'from';
+  const channels = args.slice(relative ? 2 : 0);
+  // The colour space.
+  if (name.toLowerCase() === 'color' && /^[\w-]+$/.test(channels[0] ?? '')) channels.shift();
+  if (relative) {
+    const written = channels.every((channel) => /^(?:[-+.\d]|none$)/i.test(channel));
+    return readsProperty(args[1]) && !written;
+  }
+  return channels.length > 0 && channels.every((channel) => readsProperty(channel));
+}
+
+/**
+ * The raw colours (hex, `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`,
+ * `oklab()`, `oklch()`, `color()`) written in declaration values. A `#` in a
+ * selector (`#add-button`), a string, a comment or a `url()` is not a
+ * colour, and neither is a function that takes its colour from custom
+ * properties: `rgb(from var(--x) r g b / 0.5)`, `oklch(var(--l) var(--c) var(--h) / 0.5)`.
  *
  * @param sheet - A parsed stylesheet
  */
@@ -276,8 +338,10 @@ export function rawColors(sheet: Stylesheet): { line: number; text: string }[] {
     const value = code
       .slice(declaration.valueStart, declaration.valueEnd)
       .replace(/\burl\([^)]*\)/gi, (url) => blank(url));
-    for (const match of value.matchAll(RAW_COLOR)) {
-      found.push({ line: sheet.lineOf(declaration.valueStart + match.index), text: match[0] });
+    for (const { 0: text, 1: name, index } of value.matchAll(COLOR)) {
+      if (name !== undefined && isDerived(name, colorArguments(value, index + text.length)))
+        continue;
+      found.push({ line: sheet.lineOf(declaration.valueStart + index), text });
     }
   }
   return found;

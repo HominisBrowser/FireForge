@@ -5,6 +5,7 @@ import { isAbsolute, posix } from 'node:path';
 import { toError } from '../../kernel/errors.js';
 import { isInside } from '../../kernel/fs.js';
 import { type Infer, s, type Schema } from '../../kernel/schema.js';
+import { foldCase } from '../../kernel/text.js';
 
 // --- common ---
 
@@ -267,10 +268,6 @@ function directoryProblem(path: string): string | undefined {
     : undefined;
 }
 
-function foldCase(path: string): string {
-  return path.normalize('NFC').toLocaleLowerCase('en-US');
-}
-
 const directory = s
   .string({ pattern: /\S/, format: 'a relative directory' })
   .refine(directoryProblem);
@@ -457,54 +454,20 @@ export const testSection = s
 
 // --- policy ---
 
-const category = s.string({
-  pattern: /^[a-z][a-z0-9-]*$/,
-  format: 'a lowercase category identifier (letters, digits, hyphens)',
-});
-
 const regExpSource = s.string().refine(validRegExp);
 
-function bounded<T extends { from: number; to: number }>(schema: Schema<T>): Schema<T> {
-  return schema.refine(({ from, to }) =>
-    to < from ? `must have "to" (${to}) at or above "from" (${from})` : undefined
-  );
-}
-
-function disjoint(ranges: readonly { from: number; to: number }[]): string | undefined {
-  const sorted = [...ranges].sort((a, b) => a.from - b.from || a.to - b.to);
-  for (const [index, current] of sorted.entries()) {
-    const previous = sorted[index - 1];
-    if (previous !== undefined && current.from <= previous.to) {
-      return `must not overlap (${previous.from}-${previous.to} overlaps ${current.from}-${current.to})`;
-    }
-  }
-  return undefined;
-}
-
-const range = bounded(
-  s.object({
-    from: positive.describe('Inclusive lower bound'),
-    to: positive.describe('Inclusive upper bound'),
-    category: category.describe('Category that owns the range'),
-  })
-);
-
-const reservedRange = bounded(
-  s.object({
-    from: positive,
-    to: positive,
-    allowed: s
-      .array(
-        s.object({
-          filename: text.describe('Exact patch filename allowed in the reserved range'),
-          files: s.array(s.string()).describe('Exact files the patch may affect').optional(),
-          adr: projectPath.describe('Decision record documenting the exception').optional(),
-          documentation: projectPath.describe('Documentation of the exception').optional(),
-        })
-      )
-      .describe('The exceptions allowed in the range'),
-  })
-);
+const reservedRange = s.object({
+  allowed: s
+    .array(
+      s.object({
+        filename: text.describe('Group ID of the exception'),
+        files: s.array(s.string()).describe('Exact files the patch may affect').optional(),
+        adr: projectPath.describe('Decision record documenting the exception').optional(),
+        documentation: projectPath.describe('Documentation of the exception').optional(),
+      })
+    )
+    .describe('The reviewed exceptions'),
+});
 
 const upstreamEntry = s.object({
   path: text.describe('Engine-relative glob'),
@@ -529,23 +492,13 @@ const scopeRule = s.object({
 });
 
 const patchPolicyObject = s.object({
-  filenamePattern: regExpSource
-    .describe('Regular expression with named captures order, category and slug')
-    .optional(),
-  requireDescription: s
-    .boolean()
-    .describe('An empty patch description is a violation')
-    .default(false),
-  allowGaps: s.boolean().describe('Allow numeric gaps within a category range').default(true),
   mutationMode: s
     .enum(['error', 'warn'])
-    .describe('Whether queue operations refuse a policy violation they would add or report it')
+    .describe('Whether the policy lint rules report errors or warnings')
     .default('error'),
-  ranges: s.array(range, { min: 1 }).refine(disjoint).describe('Order bands owned by categories'),
   reservedRanges: s
     .array(reservedRange)
-    .refine(disjoint)
-    .describe('Order bands for listed exceptional patches')
+    .describe('Groups that may change upstream files outside the allowlist')
     .optional(),
   upstreamAllowlist: s
     .array(s.union(text, upstreamEntry))
@@ -579,7 +532,7 @@ export const patchPolicySection = patchPolicyObject
     }
     return undefined;
   })
-  .describe('Patch queue ordering and upstream-touch policy');
+  .describe('Which upstream files owned changes may touch, and how');
 
 // --- typecheck ---
 
@@ -624,7 +577,6 @@ export const CHECK_STEPS = [
   'lint',
   'typecheck',
   'furnace-validate',
-  'token-coverage',
   'token-lint',
   'controls',
 ] as const;
@@ -719,10 +671,6 @@ export const checkSection = s
       .refine((steps) => uniqueCheckStep(steps) ?? orderingProblem(steps))
       .describe('Project commands run as further steps')
       .optional(),
-    minTokenCoverage: s
-      .int({ min: 0, max: 100 })
-      .describe('Percentage below which the token-coverage step fails')
-      .optional(),
     failOnSkipped: s
       .boolean()
       .describe('Fail when a built-in step is skipped for having nothing to run')
@@ -794,22 +742,6 @@ export const toolchainsSection = s
     })
   )
   .describe('Named groups of external tools the project needs');
-
-// --- wire ---
-
-/** The `wire` section. */
-export const wireSection = s
-  .object({
-    subscriptDir: enginePath
-      .describe('Engine-relative directory of wired chrome subscripts')
-      .default('browser/base/content'),
-    domTarget: enginePath
-      .describe(
-        'Engine-relative top-level chrome document that wired DOM fragments are included into'
-      )
-      .default('browser/base/content/browser.xhtml'),
-  })
-  .describe('Chrome subscript wiring');
 
 // --- workspace ---
 

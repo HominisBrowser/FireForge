@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 
 import { writeBlobs } from '../git/objects.js';
 import { updateRef } from '../git/refs.js';
-import { git, initRepo } from '../testing/git.js';
+import { configureLog } from '../kernel/log.js';
+import { damageObject, git, initRepo } from '../testing/git.js';
 import { useTempDir } from '../testing/temp.js';
 import {
   type ControlProof,
@@ -100,5 +101,20 @@ describe('shared control proofs', () => {
     );
     expect((await git(root, ['rev-parse', CONTROLS_REF])).trim()).toBe(newer);
     expect(await readControlProofs(root)).toEqual({});
+  });
+
+  it('reads none, with a warning, while git cannot read what the ref names', async () => {
+    const root = dir();
+    await initRepo(root);
+    await shareControlProofs(root, { a: [proof('t1', '2026-01-01T00:00:00.000Z')] });
+    await damageObject(root, CONTROLS_REF);
+    const logged: string[] = [];
+    const previous = configureLog({ write: (text) => logged.push(text) });
+    try {
+      expect(await readControlProofs(root)).toEqual({});
+    } finally {
+      configureLog(previous);
+    }
+    expect(logged.join('')).toContain(`git update-ref -d ${CONTROLS_REF}`);
   });
 });

@@ -47,7 +47,7 @@ describe('applyWaivers', () => {
     const grown = applyWaivers(changes([ceiling]), [finding({ measurement: 501 })]);
     expect(grown.kept).toHaveLength(1);
     expect(grown.kept[0]?.message).toBe(
-      'Too large. This exceeds the lintIgnore ceiling for file-too-large (max 500: generated table).'
+      "Too large. This exceeds the waiver's ceiling for file-too-large (max 500: generated table)."
     );
     expect(grown.waivers[0]).toMatchObject({ state: 'exceeded' });
 
@@ -64,7 +64,7 @@ describe('applyWaivers', () => {
       ['file-too-large', 'Too large.'],
       [
         'lint-ignore-removable',
-        'The lintIgnore ceiling for file-too-large (max 10) is no longer needed: the rule reports nothing at warning or error on g. Remove it.',
+        "The waiver's ceiling for file-too-large (max 10) is no longer needed: the rule reports nothing at warning or error on g. Remove it.",
       ],
     ]);
     expect(notice.waivers[0]).toMatchObject({ state: 'removable' });
@@ -134,7 +134,7 @@ describe('applyWaivers', () => {
       ['browser/shared.js', 100],
     ]);
     expect(outcome.kept.map((kept) => kept.message)).toEqual([
-      'Too large. This exceeds the lintIgnore ceiling for file-too-large (max 100: whole group).',
+      "Too large. This exceeds the waiver's ceiling for file-too-large (max 100: whole group).",
     ]);
     const grown = applyWaivers(changes(entries), [finding({ measurement: 901 })]);
     expect(grown.kept[0]?.message).toContain('(max 900: bundle)');
@@ -155,12 +155,12 @@ describe('applyWaivers', () => {
       [
         'lint-ignore-removable',
         'notice',
-        'The lintIgnore waiver for raw-color-value names files ("vendor/**", "*.mjs") that match no file of g. Correct the globs or remove it.',
+        'The waiver for raw-color-value names files ("vendor/**", "*.mjs") that match no file of g. Correct the globs or remove it.',
       ],
       [
         'lint-ignore-removable',
         'notice',
-        'The lintIgnore ceiling for file-too-large (max 10, files "a.js") is no longer needed: the rule reports nothing at warning or error on those files of g. Remove it.',
+        `The waiver's ceiling for file-too-large (max 10, files "a.js") is no longer needed: the rule reports nothing at warning or error on those files of g. Remove it.`,
       ],
     ]);
     expect(outcome.waivers.map((waiver) => waiver.state)).toEqual([

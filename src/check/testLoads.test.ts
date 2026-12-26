@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import {
-  harnessPaths,
-  manifestShare,
-  messagesOf,
-  scriptConstants,
-  scriptLoads,
-} from './testLoads.js';
+import { harnessPaths, manifestShare, scriptConstants, scriptLoads } from './testLoads.js';
 
 const MANIFEST = 'a/test/browser.toml';
 const TEST = 'a/test/browser_one.js';
@@ -37,9 +31,6 @@ describe('manifestShare', () => {
         'head = "head_one.js"',
         'tags = "a"',
       ].join('\n'),
-      shared: ['subsuite = "x"', '[DEFAULT]', 'support-files = ["head.js", "file_*.html"]'].join(
-        '\n'
-      ),
       installed: ['head.js', 'file_*.html', 'head_one.js'],
       sharedSupport: [],
       heads: ['head_one.js'],
@@ -81,6 +72,14 @@ describe('manifestShare', () => {
   it('reads a table that names the test by a relative path', () => {
     const text = '["../test/browser_one.js"]\ntags = "a"\n';
     expect(manifestShare('a/other/browser.toml', text, TEST).projection).toBe(text.trim());
+  });
+
+  it('reads each path of a string that names several', () => {
+    const several = TOML.replace('"head_one.js"', '"head_one.js  ../shared/head_two.js"');
+    expect(manifestShare(MANIFEST, several, TEST)).toMatchObject({
+      installed: ['head.js', 'file_*.html', 'head_one.js', '../shared/head_two.js'],
+      heads: ['head_one.js', '../shared/head_two.js'],
+    });
   });
 
   it('marks a manifest it cannot read whole, and a value that names no path', () => {
@@ -205,35 +204,5 @@ describe('harnessPaths', () => {
         'const a = "chrome://mochitests/content/browser/browser/x/head.js"; const b = `chrome://mochitests/content/chrome/./y/file.html?q`;'
       )
     ).toEqual(['browser/x/head.js', 'y/file.html']);
-  });
-});
-
-describe('messagesOf', () => {
-  it('reads the strings written out whole, and the messages built at run time as patterns', () => {
-    const found = messagesOf(
-      [
-        'ok(true, "the panel opens");',
-        'is(a, b, `${name} counts once`);',
-        'ok(x, "tile " + index + " moves");',
-        'ok(y, `plain`);',
-        'ok(z, prefix + suffix);',
-      ].join('\n')
-    );
-    expect(found?.literals).toEqual(['the panel opens', 'plain']);
-    const matches = (label: string): boolean =>
-      found?.patterns.some((pattern) => pattern.test(label)) ?? false;
-    expect(['b counts once', 'tile 4 moves', 'tile  moves'].map(matches)).toEqual([
-      true,
-      true,
-      true,
-    ]);
-    // A computed part matches anything, but the written parts must be there, in order and whole.
-    expect(['counts twice', 'tile 4 moved', 'the tile 4 moves', 'anything'].map(matches)).toEqual([
-      false,
-      false,
-      false,
-      false,
-    ]);
-    expect(messagesOf('ok(')).toBeUndefined();
   });
 });

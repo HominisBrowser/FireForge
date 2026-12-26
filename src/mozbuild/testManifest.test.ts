@@ -244,5 +244,11 @@ describe('installedPaths', () => {
     expect(installedPaths(MANIFEST, lines('head = [', '  "head.js",')).unread).toBe(true);
     expect(installedPaths(MANIFEST, lines('support-files = [  # none', ']')).unread).toBe(true);
     expect(installedPaths(MANIFEST, lines('["include:more.toml"]', 'head = [')).unread).toBe(false);
+    for (const quotes of ['"""', "'''"]) {
+      expect(
+        installedPaths(MANIFEST, lines(`support-files = ${quotes}`, '  helper.js', quotes))
+      ).toEqual({ paths: [], unread: true });
+      expect(installedPaths(MANIFEST, `head = ${quotes}head.js${quotes} # one`).unread).toBe(true);
+    }
   });
 });

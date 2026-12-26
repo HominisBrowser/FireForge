@@ -6,8 +6,11 @@ import { describe, expect, it } from 'vitest';
 
 import type { Workspace } from '../engine/workspace.js';
 import { ExitCode } from '../kernel/errors.js';
+import { exists } from '../kernel/fs.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
 import { hostPaths } from '../project/project.js';
-import { type CliResult, runCli } from '../testing/cli.js';
+import { saveDispatchDurations } from '../test/durations.js';
+import { type CliResult, runCli, startCli } from '../testing/cli.js';
 import {
   makeEngineProject,
   makeSourceProject,
@@ -15,6 +18,7 @@ import {
   useMachSandbox,
 } from '../testing/engine.js';
 import { readMachLog, scriptMach } from '../testing/firefox.js';
+import { commitAll } from '../testing/git.js';
 import {
   harnessScript,
   makeTestWorkspace,
@@ -23,6 +27,7 @@ import {
   writeScriptMutation,
 } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -59,6 +64,56 @@ describe('fireforge test', () => {
       summary: { files: 1, passed: 1, failed: 0, unfinished: 0, neverStarted: 0 },
     });
     expect(await readFile(kept, 'utf8')).toContain(`TEST_START: ${A}`);
+  });
+
+  it('says that it could not write the results document: a red keeps its verdict, a green run fails', async () => {
+    const ws = await makeTestWorkspace(dir());
+    // Below a file no directory can be made.
+    const file = join(dir(), 'a-file');
+    await writeFile(file, '');
+    const results = join(file, 'results.json');
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A], { [A]: 'boom' }));
+    const red = await inProject(ws, 'test', A, '--results', results);
+    expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(red.stdout).toContain(`${A}: FAIL (expected PASS) boom`);
+    expect(verdictLine(red.stdout)).toMatch(
+      /^FIREFORGE-VERDICT: FAIL reason=test-failures checks=3 unexpected=1 log=\S+output\.log$/
+    );
+    expect(red.stderr).toContain(`The results document could not be written to ${results}`);
+
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const green = await inProject(ws, 'test', A, '--results', results);
+    expect(green.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(verdictLine(green.stdout)).toMatch(
+      /^FIREFORGE-VERDICT: FAIL reason=results-unwritable checks=3 unexpected=0 log=\S+output\.log$/
+    );
+    expect(green.stderr).toContain(`The results document could not be written to ${results}`);
+  });
+
+  it('cuts the files over --browsers by how long each took before', async () => {
+    const names = ['a', 'b', 'c', 'd'].map((name) => `browser_${name}.js`);
+    const files = names.map((name) => `${FORK}/${name}`);
+    const [slow = '', ...rest] = files;
+    const ws = await makeTestWorkspace(
+      dir(),
+      {},
+      {
+        ...Object.fromEntries(files.map((file) => [file, ''])),
+        [`${FORK}/browser.toml`]: names.map((name) => `["${name}"]\n`).join('\n'),
+      }
+    );
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: Object.fromEntries(files.map((file) => [file, harnessScript([file])])),
+    });
+    await saveDispatchDurations(ws.project, [
+      {
+        files: files.map((test) => ({ test, durationMs: test === slow ? 60_000 : 1_000 })),
+      },
+    ]);
+    const run = await inProject(ws, 'test', FORK, '--browsers', '2', '--json');
+    expect(run.exitCode).toBe(0);
+    const { chunks } = JSON.parse(run.stdout) as { chunks: { tests: number }[] };
+    expect(chunks.map((chunk) => chunk.tests)).toEqual([1, rest.length]);
   });
 
   it('spreads the files over --browsers, or the project`s test.browsers, and names the red chunk on the verdict line', async () => {
@@ -286,7 +341,7 @@ describe('fireforge test', () => {
     ]) {
       expect((await inProject(ws, 'test', A, ...args)).exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     }
-  }, 60_000);
+  });
 
   it('refuses a control whose diff does not fit, or whose test is missing, before the harness runs', async () => {
     const ws = await makeTestWorkspace(dir());
@@ -346,10 +401,11 @@ describe('fireforge test in the project workspace', () => {
   const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
     runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: home() } });
   const config = { config: { test: { mochitestPorts: 'auto' } } };
-  const seed = (): Promise<string> =>
+  const seed = (files: Record<string, string> = {}): Promise<string> =>
     seedPristine(hostPaths({ FIREFORGE_HOME: home() }), {
       ...TEST_ENGINE_FILES,
       '.mach-state/script-mochitest.json': JSON.stringify(harnessScript([A])),
+      ...files,
     });
 
   it('patch mode: builds an unbuilt engine first, and refuses it under --no-build', async () => {
@@ -369,7 +425,7 @@ describe('fireforge test in the project workspace', () => {
     expect(calls.map((call) => call.args[0])).toEqual(['build', 'mochitest']);
     const pool = await cli(project, 'test', A, '--workspace', 'w1');
     expect(pool.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
-  }, 60_000);
+  });
 
   it('refuses a checkout path before --build builds anything', async () => {
     await seed();
@@ -381,7 +437,7 @@ describe('fireforge test in the project workspace', () => {
       'FIREFORGE-VERDICT: FAIL reason=preflight note=test-path-missing'
     );
     expect(await readMachLog(join(project.root, 'engine'))).toEqual([]);
-  }, 60_000);
+  });
 
   it('source mode: leases a workspace holding the checkout, builds it and tests there', async () => {
     await seed();
@@ -406,7 +462,131 @@ describe('fireforge test in the project workspace', () => {
     expect((await readMachLog(engine)).map((call) => call.args[0])).toEqual(['build', 'mochitest']);
     // The build is fresh for this checkout, so the next run builds nothing.
     expect((await cli(project, 'test', A, '--no-build')).exitCode).toBe(ExitCode.SUCCESS);
-  }, 60_000);
+  });
+
+  // A process killed outright is a POSIX signal; Windows ends a process another way, which this does not model.
+  it.skipIf(process.platform === 'win32').each([
+    ['source', makeSourceProject],
+    ['patch', makeEngineProject],
+  ])(
+    '%s mode: a build ends what the harness of a killed test left running, before it builds',
+    async (_mode, make) => {
+      const go = join(dir(), 'harness-go');
+      const pidFile = join(dir(), 'server.pid');
+      const serve =
+        'require("node:fs").writeFileSync(process.argv[1], String(process.pid));' +
+        'setInterval(() => {}, 1000);';
+      await seed({
+        '.mach-state/script-mochitest.json': JSON.stringify({
+          ...harnessScript([A]),
+          helper: [process.execPath, '-e', serve, pidFile],
+          waitFor: go,
+        }),
+      });
+      const project = await make(dir(), config);
+      if (project.mode === 'patches') await cli(project, 'download');
+      const child = startCli(['test', A], { cwd: project.root, env: { FIREFORGE_HOME: home() } });
+      try {
+        await waitUntil(() => exists(pidFile), 'the killed test to start its harness');
+        child.kill('SIGKILL');
+        await child.result;
+        await writeFile(go, '');
+        const build = await cli(project, 'build', '--ui', '--wait-lock', '60');
+        expect(build.exitCode).toBe(ExitCode.SUCCESS);
+        expect(build.stderr).toContain('an earlier test run of this workspace left behind');
+        expect(isProcessAlive(Number(await readFile(pidFile, 'utf8')))).toBe(false);
+      } finally {
+        child.kill('SIGKILL');
+        await writeFile(go, '');
+        const left = Number(await readFile(pidFile, 'utf8').catch(() => '0'));
+        if (left > 0 && isProcessAlive(left)) process.kill(left, 'SIGKILL');
+      }
+    },
+    180_000
+  );
+
+  it('source mode: says so when a file of nobody came into the engine while the run built', async () => {
+    const notes = join(home(), 'workspaces', 'w1', 'engine', 'browser/notes.md');
+    await seed({
+      '.mach-state/script-build.json': JSON.stringify({ writes: { [notes]: 'words\n' } }),
+    });
+    const project = await makeSourceProject(dir(), config);
+    const run = await cli(project, 'test', A);
+    expect(run.exitCode).toBe(ExitCode.SUCCESS);
+    expect(verdictLine(run.stdout)).toMatch(/^FIREFORGE-VERDICT: PASS .*\bforeign-files=1\b/);
+    expect(run.stderr).toContain(
+      'not as the checkout and its components left them: browser/notes.md'
+    );
+  });
+
+  it('source mode: runs in an engine with files of nobody, says so, and records nothing for a commit', async () => {
+    await seed();
+    const scratch = join(dir(), 'scratch');
+    await writeTree(scratch, {
+      '.mach-state/script-mochitest.json': JSON.stringify(harnessScript([A])),
+    });
+    const diff = join(dir(), 'guard.diff');
+    await writeScriptMutation(scratch, 'mochitest', harnessScript([A], { [A]: 'x' }), diff);
+    const project = await makeSourceProject(dir(), config);
+    expect((await cli(project, 'test', A)).exitCode).toBe(ExitCode.SUCCESS);
+    const engine = join(home(), 'workspaces', 'w1', 'engine');
+    const mochitests = async (): Promise<number> =>
+      (await readMachLog(engine)).filter((call) => call.args[0] === 'mochitest').length;
+    // What git ignores in the engine is nobody's concern.
+    await writeTree(engine, { 'obj-fireforge/notes.txt': 'generated\n' });
+    expect(verdictLine((await cli(project, 'test', A)).stdout)).not.toContain('foreign-files');
+
+    await writeTree(engine, {
+      'browser/base/content/experiment.mjs': 'export const tried = 1;\n',
+      'browser/base/content/browser.js': 'export const browserTitle = "tried";\n',
+    });
+    const run = await cli(project, 'test', A);
+    expect(run.exitCode).toBe(ExitCode.SUCCESS);
+    expect(verdictLine(run.stdout)).toMatch(/^FIREFORGE-VERDICT: PASS .*\bforeign-files=2\b/);
+    expect(run.stderr).toContain(
+      '2 file(s) in the engine of workspace "w1" are not as the checkout and its components left them: browser/base/content/browser.js, browser/base/content/experiment.mjs'
+    );
+
+    // The pass was not recorded, so a control runs its tests without the mutation itself, and proves nothing.
+    const before = await mochitests();
+    const control = await cli(project, 'test', A, '--control', diff, '--expect', 'x');
+    expect(control.exitCode).toBe(ExitCode.SUCCESS);
+    expect(await mochitests()).toBe(before + 2);
+    const recorded = JSON.parse(
+      await readFile(join(project.root, '.fireforge', 'gate', 'controls.json'), 'utf8')
+    ) as { runs: { against: { tree?: string } }[] };
+    expect(recorded.runs).toHaveLength(1);
+    expect(recorded.runs[0]?.against.tree).toBeUndefined();
+  });
+
+  it('source mode: a control whose build changed the engine it looked at is no proof', async () => {
+    await seed();
+    const scratch = join(dir(), 'scratch');
+    await writeTree(scratch, {
+      '.mach-state/script-mochitest.json': JSON.stringify(harnessScript([A])),
+    });
+    const diff = join(dir(), 'guard.diff');
+    await writeScriptMutation(scratch, 'mochitest', harnessScript([A], { [A]: 'x' }), diff);
+    const project = await makeSourceProject(dir(), config);
+    expect((await cli(project, 'test', A)).exitCode).toBe(ExitCode.SUCCESS);
+    const engine = join(home(), 'workspaces', 'w1', 'engine');
+    // Another test file: the build is not behind it, but the engine is another one.
+    const writes = { [join(engine, B)]: '// written by mach\n' };
+    await writeTree(project.root, {
+      'src/.mach-state/script-build.json': JSON.stringify({ writes }),
+      'src/browser/base/content/browser.js': 'export const browserTitle = "next";\n',
+    });
+    await commitAll(project.root, 'a build that writes into the engine');
+    const control = await cli(project, 'test', A, '--control', diff, '--expect', 'x');
+    expect(control.exitCode).toBe(ExitCode.SUCCESS);
+    expect(verdictLine(control.stdout)).toMatch(/^FIREFORGE-VERDICT: PASS .*\bforeign-files=1\b/);
+    expect(control.stderr).toContain(`not as the checkout and its components left them: ${B}`);
+    const recorded = JSON.parse(
+      await readFile(join(project.root, '.fireforge', 'gate', 'controls.json'), 'utf8')
+    ) as { runs: { outcome: string; against: { tree?: string } }[] };
+    expect(recorded.runs).toMatchObject([{ outcome: 'caught' }]);
+    expect(recorded.runs[0]?.against.tree).toBeUndefined();
+  });
 });
 
 describe('fireforge test --gtest', () => {

@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { createPatchProject, type PatchFixture } from '../testing/patch-project.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { loadQueue, readQueue, writeQueue } from './queue.js';
+import { readQueue, writeQueue } from './queue.js';
 
 const dir = useTempDir();
 const STAMP = { product: 'firefox-esr' as const, version: '140.9.0esr' };
@@ -38,33 +38,6 @@ describe('readQueue', () => {
       code: 'queue-patch-missing',
       message: expect.stringContaining('005-infra-ci.patch') as string,
     });
-  });
-
-  it('reads a version-1 queue', async () => {
-    const fixture = await createPatchProject(dir());
-    await writeTree(fixture.patches, {
-      'patches.json': JSON.stringify({
-        version: 1,
-        patches: [
-          {
-            filename: '1-ui-a.patch',
-            order: 1,
-            category: 'ui',
-            name: 'a',
-            description: '',
-            createdAt: 'x',
-            sourceEsrVersion: '140.9.0esr',
-            filesAffected: ['stale.js'],
-          },
-        ],
-      }),
-      '1-ui-a.patch': BODY('a.js'),
-    });
-    const project = await fixture.project();
-    const queue = await loadQueue(project);
-    expect(queue.patches.map((patch) => [patch.name, patch.category, patch.files])).toEqual([
-      ['ui-a', 'ui', ['a.js']],
-    ]);
   });
 });
 

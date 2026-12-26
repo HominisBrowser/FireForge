@@ -4,12 +4,11 @@
  * text that need not be the one on disk. A caller that changes a component
  * source in memory (a negative control written against `components/`) learns
  * from this which engine files that change reaches and what each would hold,
- * by the rules deployment itself follows: a custom component's stylesheet
- * has its fragments inlined, its modules and an override's files are copied
- * as they are, a Fluent file goes to the Fluent directory, and a shared
- * fragment reaches every stylesheet that includes it.
+ * by the rules deployment itself follows: a stylesheet has its fragments
+ * inlined, a module is copied as it is, a Fluent file goes to the Fluent
+ * directory, and a shared fragment reaches every stylesheet that includes it.
  */
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 
 import {
   listDir,
@@ -20,13 +19,14 @@ import {
 } from '../kernel/fs.js';
 import {
   componentDir,
+  engineDirectory,
   fragmentsDir,
   ftlDir,
   type FurnaceConfig,
   type FurnaceProject,
 } from './config.js';
 import { customDeploys, overrideDeploys } from './deploy.js';
-import { expandFragments, reachedFragments } from './fragments.js';
+import { deployedContent, expandFragments, reachedFragments } from './fragments.js';
 
 /** An engine file with the content a source deploys there. */
 export interface DeployedFile {
@@ -69,8 +69,8 @@ export interface ComponentSources {
 const text = (bytes: Uint8Array): string => Buffer.from(bytes).toString('utf8');
 
 /**
- * The stylesheets of the custom components that include a fragment,
- * directly or through another fragment, each with its engine path.
+ * The stylesheets of the components that include a fragment, directly or
+ * through another fragment, each with its engine path.
  */
 async function includers(
   project: FurnaceProject,
@@ -79,8 +79,17 @@ async function includers(
   instead: ReadonlyMap<string, string>
 ): Promise<{ path: string; source: string }[]> {
   const found: { path: string; source: string }[] = [];
-  for (const [name, entry] of Object.entries(config.custom)) {
-    const dir = componentDir(project, 'custom', name);
+  const directories = [
+    ...Object.entries(config.custom).map(([name, { targetPath }]) => ({
+      dir: componentDir(project, 'custom', name),
+      engine: targetPath,
+    })),
+    ...Object.entries(config.overrides).map(([name, { basePath }]) => ({
+      dir: componentDir(project, 'override', name),
+      engine: basePath,
+    })),
+  ];
+  for (const { dir, engine } of directories) {
     if ((await pathInfo(dir))?.kind !== 'directory') continue;
     for (const file of await listDir(dir)) {
       if (file.kind !== 'file' || !file.name.endsWith('.css')) continue;
@@ -89,7 +98,7 @@ async function includers(
         source !== undefined &&
         (await reachedFragments(source, fragmentsDir(project), instead)).has(fragment)
       ) {
-        found.push({ path: `${entry.targetPath}/${file.name}`, source });
+        found.push({ path: posix.join(engine, file.name), source });
       }
     }
   }
@@ -113,16 +122,15 @@ export function componentSources(
     const dir = componentDir(project, 'custom', name);
     return {
       directory: `custom/${name}`,
-      engine: entry.targetPath,
+      engine: engineDirectory(entry.targetPath),
       read: (file) => readBytesIfExists(join(dir, file)),
       unused: 'deployment does not copy into the engine',
       deploy: async (file, source, fragmentOverrides) => {
         if (file.includes('/') || !customDeploys(name, entry, file)) return [];
-        if (file.endsWith('.ftl')) return [{ path: `${ftlDir(config)}/${file}`, content: source }];
-        const content = file.endsWith('.css')
-          ? Buffer.from(await expandFragments(text(source), shared, fragmentOverrides))
-          : source;
-        return [{ path: `${entry.targetPath}/${file}`, content }];
+        if (file.endsWith('.ftl'))
+          return [{ path: posix.join(ftlDir(config), file), content: source }];
+        const content = await deployedContent(file, source, shared, fragmentOverrides);
+        return [{ path: posix.join(entry.targetPath, file), content }];
       },
     };
   });
@@ -130,20 +138,15 @@ export function componentSources(
     const dir = componentDir(project, 'override', name);
     return {
       directory: `overrides/${name}`,
-      engine: entry.basePath,
+      engine: engineDirectory(entry.basePath),
       read: (file) => readBytesIfExists(join(dir, file)),
       unused: 'deployment does not copy into the engine',
-      deploy: (file, source) =>
-        Promise.resolve(
-          file.includes('/') || !overrideDeploys(entry.type, file)
-            ? []
-            : [
-                {
-                  path: `${file.endsWith('.ftl') ? ftlDir(config) : entry.basePath}/${file}`,
-                  content: source,
-                },
-              ]
-        ),
+      deploy: async (file, source, fragmentOverrides) => {
+        if (file.includes('/') || !overrideDeploys(entry.type, file)) return [];
+        const target = file.endsWith('.ftl') ? ftlDir(config) : entry.basePath;
+        const content = await deployedContent(file, source, shared, fragmentOverrides);
+        return [{ path: posix.join(target, file), content }];
+      },
     };
   });
   const fragments: ComponentSources = {

@@ -32,15 +32,15 @@ import {
   listDir,
   move,
   remove,
+  removeAbandoned,
   tempPathFor,
   walkFiles,
 } from '../kernel/fs.js';
-import { hashFile } from '../kernel/hash.js';
 import { isRecord, readJsonIfExists, writeJson } from '../kernel/json.js';
 import { tryAcquireLock, withLock } from '../kernel/lock.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { HostPaths, PatchProject } from '../project/project.js';
-import { type DownloadOptions, ensureArchive, extractArchive } from './archive.js';
+import { ArchiveEvidence, type DownloadOptions, ensureArchive, extractArchive } from './archive.js';
 import { type FirefoxPin, pinKey } from './pin.js';
 import { OBJDIR_NAME, withEngineLock } from './workspace.js';
 
@@ -64,9 +64,7 @@ const PinRecord = s.object(
     firefox: s.unknown(),
     commit: s.string({ pattern: /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/ }),
     /** The archive the commit was imported from; absent in a record that predates it. */
-    archive: s
-      .object({ sha256: s.string({ pattern: /^[a-f0-9]{64}$/ }) }, { unknownKeys: 'keep' })
-      .optional(),
+    archive: ArchiveEvidence.optional(),
   },
   { unknownKeys: 'keep' }
 );
@@ -89,67 +87,46 @@ const HOST_INDEPENDENT_CONFIG = [
 /** An import takes minutes; a second command for the same pin waits for it. */
 const IMPORT_WAIT_MS = 60 * 60 * 1000;
 
-/** What a record proves about the archive its commit was imported from. */
-function evidenceOf(record: PinRecord): {
-  sha256: string | undefined;
-  verification: 'pinned' | 'published' | 'unverified';
-} {
-  const stored = isRecord(record.firefox) ? record.firefox : {};
-  const pinned = typeof stored['sha256'] === 'string' ? stored['sha256'] : undefined;
-  return {
-    // A pinned digest was checked against the archive, so it is the archive's.
-    sha256: record.archive?.sha256 ?? pinned,
-    // Without a pinned digest an import either matched the published one or,
-    // only where the project allowed it, was trusted on TLS alone.
-    verification:
-      pinned !== undefined
-        ? 'pinned'
-        : stored['allowUnverifiedDownload'] === true
-          ? 'unverified'
-          : 'published',
-  };
+/** The digest of the archive a record's commit was imported from, when it names one. */
+function recordedDigest(record: PinRecord): string | undefined {
+  if (record.archive !== undefined) return record.archive.sha256;
+  // A pinned digest was checked against the archive, so it is the archive's.
+  const pinned = isRecord(record.firefox) ? record.firefox['sha256'] : undefined;
+  return typeof pinned === 'string' ? pinned : undefined;
 }
 
 /** Why a record does not meet the pin's verification requirements, or undefined when it does. */
 function unmet(record: PinRecord, pin: FirefoxPin): string | undefined {
-  const evidence = evidenceOf(record);
   if (pin.sha256 !== undefined) {
-    if (evidence.sha256 === pin.sha256) return undefined;
-    return evidence.sha256 === undefined
+    const sha256 = recordedDigest(record);
+    if (sha256 === pin.sha256) return undefined;
+    return sha256 === undefined
       ? `its import did not record the archive's digest, and firefox.sha256 requires ${pin.sha256}`
-      : `it was imported from an archive with SHA-256 ${evidence.sha256}, not the pinned ${pin.sha256}`;
+      : `it was imported from an archive with SHA-256 ${sha256}, not the pinned ${pin.sha256}`;
   }
-  if (evidence.verification !== 'unverified' || pin.allowUnverifiedDownload) return undefined;
-  return 'it was imported from an archive accepted without checking its digest, which firefox.allowUnverifiedDownload no longer allows';
+  const verification = record.archive?.verification ?? 'unverified';
+  if (verification !== 'unverified' || pin.allowUnverifiedDownload) return undefined;
+  return 'no record says that the archive it was imported from was checked against a digest, which only firefox.allowUnverifiedDownload lets pass';
 }
 
 type Lookup =
   | { kind: 'absent' }
   | { kind: 'found'; pristine: Pristine }
-  | { kind: 'unmet'; pristine: Pristine; reason: string };
+  | { kind: 'unmet'; pristine: Pristine; reason: string; sha256: string | undefined };
 
 async function lookup(host: Pick<HostPaths, 'pristine'>, pin: FirefoxPin): Promise<Lookup> {
-  const read = (repo: string): Promise<PinRecord | undefined> =>
-    readJsonIfExists(join(repo, PIN_FILE), PinRecord, {
-      code: 'pristine-invalid',
-      exitCode: ExitCode.CONFIG_ERROR,
-      hint: `Remove ${repo} and run "fireforge download" to import the source again.`,
-    });
   const repo = join(host.pristine, pinKey(pin));
-  const record = await read(repo);
-  if (record !== undefined) {
-    const pristine = { repo, commit: record.commit };
-    const reason = unmet(record, pin);
-    return reason === undefined ? { kind: 'found', pristine } : { kind: 'unmet', pristine, reason };
-  }
-  // A repository filed under the pin's key without its candidate serves the
-  // pin when its record names exactly this archive.
-  if (pin.candidate === undefined) return { kind: 'absent' };
-  const earlier = join(host.pristine, pinKey({ product: pin.product, version: pin.version }));
-  const stored = await read(earlier);
-  return stored !== undefined && samePin(stored, pin)
-    ? { kind: 'found', pristine: { repo: earlier, commit: stored.commit } }
-    : { kind: 'absent' };
+  const record = await readJsonIfExists(join(repo, PIN_FILE), PinRecord, {
+    code: 'pristine-invalid',
+    exitCode: ExitCode.CONFIG_ERROR,
+    hint: `Remove ${repo} and run "fireforge download" to import the source again.`,
+  });
+  if (record === undefined) return { kind: 'absent' };
+  const pristine = { repo, commit: record.commit };
+  const reason = unmet(record, pin);
+  return reason === undefined
+    ? { kind: 'found', pristine }
+    : { kind: 'unmet', pristine, reason, sha256: recordedDigest(record) };
 }
 
 /**
@@ -181,25 +158,6 @@ export async function findPristine(
     );
   }
   return found.kind === 'found' ? found.pristine : undefined;
-}
-
-/**
- * The directory of the pristine repository that serves a pin on this host,
- * whether or not what was recorded at its import still meets the pin: the
- * one filed under the pin's key, or for a candidate pin the release's
- * repository when its record names the same archive.
- *
- * @param host - The host locations
- * @param pin - The pin
- * @returns The repository's directory, or undefined when this host has none for the pin
- * @throws `pristine-invalid` (exit code 2) when a repository's record is malformed
- */
-export async function servingPristine(
-  host: Pick<HostPaths, 'pristine'>,
-  pin: FirefoxPin
-): Promise<string | undefined> {
-  const found = await lookup(host, pin);
-  return found.kind === 'absent' ? undefined : found.pristine.repo;
 }
 
 /** A pristine repository of the host, by the name of its directory. */
@@ -251,20 +209,6 @@ export async function removePristine(host: HostPaths, name: string): Promise<boo
   } finally {
     await lock.release();
   }
-}
-
-/** Whether a stored record names the archive of `pin`: product, version, candidate and digest. */
-function samePin(record: PinRecord, pin: FirefoxPin): boolean {
-  const stored = record.firefox;
-  if (!isRecord(stored)) return false;
-  const { sha256 } = evidenceOf(record);
-  return (
-    stored['product'] === pin.product &&
-    stored['version'] === pin.version &&
-    stored['candidate'] === pin.candidate &&
-    sha256 !== undefined &&
-    sha256 === pin.sha256
-  );
 }
 
 /**
@@ -363,35 +307,41 @@ export async function ensurePristine(
     if (imported.kind === 'found') return check(imported.pristine);
     if (imported.kind === 'unmet') {
       options.onProgress?.(
-        `The imported source of ${key} does not meet the pin (${imported.reason}); verifying and importing it again`
+        `The imported source of ${key} does not meet the pin (${imported.reason}); verifying its archive again`
       );
     }
 
     const repo = join(host.pristine, key);
-    const archive = await ensureArchive(host, pin, options);
-    const archiveSha256 = await hashFile(archive);
+    const { path, ...evidence } = await ensureArchive(host, pin, options);
+    const record = (commit: string): PinRecord => ({ firefox: pin, commit, archive: evidence });
+    if (imported.kind === 'unmet' && imported.sha256 === evidence.sha256) {
+      // Imported from this very archive: only what the record says of it changes.
+      const pristine = check(imported.pristine);
+      await writeJson(join(repo, PIN_FILE), record(pristine.commit));
+      return pristine;
+    }
     await ensureDir(host.pristine);
+    await removeAbandoned(host.pristine);
+    // Everything of the import is in here, so a kill leaves one name behind.
     const staging = tempPathFor(repo);
-    const tree = `${staging}-tree`;
+    const [tree, staged] = [join(staging, 'tree'), join(staging, 'repo')];
     try {
       options.onProgress?.('Extracting the source archive');
-      await extractArchive(archive, tree);
+      await extractArchive(path, tree);
       options.onProgress?.('Importing the source as one commit');
-      const pristine = check({ repo, commit: await importTree(tree, staging) });
-      const record = { firefox: pin, commit: pristine.commit, archive: { sha256: archiveSha256 } };
+      const pristine = check({ repo, commit: await importTree(tree, staged) });
       if (imported.kind === 'unmet' && imported.pristine.commit === pristine.commit) {
         // The same commit again: the repository stays and its record is brought up to date.
-        await writeJson(join(repo, PIN_FILE), record);
+        await writeJson(join(repo, PIN_FILE), record(pristine.commit));
         return pristine;
       }
-      await writeJson(join(staging, PIN_FILE), record);
+      await writeJson(join(staged, PIN_FILE), record(pristine.commit));
       // What is at the final path either has no record (an import that never
       // finished) or holds another commit than the archive imports as.
       await remove(repo);
-      await move(staging, repo);
+      await move(staged, repo);
       return pristine;
     } finally {
-      await remove(tree);
       await remove(staging);
     }
   });
@@ -482,7 +432,7 @@ export async function installProjectEngine(
     }
     await options.beforeReplace?.();
     const snapshot = (await isRepository(engineDir))
-      ? await saveRecoverySnapshot(engineDir, { label: 'download' })
+      ? await saveRecoverySnapshot(engineDir, 'download')
       : undefined;
     const replacement = tempPathFor(engineDir);
     const retired = tempPathFor(engineDir);

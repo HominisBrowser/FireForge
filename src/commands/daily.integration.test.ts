@@ -33,10 +33,9 @@ useMachSandbox();
 
 const HEADER = `${licenseHeader(DEFAULT_LICENSE, 'js')}\n`;
 const PANEL = 'browser/base/content/panel.mjs';
-/** A browser that prints one line and stays up, so a smoke start reaches its deadline. */
+/** A browser that prints one line and leaves cleanly, which passes a smoke start however slow the host is. */
 const RUNNING = JSON.stringify({
   stdout: [' 0:00.10 /obj/dist/bin/testbrowser -profile /tmp/p', 'console.log: started'],
-  sleep: 60,
 });
 
 const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
@@ -64,7 +63,14 @@ describe('the daily loop in patch mode', () => {
       expect(json(status)).toMatchObject({
         mode: 'patches',
         clean: false,
-        pending: [{ code: 'unmanaged', subject: PANEL }],
+        // No import takes the edit away, so none is named.
+        pending: [
+          {
+            code: 'unmanaged',
+            subject: PANEL,
+            hint: expect.stringMatching(/^Remove the edit/) as unknown,
+          },
+        ],
       });
 
       const flagged = await cli(project, 'lint', '--json');
@@ -74,19 +80,19 @@ describe('the daily loop in patch mode', () => {
       expect((await cli(project, 'lint', PANEL)).exitCode).toBe(ExitCode.SUCCESS);
       expect((await cli(project, 'verify')).stdout).toBe('The patch queue is sound.\n');
 
-      const stale = await cli(project, 'run', '--smoke-exit', '1', '--headless');
+      const stale = await cli(project, 'run', '--smoke-exit', '60', '--headless');
       expect(stale.exitCode).toBe(ExitCode.GENERAL_ERROR);
       expect(stale.stderr).toContain('is older than its engine');
       expect(stale.stderr).toContain('fireforge build');
 
       const built = await cli(project, 'build', '--json');
       expect(json(built)).toMatchObject({ workspace: 'engine', kind: 'full' });
-      const smoke = await cli(project, 'run', '--smoke-exit', '1', '--headless');
+      const smoke = await cli(project, 'run', '--smoke-exit', '60', '--headless');
       expect(smoke.exitCode).toBe(ExitCode.SUCCESS);
       expect(smoke.stdout).toContain('Smoke start passed');
 
       await writeTree(engine, { 'browser/app/nsBrowserApp.cpp': 'int main() { return 0; }\n' });
-      const rebuilt = await cli(project, 'run', '--build', '--smoke-exit', '1', '--headless');
+      const rebuilt = await cli(project, 'run', '--build', '--smoke-exit', '60', '--headless');
       expect(rebuilt.exitCode).toBe(ExitCode.SUCCESS);
       expect((await readMachLog(engine)).map((call) => call.args[0])).toEqual([
         'build',
@@ -94,8 +100,7 @@ describe('the daily loop in patch mode', () => {
         'build',
         'run',
       ]);
-    },
-    60_000
+    }
   );
 
   it('takes a screenshot of the page named after "--", and fails naming the file when none was written', async () => {
@@ -176,7 +181,7 @@ describe('the daily loop in source mode', () => {
       const engine = join(host().workspaces, 'w1', 'engine');
       expect(await readFile(join(engine, PANEL), 'utf8')).toContain('export const panel = 1;');
       expect(await readFile(join(engine, script), 'utf8')).toContain('"mine"');
-      const smoke = await cli(project, 'run', '--smoke-exit', '1', '--headless');
+      const smoke = await cli(project, 'run', '--smoke-exit', '60', '--headless');
       expect(smoke.exitCode).toBe(ExitCode.SUCCESS);
 
       const exported = await cli(project, 'export', '--json');
@@ -202,8 +207,7 @@ describe('the daily loop in source mode', () => {
       await writeTree(project.root, { 'notes/readme.txt': 'mine\n' });
       const refused = await cli(project, 'export', '--out', join(project.root, 'notes'));
       expect(refused.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
-    },
-    60_000
+    }
   );
 
   it('builds two checkouts at once in two workspaces, each holding its own checkout', async () => {
@@ -255,8 +259,18 @@ describe('the daily loop in source mode', () => {
     expect(await readFile(join(engineOf(workspaces[1]), only), 'utf8')).toContain('export {}');
 
     // Each checkout comes back to the workspace it built in, so the other's engine is left alone.
+    // Its build matches the engine, so no build starts until a source file changes.
+    const mach = async (): Promise<string[][]> =>
+      (await readMachLog(engineOf(workspaces[0]))).map((call) => call.args);
+    const idle = json(await cli(first, 'build', '--ui', '--json'));
+    expect(idle).toMatchObject({ workspace: workspaces[0], kind: null });
+    expect(await mach()).toEqual([['build']]);
+    await writeTree(first.root, {
+      [`src/${PANEL}`]: `${HEADER}export const checkout = "edited";\n`,
+    });
     const again = json(await cli(first, 'build', '--ui', '--json'));
     expect(again).toMatchObject({ workspace: workspaces[0], kind: 'ui' });
+    expect(await mach()).toEqual([['build'], ['build', 'faster']]);
     expect(await panel(workspaces[1])).toContain('"second"');
-  }, 120_000);
+  });
 });

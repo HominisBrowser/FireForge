@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { execFile, execFileSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
-import { appendFile, cp } from 'node:fs/promises';
+import { appendFile, chmod, cp, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
-import { type FileTree, makeTempDir, writeTree } from './temp.js';
+import { gitProgram } from '../git/run.js';
+import { type FileTree, makeTemplateDir, writeTree } from './temp.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -43,7 +43,7 @@ export async function gitBytes(
   args: readonly string[],
   input?: string | Uint8Array
 ): Promise<Buffer> {
-  const pending = execFileAsync('git', [...args], {
+  const pending = execFileAsync(await gitProgram(), [...args], {
     cwd,
     encoding: 'buffer',
     maxBuffer: 64 * 1024 * 1024,
@@ -116,10 +116,7 @@ let emptyGitTemplate: Promise<string> | undefined;
 function getEmptyGitTemplate(): Promise<string> {
   if (emptyGitTemplate !== undefined) return emptyGitTemplate;
   emptyGitTemplate = (async () => {
-    const dir = await makeTempDir('fireforge-git-tpl-');
-    process.once('exit', () => {
-      rmSync(dir, { recursive: true, force: true });
-    });
+    const dir = await makeTemplateDir();
     await git(dir, ['init', '--initial-branch', 'main']);
     await appendFile(join(dir, '.git', 'config'), PINNED_GIT_CONFIG);
     return join(dir, '.git');
@@ -146,4 +143,20 @@ export async function initRepo(
   const template = await getEmptyGitTemplate();
   await cp(template, join(directory, '.git'), { recursive: true });
   return commitAll(directory, 'initial', options);
+}
+
+/**
+ * Damages a loose object, so git finds it and cannot read it.
+ *
+ * @param cwd - The repository
+ * @param revision - What names the object
+ * @returns A function that puts the object's file back
+ */
+export async function damageObject(cwd: string, revision: string): Promise<() => Promise<void>> {
+  const id = (await git(cwd, ['rev-parse', revision])).trim();
+  const file = join(cwd, '.git', 'objects', id.slice(0, 2), id.slice(2));
+  const content = await readFile(file);
+  await chmod(file, 0o644);
+  await writeFile(file, 'damaged');
+  return () => writeFile(file, content);
 }

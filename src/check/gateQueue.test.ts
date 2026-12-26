@@ -10,6 +10,7 @@ import { configureLog, info, type LogConfig, passthrough } from '../kernel/log.j
 import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import type { Project } from '../project/project.js';
 import { useTempDir } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import type { Declared } from './gateEntries.js';
 import { type QueueRun, runQueue } from './gateQueue.js';
 import type { GateEntry } from './record.js';
@@ -206,9 +207,7 @@ describe('runQueue', () => {
       })
     );
     const until = (count: number): Promise<void> =>
-      vi.waitFor(() => {
-        expect(started).toHaveLength(count);
-      });
+      waitUntil(() => started.length >= count, `${count} entries at work`);
     // Two lanes of two browsers fill the four; the one-browser lane behind them does not fit.
     await until(2);
     gates['lane:a']?.end();
@@ -257,9 +256,7 @@ describe('runQueue', () => {
       })
     );
     const until = (count: number): Promise<void> =>
-      vi.waitFor(() => {
-        expect(started).toHaveLength(count);
-      });
+      waitUntil(() => started.length >= count, `${count} entries at work`);
     // "a" and "b" fill the first workspace, which then empties for "q"; the second is idle and takes it.
     await until(3);
     expect(started).toEqual(['lane:a in w1', 'lane:b in w1', 'lane:q in w2']);
@@ -349,9 +346,7 @@ describe('runQueue', () => {
       })
     );
     const settled = run.then(() => 'ended');
-    await vi.waitFor(() => {
-      expect(ended).toEqual(['lane:a']);
-    });
+    await waitUntil(() => ended.length > 0, 'the end of the first lane');
     // The workspace of the gate has nothing left to take; what follows the lanes must still wait.
     await new Promise((resolve) => setImmediate(resolve));
     expect(await Promise.race([settled, Promise.resolve('at work')])).toBe('at work');
@@ -546,9 +541,7 @@ describe('runQueue', () => {
         started.push(queued.id);
         if (queued.id === 'lane:a') {
           // Both are at work when the interrupt ends the first.
-          await vi.waitFor(() => {
-            expect(started).toContain('lane:b');
-          });
+          await waitUntil(() => started.includes('lane:b'), 'the second lane');
           thrown = true;
           throw interrupt();
         }
@@ -561,9 +554,7 @@ describe('runQueue', () => {
       () => 'ran',
       (error: unknown) => error
     );
-    await vi.waitFor(() => {
-      expect(thrown).toBe(true);
-    });
+    await waitUntil(() => thrown, 'the interrupt');
     // The interrupt has reached the queue once the work queued behind the throw has run.
     await new Promise((resolve) => setImmediate(resolve));
     // The gate does not end while the other workspace still works.
@@ -584,9 +575,7 @@ describe('runQueue', () => {
         started.push(queued.id);
         if (queued.id === 'lane:a') {
           // The signal arrives while the first lane is saved; the lane itself ends as a result.
-          await vi.waitFor(() => {
-            expect(started).toContain('lane:b');
-          });
+          await waitUntil(() => started.includes('lane:b'), 'the second lane');
           void runShutdown('SIGINT');
           signalled = true;
           return entry(queued.id);
@@ -599,9 +588,7 @@ describe('runQueue', () => {
       () => 'ran',
       (error: unknown) => error
     );
-    await vi.waitFor(() => {
-      expect(signalled).toBe(true);
-    });
+    await waitUntil(() => signalled, 'the signal');
     other.end();
     expect(await settled).toMatchObject({ exitCode: ExitCode.TERMINATED });
     expect(started).toEqual(['lane:a', 'lane:b']);
@@ -695,9 +682,7 @@ describe('runQueue', () => {
         }
       )
     );
-    await vi.waitFor(() => {
-      expect(events).toEqual(['start:lane:non-quiet']);
-    });
+    await waitUntil(() => events.length > 0, 'the first lane');
     gate.end();
     await running;
     expect(events.slice(0, 2)).toEqual(['start:lane:non-quiet', 'end:lane:non-quiet']);
@@ -707,6 +692,38 @@ describe('runQueue', () => {
     expect(events.indexOf('start:lane:quiet-short')).toBeGreaterThan(
       events.indexOf('end:lane:non-quiet')
     );
+  });
+
+  it('waits for the other place of the gate before its first quiet entry, and prints each entry whole beside it', async () => {
+    const other = held();
+    const order: string[] = [];
+    const run: QueueRun['run'] = (queued, where) => {
+      order.push(queued.id);
+      info(`${queued.id} says`);
+      return Promise.resolve({ ...entry(queued.id), detail: where.name });
+    };
+    const beforeQuiet = vi.fn(async () => {
+      order.push('asked');
+      await other.until;
+    });
+    const calm = { ...lane('calm'), quiet: true };
+    const queue = runQueue([calm, lane('a')], options({}, run, { beforeQuiet }));
+    await waitUntil(() => order.includes('asked'), 'the queue to ask');
+    expect(order).toEqual(['lane:a', 'asked']);
+    other.end();
+    await queue;
+    expect(order).toEqual(['lane:a', 'asked', 'lane:calm']);
+    expect(logged).toEqual([
+      'Gate: lane:a runs in workspace "w1".',
+      'lane:a says',
+      'Gate: lane:calm runs in workspace "w1".',
+      'lane:calm says',
+    ]);
+
+    // Without a quiet entry there is nothing to wait for.
+    beforeQuiet.mockClear();
+    await runQueue([lane('a')], options({}, run, { beforeQuiet }));
+    expect(beforeQuiet).not.toHaveBeenCalled();
   });
 
   it('orders non-quiet entries before quiet entries in a single workspace and skips wave 2 on interrupt', async () => {
@@ -756,14 +773,10 @@ describe('runQueue', () => {
       )
     );
     // Own workspace w1 starts lane:a right away without waiting for w2 to free up.
-    await vi.waitFor(() => {
-      expect(where['lane:a']).toBe('w1');
-    });
+    await waitUntil(() => where['lane:a'] === 'w1', 'the first lane');
     // Now w2 frees up mid-queue and joins to take lane:b!
     spareGate.end();
-    await vi.waitFor(() => {
-      expect(where['lane:b']).toBe('w2');
-    });
+    await waitUntil(() => where['lane:b'] === 'w2', 'the late spare');
     firstLane.end();
     await running;
     expect(where).toEqual({ 'lane:a': 'w1', 'lane:b': 'w2' });
@@ -793,9 +806,7 @@ describe('runQueue', () => {
       () => 'ok',
       (error: unknown) => error
     );
-    await vi.waitFor(() => {
-      expect(laneStarted).toBe(true);
-    });
+    await waitUntil(() => laneStarted, 'the first lane');
     // Trigger the spare wait interrupt while lane:a is still running in w1.
     spareGate.end();
     await new Promise((resolve) => setImmediate(resolve));
@@ -839,12 +850,44 @@ describe('runQueue', () => {
     expect(chunkWorkspaces.filter((name) => name === 'w2')).toHaveLength(2);
   });
 
-  it('caps concurrent chunk leases across workspaces at host.browserSlots without deadlocking', async () => {
+  it('lets a workspace with a free browser steal chunks of the entry it was emptying for', async () => {
+    const spread: Declared = { ...packed('lane:s', 2), spreadBrowsers: 3 };
+    const gates = Object.fromEntries(['x', 'b', 'q', 's'].map((id) => [`lane:${id}`, held()]));
+    gates['lane:q']?.end();
+    const started: string[] = [];
+    const chunks: string[] = [];
+    const queue = runQueue(
+      [packed('lane:x', 2), packed('lane:b', 1), packed('lane:q', 2), spread],
+      options({ laneWorkers: 2, browsers: 2 }, async (queued, where, chunkPool) => {
+        started.push(`${queued.id} in ${where.name}`);
+        const gate = gates[queued.id];
+        if (queued.id !== 'lane:s') await gate?.until;
+        else {
+          await Promise.all(
+            [0, 1, 2].map(async () => {
+              const lease = await chunkPool?.acquire();
+              chunks.push(lease?.workspace.name ?? '');
+              await gate?.until;
+              lease?.release();
+            })
+          );
+        }
+        return entry(queued.id);
+      })
+    );
+    await waitUntil(() => started.length >= 2, 'both lanes');
+    expect(started).toEqual(['lane:x in w1', 'lane:b in w2']);
+    // The second workspace empties for "s", which the first one takes after "q"; "b" still runs beside its free browser.
+    gates['lane:x']?.end();
+    await waitUntil(() => chunks.length >= 3, 'the chunks');
+    expect(chunks.sort()).toEqual(['w1', 'w1', 'w2']);
+    gates['lane:s']?.end();
+    gates['lane:b']?.end();
+    expect((await queue).size).toBe(4);
+  });
+
+  it('caps concurrent chunk leases across workspaces at the browser slots of the host without deadlocking', async () => {
     state.free = ['w2'];
-    const hostRoot = join(dir(), 'host-capped');
-    const { writeFile, mkdir } = await import('node:fs/promises');
-    await mkdir(hostRoot, { recursive: true });
-    await writeFile(join(hostRoot, 'host.json'), JSON.stringify({ browserSlots: 3 }));
     const spreadLane: Declared = {
       ...packed('lane:captures', 2),
       spreadBrowsers: 4,
@@ -871,13 +914,7 @@ describe('runQueue', () => {
           );
           return entry(queued.id);
         },
-        {
-          project: {
-            mode: 'source',
-            config: { gate: { laneWorkers: 2, browsers: 2 } },
-            host: { root: hostRoot, locks: join(hostRoot, 'locks') },
-          } as unknown as Project,
-        }
+        { browserSlots: 3 }
       )
     );
     expect(done.get('lane:captures')?.status).toBe('pass');
@@ -885,12 +922,8 @@ describe('runQueue', () => {
     expect(completed.sort()).toEqual([0, 1, 2, 3]);
   });
 
-  it('does not lease a spare workspace when host.browserSlots fits inside one workspace', async () => {
+  it('does not lease a spare workspace when the browser slots of the host fit inside one workspace', async () => {
     state.free = ['w2'];
-    const hostRoot = join(dir(), 'host-no-spare');
-    const { writeFile, mkdir } = await import('node:fs/promises');
-    await mkdir(hostRoot, { recursive: true });
-    await writeFile(join(hostRoot, 'host.json'), JSON.stringify({ browserSlots: 2 }));
     const spreadLane: Declared = {
       ...packed('lane:captures', 2),
       spreadBrowsers: 4,
@@ -904,13 +937,7 @@ describe('runQueue', () => {
           sawPool = chunkPool !== undefined;
           return Promise.resolve(entry(queued.id));
         },
-        {
-          project: {
-            mode: 'source',
-            config: { gate: { laneWorkers: 2, browsers: 2 } },
-            host: { root: hostRoot, locks: join(hostRoot, 'locks') },
-          } as unknown as Project,
-        }
+        { browserSlots: 2 }
       )
     );
     expect(done.get('lane:captures')?.status).toBe('pass');
@@ -920,10 +947,6 @@ describe('runQueue', () => {
 
   it('isolates chunk pools sharing one owner workspace so one pool cannot hijack another pools waiters', async () => {
     state.free = ['w2'];
-    const hostRoot = join(dir(), 'host-pool-isolation');
-    const { writeFile, mkdir } = await import('node:fs/promises');
-    await mkdir(hostRoot, { recursive: true });
-    await writeFile(join(hostRoot, 'host.json'), JSON.stringify({ browserSlots: 4 }));
     const lanes: Declared[] = [
       { ...packed('lane:a', 2), spreadBrowsers: 2 },
       { ...packed('lane:b', 2), spreadBrowsers: 3 },
@@ -952,13 +975,7 @@ describe('runQueue', () => {
           );
           return entry(queued.id);
         },
-        {
-          project: {
-            mode: 'source',
-            config: { gate: { laneWorkers: 2, browsers: 4 } },
-            host: { root: hostRoot, locks: join(hostRoot, 'locks') },
-          } as unknown as Project,
-        }
+        { browserSlots: 4 }
       )
     );
     expect(done.get('lane:a')?.status).toBe('pass');
@@ -989,12 +1006,8 @@ describe('runQueue', () => {
     expect(seenMax).toBe(2);
   });
 
-  it('drains waiting chunks across multiple concurrent spread lanes under a tight host.browserSlots cap', async () => {
+  it('drains waiting chunks across multiple concurrent spread lanes when the host has few browser slots', async () => {
     state.free = ['w2'];
-    const hostRoot = join(dir(), 'host-multi-pool');
-    const { writeFile, mkdir } = await import('node:fs/promises');
-    await mkdir(hostRoot, { recursive: true });
-    await writeFile(join(hostRoot, 'host.json'), JSON.stringify({ browserSlots: 2 }));
     const lanes: Declared[] = [
       { ...packed('lane:a', 2), spreadBrowsers: 2 },
       { ...packed('lane:b', 2), spreadBrowsers: 2 },
@@ -1019,13 +1032,7 @@ describe('runQueue', () => {
           );
           return entry(queued.id);
         },
-        {
-          project: {
-            mode: 'source',
-            config: { gate: { laneWorkers: 2, browsers: 2 } },
-            host: { root: hostRoot, locks: join(hostRoot, 'locks') },
-          } as unknown as Project,
-        }
+        { browserSlots: 2 }
       )
     );
     expect(done.get('lane:a')?.status).toBe('pass');

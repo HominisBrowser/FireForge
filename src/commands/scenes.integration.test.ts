@@ -12,29 +12,17 @@ import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { makeEngineProject, seedPristine } from '../testing/engine.js';
+import { head, refAt, useGateHost, verdict } from '../testing/gate.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
 import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
 import { paintPng } from '../testing/png.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const { browserA: A } = TEST_PATHS;
-const REF = 'refs/fireforge/verified';
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
-
-const refAt = async (project: { root: string }): Promise<string> =>
-  (await git(project.root, ['rev-parse', '--verify', '--quiet', REF]).catch(() => '')).trim();
 
 type Pixel = readonly [number, number, number, number];
 const GREY: Pixel = [100, 100, 100, 255];
@@ -119,9 +107,6 @@ async function commit(
   for (const path of removed) await rm(join(at.root, path));
   return commitAll(at.root, 'next');
 }
-
-const head = async (at: { root: string }): Promise<string> =>
-  (await git(at.root, ['rev-parse', 'HEAD'])).trim();
 
 /** Gates the commit and records the acceptance when it is owed; the commit ends verified. */
 async function verify(at: { root: string }): Promise<void> {
@@ -302,7 +287,7 @@ describe('scenes in the gate', () => {
       basis: 'recorded',
     });
     expect(await stored()).toEqual([first, second].sort());
-  }, 120_000);
+  });
 
   it('owes nothing for a commit whose scenes did not change, whatever its paths say', async () => {
     const at = await project(BASE);
@@ -373,7 +358,7 @@ describe('scenes in the gate', () => {
     });
     expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
     expect(await refAt(at)).toBe(third);
-  }, 120_000);
+  });
 
   it('keeps the sets of the six commits verified last', async () => {
     const at = await project(BASE);
@@ -408,7 +393,7 @@ describe('scenes in the gate', () => {
     const next = await cli(at, 'gate');
     expect(next.stderr).toContain('no baseline to compare them with');
     expect(verdict(next)).toBe(`FIREFORGE-VERDICT: PASS result=verified commit=${second}`);
-  }, 120_000);
+  });
 
   it.skipIf(process.platform === 'win32')(
     'owes the acceptance of a comparison that failed, refuses it, and compares the kept captures again',
@@ -715,6 +700,36 @@ describe('scenes in the gate', () => {
     expect(rows).toContain('<article><h3>home</h3><div class="looks"><section><h4>home</h4>');
     expect(await stored()).toEqual([first]);
 
+    // `--against` names another baseline; one without scenes is refused before a workspace is leased.
+    const unstored = await cli(at, 'gate', '--lane', 'captures', '--against', documents);
+    expect(unstored.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(unstored.stderr).toContain(
+      `No stored scene set for ${documents.slice(0, 12)} on lane:captures.`
+    );
+    const unknown = await cli(at, 'gate', '--lane', 'captures', '--against', 'nowhere');
+    expect(unknown.stderr).toContain('is neither an existing directory nor a git commit');
+    const own = await cli(at, 'gate', '--lane', 'captures', '--against', feedbackDir);
+    expect(own.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(own.stderr).toContain('which this run overwrites');
+    const shots = join(at.root, 'shots');
+    const against = await cli(at, 'gate', '--lane', 'captures', '--against', 'shots');
+    expect(against.stderr).toContain(`scenes: 4 compared with ${shots}: 0 changed`);
+
+    // The stored scenes come out by commit, and the verified one here has none.
+    const out = join(dir(), 'out');
+    const exported = await cli(at, 'scenes', 'export', first, 'home', '--to', out, '--json');
+    expect(json(exported)).toMatchObject({
+      commit: first,
+      lane: 'captures',
+      to: out,
+      exported: ['home'],
+    });
+    expect((await readFile(join(out, 'home.png'))).equals(shot())).toBe(true);
+    const latest = await cli(at, 'scenes', 'export', 'latest', '--to', out);
+    expect(latest.stdout).toContain(`Exported 4 scene(s) from captures@${first.slice(0, 12)}`);
+    const verified = await cli(at, 'scenes', 'export', 'verified', '--to', out);
+    expect(verified.stderr).toContain(`No stored scene set for lane "captures" at ${documents}.`);
+
     // The comparison of a feedback run is not the gate's: the commit has none yet.
     const second = await commitAll(at.root, 'home');
     expect(json(await cli(at, 'gate', 'status', '--json'))).toMatchObject({ scenes: [] });
@@ -723,7 +738,7 @@ describe('scenes in the gate', () => {
     expect((full['entries'] as Record<string, unknown>[])[2]).toMatchObject({
       scenes: { baseline: first, differing: 1 },
     });
-  }, 120_000);
+  });
 
   it('writes the comparison of a lane whose validator is red, in a feedback run and in a gate', async () => {
     const at = await project(BASE);
@@ -829,11 +844,16 @@ describe('scenes in the gate', () => {
     expect(verdict(next)).toBe(
       `FIREFORGE-VERDICT: PASS result=pending commit=${second} accept=visual scenes-changed=0`
     );
-  }, 120_000);
+  });
 
   it('stores the scenes of a deep lane only with the deep pass', async () => {
-    const at = await project(BASE, { lanes: [{ ...LANE, deep: true }] });
+    const at = await project(BASE, {
+      lanes: [{ ...LANE, deep: true }],
+      acceptance: [{ id: VISUAL.id, reason: VISUAL.reason }],
+    });
     const first = await head(at);
+    const early = await cli(at, 'gate', 'accept', 'visual', '--note', 'unseen');
+    expect(early.stderr).toContain('hint: Run "fireforge gate --deep" here first');
     const pending = await cli(at, 'gate', '--deep');
     expect(verdict(pending)).toContain(`result=pending commit=${first} accept=visual`);
     // Nobody accepted what the deep lane showed: it is no baseline for the commits after this one.
@@ -845,7 +865,7 @@ describe('scenes in the gate', () => {
     expect(verdict(deep)).toBe(`FIREFORGE-VERDICT: PASS result=verified commit=${first} deep=ran`);
     expect(deep.stderr).toContain('scenes: stored 4 scene(s) of lane:captures');
     expect(await stored()).toEqual([first]);
-  }, 120_000);
+  });
 
   it('refuses an acceptance whose scenes the gate has not compared for the commit', async () => {
     const at = await project(BASE, {
@@ -866,7 +886,7 @@ describe('scenes in the gate', () => {
     await commitAll(at.root, 'the comparison decides nothing');
     const plain = json(await cli(at, 'gate', 'accept', 'visual', '--note', 'fine', '--json'));
     expect(plain['acceptance']).not.toHaveProperty('scenes');
-  }, 120_000);
+  });
 });
 
 describe('fireforge scenes diff', () => {
@@ -975,7 +995,7 @@ describe('fireforge scenes diff', () => {
     expect(same.stdout).toBe(
       '6 scene(s) compared with 6 before: 0 changed, 0 resized, 0 added, 0 removed, 0 renamed, 0 small, 0 volatile.\n'
     );
-  }, 120_000);
+  });
 
   it('refuses a path that is not a directory', async () => {
     const { before } = await sets();
@@ -985,5 +1005,17 @@ describe('fireforge scenes diff', () => {
     });
     expect(result.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(result.stderr).toContain('nowhere is not a directory');
+  });
+});
+
+describe('fireforge scenes export', () => {
+  it('says what comes first where nothing can be exported yet', async () => {
+    const gate = { lanes: [LANE], acceptance: [VISUAL] };
+    const at = await makeEngineProject(dir(), { config: { gate } });
+    const exported = (): Promise<CliResult> =>
+      cli(at, 'scenes', 'export', 'verified', '--to', join(dir(), 'out'));
+    expect((await exported()).stderr).toContain('hint: Run "git init"');
+    await initRepo(at.root);
+    expect((await exported()).stderr).toContain('hint: Run "fireforge gate"');
   });
 });

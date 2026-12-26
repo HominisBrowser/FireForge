@@ -6,11 +6,10 @@ import { writeTree } from '../../testing/temp.js';
 import { useTempDir } from '../../testing/temp.js';
 import type { Finding } from '../rule.js';
 
-const ranges = [{ from: 1, to: 899, category: 'ui' }];
 const rules = ['upstream-allowlist', 'add-only', 'scope', 'policy-document-missing'];
 
 function policy(fields: Record<string, unknown>): Record<string, unknown> {
-  return { patchPolicy: { ranges, addOnlyMarker: 'mine', ...fields } };
+  return { patchPolicy: { addOnlyMarker: 'mine', ...fields } };
 }
 
 const allowlist = [
@@ -48,8 +47,6 @@ describe('upstream-allowlist', () => {
   it('holds an exception to the files its entry lists, and to a list that is current', async () => {
     const reservedRanges = [
       {
-        from: 900,
-        to: 999,
         allowed: [
           {
             filename: '900-x.patch',
@@ -77,8 +74,6 @@ describe('upstream-allowlist', () => {
   it('audits an exception whose group no longer changes any upstream file', async () => {
     const reservedRanges = [
       {
-        from: 900,
-        to: 999,
         allowed: [{ filename: '900-x.patch', files: ['dom/old.cpp'], adr: 'adr.md' }],
       },
     ];
@@ -141,8 +136,6 @@ describe('policy-document-missing', () => {
     await writeTree(dir(), { 'docs/adr.md': '# ADR\n' });
     const reservedRanges = [
       {
-        from: 900,
-        to: 999,
         allowed: [{ filename: '900-x.patch', adr: 'docs/adr.md', documentation: 'docs/gone.md' }],
       },
     ];

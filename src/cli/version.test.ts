@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
 import { escapeRegExp } from '../kernel/text.js';
+import { useTempDir } from '../testing/temp.js';
 import {
   cliVersion,
   formatVersion,
-  isCompatibleProofTool,
+  packageName,
   packageRoot,
   packageVersion,
+  pinnedVersion,
 } from './version.js';
+
+const dir = useTempDir();
 
 describe('version', () => {
   it.each([
@@ -24,6 +28,36 @@ describe('version', () => {
     ],
   ])('formats %j', (identity, expected) => {
     expect(formatVersion('1.2.3', identity)).toBe(expected);
+  });
+
+  it('reads the version a project asks for from its lockfile, else from an exact dependency', async () => {
+    const name = await packageName();
+    const lock = (entry: object): Promise<void> =>
+      writeFile(
+        join(dir(), 'package-lock.json'),
+        JSON.stringify({
+          lockfileVersion: 3,
+          packages: { '': {}, [`node_modules/${name}`]: entry },
+        })
+      );
+    const manifest = (asked: string): Promise<void> =>
+      writeFile(
+        join(dir(), 'package.json'),
+        JSON.stringify({ name: 'fork', devDependencies: { [name]: asked } })
+      );
+    expect(await pinnedVersion(dir())).toBeUndefined();
+    for (const [asked, version] of [
+      ['1.2.3', '1.2.3'],
+      ['^1.2.3', undefined],
+      ['file:../fireforge', undefined],
+    ] as const) {
+      await manifest(asked);
+      expect(await pinnedVersion(dir())).toBe(version);
+    }
+    await lock({ version: '1.2.4' });
+    expect(await pinnedVersion(dir())).toBe('1.2.4');
+    await lock({ resolved: '../fireforge', link: true });
+    expect(await pinnedVersion(dir())).toBeUndefined();
   });
 
   it('finds the package this code belongs to', async () => {
@@ -39,18 +73,5 @@ describe('version', () => {
         `^${escapeRegExp(manifest.version)}(\\+g[0-9a-f]{12}(\\.dirty(\\.[0-9a-f]{8})?)?)?$`
       )
     );
-  });
-
-  it('accepts clean 0.64.x proof tool tags under semantics version 1 and rejects dirty or others', () => {
-    expect(isCompatibleProofTool('1', '1')).toBe(true);
-    expect(isCompatibleProofTool('0.64.0', '1')).toBe(true);
-    expect(isCompatibleProofTool('0.64.0+g6572fd861327', '1')).toBe(true);
-    expect(isCompatibleProofTool('0.64.3+gabcdef012345', '1')).toBe(true);
-    expect(isCompatibleProofTool('0.64.0+g6572fd861327.dirty', '1')).toBe(false);
-    expect(isCompatibleProofTool('0.64.0+g6572fd861327.dirty.12345678', '1')).toBe(false);
-    expect(isCompatibleProofTool('0.63.0', '1')).toBe(false);
-    expect(isCompatibleProofTool('0.64.0', '2')).toBe(false);
-    expect(isCompatibleProofTool('0.64.0', '1+gabcdef012345.dirty.12345678')).toBe(false);
-    expect(isCompatibleProofTool(undefined, '1')).toBe(false);
   });
 });

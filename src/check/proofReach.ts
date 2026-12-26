@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * Which changed paths are inputs of a control (`proofs.ts`): what its
- * regular test reaches through the manifests of its directory and the
- * scripts it loads, what the components its diff patches reach, and, where
- * that cannot be bounded, every file beside the test.
+ * regular test reaches through the manifests of its directory, those above
+ * that list it and the scripts it loads, what the components its diff patches
+ * reach, and, where that cannot be bounded, every file beside the test.
  */
 import { basename, posix as posixPath } from 'node:path';
 
 import { listTree } from '../git/objects.js';
 import { hash } from '../kernel/hash.js';
+import { resolveManifestPath } from '../mozbuild/paths.js';
+import { installedPaths, listTests } from '../mozbuild/testManifest.js';
 import { fragmentIncludes } from '../syntax/fragments.js';
 import {
+  add,
   asText,
   blobsAt,
-  type CausedChange,
   componentsDir,
   type Context,
   filesAt,
   type InputCause,
+  type InputChange,
   type Inputs,
   inRepository,
   landing,
@@ -27,14 +30,13 @@ import {
   type ScriptReading,
   type Side,
   type TestPlace,
-  type Unbounded,
   under,
 } from './proofContext.js';
+import { heldFiles } from './proofMapping.js';
 import { matters } from './proofMatters.js';
 import {
   installedBy,
   installedFrom,
-  isManifestName,
   isTestFile,
   namesFile,
   withoutHeaders,
@@ -43,7 +45,6 @@ import {
   harnessPaths,
   isScript,
   type Load,
-  manifestInstalls,
   manifestShare,
   namesAFile,
   readScript,
@@ -56,33 +57,49 @@ import {
 const alone = (place: TestPlace, path: string): boolean =>
   place.test !== undefined && path.startsWith(`${place.directory}/`);
 
-/** Which input a changed path is when it counts whatever it holds; undefined when its content decides. */
-function whole(inputs: Inputs, path: string): InputCause | undefined {
+/** The files and test manifests a tree holds below the roots of a control, read once per judgement. */
+function heldIn(context: Context, { roots }: Inputs, tree: string): ReturnType<typeof heldFiles> {
+  const key = [tree, ...roots.flatMap(({ directory, engine }) => [directory, engine])].join('\0');
+  const known = context.held.get(key);
+  if (known !== undefined) return known;
+  const reading = heldFiles(context.repository ?? context.project.root, tree, roots);
+  context.held.set(key, reading);
+  return reading;
+}
+
+/** What a changed path is to the control when it counts whatever it holds; undefined when its content decides. */
+function whole(inputs: Inputs, held: ReadonlySet<string>, path: string): InputCause | undefined {
   const file = inputs.files.get(path);
   if (file !== undefined) return file;
   for (const [directory, cause] of inputs.directories) if (under([directory], path)) return cause;
-  return isManifestName(path) && inputs.manifestDirectories.includes(posixPath.dirname(path))
-    ? 'manifest-above'
+  return held.has(path) && inputs.manifestDirectories.includes(posixPath.dirname(path))
+    ? 'other'
     : undefined;
 }
 
-/** A directory of one tree, read once per judgement. */
-function listingAt(context: Context, tree: string, directory: string): Promise<Listing> {
-  const key = `${tree}\0${directory}`;
+/** A directory of one tree, read once per judgement; `ahead` reads the texts of its scripts and tests with it. */
+function listingAt(
+  context: Context,
+  inputs: Inputs,
+  tree: string,
+  directory: string,
+  ahead = true
+): Promise<Listing> {
+  const key = `${tree}\0${directory}\0${ahead ? 'texts' : 'manifests'}`;
   const known = context.listings.get(key);
   if (known !== undefined) return known;
-  const repository = context.repository ?? context.project.root;
   const reading = (async (): Promise<Listing> => {
-    const entries = await listTree(repository, tree, { paths: [directory] });
-    const files = entries
-      .filter((entry) => entry.type === 'blob' && entry.path.startsWith(`${directory}/`))
-      .map((entry) => entry.path);
-    const manifests = files.filter((path) => isManifestName(path));
+    const held = await heldIn(context, inputs, tree);
+    const files = [...held.files].filter((path) => path.startsWith(`${directory}/`));
+    const manifests = files.filter((path) => held.manifests.has(path));
     // The texts a judgement of this directory reads, in one read.
     const blobs = await blobsAt(
       context,
       tree,
-      files.filter((path) => isManifestName(path) || isScript(path) || isTestFile(basename(path)))
+      files.filter(
+        (path) =>
+          held.manifests.has(path) || (ahead && (isScript(path) || isTestFile(basename(path))))
+      )
     );
     return {
       files,
@@ -98,15 +115,44 @@ function listingAt(context: Context, tree: string, directory: string): Promise<L
   return reading;
 }
 
-async function sideAt(context: Context, tree: string, place: TestPlace): Promise<Side> {
-  const { files, manifests } = await listingAt(context, tree, place.directory);
+/** The manifests above a place that list its test, or without one a test below its directory. */
+async function manifestsAbove(
+  context: Context,
+  inputs: Inputs,
+  tree: string,
+  { root, directory, test }: TestPlace
+): Promise<[string, string | null][]> {
+  if (directory === root) return [];
+  const { manifests } = await listingAt(context, inputs, tree, root, false);
+  return [...manifests].filter(
+    ([path, text]) =>
+      directory.startsWith(`${posixPath.dirname(path)}/`) &&
+      (text === null ||
+        listTests(path, text).some((listed) =>
+          test === undefined ? listed.startsWith(`${directory}/`) : listed === test
+        ))
+  );
+}
+
+/** The engine path of a manifest that applies to a place, below its directory or above it. */
+const engineOf = (place: TestPlace, manifest: string): string =>
+  posixPath.join(place.engine, posixPath.relative(place.directory, manifest));
+
+async function sideAt(
+  context: Context,
+  inputs: Inputs,
+  tree: string,
+  place: TestPlace
+): Promise<Side> {
+  const { files, manifests } = await listingAt(context, inputs, tree, place.directory);
+  const above = await manifestsAbove(context, inputs, tree, place);
   const bytes =
     place.test === undefined
       ? undefined
       : (await blobsAt(context, tree, [place.test])).get(place.test);
   return {
     files,
-    manifests,
+    manifests: new Map([...manifests, ...above]),
     test: bytes === undefined ? undefined : asText(bytes),
   };
 }
@@ -114,6 +160,7 @@ async function sideAt(context: Context, tree: string, place: TestPlace): Promise
 /** A place on a proof's tree and on the gated one; undefined when git could not read it. */
 function sidesOf(
   context: Context,
+  inputs: Inputs,
   trees: { proof: string; head: string },
   place: TestPlace
 ): Promise<[Side, Side] | undefined> {
@@ -121,8 +168,8 @@ function sidesOf(
   const known = context.places.get(key);
   if (known !== undefined) return known;
   const reading = Promise.all([
-    sideAt(context, trees.proof, place),
-    sideAt(context, trees.head, place),
+    sideAt(context, inputs, trees.proof, place),
+    sideAt(context, inputs, trees.head, place),
   ]).then(
     ([before, after]): [Side, Side] => [before, after],
     () => undefined
@@ -146,7 +193,7 @@ async function reachOf(
   trees: { proof: string; head: string },
   place: TestPlace
 ): Promise<Reach | undefined> {
-  const sides = await sidesOf(context, trees, place);
+  const sides = await sidesOf(context, inputs, trees, place);
   if (sides === undefined) return undefined;
   const manifests = sides.flatMap((side) => [...side.manifests]);
   // A test that cannot be read as text, or is on neither tree, or a manifest that is not text: nothing says what it names.
@@ -165,10 +212,7 @@ async function reachOf(
       everything = true;
       continue;
     }
-    const manifest =
-      place.engine === ''
-        ? path.slice(place.directory.length + 1)
-        : `${place.engine}${path.slice(place.directory.length)}`;
+    const manifest = engineOf(place, path);
     const installed = installedBy(manifest, text);
     everything ||= installed.everything;
     for (const prefix of installed.prefixes) {
@@ -188,36 +232,33 @@ async function reachOf(
   };
 }
 
-const unbounded = (fallback: string): Unbounded => ({ fallback });
-
 /** A name that carries a scheme is an address of the built application, not a file beside the test. */
 const SCHEME = /^[a-z][\w+.-]*:/i;
 
 /**
  * What a regular test reaches on two trees, or undefined when that cannot be
- * bounded: the parts of the directory's manifests that apply to it (the keys
- * before the first table, `[DEFAULT]`, every `include:` table and its own),
- * what those parts install, and the scripts it loads: `head.js` of its
- * directory, the `head` entries of those parts, and what it and each of
- * these load with `loadSubScript`, followed while each load's name can be
- * placed. A file of the directory that the test or one of those scripts
- * names counts as well. Undefined when the test or a manifest or a loaded
+ * bounded: the parts that apply to it of the manifests of its directory and
+ * of those above that list it (the keys before the first table, `[DEFAULT]`,
+ * every `include:` table and its own), what those parts install, and the
+ * scripts it loads: `head.js` of its directory, the `head` entries of those
+ * parts, and what it and each of these load with `loadSubScript`, followed
+ * while each load's name can be placed. A file of the directory that the test
+ * or one of those scripts names counts as well. Undefined when the test or a manifest or a loaded
  * script is no text, a script does not parse, a manifest value was not
  * read, a load's name is assembled at run time or names no file that is
- * there, or no manifest of the directory lists the test.
+ * there, or no manifest of the directory or above lists the test.
  */
 async function narrowReach(
   context: Context,
   inputs: Inputs,
   trees: { proof: string; head: string },
   place: TestPlace & { test: string }
-): Promise<Narrow | Unbounded> {
-  const sides = await sidesOf(context, trees, place);
-  if (sides === undefined) return unbounded('unread-tree');
-  if (sides.some((side) => side.test === null)) return unbounded('test-not-text');
-  if (sides.every((side) => side.test === undefined)) return unbounded('test-missing');
+): Promise<Narrow | undefined> {
+  const sides = await sidesOf(context, inputs, trees, place);
+  if (sides === undefined || sides.some((side) => side.test === null)) return undefined;
+  if (sides.every((side) => side.test === undefined)) return undefined;
   const shared = manifestReach(inputs, sides, place);
-  if ('fallback' in shared) return shared;
+  if (shared === undefined) return undefined;
   const files = new Set([...sides.flatMap((side) => side.files), ...shared.sharedSupportFiles]);
   const head = `${place.directory}/head.js`;
   const scripts = [place.test, ...(files.has(head) ? [head] : []), ...shared.heads];
@@ -228,15 +269,16 @@ async function narrowReach(
     { files, beside, roots: inputs.roots, place },
     scripts
   );
-  if ('fallback' in counted) return counted;
+  if (counted === undefined) return undefined;
   return { files: counted, prefixes: shared.prefixes, manifests: shared.manifests };
 }
 
 /**
- * What the manifests of a test's directory give it on two trees: where what
- * they install for it lies, which manifests differ in the part that applies
- * to it, and the heads they name. Undefined when a manifest is no text or
- * does not read, an installed path cannot be placed, or none lists the test.
+ * What the manifests of a test's directory and above give it on two trees:
+ * where what they install for it lies, which manifests differ in the part
+ * that applies to it, and the heads they name. Undefined when a manifest is
+ * no text or does not read, an installed path cannot be placed, or none lists
+ * the test.
  */
 function manifestReach(
   inputs: Inputs,
@@ -249,33 +291,28 @@ function manifestReach(
       manifests: Narrow['manifests'];
       heads: string[];
     }
-  | Unbounded {
-  const { test, directory } = place;
+  | undefined {
+  const { test } = place;
   const prefixes = new Set<string>();
   const sharedSupportFiles = new Set<string>();
-  const manifests: Narrow['manifests'] = new Map();
+  const manifests: Narrow['manifests'] = new Set();
   const heads: string[] = [];
   let listed = false;
   for (const path of new Set(sides.flatMap((side) => [...side.manifests.keys()]))) {
     const texts = sides.map((side) => side.manifests.get(path));
-    if (texts.some((text) => text === null)) return unbounded('manifest-not-text');
+    if (texts.some((text) => text === null)) return undefined;
     const both = texts.map((text) =>
       typeof text === 'string' ? manifestShare(path, text, test) : undefined
     );
     const shares = both.flatMap((share) => (share === undefined ? [] : [share]));
-    if (shares.some((share) => share.unread)) return unbounded('manifest-unread');
-    if (both[0]?.projection !== both[1]?.projection) {
-      manifests.set(path, both[0]?.shared === both[1]?.shared ? 'manifest-own' : 'manifest-shared');
-    }
-    const engine =
-      place.engine === ''
-        ? path.slice(directory.length + 1)
-        : `${place.engine}${path.slice(directory.length)}`;
+    if (shares.some((share) => share.unread)) return undefined;
+    if (both[0]?.projection !== both[1]?.projection) manifests.add(path);
+    const engine = engineOf(place, path);
     for (const share of shares.filter((one) => one.projection !== undefined)) {
       listed = true;
       const installed = installedFrom(engine, share.installed, false);
-      if (installed.everything) return unbounded('install-unplaced');
-      if (share.heads.some((one) => /[*?[\]{}@]/.test(one))) return unbounded('head-glob');
+      if (installed.everything) return undefined;
+      if (share.heads.some((one) => /[*?[\]{}@]/.test(one))) return undefined;
       for (const prefix of installed.prefixes) {
         for (const root of inputs.roots) {
           const found = landing(root, prefix === '' ? '.' : prefix);
@@ -283,7 +320,7 @@ function manifestReach(
         }
       }
       const optional = installedFrom(engine, share.sharedSupport, false);
-      if (optional.everything) return unbounded('install-unplaced');
+      if (optional.everything) return undefined;
       for (const file of optional.prefixes) {
         for (const repoPath of filesAt(inputs.roots, file)) sharedSupportFiles.add(repoPath);
       }
@@ -299,11 +336,8 @@ function manifestReach(
         manifests,
         heads,
       }
-    : unbounded('test-not-listed');
+    : undefined;
 }
-
-/** Characters that make a written path a pattern rather than one file. */
-const PATTERN = /[*?[\]{}@]/;
 
 /**
  * The files the manifests of a test's directory install beside its tests
@@ -323,16 +357,11 @@ function installedBeside(
   const beside = new Map<string, string[]>();
   for (const [path, text] of sides.flatMap((side) => [...side.manifests])) {
     if (text === null) continue;
-    const manifest =
-      place.engine === ''
-        ? path.slice(place.directory.length + 1)
-        : `${place.engine}${path.slice(place.directory.length)}`;
-    for (const written of manifestInstalls(manifest, text)) {
-      if (written.startsWith('!') || PATTERN.test(written)) continue;
-      const engine = written.startsWith('/')
-        ? posixPath.normalize(written.replace(/^\/+/, ''))
-        : posixPath.normalize(posixPath.join(posixPath.dirname(manifest), written));
-      if (engine === '..' || engine.startsWith('../')) continue;
+    const manifest = engineOf(place, path);
+    for (const written of installedPaths(manifest, text).paths) {
+      if (written.startsWith('!')) continue;
+      const engine = resolveManifestPath(manifest, written)?.exact;
+      if (engine === undefined) continue;
       const name = posixPath.basename(engine);
       const files = filesAt(inputs.roots, engine);
       beside.set(name, [...new Set([...(beside.get(name) ?? []), ...files])]);
@@ -356,13 +385,13 @@ interface LoadPlace {
  * application (another scheme) is product code, which no proof follows.
  * Undefined when the name cannot be placed.
  */
-function placed(load: Load, where: LoadPlace): string[] | Unbounded {
-  if (load.kind === 'unknown') return unbounded('load-computed');
+function placed(load: Load, where: LoadPlace): string[] | undefined {
+  if (load.kind === 'unknown') return undefined;
   if (load.kind === 'exact' && SCHEME.test(load.value)) {
     return harnessPaths(load.value).flatMap((engine) => filesAt(where.roots, engine));
   }
   const tail = posixPath.normalize(load.value).replace(/^(?:\.\/)+/, '');
-  if (!namesAFile(tail) || tail.startsWith('../')) return unbounded(`load-${load.kind}-unplaced`);
+  if (!namesAFile(tail) || tail.startsWith('../')) return undefined;
   const { directory } = where.place;
   const found = [
     ...[...where.files].filter(
@@ -370,7 +399,7 @@ function placed(load: Load, where: LoadPlace): string[] | Unbounded {
     ),
     ...(where.beside.get(tail) ?? []),
   ];
-  return found.length === 0 ? unbounded(`load-${load.kind}-missing`) : found;
+  return found.length === 0 ? undefined : found;
 }
 
 /** A script text read once per judgement; undefined for one that does not parse. */
@@ -419,9 +448,7 @@ async function scanTransitiveFixtures(
   alreadyLoaded: ReadonlySet<string>
 ): Promise<void> {
   const scanned = new Set<string>(alreadyLoaded);
-  let queue = [...counted.keys()].filter(
-    (path) => !scanned.has(path) && SCANNABLE_FIXTURE.test(path)
-  );
+  let queue = [...counted].filter((path) => !scanned.has(path) && SCANNABLE_FIXTURE.test(path));
   while (queue.length > 0) {
     const batch = queue.filter((path) => !scanned.has(path));
     for (const path of batch) scanned.add(path);
@@ -436,14 +463,14 @@ async function scanTransitiveFixtures(
         if (text === null) continue;
         for (const candidate of where.files) {
           if (!counted.has(candidate) && namesFile(text, basename(candidate))) {
-            counted.set(candidate, 'named');
+            counted.add(candidate);
             if (SCANNABLE_FIXTURE.test(candidate)) discovered.push(candidate);
           }
         }
         for (const engine of harnessPaths(text)) {
           for (const candidate of filesAt(where.roots, engine)) {
             if (!counted.has(candidate)) {
-              counted.set(candidate, 'named');
+              counted.add(candidate);
               if (SCANNABLE_FIXTURE.test(candidate)) discovered.push(candidate);
             }
           }
@@ -466,11 +493,8 @@ async function loadReach(
   trees: { proof: string; head: string },
   where: LoadPlace,
   scripts: readonly string[]
-): Promise<Narrow['files'] | Unbounded> {
-  const counted: Narrow['files'] = new Map();
-  const name = (file: string): void => {
-    if (!counted.has(file)) counted.set(file, 'named');
-  };
+): Promise<Narrow['files'] | undefined> {
+  const counted: Narrow['files'] = new Set();
   // Cache by directory and exact file-set digest so multi-manifest directories never alias.
   const filesDigest = hash([...where.files].sort().join('\0')).slice(0, 16);
   const listed = `${trees.proof}\0${trees.head}\0${where.place.directory}\0${filesDigest}`;
@@ -481,7 +505,7 @@ async function loadReach(
       for (const engine of harnessPaths(text)) found.push(...filesAt(where.roots, engine));
       reading.named.set(listed, found);
     }
-    for (const file of found) name(file);
+    for (const file of found) counted.add(file);
   };
   const seen = new Set<string>();
   // The strings top-level constants of the scripts read so far bind; null for a name bound to different strings.
@@ -492,12 +516,12 @@ async function loadReach(
     const texts = (
       await Promise.all([trees.proof, trees.head].map((tree) => blobsAt(context, tree, fresh)))
     ).flatMap((blobs) => [...blobs].flatMap(([, bytes]) => (bytes === undefined ? [] : [bytes])));
-    for (const path of fresh) counted.set(path, 'loaded');
+    for (const path of fresh) counted.add(path);
     const next: string[] = [];
     const read: string[] = [];
     for (const bytes of texts) {
       const text = asText(bytes);
-      if (text === null) return unbounded('script-not-text');
+      if (text === null) return undefined;
       read.push(text);
     }
     // A script loaded into the same scope as another may use its constants, whichever of the round declares them.
@@ -516,11 +540,11 @@ async function loadReach(
       const reading = readingOf(context, text);
       const loads =
         reading && yielded(reading.loads, reading, known, (script) => scriptLoads(script, known));
-      if (reading === undefined || loads === undefined) return unbounded('script-parse');
+      if (reading === undefined || loads === undefined) return undefined;
       named(reading, text);
       for (const load of loads) {
         const files = placed(load, where);
-        if ('fallback' in files) return files;
+        if (files === undefined) return undefined;
         next.push(...files);
       }
     }
@@ -530,17 +554,17 @@ async function loadReach(
   return counted;
 }
 
-/** What a place reaches, cached by proof tree, directory and test. */
+/** What a place reaches, cached by proof tree, directory and test; undefined when it cannot be bounded. */
 function narrowOf(
   context: Context,
   inputs: Inputs,
   trees: { proof: string; head: string },
   place: TestPlace & { test: string }
-): Promise<Narrow | Unbounded> {
+): Promise<Narrow | undefined> {
   const key = `${trees.proof}\0${place.directory}\0${place.test}`;
   const known = context.reaches.get(key);
   if (known !== undefined) return known;
-  const reading = narrowReach(context, inputs, trees, place).catch(() => unbounded('error'));
+  const reading = narrowReach(context, inputs, trees, place).catch(() => undefined);
   context.reaches.set(key, reading);
   return reading;
 }
@@ -615,33 +639,26 @@ function componentsReached(
   return reading;
 }
 
-/** Which input a changed path is for one place, if any, or undefined when the place cannot be read at all. */
+/** Whether a changed path is an input at one place; undefined when the place cannot be read at all. */
 async function countsAt(
   context: Context,
   inputs: Inputs,
   trees: { proof: string; head: string },
   place: TestPlace
-): Promise<((path: string) => InputCause | undefined) | undefined> {
+): Promise<((path: string) => boolean) | undefined> {
   const { test } = place;
-  let wide: InputCause = 'directory';
-  if (test !== undefined && context.rule === 'loads') {
-    const narrow = await narrowOf(context, inputs, trees, { ...place, test });
-    if (!('fallback' in narrow)) {
-      return (path) =>
-        narrow.files.get(path) ??
-        narrow.manifests.get(path) ??
-        (under(narrow.prefixes, path) ? 'support' : undefined);
-    }
-    wide = `fallback:${narrow.fallback}`;
+  const narrow =
+    test === undefined ? undefined : await narrowOf(context, inputs, trees, { ...place, test });
+  if (narrow !== undefined) {
+    return (path) =>
+      narrow.files.has(path) || narrow.manifests.has(path) || under(narrow.prefixes, path);
   }
   // What cannot be bounded counts as the directory does: every file beside the test but another test it does not name.
   const reach = await reachOf(context, inputs, trees, place);
   if (reach === undefined) return undefined;
   return (path) =>
     (alone(place, path) && (!isTestFile(basename(path)) || reach.names(path))) ||
-    under(reach.prefixes, path)
-      ? wide
-      : undefined;
+    under(reach.prefixes, path);
 }
 
 /** The changed paths that count for a control, in the order of `changed`. */
@@ -650,15 +667,21 @@ export async function countedInputs(
   inputs: Inputs,
   trees: { proof: string; head: string },
   changed: readonly string[]
-): Promise<CausedChange[]> {
-  const open = changed.filter((path) => whole(inputs, path) === undefined);
+): Promise<InputChange[]> {
+  // A tree git cannot read adds none: its places cannot be read either, and count with their whole root.
+  const manifests = new Set<string>();
+  for (const tree of [trees.proof, trees.head]) {
+    const held = await heldIn(context, inputs, tree).catch(() => undefined);
+    for (const path of held?.manifests ?? []) manifests.add(path);
+  }
+  const open = changed.filter((path) => whole(inputs, manifests, path) === undefined);
   const reached = new Map<string, InputCause>();
   const components = inRepository(context, componentsDir(context.project));
   if (inputs.components.size > 0 && open.some((path) => under([components], path))) {
     const reach = await componentsReached(context, inputs, trees);
     for (const path of open) {
       if (reach === undefined ? under([components], path) : under(reach, path)) {
-        reached.set(path, reach === undefined ? 'components-all' : 'component');
+        reached.set(path, reach === undefined ? 'components-all' : 'other');
       }
     }
   }
@@ -668,29 +691,18 @@ export async function countedInputs(
       const counts = await countsAt(context, inputs, trees, place);
       for (const path of open) {
         // A place that cannot be read: whatever lies in its root could be an input.
-        const cause =
-          counts === undefined
-            ? under([place.root], path)
-              ? 'fallback:unread-place'
-              : undefined
-            : counts(path);
-        if (cause !== undefined && !reached.has(path)) reached.set(path, cause);
+        const counted = counts === undefined ? under([place.root], path) : counts(path);
+        if (counted) add(reached, path, 'other');
       }
     }
   }
-  const counted: CausedChange[] = [];
+  const counted: InputChange[] = [];
   for (const path of changed) {
-    const cause = whole(inputs, path) ?? reached.get(path);
+    const cause = whole(inputs, manifests, path) ?? reached.get(path);
     if (cause === undefined) continue;
-    // The narrower rule reads some inputs for whether their change can reach the test at all.
+    // Some inputs are read for whether their change can reach the test at all.
     const reach = (): Promise<string[] | undefined> => componentsReached(context, inputs, trees);
-    if (
-      context.rule === 'loads' &&
-      !(await matters(context, inputs, trees, { path, cause }, reach))
-    ) {
-      continue;
-    }
-    counted.push({ path, cause });
+    if (await matters(context, inputs, trees, { path, cause }, reach)) counted.push({ path });
   }
   return counted;
 }

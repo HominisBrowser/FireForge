@@ -11,6 +11,7 @@ import { toError } from '../kernel/errors.js';
 import { appendText, ensureDir, listDir, pathInfo, remove, writeFile } from '../kernel/fs.js';
 import { hash, randomId } from '../kernel/hash.js';
 import { warn } from '../kernel/log.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
 import { HOUR_MS, removable } from '../kernel/retention.js';
 import { s } from '../kernel/schema.js';
 import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
@@ -18,18 +19,22 @@ import { isRunLive, reapLeftovers } from './host.js';
 import { pruneOverlays } from './overlay.js';
 import type { TestPlan } from './plan.js';
 
+/** The engine tree a run in the workspace tests: what the engine holds, or what a test copy was made from. */
+export async function engineTree(workspace: Workspace): Promise<string> {
+  return workspace.copy?.tree ?? (await captureWorktree(workspace.engineDir));
+}
+
 /** Reaps leftovers/overlays (unless skipped) and returns the clean starting engine tree hash. */
 export async function prepareHostAndTree(
   workspace: Workspace,
-  options: { skipLeftovers?: boolean; knownEngineTree?: string }
+  options: { skipLeftovers?: boolean; knownEngineTree?: string | undefined }
 ): Promise<{ reaped: number; tree: string }> {
   let reaped = 0;
   if (options.skipLeftovers !== true) {
     reaped = await reapLeftovers({ engineDir: workspace.engineDir, objDir: workspace.objDir });
     await pruneOverlays(workspace);
   }
-  const tree = options.knownEngineTree ?? (await captureWorktree(workspace.engineDir));
-  return { reaped, tree };
+  return { reaped, tree: options.knownEngineTree ?? (await engineTree(workspace)) };
 }
 
 /** Detects whether the engine tree moved during a test run. */
@@ -37,19 +42,31 @@ export async function detectEngineMove(
   workspace: Workspace,
   tree: string
 ): Promise<string[] | undefined> {
-  const after = await captureWorktree(workspace.engineDir);
+  const after = await engineTree(workspace);
   return after === tree ? undefined : changedPaths(workspace.engineDir, tree, after);
 }
 
-/** The run's directory under the workspace state, after pruning older runs. */
+/** The process a run directory is named after. */
+const RUN_OWNER = /^\d{8}T\d{6}-(\d+)-/;
+
+/** Whether the run a directory belongs to is still at work, in this process or in another. */
+function isAtWork(name: string): boolean {
+  const pid = Number(RUN_OWNER.exec(name)?.[1] ?? process.pid);
+  return pid === process.pid ? isRunLive(name) : isProcessAlive(pid);
+}
+
+/**
+ * The run's directory under the workspace state, after pruning older runs.
+ * Runs from test copies share the one of their checkout, so its name says
+ * whose it is and none goes while its run is at work.
+ */
 export async function openRunDirectory(workspace: Workspace): Promise<{ dir: string; id: string }> {
   const root = join(workspace.stateDir, 'test-runs');
-  const id = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '')}-${randomId().slice(0, 8)}`;
+  const id = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '')}-${process.pid}-${randomId().slice(0, 8)}`;
   const { keepTestRuns, keepRunsHours } = await readHostConfig(workspace.project.host);
   const previous = await Promise.all(
     (await listDir(root))
-      // A run of this process that is still at work beside this one keeps its directory.
-      .filter((entry) => entry.kind === 'directory' && !isRunLive(entry.name))
+      .filter((entry) => entry.kind === 'directory' && !isAtWork(entry.name))
       .map(async (entry) => ({
         name: entry.name,
         mtimeMs: (await pathInfo(join(root, entry.name)))?.mtimeMs,
@@ -152,7 +169,7 @@ export function planKey(plan: TestPlan): string {
       profileFiles: plan.profileFiles ?? [],
       env: Object.entries(plan.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
       validate: plan.validate ?? null,
-      // Absent for a plan that is not split, whose key is then what it always was.
+      // Absent for a plan that is not split.
       chunks: plan.chunks?.map((chunk) => ({
         dispatches: chunk.dispatches.length,
         env: Object.entries(chunk.env ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
@@ -181,6 +198,7 @@ const lastGreenSection = defineStateSection(
 
 /** The build a run tests: the time the workspace's last build was recorded. */
 export async function buildIdentity(workspace: Workspace): Promise<string> {
+  if (workspace.copy !== undefined) return workspace.copy.build;
   // A build that did not end successfully leaves output no recorded build speaks for.
   if ((await interruptedBuild(workspace)) !== undefined) return 'interrupted';
   return (await readBuildBaseline(workspace))?.builtAt ?? 'unbuilt';
@@ -214,7 +232,7 @@ export async function isRecordedGreen(
   }
   return (
     recorded.build === (await buildIdentity(workspace)) &&
-    recorded.tree === (tree ?? (await captureWorktree(workspace.engineDir)))
+    recorded.tree === (tree ?? (await engineTree(workspace)))
   );
 }
 

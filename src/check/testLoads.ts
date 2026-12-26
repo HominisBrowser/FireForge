@@ -13,9 +13,14 @@ import { posix } from 'node:path';
 
 import type * as estree from 'estree';
 
-import { escapeRegExp } from '../kernel/text.js';
-import { FILE_KEYS, parseTestManifest, type TestManifest } from '../mozbuild/testManifest.js';
-import { isStringLiteral, parseEither, walkJs } from '../syntax/js.js';
+import {
+  FILE_KEYS,
+  NO_PATHS,
+  parseTestManifest,
+  pathsIn,
+  type TestManifest,
+} from '../mozbuild/testManifest.js';
+import { isStringLiteral, parseEither, patternNames, walkJs } from '../syntax/js.js';
 
 /** What of one test manifest applies to one test. */
 export interface ManifestShare {
@@ -26,12 +31,6 @@ export interface ManifestShare {
    * lists the test nor includes another manifest, so nothing in it applies.
    */
   projection: string | undefined;
-  /**
-   * The lines of the parts every test of the manifest shares: the keys before
-   * the first table, `[DEFAULT]` and the `include:` tables. Undefined when the
-   * manifest is not read whole.
-   */
-  shared: string | undefined;
   /** The `support-files`, `head` and `tail` entries that apply unconditionally to the test, as written. */
   installed: string[];
   /** Concrete single-file `support-files` entries declared in `[DEFAULT]` / preamble (counted only when referenced by the test or its loaded scripts). */
@@ -46,9 +45,6 @@ export interface ManifestShare {
    */
   unread: boolean;
 }
-
-/** What a `support-files`, `head` or `tail` value may hold and still name no path. */
-const NO_PATHS = /^(?:\[\s*\])?\s*(?:#.*)?$/;
 
 /** Whether every line of a parsed manifest was read as a table header, a key, a comment or a blank. */
 function readWhole(parsed: TestManifest): boolean {
@@ -81,7 +77,6 @@ export function manifestShare(manifest: string, text: string, test: string): Man
   if (!readWhole(parsed)) {
     return {
       projection: text,
-      shared: undefined,
       installed: [],
       sharedSupport: [],
       heads: [],
@@ -98,21 +93,18 @@ export function manifestShare(manifest: string, text: string, test: string): Man
       section.kind === 'include' ||
       ownTable(section.name)
   );
-  const linesOf = (chosen: typeof sections): string =>
-    chosen
-      .flatMap((section) =>
-        parsed.lines
-          .slice(Math.max(section.line, 0), section.end)
-          .map((line) => line.text.trimEnd())
-          .filter((line) => line.trim() !== '' && !line.trimStart().startsWith('#'))
-      )
-      .join('\n');
-  const shared = linesOf(sections.filter((section) => section.kind !== 'test'));
+  const projection = sections
+    .flatMap((section) =>
+      parsed.lines
+        .slice(Math.max(section.line, 0), section.end)
+        .map((line) => line.text.trimEnd())
+        .filter((line) => line.trim() !== '' && !line.trimStart().startsWith('#'))
+    )
+    .join('\n');
   const applies = sections.some((section) => section.kind === 'include' || section.kind === 'test');
   if (!applies) {
     return {
       projection: undefined,
-      shared,
       installed: [],
       sharedSupport: [],
       heads: [],
@@ -128,7 +120,7 @@ export function manifestShare(manifest: string, text: string, test: string): Man
     for (const key of section.keys) {
       if (!FILE_KEYS.some((wanted) => wanted === key.name)) continue;
       if (key.items.length === 0 && !NO_PATHS.test(key.raw.trim())) unread = true;
-      for (const { value } of key.items) {
+      for (const value of key.items.flatMap((item) => pathsIn(item.value))) {
         const concreteDefaultSupport =
           section.kind !== 'test' &&
           key.name === 'support-files' &&
@@ -146,22 +138,7 @@ export function manifestShare(manifest: string, text: string, test: string): Man
       }
     }
   }
-  return { projection: linesOf(sections), shared, installed, sharedSupport, heads, unread };
-}
-
-/**
- * The paths every table of a test manifest names under `support-files`,
- * `head` and `tail`, as written.
- *
- * @param manifest - The manifest's path
- * @param text - The manifest's text
- */
-export function manifestInstalls(manifest: string, text: string): string[] {
-  return parseTestManifest(manifest, text).sections.flatMap((section) =>
-    section.keys.flatMap((key) =>
-      FILE_KEYS.some((wanted) => wanted === key.name) ? key.items.map((item) => item.value) : []
-    )
-  );
+  return { projection, installed, sharedSupport, heads, unread };
 }
 
 /** A script one file loads, as far as its text says. */
@@ -225,27 +202,6 @@ function loadOf(argument: estree.Node | undefined, resolve: Resolve): Load {
     return right.kind === 'unknown' ? right : { kind: 'tail', value: right.value };
   }
   return { kind: 'unknown' };
-}
-
-/** The names a pattern binds. */
-function patternNames(pattern: estree.Node | null | undefined): string[] {
-  if (pattern === null || pattern === undefined) return [];
-  switch (pattern.type) {
-    case 'Identifier':
-      return [pattern.name];
-    case 'AssignmentPattern':
-      return patternNames(pattern.left);
-    case 'RestElement':
-      return patternNames(pattern.argument);
-    case 'ArrayPattern':
-      return pattern.elements.flatMap((element) => patternNames(element));
-    case 'ObjectPattern':
-      return pattern.properties.flatMap((property) =>
-        patternNames(property.type === 'RestElement' ? property : property.value)
-      );
-    default:
-      return [];
-  }
 }
 
 /** A script parsed once, with what its readings under any set of known constants share. */
@@ -432,64 +388,3 @@ export const namesAFile = (value: string): boolean => /[^/]\.[\w]+$/.test(value)
 
 /** Whether a file is a script another may load. */
 export const isScript = (path: string): boolean => /\.m?js$/.test(path);
-
-/** A computed part of a message: anything may stand there. */
-const ANY = '[\\s\\S]*';
-
-/** The pattern a node of a `+` chain or a template contributes, and whether it wrote out any text. */
-function piece(node: estree.Node): { source: string; literal: boolean } {
-  if (isStringLiteral(node))
-    return { source: escapeRegExp(node.value), literal: node.value !== '' };
-  if (node.type === 'TemplateLiteral') {
-    const parts = node.quasis.map((quasi) => escapeRegExp(quasi.value.cooked ?? ''));
-    return {
-      source: parts.join(ANY),
-      literal: node.quasis.some((quasi) => (quasi.value.cooked ?? '') !== ''),
-    };
-  }
-  if (node.type === 'BinaryExpression' && node.operator === '+') {
-    const left = piece(node.left);
-    const right = piece(node.right);
-    return { source: left.source + right.source, literal: left.literal || right.literal };
-  }
-  return { source: ANY, literal: false };
-}
-
-/** The messages a script can write. */
-export interface Messages {
-  /** Each string written out whole: a string literal, or a template literal without expressions. */
-  literals: string[];
-  /** Each message built at run time, as a pattern the whole message matches. */
-  patterns: RegExp[];
-}
-
-/**
- * The messages a script can write: every string it writes out whole, and,
- * as patterns a whole message must match, each template literal with
- * expressions and each chain of `+` that joins written text with computed
- * parts, a computed part matching anything.
- *
- * @param text - The script's text
- * @returns Undefined when the text does not parse as JavaScript
- */
-export function messagesOf(text: string): Messages | undefined {
-  const parsed = parseEither(text);
-  if (parsed === undefined) return undefined;
-  const literals: string[] = [];
-  const patterns: RegExp[] = [];
-  walkJs(parsed.program, (node) => {
-    if (isStringLiteral(node)) literals.push(node.value);
-    if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
-      literals.push(node.quasis[0]?.value.cooked ?? '');
-    }
-    const built =
-      (node.type === 'TemplateLiteral' && node.expressions.length > 0) ||
-      (node.type === 'BinaryExpression' && node.operator === '+');
-    if (!built) return undefined;
-    const { source, literal } = piece(node);
-    if (literal) patterns.push(new RegExp(`^${source}$`));
-    // The written parts of a chain are in its pattern, and stand for no message of their own.
-    return false;
-  });
-  return { literals, patterns };
-}

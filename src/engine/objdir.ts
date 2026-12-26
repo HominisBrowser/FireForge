@@ -1,35 +1,18 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * What an object directory holds: the launchable browser, and where it was
- * configured.
+ * What an object directory holds: the launchable browser, and where it was configured.
  *
- * An object directory belongs to the absolute path it was configured at and
- * is never moved to another. `mach configure` regenerates only its own
- * output (`config.status`, the make backend, the install manifests). What the
- * build generated keeps naming the old source, and the build system has no
- * reason to regenerate any of it:
- *
- *  - `.cargo/config.toml` names the vendored crates of the old source, and
- *    build-script output names the old object directory as a link search
- *    path, so cargo reads and links from the other workspace;
- *  - cargo's dependency records are binary and length-prefixed, and some hold
- *    absolute source paths;
- *  - generated sources embed the paths, some in an escaped spelling a search
- *    for the path does not find (`build/rust/mozbuild/buildconfig.rs` writes
- *    `.` as `\u{2e}`);
- *  - make's dependency files and the install tracking files list old
- *    absolute paths, so staleness is judged by the other workspace's files
- *    for as long as it exists.
- *
- * Rewriting what can be found leaves a build that silently depends on
- * another workspace for the rest, so an object directory found at another
- * path is discarded ({@link discardMovedObjdir}) and the build starts from
+ * An object directory belongs to the absolute path it was configured at and is never moved. `mach
+ * configure` regenerates only its own output. Cargo's records, generated sources, make's dependency
+ * files and the install tracking keep the old absolute paths, some in a spelling a search does not
+ * find, and the build system has no reason to write them again. A moved build would silently depend
+ * on the other workspace, so {@link discardMovedObjdir} removes it and the next build starts from
  * nothing.
  */
 import { join, resolve } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { exists, listDir, readTextIfExists, remove } from '../kernel/fs.js';
+import { exists, listDir, readTextIfExists, realPath, remove } from '../kernel/fs.js';
 import { isRecord, parseJson } from '../kernel/json.js';
 import type { Workspace } from './workspace.js';
 
@@ -81,14 +64,25 @@ export async function requireBuilt(
   );
 }
 
+/**
+ * The Darwin release an object directory was configured on. Configure writes
+ * it into `config/autoconf.mk`, which every object file depends on, so the
+ * first configure after a macOS update compiles everything again.
+ *
+ * @param objDir - The object directory
+ * @returns Undefined on another system, or when it was never configured
+ */
+export async function configuredDarwin(objDir: string): Promise<string | undefined> {
+  const text = await readTextIfExists(join(objDir, 'config', 'autoconf.mk'));
+  return /^HOST_ALIAS = \S+-darwin([\d.]+)$/m.exec(text ?? '')?.[1];
+}
+
 /** The absolute paths an object directory was configured with. */
 export interface ObjdirOrigin {
   /** The source directory, `topsrcdir` in `mozinfo.json`. */
   topsrcdir: string;
   /** The object directory itself as configure saw it, `topobjdir`. */
   topobjdir: string;
-  /** The mozconfig it was configured from, when recorded. */
-  mozconfig?: string;
 }
 
 /**
@@ -107,9 +101,9 @@ async function readObjdirOrigin(objDir: string): Promise<ObjdirOrigin | undefine
     return undefined;
   }
   if (!isRecord(mozinfo)) return undefined;
-  const { topsrcdir, topobjdir, mozconfig } = mozinfo;
+  const { topsrcdir, topobjdir } = mozinfo;
   if (typeof topsrcdir !== 'string' || typeof topobjdir !== 'string') return undefined;
-  return { topsrcdir, topobjdir, ...(typeof mozconfig === 'string' ? { mozconfig } : {}) };
+  return { topsrcdir, topobjdir };
 }
 
 /**
@@ -125,9 +119,20 @@ export async function movedFrom(
   const origin = await readObjdirOrigin(workspace.objDir);
   if (origin === undefined) return undefined;
   const here =
-    resolve(origin.topsrcdir) === resolve(workspace.engineDir) &&
-    resolve(origin.topobjdir) === resolve(workspace.objDir);
+    (await isAt(origin.topsrcdir, workspace.engineDir)) &&
+    (await isAt(origin.topobjdir, workspace.objDir));
   return here ? undefined : origin;
+}
+
+/**
+ * Whether a path configure recorded is `directory`. Configure records the
+ * path with every link resolved, FireForge may have reached it through one.
+ * The recorded path is not resolved in turn: a link left at the old place
+ * would make a directory that moved look unmoved.
+ */
+async function isAt(recorded: string, directory: string): Promise<boolean> {
+  const path = resolve(recorded);
+  return path === resolve(directory) || path === (await realPath(directory));
 }
 
 /**

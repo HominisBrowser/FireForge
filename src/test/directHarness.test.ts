@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { cp } from 'node:fs/promises';
+import { cp, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { hash } from '../kernel/hash.js';
+import { hostPaths } from '../project/project.js';
 import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { resolveDirectHarness } from './directHarness.js';
@@ -95,6 +95,16 @@ describe('resolveDirectHarness', () => {
     expect(xpc?.args).toContain(xpcPath);
     expect(xpc?.args).not.toContain(join(workspace.objDir, 'dist/bin/xpcshell'));
     expect(xpc?.env['MOZ_HEADLESS']).toBe('1');
+
+    // A file by itself logs its assertions, as through mach; several do not.
+    expect(xpc?.args).toContain('--verbose');
+    const several = await resolveDirectHarness(
+      workspace,
+      plan,
+      { suite: 'xpcshell', paths: [xpcPath, xpcPath], restart: false },
+      { rawLog: '/tmp/xpc.log', marionetteArgs: [] }
+    );
+    expect(several?.args).not.toContain('--verbose');
 
     const xpcHeaded = await resolveDirectHarness(
       workspace,
@@ -194,24 +204,31 @@ describe('resolveDirectHarness', () => {
 });
 
 describe('duration-weighted chunking', () => {
+  /** A checkout of the repository whose shared git directory is `commonDir`. */
+  const checkout = (commonDir: string, key = 'main'): Parameters<typeof readTestDurations>[0] => ({
+    host: hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }),
+    checkout: { worktree: undefined, gitDir: undefined, commonDir, key },
+  });
+
   it('records rolling durations and balances chunks by expected run time instead of file count', async () => {
-    const host = { root: join(dir(), 'home') };
-    await saveDispatchDurations(host, 'repo-a', [
+    const project = checkout('/repo-a/.git');
+    await saveDispatchDurations(project, [
       {
         files: [
-          { test: 'a.js', durationMs: 10_000 },
+          { test: 'a.js', durationMs: 5_000 },
           { test: 'b.js', durationMs: 1_000 },
           { test: 'c.js', durationMs: 1_000 },
           { test: 'd.js', durationMs: 1_000 },
         ],
       },
     ]);
-    const weights = await readTestDurations(host, 'repo-a');
-    expect(weights.get('a.js')).toBe(10_000);
+    await saveDispatchDurations(project, [{ files: [{ test: 'a.js', durationMs: 10_000 }] }]);
+    const weights = await readTestDurations(project);
+    expect(weights.get('a.js')).toBe(7_000);
     expect(weights.get('c.js')).toBe(1_000);
 
     // Without weights: 4 files across 2 browsers split 2 + 2.
-    // With weights [10s, 1s, 1s, 1s]: optimal time-balanced split is [a.js] (10s) + [b.js, c.js, d.js] (3s).
+    // With weights [7s, 1s, 1s, 1s]: optimal time-balanced split is [a.js] (7s) + [b.js, c.js, d.js] (3s).
     const tests = ['a.js', 'b.js', 'c.js', 'd.js'].map((path) => ({
       path,
       suite: 'mochitest' as const,
@@ -222,29 +239,30 @@ describe('duration-weighted chunking', () => {
     expect(weighted.map((c) => c.map((t) => t.path))).toEqual([['a.js'], ['b.js', 'c.js', 'd.js']]);
   });
 
-  it('serializes concurrent duration writes and ignores malformed entries without dropping valid ones', async () => {
-    const host = { root: join(dir(), 'home-concurrent') };
+  it('are shared by the worktrees of a repository and by no other one, and lose no update to a run beside', async () => {
+    const main = checkout('/repo-b/.git');
+    const linked = checkout('/repo-b/.git', 'linked');
     await Promise.all([
-      saveDispatchDurations(host, 'repo-b', [{ files: [{ test: 'a.js', durationMs: 2_000 }] }]),
-      saveDispatchDurations(host, 'repo-b', [{ files: [{ test: 'b.js', durationMs: 3_000 }] }]),
-      saveDispatchDurations(host, 'repo-b', [{ files: [{ test: 'c.js', durationMs: 4_000 }] }]),
+      saveDispatchDurations(main, [{ files: [{ test: 'a.js', durationMs: 2_000 }] }]),
+      saveDispatchDurations(linked, [{ files: [{ test: 'b.js', durationMs: 3_000 }] }]),
+      saveDispatchDurations(main, [{ files: [{ test: 'c.js', durationMs: 4_000 }] }]),
     ]);
-    const merged = await readTestDurations(host, 'repo-b');
+    const merged = await readTestDurations(linked);
     expect([...merged.entries()].sort()).toEqual([
       ['a.js', 2_000],
       ['b.js', 3_000],
       ['c.js', 4_000],
     ]);
+    expect(await readTestDurations(checkout('/repo-c/.git'))).toEqual(new Map());
 
-    // Corrupt one entry in the file; valid entries must still load.
-    await writeTree(join(host.root, 'durations'), {
-      [`${hash('repo-b').slice(0, 16)}.json`]: JSON.stringify({
-        version: 1,
-        files: { 'a.js': 2_000, 'bad.js': 'oops', 'zero.js': 0 },
-      }),
-    });
-    const partial = await readTestDurations(host, 'repo-b');
-    expect([...partial.entries()]).toEqual([['a.js', 2_000]]);
+    // One damaged entry costs the others nothing.
+    const [store = '', ...further] = await readdir(join(main.host.root, 'durations'));
+    expect(further).toEqual([]);
+    await writeFile(
+      join(main.host.root, 'durations', store),
+      JSON.stringify({ version: 1, files: { 'a.js': 2_000, 'bad.js': 'oops', 'zero.js': 0 } })
+    );
+    expect(await readTestDurations(main)).toEqual(new Map([['a.js', 2_000]]));
   });
 });
 

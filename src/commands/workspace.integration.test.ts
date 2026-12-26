@@ -127,11 +127,26 @@ describe('fireforge workspace', () => {
       },
       workspaces: [],
       unreadable: [],
+      copies: [],
       waiters: [],
     });
     expect((await cli(project, 'workspace', 'list')).stdout).toBe(
       `engine  ${workspace.engineDir}  free\n`
     );
+  });
+});
+
+describe('the test copies in fireforge workspace list', () => {
+  it('says of one a killed command left behind that the next run of tests removes it', async () => {
+    const project = await makeEngineProject(dir(), { source: true });
+    const copy = join(project.host.copies, '1');
+    await mkdir(copy, { recursive: true });
+    expect((await cli(project, 'workspace', 'list')).stdout).toContain(
+      `test copy 1  ${copy}  left by a killed command; the next run of tests removes it\n`
+    );
+    expect(json(await cli(project, 'workspace', 'list', '--json'))['copies']).toEqual([
+      { name: '1', path: copy, leased: false, leases: [], unidentifiedHolders: 0 },
+    ]);
   });
 });
 
@@ -434,16 +449,11 @@ describe('fireforge with a workspace another FireForge version wrote', () => {
     );
 
     const repaired = await cli(project, 'workspace', 'repair', 'alpha', '--json');
-    expect(json(repaired)).toEqual({
+    expect(json(repaired)).toMatchObject({ code: 'workspace-unreadable' });
+    expect(json(await cli(project, 'workspace', 'repair', 'beta', '--json'))).toEqual({
       schemaVersion: 1,
-      name: 'alpha',
+      name: 'beta',
       repaired: true,
-      dropped: ['sandboxed'],
-      buildDropped: false,
     });
-    expect(json(await cli(project, 'workspace', 'list', '--json'))).toMatchObject({
-      workspaces: [{ name: 'alpha' }, { name: 'beta' }],
-      unreadable: [],
-    });
-  }, 120_000);
+  });
 });

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { CAPTURE_DIRECTORY } from '../git/capture.js';
 import { diskReader } from '../kernel/disk.js';
 import { ExitCode } from '../kernel/errors.js';
 import { supportsClone } from '../kernel/fs.js';
@@ -54,6 +57,31 @@ async function seeded(): Promise<{ project: Project; commit: string }> {
 }
 
 const pin = (project: Project): Project['config']['firefox'] => project.config.firefox;
+
+/** Leases a workspace; resolves once the command has it, which keeps it until `release` is called. */
+function holdLease(
+  project: Project,
+  options: Parameters<typeof leaseWorkspace>[1] = {}
+): Promise<{ release: () => void; ended: Promise<void> }> {
+  return new Promise((entered, failed) => {
+    const ended = leaseWorkspace(
+      project,
+      options,
+      () =>
+        new Promise<void>((release) => {
+          entered({ release, ended });
+        })
+    );
+    ended.catch(failed);
+  });
+}
+
+/** Waits until so many commands stand in line for a workspace. */
+const inLine = (project: Project, count: number): Promise<void> =>
+  waitUntil(
+    async () => (await readPoolWaiters(project.host)).length === count,
+    `${count} command(s) to wait in line`
+  );
 const leasedName = (project: Project, name?: string, needs?: WorkspaceNeed): Promise<string> =>
   leaseWorkspace(project, { name, needs, waitMs: 0 }, (workspace) =>
     Promise.resolve(workspace.name)
@@ -137,6 +165,7 @@ describe('addWorkspace', () => {
     const other = { ...pin(project), version: '141.0esr' };
     await expect(addWorkspace(project.host, 'beta', { pin: other })).rejects.toMatchObject({
       code: 'pristine-missing',
+      exitCode: ExitCode.DOWNLOAD_ERROR,
       hint: expect.stringContaining('fireforge download') as string,
     });
     // A release candidate is another archive than the release, filed apart from it.
@@ -169,7 +198,7 @@ describe('leaseWorkspace', () => {
       await build(workspace);
       return workspace;
     });
-    expect(logged()).toContain('creating "w1"');
+    expect(logged()).toContain('creating "w1". It checks out all of Firefox');
     expect(await readBuildBaseline(seen)).toMatchObject({ kind: 'full' });
     expect(await listWorkspaces(project.host)).toMatchObject([
       { name: 'w1', built: true, holders: [], lessee: { root: project.root } },
@@ -222,18 +251,17 @@ describe('leaseWorkspace', () => {
   it('waits for a workspace to come free', async () => {
     const { project } = await seeded();
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
-    const order: string[] = [];
-    const holding = leaseWorkspace(project, {}, async () => {
-      await sleep(300);
-      order.push('first done');
-    });
-    await sleep(50);
-    await leaseWorkspace(project, { waitMs: 10_000 }, () => {
-      order.push('second ran');
+    const first = await holdLease(project);
+    let ran = false;
+    const second = leaseWorkspace(project, { waitMs: 60_000 }, () => {
+      ran = true;
       return Promise.resolve();
     });
-    await holding;
-    expect(order).toEqual(['first done', 'second ran']);
+    await inLine(project, 1);
+    expect(ran).toBe(false);
+    first.release();
+    await Promise.all([first.ended, second]);
+    expect(ran).toBe(true);
   });
 
   it('runs the prepare step under the lease, before the work, and releases when it fails', async () => {
@@ -263,14 +291,17 @@ describe('leaseWorkspace', () => {
   it('releases the workspace when its check under the lease throws', async () => {
     const { project } = await seeded();
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    // Asked while the pool is listed, and again once the workspace is locked.
     let calls = 0;
-    const accept = (): boolean => {
-      calls += 1;
-      if (calls > 1) throw new Error('judged');
-      return true;
-    };
+    const except = Object.assign(['none'], {
+      includes: (): boolean => {
+        calls += 1;
+        if (calls > 1) throw new Error('judged');
+        return false;
+      },
+    });
     await expect(
-      leaseWorkspace(project, { accept, waitMs: 0 }, () => Promise.resolve())
+      leaseWorkspace(project, { except, waitMs: 0 }, () => Promise.resolve())
     ).rejects.toThrow('judged');
     expect(await listWorkspaces(project.host)).toMatchObject([
       { name: 'alpha', holders: [], unidentified: 0 },
@@ -298,6 +329,22 @@ describe('leaseWorkspace', () => {
 });
 
 describe('removeWorkspace and repairWorkspace', () => {
+  it('removes what a removal or creation that was killed left behind, and not one at work', async () => {
+    const { project } = await seeded();
+    const ended = spawnSync(process.execPath, ['-e', '']).pid;
+    const left = (pid: number): string => `.gone.fireforge-tmp-${pid}-${randomUUID()}`;
+    const pool = project.host.workspaces;
+    const live = left(process.ppid);
+    const leave = (): Promise<void> =>
+      writeTree(pool, { [`${left(ended)}/engine/mach`]: '', [`${live}/engine/mach`]: '' });
+    await leave();
+    await addWorkspace(project.host, 'alpha', { pin: pin(project) });
+    expect((await readdir(pool)).sort()).toEqual([live, 'alpha']);
+    await leave();
+    await removeWorkspace(project.host, 'alpha');
+    expect(await readdir(pool)).toEqual([live]);
+  });
+
   it('refuse while the workspace is leased, naming the holder', async () => {
     const { project } = await seeded();
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
@@ -381,7 +428,7 @@ describe('removeWorkspace and repairWorkspace', () => {
       [PATHS.browserScript]: '// owned edit\n',
       'browser/owned.js': '// owned file\n',
     });
-    expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+    expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
   });
 });
 
@@ -406,6 +453,11 @@ describe('a workspace cloned from a built one', () => {
       { name: 'copy', built: false, clonedFrom: 'w1', pin: TEST_PIN_KEY },
       { name: 'w1', built: true },
     ]);
+    // What captures keep belongs to the files of the original.
+    const captures = (name: string): string =>
+      join(project.host.workspaces, name, 'engine/.git', CAPTURE_DIRECTORY);
+    expect((await lstat(captures('w1'))).isDirectory()).toBe(true);
+    await expect(lstat(captures('copy'))).rejects.toThrow();
     await leaseWorkspace(project, { name: 'copy' }, async (workspace) => {
       expect(await readFile(join(workspace.engineDir, PATHS.browserScript), 'utf8')).toBe(
         '// owned edit\n'
@@ -428,12 +480,12 @@ describe('a workspace cloned from a built one', () => {
       const calls = (await readMachLog(workspace.engineDir)).map((call) => call.args[0]);
       expect(calls.at(-1)).toBe('build');
       expect(calls).not.toContain('configure');
-      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
     });
     // The source of the clone keeps its builds and still builds in place.
     await leaseWorkspace(project, { name: 'w1' }, async (workspace) => {
       expect((await lstat(join(workspace.releaseObjDir, 'dist/browser.dmg'))).isFile()).toBe(true);
-      expect(await buildStaleness(workspace)).toEqual({ state: 'fresh' });
+      expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
       expect((await build(workspace)).discardedObjdirOf).toBeUndefined();
     });
   });
@@ -619,27 +671,18 @@ describe('waiting for a workspace', () => {
     const { project } = await seeded();
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
     const order: string[] = [];
-    let release = (): void => undefined;
-    const holding = leaseWorkspace(
-      project,
-      { command: 'gate' },
-      () =>
-        new Promise<void>((resolve) => {
-          release = resolve;
-        })
-    );
-    await sleep(50);
+    const holder = await holdLease(project, { command: 'gate' });
     const waiter = (name: string, command: string): Promise<void> =>
-      leaseWorkspace(project, { waitMs: 20_000, command }, async () => {
+      leaseWorkspace(project, { waitMs: 60_000, command }, () => {
         order.push(name);
-        await sleep(20);
+        return Promise.resolve();
       });
     const first = waiter('first', 'test');
-    await sleep(150);
+    await inLine(project, 1);
     const second = waiter('second', 'check');
-    await sleep(150);
+    await inLine(project, 2);
     const third = waiter('third', 'typecheck');
-    await sleep(400);
+    await inLine(project, 3);
     expect(await readPoolWaiters(project.host)).toMatchObject([
       { pid: process.pid, pin: TEST_PIN_KEY, checkout: project.root, command: 'test' },
       { command: 'check', needs: 'build' },
@@ -650,8 +693,8 @@ describe('waiting for a workspace', () => {
       code: 'lock-timeout',
       message: expect.stringContaining('4th of 4 waiting') as string,
     });
-    release();
-    await Promise.all([holding, first, second, third]);
+    holder.release();
+    await Promise.all([holder.ended, first, second, third]);
     expect(order).toEqual(['first', 'second', 'third']);
     expect(await readPoolWaiters(project.host)).toEqual([]);
   });
@@ -663,11 +706,10 @@ describe('waiting for a workspace', () => {
     let newcomer: Promise<void> = Promise.resolve();
     // An earlier command holds the turn: it found nothing it may take and lines up before it lets go.
     const earlier = await withQueueTurn(project.host, TEST_PIN_KEY, 15_000, async () => {
-      newcomer = leaseWorkspace(project, { waitMs: 1_500, command: 'test' }, () => {
+      newcomer = leaseWorkspace(project, { waitMs: 60_000, command: 'test' }, () => {
         took = true;
         return Promise.resolve();
       });
-      newcomer.catch(() => undefined);
       await sleep(300);
       // The workspace is free, and the newcomer has not taken it past the turn.
       expect(took).toBe(false);
@@ -678,15 +720,17 @@ describe('waiting for a workspace', () => {
         command: 'gate',
       });
     });
-    await expect(newcomer).rejects.toMatchObject({
+    await inLine(project, 2);
+    await expect(leasedName(project)).rejects.toMatchObject({
       code: 'lock-timeout',
       message: expect.stringMatching(
-        /"alpha" free for a command that asked earlier, 2nd of 2 waiting/
+        /"alpha" free for a command that asked earlier, 3rd of 3 waiting/
       ) as string,
     });
     expect(took).toBe(false);
     await earlier?.leave();
-    expect(await leasedName(project)).toBe('alpha');
+    await newcomer;
+    expect(took).toBe(true);
   });
 
   it('waits no longer for the turn at the line than the command may wait', async () => {
@@ -695,7 +739,8 @@ describe('waiting for a workspace', () => {
     await withQueueTurn(project.host, TEST_PIN_KEY, 15_000, async () => {
       const startedAt = Date.now();
       expect(await leasedName(project)).toBe('alpha');
-      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      // A command that waited for the turn would wait 15 seconds for it.
+      expect(Date.now() - startedAt).toBeLessThan(12_000);
     });
   });
 
@@ -703,38 +748,26 @@ describe('waiting for a workspace', () => {
     const { project } = await seeded();
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
     await addWorkspace(project.host, 'beta', { pin: pin(project) });
-    let releaseAlpha = (): void => undefined;
-    let releaseBeta = (): void => undefined;
-    const hold = (name: string, keep: (release: () => void) => void): Promise<void> =>
-      leaseWorkspace(project, { name }, () => new Promise<void>(keep));
-    const alpha = hold('alpha', (resolve) => (releaseAlpha = resolve));
-    const beta = hold('beta', (resolve) => (releaseBeta = resolve));
-    const held = async (name: string): Promise<boolean> =>
-      (await readLockStatus(workspaceLockPath(project.host, name))).holders.length > 0;
-    await waitUntil(
-      async () => (await held('alpha')) && (await held('beta')),
-      'both workspaces to be held'
-    );
-    const waiting = async (count: number): Promise<boolean> =>
-      (await readPoolWaiters(project.host)).length === count;
+    const alpha = await holdLease(project, { name: 'alpha' });
+    const beta = await holdLease(project, { name: 'beta' });
     const order: string[] = [];
     const named = leaseWorkspace(project, { name: 'alpha', waitMs: 20_000 }, () => {
       order.push('named alpha');
       return Promise.resolve();
     });
-    await waitUntil(() => waiting(1), 'the command naming alpha to wait in line');
+    await inLine(project, 1);
     const any = leaseWorkspace(project, { waitMs: 20_000 }, (workspace) => {
       order.push(`any ${workspace.name}`);
       return Promise.resolve();
     });
     // Both wait in line before beta comes free, the later one behind the earlier.
-    await waitUntil(() => waiting(2), 'the later command to wait in line behind it');
+    await inLine(project, 2);
     expect(order).toEqual([]);
-    releaseBeta();
+    beta.release();
     await any;
     expect(order).toEqual(['any beta']);
-    releaseAlpha();
-    await Promise.all([alpha, beta, named]);
+    alpha.release();
+    await Promise.all([alpha.ended, beta.ended, named]);
     expect(order).toEqual(['any beta', 'named alpha']);
   });
 });

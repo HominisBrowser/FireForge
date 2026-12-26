@@ -73,7 +73,7 @@ describe('applyToTree', () => {
     );
     const index = await git(dir(), ['ls-files', '-s']);
     const outcome = await applyToTree(dir(), await headTree(dir()), patch);
-    expect(outcome).toMatchObject({ applied: true, fuzz: 0, replaced: [] });
+    expect(outcome).toMatchObject({ applied: true, replaced: [] });
     if (!outcome.applied) return;
     expect(await blobAt(dir(), outcome.tree, FILE)).toContain('patched');
     expect(await readFile(join(dir(), FILE), 'utf8')).toBe(CONTEXT);
@@ -157,7 +157,7 @@ describe('a body git cannot read', () => {
 });
 
 describe('replay', () => {
-  it('chains patches on a sparse tree, records each step, and can keep going past a failure', async () => {
+  it('chains patches on a sparse tree, records each step, and stops at the first failure', async () => {
     await initRepo(dir(), {
       'a.txt': 'a\n',
       'b.txt': 'b\n',
@@ -177,12 +177,13 @@ describe('replay', () => {
 
     const stopped = await replay(dir(), start, [first, broken, last]);
     expect(stopped.steps.map((step) => step.patch)).toEqual(['001-ui-a.patch']);
-    expect(stopped.failures).toMatchObject([{ index: 1, patch: '002-ui-b.patch' }]);
+    expect(stopped.failure).toMatchObject({ patch: '002-ui-b.patch' });
+    expect(stopped.tree).toBe(stopped.steps[0]?.tree);
     expect(stopped.steps[0]?.changes.map((change) => change.path)).toEqual(['a.txt', 'c.txt']);
 
-    const all = await replay(dir(), start, [first, broken, last], { keepGoing: true });
+    const all = await replay(dir(), start, [first, last]);
     expect(all.steps.map((step) => step.patch)).toEqual(['001-ui-a.patch', '003-ui-d.patch']);
-    expect(all.failures.map((failure) => failure.index)).toEqual([1]);
+    expect(all.failure).toBeUndefined();
     expect(all.steps[1]?.changes).toMatchObject([
       { path: 'd.txt', state: { mode: '100644' } },
       { path: 'e.txt', state: null },

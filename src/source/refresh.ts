@@ -16,7 +16,7 @@
  */
 import { join, relative } from 'node:path';
 
-import { setConfigValue } from '../config/edit.js';
+import { setConfigValues } from '../config/edit.js';
 import type { FirefoxConfig } from '../config/schema/sections.js';
 import type { Pristine } from '../engine/pristine.js';
 import { listTree, type TreeEntry, writeBlobs } from '../git/objects.js';
@@ -25,9 +25,9 @@ import { git } from '../git/run.js';
 import { status } from '../git/status.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readBytes, toPosixPath } from '../kernel/fs.js';
-import { type Transaction, transaction } from '../kernel/journal.js';
+import type { Transaction } from '../kernel/journal.js';
 import type { SourceProject } from '../project/project.js';
-import { journalOf, withSourceLock } from './edit.js';
+import { changeSource } from './edit.js';
 import { mergeContent } from './merge.js';
 import { readPristineBlobs } from './objects.js';
 import {
@@ -60,7 +60,7 @@ export interface RefreshPath {
   /**
    * `kept`: nothing to merge (upstream left it alone, or a created file is
    * still free upstream); `merged`: both sides combined cleanly; `retired`:
-   * the override or tombstone is no longer needed and was removed;
+   * the override, tombstone or created file is no longer needed and was removed;
    * `conflict`: see `reason`.
    */
   readonly outcome: 'kept' | 'merged' | 'retired' | 'conflict';
@@ -106,11 +106,7 @@ function refused(code: string, message: string, hint: string): FireForgeError {
 }
 
 /** Refuses a refresh that would start from anything but a clean, valid checkout at the old pin. */
-async function assertReady(
-  tree: SourceTree,
-  oldPristine: Pristine,
-  newPristine: Pristine
-): Promise<void> {
+async function assertReady(tree: SourceTree, oldPristine: Pristine): Promise<void> {
   const { project, layout } = tree;
   if (project.config.source.pristineCommit !== oldPristine.commit) {
     throw refused(
@@ -118,9 +114,6 @@ async function assertReady(
       `The project is pinned to ${project.config.source.pristineCommit}, not ${oldPristine.commit}.`,
       'Pass the pristine repository of the current pin as the old one.'
     );
-  }
-  if (newPristine.commit === oldPristine.commit) {
-    throw refused('refresh-pin-unchanged', 'The new pin is the current pin.', 'Name another pin.');
   }
   if (tree.problems.length > 0) {
     throw refused(
@@ -240,6 +233,7 @@ async function planEntry(
     if (upstream === undefined || theirs === undefined) {
       return { path, result: { path, outcome: 'kept' } };
     }
+    if (same(ours, theirs)) return retired;
     return {
       path,
       result: { path, outcome: 'conflict', reason: 'upstream-collision' },
@@ -315,14 +309,15 @@ async function applyPlans(
  * every owned path three ways, applies the result to the owned files and
  * records, and updates `source.pristineCommit` and `firefox` in
  * `fireforge.json`, all in one transaction. Conflicts are left as git
- * leaves them (see the module comment).
+ * leaves them (see the module comment). A new pin whose source is the same
+ * commit, such as the release made from a candidate, changes `firefox` only.
  *
  * @param project - A source-mode project at the old pin with no uncommitted source changes
  * @param oldPristine - The pristine repository of the current pin
  * @param newPristine - The pristine repository of the new pin
  * @param firefox - The new pin's release
- * @throws `refresh-pin-mismatch`, `refresh-pin-unchanged`, `refresh-dirty`,
- *   `refresh-blocked`, `source-invalid`
+ * @throws `refresh-pin-mismatch`, `refresh-dirty`, `refresh-blocked`,
+ *   `source-invalid`
  */
 export function refreshPin(
   project: SourceProject,
@@ -331,19 +326,16 @@ export function refreshPin(
   firefox: FirefoxPin
 ): Promise<RefreshResult> {
   // Under the source lock, so no other FireForge writer changes an owned file between the read and the merge.
-  return withSourceLock(project, undefined, async () => {
+  return changeSource(project, { label: 'the rebase' }, async (tx) => {
     const tree = await readSourceTree(project, oldPristine);
-    await assertReady(tree, oldPristine, newPristine);
+    await assertReady(tree, oldPristine);
     const plans = await planRefresh(tree, oldPristine, newPristine);
     const index = join(await gitDir(tree.layout.worktree), 'index');
-    await transaction(journalOf(project), 'the rebase', async (tx) => {
-      await applyPlans(tx, tree, plans);
-      await tx.change([index], () => writeStages(tree, plans));
-      await tx.change([project.paths.config], async () => {
-        await setConfigValue(project.root, 'source.pristineCommit', newPristine.commit);
-        await setConfigValue(project.root, 'firefox', JSON.stringify(firefox));
-      });
-    });
+    await applyPlans(tx, tree, plans);
+    const pin = { 'source.pristineCommit': newPristine.commit, firefox };
+    await setConfigValues(project.root, pin, { tx });
+    // Last, so that no wait follows: almost every git command rewrites the index.
+    await tx.change([index], () => writeStages(tree, plans));
     const paths = plans.map((plan) => plan.result);
     return {
       paths,

@@ -33,6 +33,8 @@ export interface LooseFile extends FileDiff {
    * section's path with that prefix kept, which is the other way to read it.
    */
   readonly unstripped?: string;
+  /** Set when a changed line of the section belongs to no hunk: that line. */
+  readonly uncounted?: string;
 }
 
 /** A diff read loosely. */
@@ -40,6 +42,8 @@ export interface LoosePatch {
   readonly files: readonly LooseFile[];
   /** Every path a file header named, as written, in order and once each. */
   readonly named: readonly string[];
+  /** The first line that starts with `@@` and heads no hunk of a file: what follows it is in no section. */
+  readonly stray?: string;
 }
 
 const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
@@ -53,6 +57,7 @@ interface RawSection {
   /** The `---` and `+++` sides as written; undefined before they were seen. */
   sides?: { old: string; next: string };
   body: string[];
+  uncounted?: string;
 }
 
 /** A `---` or `+++` side without its timestamp, unquoted, decoded as UTF-8. */
@@ -89,9 +94,32 @@ function takeHunk(lines: readonly string[], start: number): string[] {
   return taken;
 }
 
-function readSections(lines: readonly string[]): RawSection[] {
+/** Whether a file header without a `diff --git` line starts here. */
+function atSides(lines: readonly string[], index: number): boolean {
+  return lines[index]?.startsWith('--- ') === true && lines[index + 1]?.startsWith('+++ ') === true;
+}
+
+/**
+ * The first added or removed line between a file header or a hunk and the
+ * next. A log or a mail may hold such lines in its text, which begins after
+ * an empty line, a patch's `---` or the `-- ` of a signature.
+ */
+function uncountedChange(lines: readonly string[], start: number): string | undefined {
+  let textMayBegin = false;
+  for (let index = start; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    if (/^(?:@@|diff --git )/.test(line) || atSides(lines, index)) return undefined;
+    if (line === '' || line === '---' || line === '-- ') textMayBegin = true;
+    else if (/^[+-]/.test(line)) return line;
+    else if (textMayBegin && !/^[ \\]/.test(line)) return undefined;
+  }
+  return undefined;
+}
+
+function readSections(lines: readonly string[]): { sections: RawSection[]; stray?: string } {
   const sections: RawSection[] = [];
   let current: RawSection | undefined;
+  let stray: string | undefined;
   for (let index = 0; index < lines.length;) {
     const line = lines[index] ?? '';
     const next = lines[index + 1];
@@ -99,24 +127,28 @@ function readSections(lines: readonly string[]): RawSection[] {
       current = { git: line, extended: [], body: [] };
       sections.push(current);
       index += 1;
-    } else if (line.startsWith('--- ') && next?.startsWith('+++ ') === true) {
+    } else if (next !== undefined && atSides(lines, index)) {
       if (current === undefined || current.sides !== undefined) {
         current = { extended: [], body: [] };
         sections.push(current);
       }
       current.sides = { old: line.slice(4), next: next.slice(4) };
       index += 2;
-    } else if (current?.sides !== undefined && HUNK_HEADER.test(line)) {
+    } else if (current !== undefined && HUNK_HEADER.test(line)) {
       const hunk = takeHunk(lines, index);
       current.body.push(...hunk);
       index += hunk.length;
     } else {
+      if (line.startsWith('@@')) stray ??= line;
       // Before the file header these are git's extended headers or a binary payload; elsewhere, commentary.
       if (current?.git !== undefined && current.sides === undefined) current.extended.push(line);
       index += 1;
+      continue;
     }
+    const uncounted = uncountedChange(lines, index);
+    if (uncounted !== undefined) current.uncounted ??= uncounted;
   }
-  return sections;
+  return { sections, ...(stray === undefined ? {} : { stray }) };
 }
 
 /**
@@ -190,7 +222,8 @@ export function parseLoosePatch(input: string | Uint8Array): LoosePatch {
   }
   const files: LooseFile[] = [];
   const named: string[] = [];
-  for (const section of readSections(lines)) {
+  const { sections, stray } = readSections(lines);
+  for (const section of sections) {
     const { old, next, written, samePrefix } = sectionPaths(section);
     for (const path of written) if (!named.includes(path)) named.push(path);
     const oldPath = old ?? next;
@@ -205,7 +238,14 @@ export function parseLoosePatch(input: string | Uint8Array): LoosePatch {
       newPath,
       path: parsed.status === 'deleted' ? oldPath : newPath,
       ...(samePrefix === true && unstripped !== undefined ? { unstripped } : {}),
+      ...(section.uncounted === undefined
+        ? {}
+        : { uncounted: Buffer.from(section.uncounted, 'latin1').toString('utf8') }),
     });
   }
-  return { files, named };
+  return {
+    files,
+    named,
+    ...(stray === undefined ? {} : { stray: Buffer.from(stray, 'latin1').toString('utf8') }),
+  };
 }

@@ -33,11 +33,21 @@ async function projectWithHostConfig(hostConfig: Record<string, unknown>): Promi
   } as unknown as Project;
 }
 
+let lines: string[] = [];
+let previous: LogConfig;
+beforeEach(() => {
+  lines = [];
+  previous = configureLog({ write: (text) => lines.push(text) });
+});
+afterEach(() => {
+  configureLog(previous);
+});
+
 describe('waitForHostCapacity', () => {
   it('returns immediately when neither yieldToGate nor maxLoadFactor is configured', async () => {
     const project = await projectWithHostConfig({});
     let called = false;
-    const result = await waitForHostCapacity(project, {
+    await waitForHostCapacity(project, {
       label: 'test run',
       activeGate: () => {
         called = true;
@@ -45,13 +55,13 @@ describe('waitForHostCapacity', () => {
       },
     });
     expect(called).toBe(false);
-    expect(result).toEqual({ waitedMs: 0, yieldedToGate: false, waitedForLoad: false });
+    expect(lines).toEqual([]);
   });
 
   it('waits until an active landing gate finishes when yieldToGate is true', async () => {
     const project = await projectWithHostConfig({ yieldToGate: true });
     let checks = 0;
-    const result = await waitForHostCapacity(project, {
+    await waitForHostCapacity(project, {
       label: 'test run',
       waitMs: 5_000,
       pollMs: 15,
@@ -61,8 +71,8 @@ describe('waitForHostCapacity', () => {
       },
     });
     expect(checks).toBe(3);
-    expect(result.yieldedToGate).toBe(true);
-    expect(result.waitedForLoad).toBe(false);
+    expect(lines.join('')).toContain('waiting for an active landing gate');
+    expect(lines.join('')).not.toContain('load average');
   });
 
   it('throws lock-timeout when yieldToGate wait expires while a gate remains active', async () => {
@@ -90,28 +100,39 @@ describe('waitForHostCapacity', () => {
       { load: 10, cpus: 8 },
     ];
     let index = 0;
-    const result = await waitForHostCapacity(project, {
+    await waitForHostCapacity(project, {
       label: 'test run',
       waitMs: 5_000,
       pollMs: 15,
       load: () => samples[Math.min(index++, samples.length - 1)],
     });
     expect(index).toBe(3);
-    expect(result.waitedForLoad).toBe(true);
-    expect(result.yieldedToGate).toBe(false);
+    expect(lines.join('')).toContain('load average 20.0 exceeds 1.5x 8 CPUs');
+    expect(lines.join('')).not.toContain('landing gate');
   });
 
-  it('proceeds after maxLoadWaitMs instead of deadlocking when ambient load stays high', async () => {
+  it('goes ahead after a minute on a host whose load stays high', async () => {
     const project = await projectWithHostConfig({ maxLoadFactor: 1.0 });
-    const result = await waitForHostCapacity(project, {
-      label: 'test run',
-      waitMs: 5_000,
-      maxLoadWaitMs: 45,
-      pollMs: 15,
-      load: () => ({ load: 24, cpus: 8 }),
-    });
-    expect(result.waitedForLoad).toBe(true);
-    expect(result.waitedMs).toBeGreaterThanOrEqual(40);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const run = { started: false };
+      const waiting = waitForHostCapacity(project, {
+        label: 'test run',
+        load: () => ({ load: 24, cpus: 8 }),
+      }).then(() => {
+        run.started = true;
+      });
+      while (!run.started) {
+        await vi.advanceTimersByTimeAsync(1_000);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await waiting;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(lines.join('')).toContain(
+      'load average 24.0 stayed above 1x 8 CPUs after 60s; proceeding with test run'
+    );
   });
 });
 
@@ -120,18 +141,11 @@ describe('waitForRunningTests', () => {
 
   it('lets the tests at work finish, names them, and then goes ahead', async () => {
     const project = await projectWithHostConfig({ yieldToGate: true });
-    const lines: string[] = [];
-    const previous = configureLog({ write: (text) => lines.push(text) });
     let reads = 0;
-    try {
-      const waited = await waitForRunningTests(project, {
-        pollMs: 10,
-        tests: () => Promise.resolve((reads += 1) < 3 ? [running] : []),
-      });
-      expect(waited).toBeGreaterThan(0);
-    } finally {
-      configureLog(previous);
-    }
+    await waitForRunningTests(project, {
+      pollMs: 10,
+      tests: () => Promise.resolve((reads += 1) < 3 ? [running] : []),
+    });
     expect(reads).toBe(3);
     expect(lines.join('')).toContain('test from /work/other in w2 (PID 4711)');
   });
@@ -139,9 +153,8 @@ describe('waitForRunningTests', () => {
   it('goes ahead beside tests that outlast the wait, and never waits without yieldToGate', async () => {
     const tests = (): Promise<(typeof running)[]> => Promise.resolve([running]);
     const yielding = await projectWithHostConfig({ yieldToGate: true });
-    expect(await waitForRunningTests(yielding, { waitMs: 30, pollMs: 10, tests })).toBeLessThan(
-      5_000
-    );
+    await waitForRunningTests(yielding, { waitMs: 30, pollMs: 10, tests });
+    expect(lines.join('')).toContain('going ahead beside tests still at work');
     const plain = await projectWithHostConfig({});
     let asked = false;
     await waitForRunningTests(plain, {
@@ -256,16 +269,6 @@ describe('landingAtWork', () => {
 });
 
 describe('a wait for a landing gate', () => {
-  let lines: string[] = [];
-  let previous: LogConfig;
-  beforeEach(() => {
-    lines = [];
-    previous = configureLog({ write: (text) => lines.push(text) });
-  });
-  afterEach(() => {
-    configureLog(previous);
-  });
-
   it('names the gate it waits for, and says again where that gate is', async () => {
     const gating = await clone('main', { yieldToGate: true });
     const testing = await clone('other', { yieldToGate: true });
@@ -288,7 +291,7 @@ describe('a wait for a landing gate', () => {
     const check = (): Promise<void> =>
       asAnother(() => waitForQuietLanes(checking, { label: 'the check', waitMs: 0 }));
     const quiet = <T>(body: () => Promise<T>): Promise<T> =>
-      withQuiet(gating.host, { mode: 'exclusive', info: { command: 'gate' } }, body);
+      withQuiet(gating.host, { info: { command: 'gate' } }, body);
 
     await withGateTurn(gating, HEAD, [VERIFIED_REF], { env: {} }, async () => {
       await check();
@@ -310,7 +313,7 @@ describe('a wait for a landing gate', () => {
   it('holds no check back without yieldToGate', async () => {
     const gating = await clone('main', {});
     await withGateTurn(gating, HEAD, [VERIFIED_REF], { env: {} }, () =>
-      withQuiet(gating.host, { mode: 'exclusive' }, () =>
+      withQuiet(gating.host, {}, () =>
         asAnother(() => waitForQuietLanes(gating, { label: 'the check', waitMs: 0 }))
       )
     );

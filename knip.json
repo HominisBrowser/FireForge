@@ -1,7 +1,7 @@
 {
   "$schema": "https://unpkg.com/knip@latest/schema.json",
-  "entry": ["scripts/*.mjs", "eslint-rules/index.js"],
-  "project": ["src/**/*.ts", "bin/**/*.ts", "scripts/**/*.mjs", "eslint-rules/**/*.js"],
+  "entry": ["scripts/prepare.mjs"],
+  "project": ["src/**/*.ts", "bin/**/*.ts", "scripts/**/*.mjs"],
   "ignoreDependencies": ["husky"],
   "ignoreExportsUsedInFile": {
     "type": true,

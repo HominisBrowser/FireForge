@@ -7,7 +7,8 @@
  * inlined after the directive and fenced by its end marker; the project's
  * source keeps only the directive. A fragment may include fragments itself.
  * Editing a fragment therefore changes the deployed content of every
- * stylesheet that reaches it, which is what makes them stale.
+ * stylesheet that reaches it, which is what makes them stale. An override's
+ * stylesheet is a component stylesheet like any other.
  */
 import { join } from 'node:path';
 
@@ -110,4 +111,26 @@ export async function expandFragments(
   };
   await expand(lines, []);
   return out.join('\n');
+}
+
+/**
+ * What a component's file deploys as: a stylesheet with its fragments
+ * inlined, any other file as it is.
+ *
+ * @param file - The file's name
+ * @param source - Its bytes
+ * @param sharedDir - The fragments directory
+ * @param instead - See {@link expandFragments}
+ * @throws `furnace-fragment-missing`
+ */
+export async function deployedContent<T extends Uint8Array>(
+  file: string,
+  source: T,
+  sharedDir: string,
+  instead?: ReadonlyMap<string, string>
+): Promise<T | Buffer> {
+  if (!file.endsWith('.css')) return source;
+  return Buffer.from(
+    await expandFragments(Buffer.from(source).toString('utf8'), sharedDir, instead)
+  );
 }

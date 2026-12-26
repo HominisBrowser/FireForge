@@ -4,9 +4,13 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { setConfigValue } from '../config/edit.js';
+import { acquireLock, readLockStatus } from '../kernel/lock.js';
 import { git, gitBytes } from '../testing/git.js';
-import { createSourceFixture, type SourceFixture } from '../testing/source.js';
-import { useTempDir } from '../testing/temp.js';
+import { sourceUrl, startScript } from '../testing/script.js';
+import { createSourceFixture, leaveHalfDone, type SourceFixture } from '../testing/source.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { verifySource } from './changes.js';
 import { override } from './edit.js';
 import { refreshPin } from './refresh.js';
@@ -64,6 +68,7 @@ describe('refreshPin', () => {
       'src/browser/kept.txt': local,
       'src/browser/binary.bin': Buffer.from([0, 2]),
       'src/browser/new.js': 'export const ours = true;\n',
+      'src/browser/adopted.js': 'export const both = true;\n',
       'src/browser/stays.js': 'export const stays = true;\n',
     });
     await chmod(join(value.root, 'src/browser/mode.txt'), 0o755);
@@ -78,6 +83,7 @@ describe('refreshPin', () => {
         'browser/unchanged.txt': `${TEXT}upstream addition\n`,
         'browser/binary.bin': Buffer.from([0, 3]),
         'browser/new.js': 'export const upstream = true;\n',
+        'browser/adopted.js': 'export const both = true;\n',
       },
       ['browser/removed.txt', 'browser/gone-edited.txt']
     );
@@ -86,6 +92,7 @@ describe('refreshPin', () => {
     expect(
       Object.fromEntries(result.paths.map((path) => [path.path, path.reason ?? path.outcome]))
     ).toEqual({
+      'browser/adopted.js': 'retired',
       'browser/binary.bin': 'binary',
       'browser/clean.txt': 'merged',
       'browser/conflict.txt': 'content',
@@ -124,6 +131,7 @@ describe('refreshPin', () => {
     ) as { base: { commit: string } };
     expect(record.base.commit).toBe(next.commit);
     await expect(readFile(join(value.root, 'src/browser/unchanged.txt'))).rejects.toThrow();
+    await expect(readFile(join(value.root, 'src/browser/adopted.js'))).rejects.toThrow();
     await expect(
       readFile(join(value.root, '.fireforge-sources/overrides/browser/removed.txt.json'))
     ).rejects.toThrow();
@@ -152,14 +160,93 @@ describe('refreshPin', () => {
     ).toEqual(result.conflicts.map((path) => ['unmerged', path]));
   });
 
-  it('refuses a dirty source, an unchanged pin, and paths the new tree leaves no place for', async () => {
+  it('writes the pin whole, so no moment of a rebase leaves the commit of one Firefox beside the version of another', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    const next = await value.advance({ 'browser/clean.txt': `${TEXT}upstream addition\n` });
+    const lock = join(project.paths.stateDir, 'config.lock');
+    const waiting = (count: number) => async (): Promise<boolean> =>
+      (await readLockStatus(lock)).waiting === count;
+    // The next in line for the file after the first write of the rebase sees what that write left.
+    const first = await acquireLock(lock);
+    const rebase = refreshPin(project, value.pristine, next, NEW_PIN);
+    await waitUntil(waiting(1), 'the rebase to wait for the file');
+    const second = acquireLock(lock);
+    await waitUntil(waiting(2), 'the reader to wait behind it');
+    await first.release();
+    const reader = await second;
+    const { config } = await value.load();
+    await reader.release();
+    await rebase;
+    expect(config.source.pristineCommit).toBe(next.commit);
+    expect(config.firefox.version).toBe(NEW_PIN.version);
+  });
+
+  it('undoes a killed rebase before it judges the checkout', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    const path = 'browser/clean.txt';
+    await override(project, value.pristine, path);
+    const local = TEXT.replace('line 4\n', 'local line 4\n');
+    await value.write({ [`src/${path}`]: local });
+    await value.commit('owned changes');
+    const next = await value.advance({ [path]: TEXT.replace('line 12\n', 'upstream line 12\n') });
+    const merged = local.replace('line 12\n', 'upstream line 12\n');
+    await leaveHalfDone(project, { [`src/${path}`]: merged });
+    const { paths } = await refreshPin(project, value.pristine, next, NEW_PIN);
+    expect(paths).toEqual([{ path, outcome: 'merged' }]);
+    expect(await owned(value, path)).toBe(merged);
+  });
+
+  it('leaves an edit of fireforge.json alone that was made after a rebase was killed waiting for the file', async () => {
+    const value = await fixture();
+    const { root, stateDir } = (await value.load()).paths;
+    const next = await value.advance({ 'browser/clean.txt': `${TEXT}upstream addition\n` });
+    const args = [value.pristine, next, NEW_PIN].map((arg) => JSON.stringify(arg)).join(', ');
+    await writeTree(stateDir, {
+      'killed.mts': `import { loadProject } from '${sourceUrl('project/project.ts')}';
+import { refreshPin } from '${sourceUrl('source/refresh.ts')}';
+await refreshPin(await loadProject(process.cwd()), ${args});
+`,
+    });
+    const lock = join(stateDir, 'config.lock');
+    const other = await acquireLock(lock);
+    const rebase = startScript(join(stateDir, 'killed.mts'), [], { cwd: root });
+    await waitUntil(
+      async () => (await readLockStatus(lock)).waiting === 1,
+      'the rebase to wait for the file'
+    );
+    rebase.kill('SIGKILL');
+    await rebase.result;
+    await other.release();
+
+    await setConfigValue(root, 'build.jobs', '7');
+    await value.commit('seven jobs');
+    await refreshPin(await value.load(), value.pristine, next, NEW_PIN);
+    const { config } = await value.load();
+    expect(config.build?.jobs).toBe(7);
+    expect(config.source.pristineCommit).toBe(next.commit);
+  });
+
+  it('takes the pin of a killed rebase back, and refuses the command that was started at it', async () => {
+    const value = await fixture();
+    const next = await value.advance({ 'browser/clean.txt': `${TEXT}upstream addition\n` });
+    const before = await readFile(join(value.root, 'fireforge.json'), 'utf8');
+    await leaveHalfDone(await value.load(), {
+      'fireforge.json': before.replace(value.pristine.commit, next.commit),
+    });
+    expect(await failureCode(override(await value.load(), next, 'browser/kept.txt'))).toBe(
+      'refresh-pin-mismatch'
+    );
+    expect(await readFile(join(value.root, 'fireforge.json'), 'utf8')).toBe(before);
+    await expect(owned(value, 'browser/kept.txt')).rejects.toThrow();
+  });
+
+  it('refuses a dirty source and paths the new tree leaves no place for', async () => {
     const value = await fixture();
     const project = await value.load();
     await override(project, value.pristine, 'browser/kept.txt');
     await value.write({ 'src/browser/created/a.js': 'export const a = 1;\n' });
-    expect(await failureCode(refreshPin(project, value.pristine, value.pristine, NEW_PIN))).toBe(
-      'refresh-pin-unchanged'
-    );
     const next = await value.advance({
       'browser/created': 'an upstream file where a directory was\n',
     });

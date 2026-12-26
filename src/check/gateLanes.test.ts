@@ -1,167 +1,86 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
-import type { Project } from '../project/project.js';
-import type { Declared } from './gateEntries.js';
-import type { Head } from './gateHead.js';
-import { entryStates } from './gateLanes.js';
-import type { ControlStanding } from './proofs.js';
+import { createSourceFixture, type SourceFixture } from '../testing/source.js';
+import { useTempDir } from '../testing/temp.js';
+import { declaredEntries } from './gateEntries.js';
+import { cleanHead } from './gateHead.js';
+import { entryStates, owedSincePass } from './gateLanes.js';
 
-const state = vi.hoisted(() => ({
-  standings: [] as ControlStanding[],
-  standingsCalls: 0,
-}));
+const dir = useTempDir();
 
-vi.mock('./proofs.js', async (original) => ({
-  ...(await original<typeof import('./proofs.js')>()),
-  controlStandings: () => {
-    state.standingsCalls += 1;
-    return Promise.resolve(state.standings);
-  },
-}));
+const TEST = 'browser/test/browser_one.js';
+const SHARED = 'src/toolkit/shared/head_shared.js';
 
-const head: Head = { repository: '/repo', commit: 'a'.repeat(40), tree: 'b'.repeat(40) };
+/** The state of the one declared lane since the verified commit, and since its pass there. */
+async function states(f: SourceFixture, passed: string): Promise<(string | undefined)[]> {
+  const project = await f.load();
+  const [lane] = declaredEntries(project);
+  if (lane === undefined) throw new Error('no lane declared');
+  const scope = {
+    verified: passed,
+    deepRef: undefined,
+    deep: false,
+    allLanes: false,
+    reds: new Map(),
+  };
+  const head = await cleanHead(project);
+  const [sinceVerified] = await entryStates(project, head, [lane], scope);
+  const sincePass = await owedSincePass(project, head, scope)(lane, passed);
+  return [sinceVerified?.state, sincePass.state];
+}
 
-const project = (deepControlsOnChange?: boolean): Project =>
-  ({
-    root: '/repo',
-    paths: { config: '/repo/fireforge.json' },
-    config: {
-      gate: {
-        ...(deepControlsOnChange === undefined ? {} : { deepControlsOnChange }),
+describe('a lane whose test loads a head from another directory', () => {
+  it.each([
+    ['a list', '["head_one.js", "../../toolkit/shared/head_shared.js"]'],
+    ['one string', '"head_one.js ../../toolkit/shared/head_shared.js"'],
+  ])('is owed when that head changed, named in %s', async (_form, head) => {
+    const f = await createSourceFixture(dir(), {
+      config: {
+        gate: { lanes: [{ id: 'one', files: [TEST], paths: ['src/browser/modules/**'] }] },
       },
-    },
-  }) as unknown as Project;
-
-const deepControl = (id: string): Declared =>
-  ({ id: `control:${id}`, deep: true }) as unknown as Declared;
-
-const deepLane = (id: string): Declared =>
-  ({ id: `lane:${id}`, deep: true }) as unknown as Declared;
-
-beforeEach(() => {
-  state.standings = [];
-  state.standingsCalls = 0;
-});
-
-describe('entryStates with deepControlsOnChange', () => {
-  it('pulls only deep controls whose own diff, declaration or inputs changed', async () => {
-    state.standings = [
-      {
-        id: 'diff',
-        owed: { id: 'diff', reason: 'changed', cause: 'diff', detail: 'its diff changed' },
-      },
-      {
-        id: 'decl',
-        owed: {
-          id: 'decl',
-          reason: 'changed',
-          cause: 'declaration',
-          detail: 'its declaration changed',
-        },
-      },
-      {
-        id: 'input',
-        owed: {
-          id: 'input',
-          reason: 'tree-changed',
-          detail: '1 input changed',
-          inputs: [{ path: 'src/a.js' }],
-          inputCount: 1,
-        },
-      },
-      {
-        id: 'shared',
-        owed: {
-          id: 'shared',
-          reason: 'tree-changed',
-          detail: '1 input changed',
-          inputs: [{ path: 'src/head.js' }],
-          inputCount: 1,
-          deferred: true,
-        },
-      },
-      {
-        id: 'unreadable',
-        owed: { id: 'unreadable', reason: 'tree-changed', detail: 'tree changed' },
-      },
-      {
-        id: 'tool',
-        owed: {
-          id: 'tool',
-          reason: 'changed',
-          cause: 'tool',
-          detail: 'FireForge changed since it was last caught',
-        },
-      },
-      {
-        id: 'pin',
-        owed: {
-          id: 'pin',
-          reason: 'changed',
-          cause: 'pin',
-          detail: 'the pinned Firefox changed since it was last caught',
-        },
-      },
-      { id: 'never', owed: { id: 'never', reason: 'never-run', detail: 'never run' } },
-      {
-        id: 'clean',
-        proof: { tree: head.tree, at: '2026-01-01T00:00:00.000Z', source: 'shared' },
-      },
-    ];
-    const states = await entryStates(
-      project(true),
-      head,
-      [
-        deepControl('diff'),
-        deepControl('decl'),
-        deepControl('input'),
-        deepControl('shared'),
-        deepControl('unreadable'),
-        deepControl('tool'),
-        deepControl('pin'),
-        deepControl('never'),
-        deepControl('clean'),
-      ],
-      { verified: undefined, deepRef: undefined, deep: false, allLanes: false }
-    );
-    expect(state.standingsCalls).toBe(1);
-    expect(states.map((entry) => [entry.id, entry.state])).toEqual([
-      ['control:diff', 'owed'],
-      ['control:decl', 'owed'],
-      ['control:input', 'owed'],
-      ['control:shared', 'deep'],
-      ['control:unreadable', 'deep'],
-      ['control:tool', 'deep'],
-      ['control:pin', 'deep'],
-      ['control:never', 'deep'],
-      ['control:clean', 'deep'],
-    ]);
+    });
+    await f.write({
+      'src/browser/test/browser.toml': `["browser_one.js"]\nhead = ${head}\n`,
+      [`src/${TEST}`]: 'add_task(async function one() {});\n',
+      'src/browser/test/head_one.js': '// the head of the test\n',
+      [SHARED]: '// a head of another directory\n',
+      'src/toolkit/shared/other.js': '// what no test loads\n',
+    });
+    const passed = await f.commit('verified, and the lane passed here');
+    await f.write({ 'src/toolkit/shared/other.js': '// edited\n' });
+    await f.commit('a file no test loads');
+    expect(await states(f, passed)).toEqual(['not-owed', 'not-owed']);
+    await f.write({ [SHARED]: '// edited\n' });
+    await f.commit('the head of another directory');
+    expect(await states(f, passed)).toEqual(['owed', 'owed']);
   });
 
-  it('skips controlStandings when no deep control is declared or deepControlsOnChange is off', async () => {
-    const noDeepControls = await entryStates(project(true), head, [deepLane('slow')], {
-      verified: undefined,
-      deepRef: undefined,
-      deep: false,
-      allLanes: false,
-    });
-    expect(noDeepControls).toEqual([
-      {
-        id: 'lane:slow',
-        state: 'deep',
-        why: 'a landing gate leaves it to "fireforge gate --deep"',
+  it('is owed when a manifest that only a moz.build tells to be one names that head', async () => {
+    const f = await createSourceFixture(dir(), {
+      config: {
+        gate: {
+          lanes: [{ id: 'one', files: ['browser/**/browser_*.js'], paths: ['src/docs/**'] }],
+        },
       },
-    ]);
-    expect(state.standingsCalls).toBe(0);
-
-    const disabled = await entryStates(project(false), head, [deepControl('diff')], {
-      verified: undefined,
-      deepRef: undefined,
-      deep: false,
-      allLanes: false,
     });
-    expect(disabled[0]?.state).toBe('deep');
-    expect(state.standingsCalls).toBe(0);
+    await f.write({
+      'src/browser/moz.build': 'BROWSER_CHROME_MANIFESTS += ["eval.toml", "test/browser.toml"]\n',
+      // The glob selects a test of a manifest known by its name as well.
+      'src/browser/test/browser.toml': '["browser_one.js"]\n',
+      [`src/${TEST}`]: 'add_task(async function one() {});\n',
+      'src/browser/eval.toml':
+        '["deep/browser_eval.js"]\nhead = "../toolkit/shared/head_shared.js"\n',
+      'src/browser/deep/browser_eval.js': 'add_task(async function evaluated() {});\n',
+      [SHARED]: '// a head of another directory\n',
+      'src/toolkit/shared/other.js': '// what no test loads\n',
+    });
+    const passed = await f.commit('verified, and the lane passed here');
+    await f.write({ 'src/toolkit/shared/other.js': '// edited\n' });
+    await f.commit('a file no test loads');
+    expect(await states(f, passed)).toEqual(['not-owed', 'not-owed']);
+    await f.write({ [SHARED]: '// edited\n' });
+    await f.commit('the head of another directory');
+    expect(await states(f, passed)).toEqual(['owed', 'owed']);
   });
 });

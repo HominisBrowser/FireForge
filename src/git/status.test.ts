@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -9,7 +9,8 @@ import { readTree, useTempDir, writeTree } from '../testing/temp.js';
 import { resolveRevision } from './repo.js';
 import {
   checkAttributes,
-  cleanPaths,
+  cleanWorktree,
+  flaggedFiles,
   listFiles,
   reset,
   status,
@@ -50,18 +51,13 @@ describe('status', () => {
       '?? new dir/für.txt',
       'A  staged.txt',
     ]);
-    expect((await status(repo, { untracked: false })).map((entry) => entry.path).sort()).toEqual([
-      'gone.txt',
-      'staged.txt',
-      'tracked.txt',
-    ]);
     expect((await status(repo, { paths: ['new dir'] })).map((entry) => entry.path).sort()).toEqual([
       'new dir/a b.txt',
       'new dir/für.txt',
     ]);
   });
 
-  it('lists tracked, untracked and ignored files, scoped to paths', async () => {
+  it('lists tracked and ignored files, scoped to paths', async () => {
     const repo = await changedRepo();
     expect(await listFiles(repo)).toEqual([
       '.gitignore',
@@ -70,14 +66,24 @@ describe('status', () => {
       'staged.txt',
       'tracked.txt',
     ]);
-    expect(await listFiles(repo, { which: 'untracked' })).toEqual([
-      'new dir/a b.txt',
-      'new dir/für.txt',
-    ]);
     expect(await listFiles(repo, { which: 'ignored' })).toEqual(['debug.log', 'obj/out.o']);
     expect(await listFiles(repo, { paths: ['dir'] })).toEqual(['dir/keep.txt']);
     // Pathspecs are literal: a glob character matches only itself.
     expect(await listFiles(repo, { paths: ['*.txt'] })).toEqual([]);
+  });
+
+  it('names the files whose edits it does not see, in the index it is given', async () => {
+    const repo = await changedRepo();
+    expect(await flaggedFiles(repo)).toEqual([]);
+    await writeTree(repo, { 'für uns.txt': 'one\n' });
+    await testGit(repo, ['add', 'für uns.txt']);
+    const plain = join(repo, '.git', 'plain-index');
+    await copyFile(join(repo, '.git', 'index'), plain);
+    await testGit(repo, ['update-index', '--assume-unchanged', 'für uns.txt']);
+    await testGit(repo, ['update-index', '--skip-worktree', 'tracked.txt']);
+    expect((await status(repo)).map((entry) => entry.path)).not.toContain('tracked.txt');
+    expect(await flaggedFiles(repo)).toEqual(['für uns.txt', 'tracked.txt']);
+    expect(await flaggedFiles(repo, plain)).toEqual([]);
   });
 
   it('answers what attributes a path has', async () => {
@@ -89,22 +95,18 @@ describe('status', () => {
   });
 });
 
-describe('putting paths back', () => {
-  it('cleans untracked files under paths, ignored ones only when asked', async () => {
+describe('putting a working tree back', () => {
+  it('deletes untracked files and keeps ignored ones', async () => {
     const repo = await changedRepo();
-    await cleanPaths(repo, { paths: ['new dir'] });
-    expect(await listFiles(repo, { which: 'untracked' })).toEqual([]);
+    await cleanWorktree(repo);
+    expect((await status(repo)).filter((entry) => entry.index === '?')).toEqual([]);
     expect(await listFiles(repo, { which: 'ignored' })).toEqual(['debug.log', 'obj/out.o']);
-    await cleanPaths(repo, { ignored: true });
-    expect(await listFiles(repo, { which: 'ignored' })).toEqual([]);
   });
 
-  it('resets hard or only the index', async () => {
+  it('resets the index and the tracked files', async () => {
     const repo = await changedRepo();
-    await reset(repo, 'HEAD', 'mixed');
-    expect(await listFiles(repo)).not.toContain('staged.txt');
-    expect(await readFile(join(repo, 'tracked.txt'), 'utf8')).toBe('two\n');
     await reset(repo);
+    expect(await listFiles(repo)).not.toContain('staged.txt');
     expect(await readFile(join(repo, 'tracked.txt'), 'utf8')).toBe('one\n');
     const tree = await readTree(repo);
     expect(tree['gone.txt']).toBe('bye\n');

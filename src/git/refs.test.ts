@@ -6,7 +6,6 @@ import { describe, expect, it } from 'vitest';
 
 import { commitAll, git as testGit, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { waitUntil } from '../testing/wait.js';
 import {
   listRefs,
   RECOVERY_REF_PREFIX,
@@ -121,7 +120,7 @@ describe('updateRef', () => {
     await writeFile(lock, '');
     setTimeout(() => {
       void writeFile(join(repo, '.git', ref), `${first}\n`).then(() => rm(lock));
-    }, 60);
+    });
     expect(await updateRef(repo, ref, null, { expect: second })).toBe(false);
     expect(await resolveRevision(repo, ref)).toBe(first);
   });
@@ -172,7 +171,7 @@ describe('saveRecoverySnapshot', () => {
     const index = await readFile(join(repo, '.git', 'index'));
     const before = await status(repo);
 
-    const snapshot = await saveRecoverySnapshot(repo, { label: 'reset --hard' });
+    const snapshot = await saveRecoverySnapshot(repo, 'reset --hard');
     if (snapshot === undefined) throw new Error('expected a snapshot');
     expect(snapshot.ref).toMatch(
       /^refs\/fireforge\/recovery\/\d{8}t\d{9}z-reset-hard-[0-9a-f]{8}$/
@@ -187,31 +186,25 @@ describe('saveRecoverySnapshot', () => {
     expect((await readFile(join(repo, '.git', 'index'))).equals(index)).toBe(true);
   });
 
-  it('saves only the named paths and nothing when they equal HEAD', async () => {
-    const repo = dir();
-    await initRepo(repo, { 'a.txt': 'a\n', 'b.txt': 'b\n' });
-    await writeTree(repo, { 'b.txt': 'B\n' });
-    expect(
-      await saveRecoverySnapshot(repo, { label: 'discard', paths: ['a.txt'] })
-    ).toBeUndefined();
-    const snapshot = await saveRecoverySnapshot(repo, { label: 'discard', paths: ['b.txt'] });
-    expect(await testGit(repo, ['show', `${snapshot?.ref ?? ''}:b.txt`])).toBe('B\n');
-  });
-
-  it('keeps only the newest snapshots', async () => {
+  it('saves nothing when the working tree equals HEAD', async () => {
     const repo = dir();
     await initRepo(repo, { 'a.txt': 'a\n' });
-    const refs: string[] = [];
-    for (let round = 0; round < 4; round++) {
-      await writeTree(repo, { 'a.txt': `round ${round}\n` });
-      const snapshot = await saveRecoverySnapshot(repo, { label: 'reset', keep: 2 });
-      refs.push(snapshot?.ref ?? '');
-      // Snapshot names carry the clock to the millisecond: the next one needs a later one.
-      const taken = Date.now();
-      await waitUntil(() => Promise.resolve(Date.now() > taken), 'the clock to move on', 1_000);
-    }
-    expect((await listRefs(repo, RECOVERY_REF_PREFIX)).map((entry) => entry.ref)).toEqual(
-      refs.slice(2)
+    expect(await saveRecoverySnapshot(repo, 'discard')).toBeUndefined();
+  });
+
+  it('keeps the twenty newest snapshots', async () => {
+    const repo = dir();
+    await initRepo(repo, { 'a.txt': 'a\n' });
+    const older = Array.from(
+      { length: 20 },
+      (_, index) => `${RECOVERY_REF_PREFIX}20200101t0000000${10 + index}z-reset-0`
     );
+    for (const ref of older) await testGit(repo, ['update-ref', ref, 'HEAD']);
+    await writeTree(repo, { 'a.txt': 'edited\n' });
+    const snapshot = await saveRecoverySnapshot(repo, 'reset');
+    expect((await listRefs(repo, RECOVERY_REF_PREFIX)).map((entry) => entry.ref)).toEqual([
+      ...older.slice(1),
+      snapshot?.ref,
+    ]);
   });
 });

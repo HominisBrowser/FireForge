@@ -1,41 +1,17 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * `git apply` and `git merge-file` as primitives. The policy around them
- * (idempotence, the context ladder, conflict handling) belongs to the
- * caller; this file runs one attempt and reports what git said.
+ * belongs to the caller; this file runs one attempt and reports what git said.
  */
 import { join } from 'node:path';
 
 import { makeTempDir, remove, writeFile } from '../kernel/fs.js';
-import { unquoteC } from '../kernel/text.js';
 import { git, gitFailure, gitResult, withPrivateIndex } from './run.js';
-
-/** How {@link apply} applies a patch. */
-export interface ApplyOptions {
-  /** Only check whether it applies; change nothing. */
-  check?: boolean;
-  /** Apply it backwards. */
-  reverse?: boolean;
-  /** Apply the hunks that fit and leave the rest in `<file>.rej` files. */
-  reject?: boolean;
-  /** Require only this many lines of context to match around each hunk (`-C<n>`). */
-  context?: number;
-  /** Whitespace errors: git's `--whitespace` action. Default `nowarn`. */
-  whitespace?: 'nowarn' | 'warn' | 'fix' | 'error' | 'error-all';
-  /**
-   * What the patch changes:
-   *  - `worktree` (default): the working tree only.
-   *  - `index`: the working tree and the index (`--index`).
-   *  - `{ tree }`: nothing in the repository; the patch is applied to that
-   *    tree-ish in a private index and the result's tree is returned.
-   */
-  target?: 'worktree' | 'index' | { tree: string };
-}
 
 /** A file git could not patch. */
 export interface ApplyConflict {
   path: string;
-  /** Git's reason (`patch does not apply`, `already exists in working directory`). */
+  /** Git's reason (`patch does not apply`, `already exists in index`). */
   reason: string;
   /** The line a failed hunk was expected at, when git names it. */
   line?: number;
@@ -43,17 +19,14 @@ export interface ApplyConflict {
 
 /** What one `git apply` did. */
 export interface ApplyResult {
-  applied: boolean;
-  /** The resulting tree, for a `{ tree }` target that applied. */
+  /** The resulting tree, when the patch applied. */
   tree?: string;
   conflicts: ApplyConflict[];
-  /** Files that received a `.rej` file (with `reject`). */
-  rejected: string[];
   stderr: string;
 }
 
 const FAILURE_REASON =
-  /^error: (.+?): (already exists in (?:working directory|index)|does not exist in index|does not match index|No such file or directory|patch does not apply|wrong type|has type .+)$/;
+  /^error: (.+?): (already exists in index|does not exist in index|does not match index|No such file or directory|patch does not apply|wrong type|has type .+)$/;
 /** Messages for input that is not a patch git can read: an answer about the patch, not a git failure. */
 const UNREADABLE_PATCH =
   /corrupt patch|patch fragment without header|garbage|unrecognized input|No valid patches/;
@@ -63,75 +36,45 @@ const UNREADABLE_PATCH =
  *
  * @param stderr - What git printed
  */
-export function parseApplyOutput(stderr: string): Pick<ApplyResult, 'conflicts' | 'rejected'> {
+export function parseConflicts(stderr: string): ApplyConflict[] {
   const conflicts: ApplyConflict[] = [];
-  const rejected: string[] = [];
   for (const line of stderr.split('\n')) {
     const failed = /^error: patch failed: (.+):(\d+)$/.exec(line);
     const reason = FAILURE_REASON.exec(line);
-    const reject = /^Applying patch (.+) with \d+ rejects?\.\.\.$/.exec(line);
     if (failed)
       conflicts.push({ path: failed[1] ?? '', reason: 'patch failed', line: Number(failed[2]) });
     else if (reason) conflicts.push({ path: reason[1] ?? '', reason: reason[2] ?? '' });
-    if (reject?.[1] !== undefined) {
-      const name = reject[1];
-      rejected.push(name.startsWith('"') ? unquoteC(name).toString('utf8') : name);
-    }
   }
-  return { conflicts, rejected };
-}
-
-function applyArgs(options: ApplyOptions, cached: boolean): string[] {
-  return [
-    'apply',
-    '--allow-empty',
-    `--whitespace=${options.whitespace ?? 'nowarn'}`,
-    ...(options.check === true ? ['--check'] : []),
-    ...(options.reverse === true ? ['--reverse'] : []),
-    ...(options.reject === true ? ['--reject'] : []),
-    ...(options.context === undefined ? [] : [`-C${options.context}`]),
-    ...(cached ? ['--cached'] : options.target === 'index' ? ['--index'] : []),
-    '-',
-  ];
+  return conflicts;
 }
 
 /**
- * Applies a patch once. Not applying is a result (`applied: false`, with the
- * files git named); only a failure to run git at all throws.
+ * Applies a patch to a tree, in a private index: nothing in the repository's
+ * own index or working tree moves. Not applying is a result (no `tree`, with
+ * the files git named); only a failure to run git at all throws.
  *
  * @param cwd - The repository
  * @param patch - The patch bytes
- * @param options - See {@link ApplyOptions}
+ * @param tree - The tree-ish to apply to
  */
 export async function apply(
   cwd: string,
   patch: Uint8Array | string,
-  options: ApplyOptions = {}
+  tree: string
 ): Promise<ApplyResult> {
-  const target = options.target;
-  const attempt = async (index?: string): Promise<ApplyResult> => {
-    const args = applyArgs(options, index !== undefined);
-    const result = await gitResult(args, {
-      cwd,
-      input: patch,
-      ...(index !== undefined && { index }),
-    });
-    if (result.exitCode >= 128 && !UNREADABLE_PATCH.test(result.stderr)) {
-      throw gitFailure(args, result, cwd);
+  return withPrivateIndex(cwd, tree, async (index) => {
+    const args = ['apply', '--allow-empty', '--whitespace=nowarn', '--cached', '-'];
+    const { exitCode, stderr, stdout } = await gitResult(args, { cwd, index, input: patch });
+    if (exitCode >= 128 && !UNREADABLE_PATCH.test(stderr)) {
+      throw gitFailure(args, { exitCode, stderr, stdout }, cwd);
     }
-    const applied = result.exitCode === 0;
-    const tree =
-      applied && index !== undefined && options.check !== true
-        ? (await git(['write-tree'], { cwd, index })).trim()
-        : undefined;
+    const applied = exitCode === 0 ? (await git(['write-tree'], { cwd, index })).trim() : undefined;
     return {
-      applied,
-      ...(tree !== undefined && { tree }),
-      ...parseApplyOutput(result.stderr),
-      stderr: result.stderr,
+      ...(applied === undefined ? {} : { tree: applied }),
+      conflicts: parseConflicts(stderr),
+      stderr,
     };
-  };
-  return typeof target === 'object' ? withPrivateIndex(cwd, target.tree, attempt) : attempt();
+  });
 }
 
 /** The three versions {@link mergeFile} merges. */
@@ -153,11 +96,7 @@ export interface MergeInput {
 export async function mergeFile(
   cwd: string,
   input: MergeInput,
-  labels: { ours: string; base: string; theirs: string } = {
-    ours: 'ours',
-    base: 'base',
-    theirs: 'theirs',
-  }
+  labels: { ours: string; base: string; theirs: string }
 ): Promise<{ content: Buffer; conflicts: number }> {
   const directory = await makeTempDir('fireforge-merge-');
   try {

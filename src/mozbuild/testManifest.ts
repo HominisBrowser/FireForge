@@ -90,6 +90,10 @@ function parseKey(
       items: scan.items.map((item) => ({ value: item.value, line: item.line })),
     };
   }
+  // A string in triple quotes, which may span lines, is not understood: its first two are no empty string.
+  if (format === 'toml' && /^(?:"""|''')/.test(value)) {
+    return { name, line: index, endLine: index, raw: value, items: [] };
+  }
   if (format === 'toml') {
     const quoted = /^(["'])(.*?)\1/.exec(value);
     const bare = value.replace(/\s*[#;].*$/, '').trim();
@@ -174,6 +178,15 @@ export function listTests(manifestPath: string, text: string): string[] {
 /** The keys whose items are files a test reads. */
 export const FILE_KEYS = ['support-files', 'head', 'tail'] as const;
 
+/**
+ * The paths one string of such a key names, split at white space: one string
+ * may name several files, as `head = "head.js ../shared/head.js"` does.
+ *
+ * @param value - The string
+ */
+export const pathsIn = (value: string): string[] =>
+  value.split(/\s+/).filter((path) => path !== '');
+
 /** One file a manifest says its tests read. */
 export interface SupportEntry {
   key: (typeof FILE_KEYS)[number];
@@ -208,17 +221,13 @@ export function supportEntries(
       : section.keys.flatMap((key) =>
           keys.some((wanted) => wanted === key.name)
             ? key.items.flatMap(({ value, line }) =>
-                // One string may name several files, as `head = "head.js ../shared/head.js"` does.
-                value
-                  .split(/\s+/)
-                  .filter((entry) => entry !== '')
-                  .map((entry) => ({
-                    key: key.name as SupportEntry['key'],
-                    entry,
-                    line,
-                    text: (manifest.lines[line]?.text ?? '').trim(),
-                    test,
-                  }))
+                pathsIn(value).map((entry) => ({
+                  key: key.name as SupportEntry['key'],
+                  entry,
+                  line,
+                  text: (manifest.lines[line]?.text ?? '').trim(),
+                  test,
+                }))
               )
             : []
         );
@@ -226,7 +235,7 @@ export function supportEntries(
 }
 
 /** What a `support-files`, `head` or `tail` value may hold and still name no path: nothing, or an empty list. */
-const NO_PATHS = /^(?:\[\s*\])?\s*(?:#.*)?$/;
+export const NO_PATHS = /^(?:\[\s*\])?\s*(?:#.*)?$/;
 
 /**
  * The paths a manifest installs for its tests, as written, whichever table
@@ -314,6 +323,27 @@ export interface ManifestPref {
   line: number;
   /** The test whose section sets it, engine-relative; undefined for `[DEFAULT]` and the preamble. */
   test: string | undefined;
+}
+
+/**
+ * The tags a manifest gives a test: the words of the `tags` keys of its
+ * `[DEFAULT]` section and of the test's own.
+ *
+ * @param manifestPath - Engine-relative path of the manifest
+ * @param text - Its contents
+ * @param test - The engine-relative test file
+ */
+export function testTags(manifestPath: string, text: string, test: string): string[] {
+  const dir = posix.dirname(manifestPath);
+  return parseTestManifest(manifestPath, text)
+    .sections.filter(
+      ({ kind, name = '' }) =>
+        kind === 'preamble' ||
+        kind === 'default' ||
+        (kind === 'test' && posix.normalize(posix.join(dir, name)) === test)
+    )
+    .flatMap((section) => section.keys.filter((key) => key.name === 'tags'))
+    .flatMap((key) => key.items.flatMap((item) => item.value.split(/\s+/)));
 }
 
 /**

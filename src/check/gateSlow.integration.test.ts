@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * `gate` through the CLI on a host that runs short processes slowly: a gate
- * that stops before it starts work, one that reads the host a second time, a
- * limit of 0, and the reading a red entry carries.
+ * that stops before it starts work, one that has nothing to run, and the
+ * reading a red entry carries.
  */
-import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
 import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { cliJson as json } from '../testing/cli.js';
+import { makeEngineProject, seedPristine } from '../testing/engine.js';
 import { type MachScript, readMachLog } from '../testing/firefox.js';
+import { useGateHost, verdict } from '../testing/gate.js';
 import { commitAll, initRepo } from '../testing/git.js';
 import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 
 const sampling = vi.hoisted(() => ({ loadAverage: true }));
 
@@ -26,17 +25,9 @@ vi.mock('./hostLoad.js', () => ({
   busiestOutsider: () => Promise.resolve(undefined),
 }));
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const { browserA: A } = TEST_PATHS;
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
 
 /** A committed patch-mode project with one lane, red when `red` is set. */
 async function project(
@@ -78,11 +69,6 @@ function reads(...readings: number[]): { paused: number[]; taken: () => number }
   return { paused, taken: () => taken };
 }
 
-const limit = async (slowCallMs: number): Promise<void> => {
-  await mkdir(host().root, { recursive: true });
-  await writeFile(join(host().root, 'host.json'), JSON.stringify({ slowCallMs }));
-};
-
 describe('fireforge gate on a host that is slow', () => {
   it('stops before any work on two slow readings, with the exit code of a full disk', async () => {
     const made = await project();
@@ -104,27 +90,7 @@ describe('fireforge gate on a host that is slow', () => {
     expect(feedback.stderr).toContain('error[host-slow]');
     expect(again.paused).toEqual([3_000]);
     expect(await readMachLog(made.engine)).toEqual([]);
-  }, 120_000);
-
-  it('runs when the second reading is within the limit', async () => {
-    const made = await project();
-    const seen = reads(180, 40);
-    const result = await cli(made, 'gate');
-    expect(result.exitCode).toBe(ExitCode.SUCCESS);
-    expect(seen.paused).toEqual([3_000]);
-    expect(await readMachLog(made.engine)).not.toEqual([]);
-  }, 120_000);
-
-  it('takes no reading when the limit is 0, and reads the limit from host.json', async () => {
-    const made = await project();
-    await limit(0);
-    const off = reads(5_000, 5_000);
-    expect((await cli(made, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
-    expect(off.taken()).toBe(0);
-    await limit(400);
-    reads(180, 310);
-    expect((await cli(made, 'gate', '--fresh')).exitCode).toBe(ExitCode.SUCCESS);
-  }, 120_000);
+  });
 
   it('takes no reading for a commit that is already verified', async () => {
     const made = await project();
@@ -133,7 +99,7 @@ describe('fireforge gate on a host that is slow', () => {
     expect((await cli(made, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
     expect((await cli(made, 'gate', 'status')).exitCode).toBe(ExitCode.SUCCESS);
     expect(seen.taken()).toBe(0);
-  }, 120_000);
+  });
 
   it('notes the reading on a red entry, in the line and the JSON, and judges nothing by it', async () => {
     const made = await project(true);

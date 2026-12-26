@@ -48,6 +48,10 @@ describe('the owned set', () => {
       'src/browser/untracked.js': 'export const fresh = 1;\n',
       'src/browser/dist/helper.mjs': 'export {};\n',
       'src/browser/.DS_Store': 'finder noise\n',
+      // Left behind by the system and an editor, where no .gitignore names them.
+      'src/browser/._kept.js': 'finder noise\n',
+      'src/browser/kept.js~': 'editor backup\n',
+      'upstream/overrides/._kept.js.json': 'finder noise\n',
     });
     const status = await sourceStatus(await value.load(), value.pristine);
     expect(status.owned.map((entry) => [entry.path, entry.kind])).toEqual([

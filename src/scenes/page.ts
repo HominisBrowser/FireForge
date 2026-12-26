@@ -185,12 +185,6 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
   /** What a scene that took another name says first: where its before picture comes from. */
   const lead = (scene: { from?: string | undefined }): string =>
     scene.from === undefined ? '' : `renamed from ${scene.from}; `;
-  const stability = (name: string): string => {
-    const entry = document.history?.[name];
-    return entry === undefined
-      ? ''
-      : `; historically unstable (${entry.distinct} distinct hashes across ${entry.sets} stored runs)`;
-  };
 
   const changed = document.changed.map((scene) => {
     const where =
@@ -202,8 +196,7 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
       (scene.ratio === null
         ? (scene.note ?? 'compared byte for byte')
         : `${percent(scene.ratio)} of the pixels differ (${scene.pixels ?? 0})${where}` +
-          (scene.size === null ? '' : `; ${scene.size.join('×')}`)) +
-      stability(scene.name);
+          (scene.size === null ? '' : `; ${scene.size.join('×')}`));
     const mark =
       scene.box === null || scene.size === null ? undefined : { box: scene.box, size: scene.size };
     return card(scene.name, figures, both(scene.name, mark, scene.from));
@@ -211,7 +204,7 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
   const resized = document.resized.map((scene) =>
     card(
       scene.name,
-      `${lead(scene)}resized from ${scene.before.join('×')} to ${scene.after.join('×')}${stability(scene.name)}`,
+      `${lead(scene)}resized from ${scene.before.join('×')} to ${scene.after.join('×')}`,
       both(scene.name, undefined, scene.from)
     )
   );
@@ -224,7 +217,7 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
   const small = document.small.map((scene) =>
     card(
       scene.name,
-      `${lead(scene)}small difference: ${percent(scene.ratio)} of the pixels differ (${scene.pixels}), within ${scene.box[2] ?? 0}×${scene.box[3] ?? 0} at ${scene.box[0] ?? 0},${scene.box[1] ?? 0}; ${scene.size.join('×')}${stability(scene.name)}`,
+      `${lead(scene)}small difference: ${percent(scene.ratio)} of the pixels differ (${scene.pixels}), within ${scene.box[2] ?? 0}×${scene.box[3] ?? 0} at ${scene.box[0] ?? 0},${scene.box[1] ?? 0}; ${scene.size.join('×')}`,
       both(scene.name, { box: scene.box, size: scene.size }, scene.from)
     )
   );

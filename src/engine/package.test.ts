@@ -14,12 +14,15 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { cliVersion } from '../cli/version.js';
 import { ExitCode } from '../kernel/errors.js';
 import { hash } from '../kernel/hash.js';
 import { acquireLock } from '../kernel/lock.js';
+import { loadProject } from '../project/project.js';
 import { TEST_PIN } from '../testing/config.js';
 import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog } from '../testing/firefox.js';
+import { git, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { build } from './build.js';
 import {
@@ -32,7 +35,7 @@ import {
 import type { Workspace } from './workspace.js';
 
 const dir = useTempDir();
-useMachSandbox();
+const logged = useMachSandbox();
 const OVERLAY = 'ac_add_options --disable-tests\n';
 
 /** A patch-mode project over a synthetic engine, with the given `build` section. */
@@ -156,7 +159,9 @@ describe('packageBrowser', () => {
 
     const record = await readFile(join(outputDir, 'release.json'), 'utf8');
     expect(record).not.toContain('secret-value');
+    // The project is no git repository, so no commit is named.
     expect(JSON.parse(record)).toEqual({
+      fireforge: await cliVersion(),
       pin: { product: 'firefox-esr', version: '140.9.0esr' },
       overlay: { path: 'configs/release.mozconfig', sha256: hash(OVERLAY) },
       buildDate: calls[0]?.env['MOZ_BUILD_DATE'],
@@ -164,6 +169,30 @@ describe('packageBrowser', () => {
       outputs: ['dist/testbrowser.package', 'config.status'],
       materialized: [],
     });
+  });
+
+  it('names the commit it was built from, and warns when the checkout is not clean', async () => {
+    const release = { overlay: 'configs/release.mozconfig', outputs: ['config.status'] };
+    const built = await workspaceWith({ release });
+    const { root } = built.project;
+    await writeTree(root, { '.gitignore': 'engine/\n.fireforge/\n', 'notes.txt': 'one\n' });
+    const commit = await initRepo(root);
+    // Loaded again, now that it is a repository.
+    const project = await loadProject(root, { FIREFORGE_HOME: join(dir(), 'home') });
+    const outputDir = join(dir(), 'out');
+    const recorded = async (): Promise<unknown> => {
+      await packageBrowser({ ...built, project }, { release: true, outputDir });
+      return JSON.parse(await readFile(join(outputDir, 'release.json'), 'utf8'));
+    };
+    expect(await recorded()).toMatchObject({ commit, clean: true });
+    expect(logged()).not.toContain('not clean');
+    await writeTree(root, { 'notes.txt': 'two\n' });
+    expect(await recorded()).toMatchObject({ commit, clean: false });
+    expect(logged()).toContain('1 path(s) differ from commit');
+    expect(logged()).toContain('notes.txt');
+    await git(root, ['update-index', '--assume-unchanged', 'notes.txt']);
+    expect(await git(root, ['status', '--porcelain'])).toBe('');
+    expect(await recorded()).toMatchObject({ commit, clean: false });
   });
 
   it('does not compile a release beside an entry that holds the host quiet', async () => {

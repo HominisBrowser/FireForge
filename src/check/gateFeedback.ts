@@ -4,7 +4,9 @@
  * `kind:id` globs). Runs a subset of declared entries on the working tree
  * without recording a gate result or moving `refs/fireforge/verified`, while
  * sharing passing control proofs and lane/stress passes when the checkout
- * stayed clean and unmoved.
+ * stayed clean and unmoved, and was so as each of these entries ended. A
+ * lane that was red there is recorded as it ends, so a run that is stopped
+ * after its first red leaves it for the next gate.
  */
 import { usageError } from '../cli/command.js';
 import { toError } from '../kernel/errors.js';
@@ -13,16 +15,17 @@ import { info, verbose, warn } from '../kernel/log.js';
 import { withWorkspace } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
 import { type ControlRun, shareControlRuns } from '../test/controlRecord.js';
+import { clearDeadCopies } from '../test/testCopy.js';
 import { type OwedControl, owedControls } from './controls.js';
 import { preflightEntries } from './gateCarry.js';
 import { type Declared, declaredEntries, judgedBeforeWait, selectEntries } from './gateEntries.js';
 import { cleanHead, type Head, requireConsumed, requireUnmoved } from './gateHead.js';
-import { recordFeedbackPasses } from './gatePasses.js';
+import { openPassRecorder, recordFeedbackPasses } from './gatePasses.js';
 import { buildAndRun, lowDisk } from './gateRun.js';
 import { scenesLanes, validateAgainstBaseline } from './gateScenes.js';
 import { waitForHostCapacity } from './hostBackpressure.js';
 import { slowHost } from './hostSpeed.js';
-import { type GateEntry, openFeedbackRecord, withFeedbackDir } from './record.js';
+import { type GateEntry, openFeedbackRecord, type RunRecorder, withFeedbackDir } from './record.js';
 
 /** The controls owed a run, read against the tree when the checkout is clean. */
 export async function owedFor(project: Project): Promise<OwedControl[]> {
@@ -60,12 +63,11 @@ export async function requireDisk(project: Project): Promise<void> {
   if (slow !== undefined) throw slow;
 }
 
-/** What `--lane` values name: `control:owed` selects owed controls (those a landing gate runs, or with `includeDeep` every one), a glob over `kind:id` stands for those it matches, anything else for itself. */
+/** What `--lane` values name: `control:owed` stands for every owed control, a glob over `kind:id` for those it matches, anything else for itself. */
 async function resolveLaneNames(
   project: Project,
   declared: readonly Declared[],
-  names: readonly string[],
-  includeDeep: boolean
+  names: readonly string[]
 ): Promise<{ ids: string[]; hadOwed: boolean }> {
   const ids: string[] = [];
   let hadOwed = false;
@@ -73,19 +75,9 @@ async function resolveLaneNames(
   for (const name of names) {
     if (name === 'control:owed' && !declared.some((entry) => entry.id === 'control:owed')) {
       hadOwed = true;
-      if (owedIds === undefined) {
-        const head = await cleanHead(project).catch(() => undefined);
-        const allOwed = await owedControls(project, head);
-        const landing = (entry: OwedControl): boolean =>
-          includeDeep || (entry.deep !== true && entry.deferred !== true);
-        const skipped = allOwed.filter((entry) => !landing(entry)).map(({ id }) => `control:${id}`);
-        owedIds = allOwed.filter(landing).map(({ id }) => `control:${id}`);
-        if (skipped.length > 0) {
-          info(
-            `Skipping ${skipped.length} owed control(s) a landing gate leaves out, deep or not directly affected (${skipped.slice(0, 3).join(', ')}${skipped.length > 3 ? `, +${skipped.length - 3}` : ''}); pass --deep to include them.`
-          );
-        }
-      }
+      owedIds ??= (
+        await owedControls(project, await cleanHead(project).catch(() => undefined))
+      ).map(({ id }) => `control:${id}`);
       ids.push(...owedIds);
       continue;
     }
@@ -101,7 +93,6 @@ export interface FeedbackOptions {
   workspace?: string | undefined;
   waitMs?: number | undefined;
   waitWorkers?: boolean | undefined;
-  deep?: boolean | undefined;
   against?: string | undefined;
 }
 
@@ -120,46 +111,78 @@ export interface FeedbackReport {
   deep: { ran: false };
 }
 
-/** Shares passing feedback control proofs and lane passes when unmoved, or warns when checkout moved. */
-async function finalizeFeedbackSharing(
+/** Whether an entry is a lane or a stress run, whose pass a landing gate can stand on. */
+const isLane = ({ id }: GateEntry): boolean => /^(?:lane|stress):/.test(id);
+
+/**
+ * Wraps the record of a feedback run of the clean commit `head` so that a
+ * lane or stress run that is red on it is recorded as it ends, and `astray`
+ * gets those that ended while the checkout was not at it, or could not be
+ * asked: what they came to says nothing about the commit. The run goes on,
+ * since a feedback run may judge a changed tree. A control's record asks the
+ * same of the checkout itself.
+ */
+function atCommit(
   project: Project,
-  againstHead: Head | undefined,
+  head: Head,
+  opened: RunRecorder,
+  run: { dir: string; astray: Set<string> }
+): RunRecorder {
+  const reds = openPassRecorder(project, head, declaredEntries(project), run.dir);
+  return {
+    ...opened,
+    complete: async (entry) => {
+      if (isLane(entry)) {
+        const now = await cleanHead(project).catch(() => undefined);
+        if (now?.commit !== head.commit) run.astray.add(entry.id);
+        else if (entry.status === 'fail') await reds.record(entry);
+      }
+      await opened.complete(entry);
+    },
+  };
+}
+
+/**
+ * Shares the control proofs and the lane passes of a feedback run of the
+ * clean commit `head`, when the checkout is still at it, but for the passes
+ * of the entries `astray` names. Says what it withholds.
+ */
+async function shareFeedback(
+  project: Project,
+  head: Head,
   proofs: readonly ControlRun[],
   results: readonly GateEntry[],
-  dir: string
+  run: { dir: string; astray: ReadonlySet<string> }
 ): Promise<void> {
-  const nowHead = await cleanHead(project).catch(() => undefined);
-  const stillUnmoved = againstHead === undefined || nowHead?.commit === againstHead.commit;
-  if (stillUnmoved) {
-    await sharePassingControlRuns(project, proofs, results);
-    if (againstHead !== undefined && nowHead !== undefined) {
-      const shared = await recordFeedbackPasses(
-        project,
-        againstHead,
-        declaredEntries(project),
-        results,
-        dir
-      );
-      if (shared > 0) {
-        info(
-          `Shared ${shared} passing feedback pass(es) at ${againstHead.commit.slice(0, 12)} for landing gate reuse.`
-        );
-      }
+  const passed = results.filter((entry) => entry.status === 'pass' && isLane(entry));
+  try {
+    await requireUnmoved(project, head.commit);
+  } catch (error: unknown) {
+    if (proofs.length > 0 || passed.length > 0) {
+      warn(`${toError(error).message} No proof or pass of this feedback run was shared.`);
     }
     return;
   }
-  const passingLanes = results.filter(
-    (entry) =>
-      entry.status === 'pass' && entry.blocked === undefined && /^(?:lane|stress):/.test(entry.id)
-  ).length;
-  if (proofs.length > 0 || passingLanes > 0) {
-    const why =
-      nowHead === undefined
-        ? 'the working tree became dirty'
-        : `HEAD moved from ${againstHead.commit.slice(0, 12)} to ${nowHead.commit.slice(0, 12)}`;
+  const short = head.commit.slice(0, 12);
+  const withheld = passed.filter((entry) => run.astray.has(entry.id));
+  if (withheld.length > 0) {
     warn(
-      `Gate: ${why} while feedback ran; proofs and passes were not shared for the current tree.`
+      `The checkout was not found at ${short} when ${withheld.map(({ id }) => id).join(', ')} ended, so ${withheld.length === 1 ? 'its pass was' : 'their passes were'} not shared.`
     );
+  }
+  await sharePassingControlRuns(project, proofs, results);
+  const { stored, lost } = await recordFeedbackPasses(
+    project,
+    head,
+    declaredEntries(project),
+    results.filter((entry) => !run.astray.has(entry.id)),
+    run.dir
+  );
+  if (stored > 0) {
+    info(`Shared ${stored} passing feedback pass(es) at ${short} for landing gate reuse.`);
+  }
+  if (lost > 0) {
+    info(`${lost} passing feedback pass(es) could not be stored; a landing gate runs them again.`);
   }
 }
 
@@ -171,12 +194,7 @@ export async function runFeedbackGate(
 ): Promise<FeedbackReport> {
   // Wait for host capacity BEFORE resolving `control:owed` or reading HEAD so a branch switch during wait never runs stale selections.
   await waitForHostCapacity(project, { waitMs: options.waitMs, label: 'feedback gate' });
-  const { ids, hadOwed } = await resolveLaneNames(
-    project,
-    declared,
-    options.only,
-    options.deep === true
-  );
+  const { ids, hadOwed } = await resolveLaneNames(project, declared, options.only);
   if (ids.length === 0 && hadOwed) {
     info('No declared controls are owed a run.');
     return {
@@ -208,16 +226,18 @@ export async function runFeedbackGate(
   const startedAt = Date.now();
   await preflightEntries(judgedBeforeWait(project, entries));
   await requireDisk(project);
+  await clearDeadCopies(project.host);
   const before = await cleanHead(project).catch(() => undefined);
   const run = async (dir: string): Promise<{ dir: string; results: GateEntry[] }> => {
     const order = ['build', ...entries.map((entry) => entry.id)];
     const recorder = await openFeedbackRecord(project, dir, order);
     const proofs: ControlRun[] = [];
+    const astray = new Set<string>();
     let againstHead: Head | undefined;
     const results = await withWorkspace(
       project,
       { command: 'gate', waitMs: options.waitMs, workspace: options.workspace },
-      async (workspace) => {
+      async (workspace, release) => {
         const kept =
           before !== undefined &&
           (await requireUnmoved(project, before.commit)
@@ -239,15 +259,20 @@ export async function runFeedbackGate(
               againstHead === undefined
                 ? undefined
                 : { commit: againstHead.commit, tree: againstHead.tree },
-            recorder,
+            recorder:
+              againstHead === undefined
+                ? recorder
+                : atCommit(project, againstHead, recorder, { dir, astray }),
             proofs,
             against: options.against,
+            release,
           },
           dir
         );
       }
     ).finally(() => recorder.close());
-    await finalizeFeedbackSharing(project, againstHead, proofs, results, dir);
+    if (againstHead === undefined) await sharePassingControlRuns(project, proofs, results);
+    else await shareFeedback(project, againstHead, proofs, results, { dir, astray });
     return { dir, results };
   };
   const { dir, results } = await withFeedbackDir(project, options.waitMs, run);

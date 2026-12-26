@@ -1,0 +1,15 @@
+{
+  // Finds what only tests use: the tests and their fixtures do not count as
+  // callers here, unless an export is tagged `@testonly`.
+  "$schema": "https://unpkg.com/knip@latest/schema.json",
+  "entry": ["bin/fireforge.ts!", "scripts/*.mjs!"],
+  "project": [
+    "src/**/*.ts!",
+    "bin/**/*.ts!",
+    "scripts/**/*.mjs!",
+    "!src/**/*.test.ts!",
+    "!src/testing/**!",
+  ],
+  "ignoreExportsUsedInFile": true,
+  "tags": ["-testonly"],
+}

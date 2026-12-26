@@ -155,7 +155,8 @@ describe.skipIf(process.platform === 'win32')('a smoke start', () => {
       stdout: [LAUNCH, 'console.log: started', 'console.warn: harmless'],
       sleep: 60,
     });
-    const result = await runBrowser(workspace, { smokeExit: 1, headless: true });
+    // The stand-in must print within the window and outlive it.
+    const result = await runBrowser(workspace, { smokeExit: 10, headless: true });
     expect(result.smoke).toMatchObject({ timedOut: true, errors: [], browserLines: 2 });
     const args = await lastRun(workspace);
     expect(args[2]).toBe('-profile');

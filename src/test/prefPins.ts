@@ -46,8 +46,14 @@ function givenPrefs(machArgs: readonly string[]): Map<string, string> {
   return given;
 }
 
-/** The mochitest manifests in a test's directory and the few above it that list the test. */
-async function listingManifests(
+/**
+ * The mochitest manifests in a test's directory and the few above it that list the test.
+ *
+ * @param engineDir - The workspace's engine
+ * @param test - The engine-relative test file
+ * @param texts - The manifests read so far, which it adds to
+ */
+export async function listingManifests(
   engineDir: string,
   test: string,
   texts: Map<string, string | undefined>

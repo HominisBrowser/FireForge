@@ -23,18 +23,9 @@ export interface JsonObject {
  *
  * @param value - The value
  */
+// eslint-disable-next-line no-restricted-syntax -- the check that turns an unknown value into an object
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * A copy of an object without the named keys.
- *
- * @param object - The object
- * @param keys - The keys to leave out
- */
-export function omitKeys<T extends Record<string, unknown>>(object: T, ...keys: string[]): T {
-  return Object.fromEntries(Object.entries(object).filter(([key]) => !keys.includes(key))) as T;
 }
 
 /**
@@ -75,19 +66,17 @@ function sortKeys(value: unknown): unknown {
 export interface StringifyOptions {
   /** Emit object keys in sorted order at every depth, for byte-stable output. */
   sortKeys?: boolean;
-  /** Indentation width. Default 2; 0 writes one line. */
-  indent?: number;
 }
 
 /**
- * Serialises a value as JSON text ending in a newline.
+ * Serialises a value as indented JSON text ending in a newline.
  *
  * @param value - The value
  * @param options - See {@link StringifyOptions}
  */
 export function stringifyJson(value: unknown, options: StringifyOptions = {}): string {
   const subject = options.sortKeys === true ? sortKeys(value) : value;
-  return `${JSON.stringify(subject, null, options.indent ?? 2)}\n`;
+  return `${JSON.stringify(subject, null, 2)}\n`;
 }
 
 /** How a document read reports a refusal. `exitCode` and `hint` name the repair. */

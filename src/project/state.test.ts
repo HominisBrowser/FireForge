@@ -84,6 +84,11 @@ describe('project state', () => {
     await expect(updateState(project(), build, () => undefined)).rejects.toMatchObject({
       code: 'state-invalid',
     });
+    // A section no command repairs says what does.
+    const unrepaired = defineStateSection('build', build.schema);
+    await expect(readState(project(), unrepaired)).rejects.toMatchObject({
+      hint: `Move ${project().paths.state} aside; each command recreates the state it needs.`,
+    });
   });
 
   it('reports a document that is not JSON instead of resetting it', async () => {

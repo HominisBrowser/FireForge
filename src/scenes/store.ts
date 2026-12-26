@@ -21,11 +21,13 @@ import {
   move,
   pathInfo,
   remove,
+  removeIfEmpty,
   TEMP_PATH_PATTERN,
   tempPathFor,
 } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
+import { info } from '../kernel/log.js';
 import { s } from '../kernel/schema.js';
 import { mapLimit } from '../kernel/time.js';
 import type { HostPaths } from '../project/project.js';
@@ -69,6 +71,29 @@ type Store = Pick<HostPaths, 'scenes'>;
 const repositoryDir = (host: Store, repository: string): string =>
   join(host.scenes, hash(repository).slice(0, 16));
 
+/** The complete sets stored for a lane of a repository, newest first; `damaged` is told of a record that cannot be read. */
+async function completeSets(
+  host: Store,
+  repository: string,
+  lane: string,
+  damaged: (dir: string, error: unknown) => void
+): Promise<StoredSet[]> {
+  const root = repositoryDir(host, repository);
+  const found: StoredSet[] = [];
+  for (const entry of await listDir(root)) {
+    if (entry.kind !== 'directory') continue;
+    const dir = join(root, entry.name, lane);
+    try {
+      const set = await readJsonIfExists(join(dir, SET_FILE), setSchema);
+      if (set?.commit !== entry.name || set.lane !== lane) continue;
+      found.push({ commit: set.commit, lane, dir, storedAt: set.storedAt, scenes: set.scenes });
+    } catch (error: unknown) {
+      damaged(dir, error);
+    }
+  }
+  return found.sort((a, b) => (a.storedAt < b.storedAt ? 1 : a.storedAt > b.storedAt ? -1 : 0));
+}
+
 /**
  * The complete sets stored for a lane of a repository, newest first.
  *
@@ -77,21 +102,10 @@ const repositoryDir = (host: Store, repository: string): string =>
  * @param lane - The lane's ID
  * @throws When a stored record cannot be read or does not parse: a damaged set is not an absent one
  */
-export async function storedSets(
-  host: Store,
-  repository: string,
-  lane: string
-): Promise<StoredSet[]> {
-  const root = repositoryDir(host, repository);
-  const found: StoredSet[] = [];
-  for (const entry of await listDir(root)) {
-    if (entry.kind !== 'directory') continue;
-    const dir = join(root, entry.name, lane);
-    const set = await readJsonIfExists(join(dir, SET_FILE), setSchema);
-    if (set?.commit !== entry.name || set.lane !== lane) continue;
-    found.push({ commit: set.commit, lane, dir, storedAt: set.storedAt, scenes: set.scenes });
-  }
-  return found.sort((a, b) => (a.storedAt < b.storedAt ? 1 : a.storedAt > b.storedAt ? -1 : 0));
+export function storedSets(host: Store, repository: string, lane: string): Promise<StoredSet[]> {
+  return completeSets(host, repository, lane, (_dir, error) => {
+    throw error;
+  });
 }
 
 /** Takes a directory out of the store: out of sight at once, then deleted. */
@@ -102,11 +116,19 @@ async function discard(dir: string): Promise<void> {
   await remove(aside);
 }
 
-/** Drops the sets of a lane past the ones kept, and what a store that died left behind. */
+/**
+ * Drops the sets of a lane past the ones kept, what a store that died left
+ * behind, and the directory of a commit that holds no set. A set whose record
+ * cannot be read stays: another version of FireForge may have written it for
+ * a worktree that uses that version.
+ */
 async function prune(host: Store, repository: string, lane: string): Promise<string[]> {
   const root = repositoryDir(host, repository);
   const dropped: string[] = [];
-  for (const old of (await storedSets(host, repository, lane)).slice(KEPT_SETS)) {
+  const sets = await completeSets(host, repository, lane, (dir) => {
+    info(`scenes: the record of ${dir} cannot be read, so the set stays where it is`);
+  });
+  for (const old of sets.slice(KEPT_SETS)) {
     await discard(old.dir);
     dropped.push(old.commit);
   }
@@ -118,6 +140,8 @@ async function prune(host: Store, repository: string, lane: string): Promise<str
       const age = Date.now() - ((await pathInfo(join(dir, entry.name)))?.mtimeMs ?? Date.now());
       if (age > ABANDONED_MS) await remove(join(dir, entry.name));
     }
+    // Only when it is empty: another lane may be storing into it.
+    await removeIfEmpty(dir);
   }
   return dropped;
 }

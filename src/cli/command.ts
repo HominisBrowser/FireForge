@@ -516,8 +516,3 @@ export const lockOptions = {
 export function lockWaitMs(seconds: number | undefined): number {
   return seconds === undefined ? COMMAND_WAIT_MS : seconds * 1000;
 }
-
-/** Options for a command that asks before a destructive change. */
-export const confirmOptions = {
-  yes: opt.flag('Proceed without the confirmation prompt', { short: 'y' }),
-};

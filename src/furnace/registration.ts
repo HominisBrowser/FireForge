@@ -4,10 +4,9 @@
  *
  * `toolkit/content/jar.mn` packages every module and stylesheet of a custom
  * component as `content/global/elements/<file> (<dir>/<file>)`. Furnace owns
- * the lines whose source lies in a component directory it deploys; it adds
- * the ones a component needs, in tag order among the element lines, and
- * drops the ones no component needs any more. Parsing and placement are
- * `src/mozbuild`'s.
+ * the lines of the files it deploys, and drops one that names a file which
+ * left a component; it adds the ones a component needs, in tag order among
+ * the element lines. Parsing and placement are `src/mozbuild`'s.
  *
  * `toolkit/content/customElements.js` lists lazily defined elements in
  * arrays iterated by `for (let [tag, script] of …)` loops. An ES module
@@ -20,7 +19,7 @@ import type * as estree from 'estree';
 import MagicString from 'magic-string';
 
 import type { FireForgeError } from '../kernel/errors.js';
-import { insertJarEntry, parseJar, updateJarEntries } from '../mozbuild/jar.js';
+import { insertJarEntry, parseJar, removeJarEntries } from '../mozbuild/jar.js';
 import { compareBytes } from '../mozbuild/text.js';
 import {
   isStringLiteral,
@@ -49,32 +48,48 @@ export function elementJarEntry(sourceDir: string, file: string): JarFile {
   return { target: `content/global/elements/${file}`, source: `${sourceDir}/${file}` };
 }
 
+const jarLine = ({ target, source }: JarFile): string => `${target}\0${source}`;
+
 /** Element lines sort by the file's stem, so a component's files stay together. */
 const tagKey = (target: string): string => target.split('/').pop()?.split('.')[0] ?? target;
 
 /**
- * The jar manifest with exactly the wanted component lines in canonical sorted
- * order: every line whose source lies in an owned directory is rebuilt from
- * `wanted` so incremental deployments produce the exact same bytes as a fresh
- * deployment. Everything outside `ownedDirs` is untouched.
+ * The jar manifest with the wanted component lines, and without the lines of
+ * files that are gone. The wanted lines are placed anew in canonical order,
+ * so the text does not depend on which of them an earlier deployment had
+ * placed. Every other line is untouched, also one that packages the same
+ * file under another name.
  *
  * @param text - jar.mn text
  * @param wanted - The lines the deployed components need
- * @param ownedDirs - Source directories (relative to the manifest) Furnace deploys into
- * @throws `manifest-invalid` when a wanted target is registered with another source
+ * @param gone - Lines of files that nothing has any more
+ * @throws `manifest-edit` when a wanted target is registered with another source
  */
 export function planJar(
   text: string,
   wanted: readonly JarFile[],
-  ownedDirs: readonly string[]
+  gone: readonly JarFile[]
 ): string {
-  const owned = (source: string | undefined): boolean =>
-    source !== undefined && ownedDirs.some((dir) => source.startsWith(`${dir}/`));
-  let next = updateJarEntries(text, (entry) => (owned(entry.source) ? null : undefined)).text;
+  const owned = new Set([...gone, ...wanted].map(jarLine));
+  let next = removeJarEntries(
+    text,
+    ({ target, source }) => source !== undefined && owned.has(jarLine({ target, source }))
+  );
   for (const file of [...wanted].sort((a, b) => compareBytes(a.target, b.target))) {
-    next = insertJarEntry(next, file, { sortKey: tagKey }).text;
+    next = insertJarEntry(next, file, tagKey);
   }
   return next;
+}
+
+/**
+ * The entries of a jar manifest that name their source.
+ *
+ * @param text - jar.mn text
+ */
+export function jarFiles(text: string): JarFile[] {
+  return parseJar(text).entries.flatMap(({ target, source }) =>
+    source === undefined ? [] : [{ target, source }]
+  );
 }
 
 /**
@@ -84,10 +99,8 @@ export function planJar(
  * @param wanted - Lines to look for
  */
 export function missingJarFiles(text: string, wanted: readonly JarFile[]): JarFile[] {
-  const present = new Set(
-    parseJar(text).entries.map((entry) => `${entry.target}\0${entry.source}`)
-  );
-  return wanted.filter((file) => !present.has(`${file.target}\0${file.source}`));
+  const present = new Set(jarFiles(text).map(jarLine));
+  return wanted.filter((file) => !present.has(jarLine(file)));
 }
 
 /** One `[tag, script]` entry of a registration list. */
@@ -95,6 +108,8 @@ export interface ElementEntry {
   tag: string;
   /** Inside the list the `DOMContentLoaded` listener imports as modules. */
   module: boolean;
+  /** Which of the file's lists holds it. */
+  list: number;
   start: number;
   end: number;
 }
@@ -169,12 +184,12 @@ function parseElements(text: string): ParsedElements {
   }
   const lists = registrationLists(program);
   const entries: ElementEntry[] = [];
-  for (const list of lists) {
+  for (const [index, list] of lists.entries()) {
     for (const element of list.array.elements) {
       const first = element?.type === 'ArrayExpression' ? element.elements[0] : undefined;
       if (!isStringLiteral(first)) continue;
       const { start, end } = element as Positioned<estree.ArrayExpression>;
-      entries.push({ tag: first.value, module: list.module, start, end });
+      entries.push({ tag: first.value, module: list.module, list: index, start, end });
     }
   }
   const callbacks = new Set<string>();
@@ -224,20 +239,49 @@ function removalRange(text: string, start: number, end: number): [number, number
   return [from, to];
 }
 
+/** The comma an entry that ends at `end` lacks before a next one: the last of a list may have none. */
+const missingComma = (text: string, end: number): string =>
+  /^[ \t]*,/.test(text.slice(end)) ? '' : ',';
+
 /**
- * customElements.js without the list entries of `tag`. A tag that is not
- * listed changes nothing.
+ * customElements.js without the entry {@link registerElement} gave `tag`: what
+ * the file beneath the components lists stays, and an entry that was moved out
+ * of a subscript list goes back to its place there. A tag that is not listed
+ * changes nothing.
  *
  * @param text - customElements.js text
  * @param tag - The element
+ * @param beneath - The file as it is without components
  */
-export function unregisterElement(text: string, tag: string): string {
-  const doomed = parseElements(text).entries.filter((entry) => entry.tag === tag);
-  if (doomed.length === 0) return text;
+export function unregisterElement(text: string, tag: string, beneath = ''): string {
+  const { lists, entries } = parseElements(text);
+  const under = parseElements(beneath).entries;
+  const own = under.find((entry) => entry.tag === tag);
+  const listed = entries.filter((entry) => entry.tag === tag);
+  if (listed.length === 0 || listed.some((entry) => entry.module === own?.module)) return text;
   const edit = new MagicString(text);
-  for (const entry of doomed) {
+  for (const entry of listed) {
     const [from, to] = removalRange(text, entry.start, entry.end);
     edit.remove(from, to);
+  }
+  const list = own === undefined ? undefined : lists[own.list];
+  if (own !== undefined && list !== undefined) {
+    const before = new Set(
+      under.flatMap((entry) =>
+        entry.list === own.list && entry.start < own.start ? [entry.tag] : []
+      )
+    );
+    const previous = entries.findLast((entry) => entry.list === own.list && before.has(entry.tag));
+    const top = list.array.start + 1;
+    const at =
+      previous === undefined
+        ? top + (/^[ \t]*\n/.exec(text.slice(top))?.[0].length ?? 0)
+        : removalRange(text, previous.start, previous.end)[1];
+    if (previous !== undefined) edit.appendLeft(previous.end, missingComma(text, previous.end));
+    const [from, to] = removalRange(beneath, own.start, own.end);
+    const last = list.array.elements.at(-1) as Positioned<estree.Expression> | null | undefined;
+    const comma = (last?.start ?? 0) >= at ? missingComma(beneath, own.end) : '';
+    edit.appendLeft(at, beneath.slice(from, own.end) + comma + beneath.slice(own.end, to));
   }
   return edit.toString();
 }
@@ -305,8 +349,7 @@ export function registerElement(text: string, tag: string, marker: string): stri
   } else if (previous === undefined) {
     edit.appendLeft(text.indexOf('\n', list.array.start) + 1, `${line}\n`);
   } else {
-    // The last entry may lack a trailing comma; the new one follows it.
-    if (!/^[ \t]*,/.test(text.slice(previous.end))) edit.appendLeft(previous.end, ',');
+    edit.appendLeft(previous.end, missingComma(text, previous.end));
     edit.appendLeft(removalRange(text, previous.start, previous.end)[1], `${line}\n`);
   }
   return edit.toString();

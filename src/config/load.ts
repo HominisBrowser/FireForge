@@ -5,6 +5,7 @@ import { basename, join } from 'node:path';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { listDir, pathInfo, readTextIfExists, resolveContained } from '../kernel/fs.js';
 import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
+import type { SchemaIssue } from '../kernel/schema.js';
 import { controlSchema } from './schema/gate.js';
 import { configSchema, type FireForgeConfig } from './schema/index.js';
 import { type FirefoxConfig, firefoxSection, projectPath } from './schema/sections.js';
@@ -48,11 +49,43 @@ export async function readConfigDocument(
   return { document, text };
 }
 
+/** How many sidecar files one refusal names before it counts the rest. */
+const NAMED_SIDECARS = 5;
+
+/** What to do about a configuration with a wrong key or value. */
+const CONFIG_HINT =
+  'Correct what is named, then run the command again. docs/configuration.md of FireForge describes every key; CHANGELOG.md names those an upgrade removed.';
+
+/** What is wrong at a key, in words. */
+const inWords = ({ path, message }: SchemaIssue): string =>
+  `${path === '' ? 'The document' : `"${path}"`} ${message}`;
+
+/**
+ * One line per distinct problem of the sidecar files, with the files that
+ * have it: a key an upgrade removed is wrong in every file that sets it.
+ */
+function sidecarProblems(refused: ReadonlyMap<string, readonly SchemaIssue[]>): string[] {
+  const files = new Map<string, string[]>();
+  for (const [file, issues] of refused) {
+    for (const problem of new Set(issues.map(inWords))) {
+      files.set(problem, [...(files.get(problem) ?? []), file]);
+    }
+  }
+  return [...files].map(([problem, names]) => {
+    const rest = names.length - NAMED_SIDECARS;
+    const more = rest > 0 ? ` and ${rest} more` : '';
+    return `${names.slice(0, NAMED_SIDECARS).join(', ')}${more}: ${problem}`;
+  });
+}
+
 /**
  * Loads per-control JSON sidecar files from `gate.controlsDir` (when declared)
  * and merges them with inline `gate.controls` before whole-config validation.
  * A missing directory is treated as empty (git does not track empty folders),
  * while symlink escapes, non-directory paths, and unreadable sidecars fail.
+ * Sidecars with a wrong key fail together, and with what is wrong in the
+ * document itself. What would be sound there were it not for a refused file
+ * is left out.
  */
 export async function withControlsDir(
   projectRoot: string,
@@ -86,6 +119,7 @@ export async function withControlsDir(
     .sort();
   if (names.length === 0) return document;
   const sidecars: JsonObject[] = [];
+  const refused = new Map<string, SchemaIssue[]>();
   for (const name of names) {
     const relFile = join(rawDir, name);
     const filePath = await resolveContained(projectRoot, relFile).catch((error: unknown) => {
@@ -117,20 +151,36 @@ export async function withControlsDir(
     }
     const candidate: JsonObject =
       parsed['id'] === undefined ? { id: basename(name, '.json'), ...parsed } : parsed;
-    controlSchema.parse(candidate, {
-      source: filePath,
-      code: 'config-invalid',
-      exitCode: ExitCode.CONFIG_ERROR,
-    });
-    sidecars.push(candidate);
+    const checked = controlSchema.validate(candidate);
+    if (checked.ok) {
+      sidecars.push(candidate);
+      continue;
+    }
+    refused.set(name, checked.issues);
+    // The refused file declares its control all the same, for whatever else names it.
+    const standIn: JsonObject = { id: candidate['id'], diff: 'a', test: 'a', assertions: ['a'] };
+    if (controlSchema.validate(standIn).ok) sidecars.push(standIn);
   }
-  return {
+  const merged: JsonObject = {
     ...document,
     gate: {
       ...gate,
       controls: [...(Array.isArray(inline) ? inline : []), ...sidecars],
     },
   };
+  if (refused.size > 0) {
+    const own = configSchema.validate(merged);
+    const lines = [
+      ...sidecarProblems(refused),
+      ...(own.ok ? [] : own.issues.map((issue) => `${CONFIG_FILE}: ${inWords(issue)}`)),
+    ];
+    throw new FireForgeError(
+      'config-invalid',
+      `${refused.size} control file(s) in ${dir} are refused:\n  ${lines.join('\n  ')}`,
+      { exitCode: ExitCode.CONFIG_ERROR, hint: CONFIG_HINT }
+    );
+  }
+  return merged;
 }
 
 /**
@@ -148,6 +198,7 @@ export async function loadConfig(projectRoot: string): Promise<FireForgeConfig> 
     source: join(projectRoot, CONFIG_FILE),
     code: 'config-invalid',
     exitCode: ExitCode.CONFIG_ERROR,
+    hint: CONFIG_HINT,
   });
 }
 

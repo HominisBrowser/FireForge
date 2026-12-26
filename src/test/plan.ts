@@ -18,11 +18,15 @@ import { usageError } from '../cli/command.js';
 import { errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, readTextIfExists, walkFiles } from '../kernel/fs.js';
 import { globToRegExp } from '../kernel/glob.js';
-import { info } from '../kernel/log.js';
 import { escapeRegExp } from '../kernel/text.js';
 import { mozBuildTestManifests } from '../mozbuild/mozbuild.js';
 import { type TestFlavor, testManifestFlavor } from '../mozbuild/paths.js';
-import { listTests, parseTestManifest, supportUsers } from '../mozbuild/testManifest.js';
+import {
+  listTests,
+  parseTestManifest,
+  supportUsers,
+  type TestManifest,
+} from '../mozbuild/testManifest.js';
 
 /** The harness family a test belongs to, and the mach command that runs it. */
 export type Suite = 'mochitest' | 'xpcshell' | 'generic';
@@ -50,6 +54,8 @@ export interface Validator {
   command: readonly string[];
   /** Working directory, usually the project root. */
   cwd: string;
+  /** The test file a gate runs again, when the command judges such a run: its `FIREFORGE_RERUN`. */
+  rerun?: string;
 }
 
 /** What a caller asks of a test run. */
@@ -115,6 +121,8 @@ export interface PlannedChunk {
 export interface TestPlan extends TestRequest {
   /** Every test file the run covers, sorted, with its suite. */
   tests: { path: string; suite: Suite }[];
+  /** Requested files a headless run does not start, since their manifest says that they need a window. */
+  leftOut?: string[];
   /**
    * The invocations of one repetition, in order; for a split plan, those of
    * its chunks, chunk after chunk.
@@ -145,7 +153,16 @@ const skipBuildOutput = (path: string, kind: string): boolean =>
   kind === 'directory' && /(?:^|\/)(?:obj-[^/]*|\.git|\.hg|node_modules)$/.test(path);
 
 /** A file name a test manifest can have. */
-const MANIFEST_FILE = /\.(?:toml|ini)$/;
+export const MANIFEST_FILE = /\.(?:toml|ini)$/;
+
+/** A test manifest near a file, read and parsed. */
+interface NearManifest {
+  path: string;
+  text: string;
+  parsed: TestManifest;
+  /** The test files it lists. */
+  tests: ReadonlySet<string>;
+}
 
 /**
  * Reads manifests once per plan, and knows which files are test manifests:
@@ -156,6 +173,7 @@ const MANIFEST_FILE = /\.(?:toml|ini)$/;
 class Manifests {
   private readonly texts = new Map<string, string | undefined>();
   private readonly listed = new Map<string, Promise<Map<string, TestFlavor>>>();
+  private readonly beside = new Map<string, Promise<NearManifest[]>>();
 
   constructor(private readonly engineDir: string) {}
 
@@ -206,18 +224,28 @@ class Manifests {
     return (await this.flavor(manifest)) === 'xpcshell' ? 'xpcshell' : 'mochitest';
   }
 
+  /** The test manifests in one directory. */
+  private async inDirectory(dir: string): Promise<NearManifest[]> {
+    const found: NearManifest[] = [];
+    for (const { name, kind } of await listDir(join(this.engineDir, dir))) {
+      const path = `${dir}/${name}`;
+      if (kind !== 'file' || (await this.flavor(path)) === undefined) continue;
+      const text = await this.read(path);
+      if (text === undefined) continue;
+      const parsed = parseTestManifest(path, text);
+      found.push({ path, text, parsed, tests: new Set(listTests(path, text)) });
+    }
+    return found;
+  }
+
   /** The test manifests in a file's directory and the few above it. */
-  async near(path: string): Promise<{ path: string; text: string }[]> {
-    const found: { path: string; text: string }[] = [];
+  async near(path: string): Promise<NearManifest[]> {
+    const found: NearManifest[] = [];
     let dir = posix.dirname(path);
     for (let depth = 0; depth < MANIFEST_DEPTH && dir !== '.' && dir !== ''; depth += 1) {
-      const entries = await listDir(join(this.engineDir, dir));
-      for (const { name } of entries.filter((entry) => entry.kind === 'file')) {
-        const manifest = `${dir}/${name}`;
-        if ((await this.flavor(manifest)) === undefined) continue;
-        const text = await this.read(manifest);
-        if (text !== undefined) found.push({ path: manifest, text });
-      }
+      const beside = this.beside.get(dir) ?? this.inDirectory(dir);
+      this.beside.set(dir, beside);
+      found.push(...(await beside));
       dir = posix.dirname(dir);
     }
     return found;
@@ -243,7 +271,7 @@ async function resolveFile(
 ): Promise<{ path: string; suite: Suite } | FireForgeError> {
   const near = await manifests.near(path);
   for (const manifest of near) {
-    if (listTests(manifest.path, manifest.text).includes(path)) {
+    if (manifest.tests.has(path)) {
       return { path, suite: await manifests.suite(manifest.path) };
     }
   }
@@ -380,15 +408,16 @@ export async function refuseMissingPaths(
  * @param engineDir - The workspace's engine
  * @param paths - Engine-relative files, directories, manifests or globs
  * @param exclude - Paths or globs left out
+ * @param manifests - The plan's reader of manifests
  * @throws `not-a-test` for a named file no manifest lists as a test, `test-path-missing` for a
  *   path that does not exist, `no-tests` when a path selects nothing
  */
 export async function resolveTests(
   engineDir: string,
   paths: readonly string[],
-  exclude: readonly string[] = []
+  exclude: readonly string[] = [],
+  manifests = new Manifests(engineDir)
 ): Promise<{ path: string; suite: Suite }[]> {
-  const manifests = new Manifests(engineDir);
   const selected = new Map<string, Suite>();
   for (const raw of paths) {
     const path = normalizeRequest(raw);
@@ -715,9 +744,8 @@ function manifestConditions(
 }
 
 /** Returns true when a manifest unconditionally marks `testPath` incompatible with headless mode (`skip-if = ["headless"]` or all effective `run-if` items are `"!headless"`). */
-function isSkippedWhenHeadless(manifestPath: string, text: string, testPath: string): boolean {
-  const parsed = parseTestManifest(manifestPath, text);
-  const dir = posix.dirname(manifestPath);
+function isSkippedWhenHeadless({ path, parsed }: NearManifest, testPath: string): boolean {
+  const dir = posix.dirname(path);
   let defaultRunIf: string[] | undefined;
   let ownRunIf: string[] | undefined;
   for (const section of parsed.sections) {
@@ -748,30 +776,18 @@ function isSkippedWhenHeadless(manifestPath: string, text: string, testPath: str
   );
 }
 
-/** Filters headless-incompatible mochitest files out of multi-file sharded headless plans so individual shards do not run and red them. */
-async function filterHeadlessIncompatible(
-  engineDir: string,
+/** The mochitest files of a request that need a window: the harness runs a file it is given alone whatever its manifest says. */
+async function needWindow(
+  manifests: Manifests,
   tests: readonly { path: string; suite: Suite }[]
-): Promise<{ kept: { path: string; suite: Suite }[]; skipped: string[] }> {
-  const manifests = new Manifests(engineDir);
-  const kept: { path: string; suite: Suite }[] = [];
-  const skipped: string[] = [];
-  for (const test of tests) {
-    if (test.suite !== 'mochitest') {
-      kept.push(test);
-      continue;
-    }
-    const near = await manifests.near(test.path);
-    const owner = near.find((manifest) =>
-      listTests(manifest.path, manifest.text).includes(test.path)
-    );
-    if (owner !== undefined && isSkippedWhenHeadless(owner.path, owner.text, test.path)) {
-      skipped.push(test.path);
-    } else {
-      kept.push(test);
-    }
+): Promise<string[]> {
+  const found: string[] = [];
+  for (const { path, suite } of tests) {
+    if (suite !== 'mochitest') continue;
+    const owner = (await manifests.near(path)).find((manifest) => manifest.tests.has(path));
+    if (owner !== undefined && isSkippedWhenHeadless(owner, path)) found.push(path);
   }
-  return { kept, skipped };
+  return found;
 }
 
 /** Validates suite-specific flags (`--shuffle`, `--coverage`, `--profile-file`) against planned dispatches. */
@@ -796,8 +812,9 @@ function validateSuiteOptions(request: TestRequest, dispatches: readonly Planned
 }
 
 /**
- * Resolves requested test paths, filters headless-incompatible mochitest files
- * before multi-file sharding, and cuts browser chunks and dispatches.
+ * Resolves requested test paths, leaves the files that need a window out of a
+ * headless run that gives each file its own browser and has others to run,
+ * and cuts browser chunks and dispatches.
  */
 export async function planTests(engineDir: string, request: TestRequest): Promise<TestPlan> {
   if (request.paths.length === 0) throw usageError('Name at least one test path');
@@ -806,17 +823,13 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
   const repeat = request.repeat ?? 1;
   if (!Number.isSafeInteger(repeat) || repeat < 1) throw usageError('--repeat must be at least 1');
   const browsers = checkBrowsers(request);
-  let tests = await resolveTests(engineDir, request.paths, request.exclude);
+  const manifests = new Manifests(engineDir);
+  let tests = await resolveTests(engineDir, request.paths, request.exclude, manifests);
   const mode = request.dispatch ?? 'shards';
-  if (request.headed !== true && mode === 'shards' && tests.length > 1) {
-    const filtered = await filterHeadlessIncompatible(engineDir, tests);
-    if (filtered.skipped.length > 0 && filtered.kept.length > 0) {
-      tests = filtered.kept;
-      info(
-        `Skipping ${filtered.skipped.length} headless-incompatible test(s) (skip-if = headless) before sharding: ${filtered.skipped.slice(0, 3).join(', ')}${filtered.skipped.length > 3 ? ` (+${filtered.skipped.length - 3} more)` : ''}.`
-      );
-    }
-  }
+  const windowed =
+    request.headed !== true && mode === 'shards' ? await needWindow(manifests, tests) : [];
+  const leftOut = windowed.length < tests.length ? windowed : [];
+  tests = tests.filter(({ path }) => !leftOut.includes(path));
   const cut = cutChunks(tests, mode, browsers, request.weights);
   const chunks =
     cut.length < 2
@@ -832,6 +845,7 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
   return {
     ...request,
     tests,
+    ...(leftOut.length === 0 ? {} : { leftOut }),
     dispatches,
     repeat,
     headed: request.headed === true,

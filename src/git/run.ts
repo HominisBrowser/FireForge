@@ -20,7 +20,7 @@ import { join } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, makeTempDir, remove } from '../kernel/fs.js';
-import { runBytes } from '../kernel/process/spawn.js';
+import { findExecutable, runBytes } from '../kernel/process/spawn.js';
 import { tailLines } from '../kernel/text.js';
 import { GIT_NULL, isolatedGitEnvironment } from './env.js';
 
@@ -45,6 +45,29 @@ export interface GitResult {
   exitCode: number;
   stdout: Buffer;
   stderr: string;
+}
+
+/** Where macOS keeps the stand-in for the developer tools' git. */
+const MACOS_SHIM = '/usr/bin/git';
+
+async function findGit(): Promise<string> {
+  // Any other git on PATH is one the operator put there, and is run as found.
+  if (process.platform !== 'darwin' || (await findExecutable('git')) !== MACOS_SHIM) return 'git';
+  const asked = await runBytes('git', ['--exec-path']).catch(() => undefined);
+  const direct = join(asked?.stdout.toString('utf8').trim() ?? '', 'git');
+  return asked?.exitCode === 0 && (await exists(direct)) ? direct : 'git';
+}
+
+let found: Promise<string> | undefined;
+
+/**
+ * The git program every call runs. On macOS `git` is a stand-in that looks up
+ * the developer tools and starts the git in them, which takes as long again
+ * as a short git call, so that git is asked for once and run directly.
+ */
+export function gitProgram(): Promise<string> {
+  found ??= findGit();
+  return found;
 }
 
 function environment(options: GitOptions): Record<string, string | undefined> {
@@ -107,7 +130,7 @@ export async function gitResult(args: readonly string[], options: GitOptions): P
     `${key}=${value}`,
   ]);
   try {
-    return await runBytes('git', ['--no-pager', ...config, ...args], {
+    return await runBytes(await gitProgram(), ['--no-pager', ...config, ...args], {
       cwd: options.cwd,
       env: environment(options),
       ...(options.input !== undefined && { input: options.input }),

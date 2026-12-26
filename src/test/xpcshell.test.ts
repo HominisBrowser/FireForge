@@ -3,11 +3,12 @@ import { mkdir, readdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import { exists } from '../kernel/fs.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { appPathArguments, repairStaleInstallLink, TEMP_ENV, withRunTempDir } from './xpcshell.js';
 
 const dir = useTempDir();
@@ -124,9 +125,7 @@ describe('withRunTempDir', () => {
         await hold;
       })
     );
-    await vi.waitFor(() => {
-      expect(seen).toHaveLength(2);
-    });
+    await waitUntil(() => seen.length === 2, 'both invocations to be at work');
     expect(new Set(seen).size).toBe(2);
     release();
     await Promise.all(runs);

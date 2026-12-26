@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { exists } from '../kernel/fs.js';
+import { transaction } from '../kernel/journal.js';
 import { acquireLock } from '../kernel/lock.js';
+import { JOURNALS, type SourceProject } from '../project/project.js';
 import { git } from '../testing/git.js';
-import { createSourceFixture, type SourceFixture } from '../testing/source.js';
+import { createSourceFixture, leaveHalfDone, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import { verifySource } from './changes.js';
 import { override, readSourceFile, restore, updateOverride, writeSourceFile } from './edit.js';
@@ -53,6 +56,11 @@ describe('override', () => {
       'source-override-exists'
     );
     expect(await verifySource(project, value.pristine)).toEqual([]);
+    // Nor is one repeated whose owned file is gone.
+    await rm(join(value.root, 'src', MANIFEST));
+    await expect(
+      override(project, value.pristine, MANIFEST, { component: 'ui-sidebar' })
+    ).rejects.toThrow('has an override record but no owned file');
   });
 
   it('keeps the executable bit and installs the merge driver configuration', async () => {
@@ -199,7 +207,10 @@ describe('restore', () => {
     await restore(project, MANIFEST, { discard: true });
     await expect(readFile(join(value.root, 'src', MANIFEST))).rejects.toThrow();
     await expect(readFile(join(value.root, RECORD))).rejects.toThrow();
-    expect(await failureCode(restore(project, MANIFEST))).toBe('source-not-overridden');
+    await expect(restore(project, MANIFEST)).rejects.toMatchObject({
+      code: 'source-not-overridden',
+      hint: expect.stringContaining('fireforge status --json') as unknown,
+    });
   });
 
   it('waits for another writer of the checkout no longer than it is told to', async () => {
@@ -230,50 +241,80 @@ describe('restore', () => {
   });
 });
 
-describe('writeSourceFile', () => {
-  it('needs a current override for an upstream path and compares before writing', async () => {
+describe('a change of owned files that a killed command left half done', () => {
+  const OWNED = `src/${MANIFEST}`;
+
+  async function overridden(): Promise<{ value: SourceFixture; project: SourceProject }> {
     const value = await fixture();
     const project = await value.load();
-    const jar = 'browser/base/jar.mn';
-    const next = Buffer.from('browser.jar:\n  content/browser/ours.js (content/ours.js)\n');
-    expect(await failureCode(writeSourceFile(project, value.pristine, jar, next))).toBe(
-      'source-override-required'
+    await override(project, value.pristine, MANIFEST);
+    return { value, project };
+  }
+
+  it('is undone by the next override, which leaves the record and the owned file', async () => {
+    const { value, project } = await overridden();
+    const record = await readFile(join(value.root, RECORD), 'utf8');
+    await restore(project, MANIFEST);
+    await leaveHalfDone(project, { [RECORD]: record });
+    expect(await exists(join(value.root, OWNED))).toBe(false);
+    await override(project, value.pristine, MANIFEST);
+    expect(await readFile(join(value.root, RECORD), 'utf8')).toBe(record);
+    expect(await readFile(join(value.root, OWNED), 'utf8')).toBe(
+      'first\nsecond\nthird\nfourth\nfifth\n'
     );
-    await override(project, value.pristine, jar);
-    const current = await readSourceFile(project, value.pristine, jar);
-    await writeSourceFile(project, value.pristine, jar, next, { expected: current ?? null });
-    expect(
-      await failureCode(
-        writeSourceFile(project, value.pristine, jar, Buffer.from('x'), {
-          expected: current ?? null,
-        })
-      )
-    ).toBe('source-file-moved');
-    expect(await readFile(join(value.root, 'src', jar))).toEqual(next);
-    await writeSourceFile(project, value.pristine, 'browser/new.js', Buffer.from('new\n'), {
-      expected: null,
+    expect(await exists(join(project.paths.stateDir, 'source.journal'))).toBe(false);
+  });
+
+  it('is undone also when the journal is the one of the typing files', async () => {
+    const { value, project } = await overridden();
+    const record = await readFile(join(value.root, RECORD), 'utf8');
+    await restore(project, MANIFEST);
+    await leaveHalfDone(project, { [RECORD]: record }, JOURNALS.furnaceEdit);
+    expect(await failureCode(restore(project, MANIFEST))).toBe('source-not-overridden');
+    expect(await exists(join(value.root, RECORD))).toBe(false);
+    expect(await exists(join(project.paths.stateDir, JOURNALS.furnaceEdit))).toBe(false);
+  });
+
+  it('is undone by the next restore, which refuses the uncommitted edit that comes back', async () => {
+    const { value, project } = await overridden();
+    await value.write({ [OWNED]: 'uncommitted edit\n' });
+    await leaveHalfDone(project, { [OWNED]: null });
+    expect(await failureCode(restore(project, MANIFEST))).toBe('source-uncommitted-edit');
+    expect(await readFile(join(value.root, OWNED), 'utf8')).toBe('uncommitted edit\n');
+    await leaveHalfDone(project, { [OWNED]: null, [RECORD]: null });
+    await expect(restore(project, MANIFEST, { discard: true })).resolves.toMatchObject({
+      removedFile: true,
     });
+    for (const path of [OWNED, RECORD]) expect(await exists(join(value.root, path))).toBe(false);
+  });
+
+  it('is undone by the next update of the record', async () => {
+    const { value, project } = await overridden();
+    const before = await readFile(join(value.root, RECORD), 'utf8');
+    await leaveHalfDone(project, { [RECORD]: before.replace('"browser"', '"killed"') });
+    const { previous } = await updateOverride(project, MANIFEST, { component: 'killed' });
+    expect(previous.component).toBe('browser');
+  });
+});
+
+describe('writeSourceFile', () => {
+  it('needs a current override for an upstream path, and creates any other', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    const write = (path: string, content: string): Promise<void> =>
+      transaction(join(project.paths.stateDir, 'test.journal'), 'a test edit', (tx) =>
+        writeSourceFile(project, value.pristine, path, Buffer.from(content), tx)
+      );
+    const jar = 'browser/base/jar.mn';
+    const next = 'browser.jar:\n  content/browser/ours.js (content/ours.js)\n';
+    expect(await failureCode(write(jar, next))).toBe('source-override-required');
+    await override(project, value.pristine, jar);
+    await write(jar, next);
+    expect(await readFile(join(value.root, 'src', jar), 'utf8')).toBe(next);
+    await write('browser/new.js', 'new\n');
     expect(await readSourceFile(project, value.pristine, 'browser/new.js')).toEqual(
       Buffer.from('new\n')
     );
-  });
-
-  it('lets exactly one of two writers that read the same bytes replace them', async () => {
-    const value = await fixture();
-    const project = await value.load();
-    const path = 'browser/shared.js';
-    await writeSourceFile(project, value.pristine, path, Buffer.from('v1\n'));
-    const read = await readSourceFile(project, value.pristine, path);
-    const outcomes = await Promise.all(
-      ['a', 'b'].map((writer) =>
-        failureCode(
-          writeSourceFile(project, value.pristine, path, Buffer.from(`${writer}\n`), {
-            expected: read ?? null,
-          })
-        )
-      )
-    );
-    expect(outcomes.sort()).toEqual(['none', 'source-file-moved']);
   });
 
   it('serialises competing first declarations instead of letting one replace the other', async () => {

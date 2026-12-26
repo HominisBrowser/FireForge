@@ -1,42 +1,26 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Running a test plan in a workspace and judging it.
+ * Runs a test plan in a workspace and judges it. docs/testing.md says when a run is a pass.
  *
- * Before anything runs: the build must match the engine (or is built, with
- * `build`), a planned test the object directory does not know yet is
- * installed, leftovers of earlier runs of this workspace are terminated, and
- * the run takes the ports its browsers bind, so that no other FireForge run
- * on the host uses the same ones. A headed run holds the host's display lock.
+ * Before anything runs, the build must match the engine, what an earlier run of the workspace left
+ * behind is ended, and the run takes the ports its browsers bind. Each dispatch is one launch of a
+ * harness with a raw log of its own, judged by {@link judgeDispatch}. A harness that failed before
+ * any test started is started again a few times, because that says nothing about the tests.
  *
- * Each dispatch is one mach invocation with a raw log of its own. Its
- * verdict comes from {@link judgeDispatch}; a recognized harness failure
- * before any test started is retried a bounded number of times, because it
- * says nothing about the tests. Every line of output goes to the run's log under the workspace
- * state, which keeps the latest runs.
- *
- * A plan split over browsers runs its chunks side by side, each as the whole
- * run is without the split: one harness at a time, with a run marker, ports,
- * a temporary folder, a test list, an upload directory and a log of its own.
- * A run that a caller starts beside another one in the same workspace gets
- * the same; such runs prepare the engine one at a time and spare each
- * other's processes and directories.
- *
- * The run is judged as a whole: every dispatch of every repetition must
- * pass, the engine must not have changed under the harness and every
- * browser must have started (otherwise the result is inconclusive), and a
- * validator, when given, must accept what the harness produced.
+ * The chunks of a split run, and runs a caller starts `beside` each other in one workspace, each
+ * get a marker, ports, a temporary folder and a test list of their own. Without these, two
+ * harnesses would read and remove each other's files.
  */
 import { join, resolve } from 'node:path';
 
-import { ensureBuilt } from '../engine/build.js';
 import { holdBrowserSlot, withDisplay } from '../engine/hostLocks.js';
-import { ensureTestManifests } from '../engine/installManifests.js';
 import { runMach } from '../engine/mach.js';
-import { type BuildKind, buildStaleness } from '../engine/staleness.js';
+import type { BuildKind } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
 import { toError } from '../kernel/errors.js';
 import { copyFile, ensureDir, makeTempDir, readTextIfExists, remove } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
+import { interruptedError, isShuttingDown } from '../kernel/signals.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
 import {
   type ChunkWorkspacePool,
@@ -46,15 +30,14 @@ import {
   withChunkWorkspace,
 } from './chunkWorkspaces.js';
 import {
-  createMarkerTracker,
   type HarnessVerdict,
   isSilentSegfault,
   judgeDispatch,
   parseApplicationTimeout,
-  type StartMarkers,
+  showsHarnessUp,
   testsStarted,
 } from './classify.js';
-import { type DirectLaunch, resolveDirectHarness } from './directHarness.js';
+import { type DirectLaunch, refuseInCopy, resolveDirectHarness } from './directHarness.js';
 import { saveDispatchDurations } from './durations.js';
 import {
   ENGINE_MARKER,
@@ -75,7 +58,15 @@ import {
   type TestPlan,
   type Validator,
 } from './plan.js';
-import { type AssertionFailure, type RawTestLog, readRawTestLog, type TaskTime } from './rawLog.js';
+import { prepareEngine } from './prepareEngine.js';
+import {
+  type AssertionFailure,
+  type RawTestLog,
+  type RawTestResult,
+  readRawTestLog,
+  sameTest,
+  type TaskTime,
+} from './rawLog.js';
 import {
   compactFields,
   type LogSink,
@@ -86,23 +77,24 @@ import {
   writeUnstartedList,
 } from './runDirectory.js';
 import { type SideBySide, sideBySide, under } from './sideBySide.js';
-import { redsShown, sameTest, type StopAtReds, stoppedVerdict } from './stopAtReds.js';
+import { redsShown, type StopAtReds, stoppedVerdict } from './stopAtReds.js';
+import { withTestCopy } from './testCopy.js';
+import { runToTheLastFile } from './unstarted.js';
 import { appPathArguments, repairStaleInstallLink, withRunTempDir } from './xpcshell.js';
 
 /** Retries of a dispatch the harness itself failed. */
 const HARNESS_RETRIES = 2;
 
-/** Why a run is not a pass, most structural first. */
+/** Why a run is not a pass. */
 export type FailureReason =
   'inconclusive' | 'crash' | 'server-startup' | 'no-tests' | 'test-failures' | 'validate';
 
+/** Which reason of several dispatches is the run's: a red of the tests hides behind nothing that only kept others from running. */
 const REASON_ORDER: readonly FailureReason[] = [
-  'inconclusive',
   'crash',
-  'server-startup',
-  'no-tests',
   'test-failures',
-  'validate',
+  'no-tests',
+  'server-startup',
 ];
 
 /**
@@ -161,12 +153,16 @@ export interface DispatchResult {
   index: number;
   /** The chunk of a split run it belongs to, from 1. */
   chunk?: number;
+  /** It ran the files the invocation of the same place before it never started. */
+  rest?: true;
   suite: Suite;
   paths: string[];
   exitCode: number;
-  /** How many times the harness was launched: more than one after a recognized harness failure or an install repair. */
+  /** How many times the harness was launched: more than one after a recognized harness failure, an install repair or a direct launch that ended before any test. */
   attempts: number;
   verdict: HarnessVerdict;
+  /** The raw log of its last launch. */
+  rawLog: string;
   /** It died on SIGSEGV having printed nothing. */
   silentSegfault: boolean;
   files: FileResult[];
@@ -219,6 +215,8 @@ export interface TestRunResult {
   validateFindings?: string[];
   /** Path to `unstarted.txt` when any planned test files never started. */
   unstartedFile?: string;
+  /** It ran from a copy of the build that is gone since. */
+  copy?: true;
   /** Executing workspace for each chunk that ran on a helper workspace (in-memory only). */
   helperChunks?: ReadonlyMap<number, Workspace>;
 }
@@ -251,15 +249,16 @@ export interface RunOptions {
    */
   app?: RunApp;
   /**
-   * Known clean engine tree hash for read-only overlay runs inside an active
-   * session: avoids redundant full-tree `captureWorktree` scans per control.
+   * The engine's tree, when the caller captured it and nothing that can write
+   * into the engine has run since. The run starts from it without looking
+   * again; the look after the run is compared with it.
    */
-  knownEngineTree?: string;
+  knownEngineTree?: string | undefined;
+  /** The engine holds files that belong to no commit, so a pass is not recorded as the workspace's green. */
+  unrecorded?: boolean;
   /** Skip pre-run leftover sweep and overlay pruning between pooled runs in an active session. */
   skipLeftovers?: boolean;
-  /** Skip post-run full-tree `captureWorktree` drift scan (verified once at session end instead). */
-  skipPostTreeCheck?: boolean;
-  /** Skip `buildStaleness`/`ensureBuilt` when the caller already verified the build matches `knownEngineTree`. */
+  /** Skip `ensureBuiltTree` when the caller already verified the build matches `knownEngineTree`. */
   buildVerified?: boolean;
   /**
    * Ends the harness of a browser test as soon as the reds its file has shown
@@ -269,8 +268,19 @@ export interface RunOptions {
    * since one that is ended leaves its profile there.
    */
   stopAtReds?: StopAtReds;
+  /** Runs the files a browser that ended early never started once in a new one, as part of the run. */
+  toTheLastFile?: boolean;
+  /**
+   * Gives the workspace back for good, for a caller that needs it for this run
+   * alone. With it, a run worth it is made from a test copy, and this is called
+   * once the copy is made, with the engine tree that is tested: the last moment
+   * to look at the engine. When it answers false the run stays in the workspace.
+   */
+  release?: ((tree: string) => Promise<boolean>) | undefined;
   /** Optional multi-workspace chunk pool so idle wave workspaces can help run chunks of a split lane. */
   chunkWorkspaces?: ChunkWorkspacePool;
+  /** Hears that a browser of the run has its slot of the host. */
+  onBrowser?: (() => void) | undefined;
 }
 
 export { buildIdentity, isRecordedGreen, planKey } from './runDirectory.js';
@@ -292,23 +302,26 @@ export async function holdsPortsExclusively(
   const runtests = await readTextIfExists(
     join(workspace.engineDir, 'testing/mochitest/runtests.py')
   );
-  return !harnessFallsBack(runtests).servers;
+  return !harnessFallsBack(runtests);
 }
 
-/** Pairs each planned path with what the raw log, or else the stream, says about it. */
+/** What a file run once per manifest that lists it came to: its first red, else a run that was not skipped. */
+const worstOf = (results: readonly RawTestResult[]): RawTestResult | undefined =>
+  results.find((entry) => entry.unexpected) ??
+  results.find((entry) => entry.status !== 'SKIP') ??
+  results[0];
+
+/** Pairs each planned path with what the raw log says about it. */
 function fileResults(
   paths: readonly string[],
   raw: RawTestLog | undefined,
-  streamedStarts: readonly string[],
   where: { run: number; dispatch: number },
   { timeout, stoppedAtReds }: Pick<Attempt, 'timeout' | 'stoppedAtReds'> = {}
 ): FileResult[] {
-  const same = sameTest;
   const results = raw?.results ?? [];
   const files: FileResult[] = paths.map((path) => {
-    const result = results.find((entry) => same(entry.test, path));
-    const started =
-      (raw?.started ?? streamedStarts).some((id) => same(id, path)) || result !== undefined;
+    const result = worstOf(results.filter((entry) => sameTest(entry.test, path)));
+    const started = result !== undefined || (raw?.started ?? []).some((id) => sameTest(id, path));
     return {
       test: path,
       ...where,
@@ -334,7 +347,7 @@ function fileResults(
     };
   });
   for (const result of results) {
-    if (paths.some((path) => same(result.test, path))) continue;
+    if (paths.some((path) => sameTest(result.test, path))) continue;
     files.push({
       test: result.test,
       ...where,
@@ -350,25 +363,27 @@ function fileResults(
   }
   if (stoppedAtReds === true) {
     for (const file of files) {
-      const open = raw?.unfinished.find((id) => same(id, file.test));
+      const open = raw?.unfinished.find((id) => sameTest(id, file.test));
       if (open === undefined) continue;
       file.failures = [...(raw?.openFailures.get(open) ?? [])];
       file.stoppedAtReds = true;
     }
   }
   if (timeout !== undefined) {
-    // The file the harness names, else the one that was running: started and not ended.
-    const running = files.filter((file) => file.planned && file.started && !file.finished);
-    const named = running.find(
-      (file) => timeout.test !== undefined && same(timeout.test, file.test)
+    // The file that was running: without an end, or with the one the harness writes for it when it gives up.
+    const target = files.findLast(
+      (file) =>
+        file.planned &&
+        file.started &&
+        (!file.finished || file.message?.startsWith('application timed out after ') === true)
     );
-    const target = named ?? running.at(-1);
     if (target !== undefined) {
+      target.finished = false;
       target.timedOut = true;
       target.unexpected = true;
       target.status = 'TIMEOUT';
       target.expected ??= 'OK';
-      target.message = `application timed out after ${timeout.seconds} seconds with no output`;
+      target.message = `application timed out after ${timeout} seconds with no output`;
     }
   }
   return files;
@@ -453,6 +468,7 @@ interface RunContext {
   /** The application the harnesses start in place of the built one. */
   app: RunApp | undefined;
   stopAtReds: RunOptions['stopAtReds'];
+  toTheLastFile: boolean;
   failurePatterns: RegExp[];
   reaped: number;
 }
@@ -539,15 +555,20 @@ function harnessEnvironment(
 interface Attempt {
   exitCode: number;
   output: string;
-  markers: StartMarkers;
+  /** It started or skipped a test. */
+  up: boolean;
   launches: number;
-  /** The harness's report that the application timed out, when it gave one. */
-  timeout?: { seconds: number; test: string | undefined; line: string };
+  /** After how many silent seconds the harness gave the application up, when it did. */
+  timeout?: number;
   /** The file had shown the reds `stopAtReds` waits for, and the harness was ended there or ended itself without ending the file. */
   stoppedAtReds?: true;
 }
 
-/** One attempt of one dispatch: direct Python runner when available (with mach fallback), else mach. */
+/**
+ * One attempt of one dispatch: direct Python runner when available (with mach
+ * fallback), else mach. A test copy has no mach, so there it is the runner
+ * alone.
+ */
 async function attemptDispatch(
   context: RunContext,
   dispatch: PlannedDispatch,
@@ -574,9 +595,10 @@ async function attemptDispatch(
         : `$ ${launch.python} ${launch.args.join(' ')}`
     );
     const output: string[] = [];
-    const markers = createMarkerTracker();
+    let up = false;
     const shown = redsShown(context.stopAtReds, dispatch, rawLog);
     let timeout: Attempt['timeout'];
+    let swept = 0;
     const privatePorts =
       launch !== undefined &&
       dispatch.suite === 'mochitest' &&
@@ -590,32 +612,38 @@ async function attemptDispatch(
         env,
         ...(launch === undefined ? {} : { direct: launch }),
         hints: false,
+        // A killed harness leaves its servers running. The next command in the workspace ends them (`reapLeftovers`).
+        helpersKeepLocks: false,
         ...(context.tag === '' ? {} : { tag: context.tag }),
         ...(plan.throttle === true ? { background: true } : {}),
         stopWhen: (line) => {
-          const reported = parseApplicationTimeout(line);
-          if (reported === undefined || timeout !== undefined) return false;
-          timeout = { ...reported, line: line.trim() };
-          return true;
+          timeout ??= parseApplicationTimeout(line);
+          return timeout !== undefined;
         },
         ...(shown === undefined ? {} : { stopOnce: shown }),
         onLine: (line) => {
           output.push(line);
-          markers.line(line);
-          if (started !== undefined && markers.any()) started();
+          up ||= showsHarnessUp(line);
+          if (up) started?.();
           context.log(line);
         },
+        appDir: context.app?.dir,
         afterExit: async () => {
-          context.reaped += (await sweepRun(workspace, context.id)).reaped;
+          const { engineDir, objDir } = workspace;
+          const appDir = context.app?.dir;
+          swept = await sweepRun({ engineDir, objDir, appDir }, context.id);
         },
       });
-      context.reaped += result.outlived;
+      // A harness that was ended here had no chance to end its helpers.
+      if (!result.stopped) context.reaped += result.outlived + swept;
+      // What an interrupt ended has no result, and nothing is run in its place.
+      if (isShuttingDown()) throw interruptedError('The test run was interrupted.');
       // A browser that died of the mutation before the next look had shown its reds all the same.
       const atReds = timeout === undefined && (result.stopped || (await shown?.()) === true);
       return {
         exitCode: result.exitCode,
         output: output.join('\n'),
-        markers: markers.markers(),
+        up,
         launches: 1,
         ...(timeout === undefined || !result.stopped ? {} : { timeout }),
         ...(atReds ? { stoppedAtReds: true as const } : {}),
@@ -629,21 +657,15 @@ async function attemptDispatch(
   };
   const execute = async (env: Record<string, string>): Promise<Attempt> => {
     const first = await invoke(env, direct);
-    if (
-      direct === undefined ||
-      first.exitCode === 0 ||
-      first.timeout !== undefined ||
-      first.markers.started.length > 0
-    ) {
-      return first;
-    }
+    const canFallBack = direct !== undefined && workspace.copy === undefined;
+    if (!canFallBack || first.timeout !== undefined || first.up) return first;
     const raw = await readRawTestLog(rawLog);
-    if (raw !== undefined && (raw.started.length > 0 || raw.results.length > 0)) {
-      return first;
-    }
-    info('Direct harness launch failed before tests started; falling back to mach.');
+    if ((raw?.started.length ?? 0) + (raw?.results.length ?? 0) > 0) return first;
+    warn(
+      `${context.tag}The direct launch of the harness ended before any test started (exit ${first.exitCode}); running the dispatch through mach.`
+    );
     await remove(rawLog).catch(() => undefined);
-    return invoke(env, undefined);
+    return { ...(await invoke(env, undefined)), launches: 2 };
   };
   const env = harnessEnvironment(context, dispatch);
   if (dispatch.suite !== 'xpcshell') return execute(env);
@@ -653,20 +675,26 @@ async function attemptDispatch(
       return first;
     }
     await remove(rawLog);
-    return { ...(await execute(scoped)), launches: 2 };
+    const second = await execute(scoped);
+    return { ...second, launches: first.launches + second.launches };
   });
 }
 
+/**
+ * Runs one dispatch to a verdict on its tests.
+ *
+ * @throws `test-copy-broken` when the harness did not come to a test in a test copy
+ */
 async function runDispatch(
   context: RunContext,
   dispatch: PlannedDispatch,
-  where: { run: number; index: number }
+  where: { run: number; index: number; rest?: true }
 ): Promise<DispatchResult> {
   let launches = 0;
   for (let attempt = 1; ; attempt += 1) {
     const rawLog = join(
       context.dir,
-      `run${where.run}-dispatch${where.index}-attempt${attempt}.raw.jsonl`
+      `run${where.run}-dispatch${where.index}${where.rest === true ? '-rest' : ''}-attempt${attempt}.raw.jsonl`
     );
     const outcome = await attemptDispatch(context, dispatch, rawLog);
     launches += outcome.launches;
@@ -676,31 +704,29 @@ async function runDispatch(
         ? stoppedVerdict(raw)
         : judgeDispatch(outcome.exitCode, outcome.output, dispatch.paths, {
             raw,
-            streamed: outcome.markers,
             failurePatterns: context.failurePatterns,
           });
+    if (verdict.kind === 'no-tests' && !outcome.up) {
+      const why = `the harness ended before any test started (exit ${outcome.exitCode})`;
+      const log = join(context.dir, 'output.log');
+      refuseInCopy(context.workspace, `${why}; its output is in ${log}`);
+    }
     // A crash after a test started is a result of the tests: it is not tried again.
-    const before =
-      verdict.kind === 'crash' &&
-      !testsStarted(outcome.output, { raw, started: outcome.markers.started });
+    const before = verdict.kind === 'crash' && !testsStarted(outcome.output, raw);
     if (!before || attempt > HARNESS_RETRIES) {
       return {
         run: where.run,
         index: where.index,
         ...(context.part.chunk === undefined ? {} : { chunk: context.part.chunk }),
+        ...(where.rest === undefined ? {} : { rest: where.rest }),
         suite: dispatch.suite,
         paths: dispatch.paths,
         exitCode: outcome.exitCode,
         attempts: launches,
         verdict,
+        rawLog,
         silentSegfault: isSilentSegfault(outcome.exitCode, outcome.output),
-        files: fileResults(
-          dispatch.paths,
-          raw,
-          outcome.markers.started,
-          { run: where.run, dispatch: where.index },
-          outcome
-        ),
+        files: fileResults(dispatch.paths, raw, { run: where.run, dispatch: where.index }, outcome),
       };
     }
     warn(
@@ -718,19 +744,22 @@ async function runDispatch(
 }
 
 /**
- * The planned files the harness skipped, because a condition of their
+ * The requested files that ran no test, because a condition of their
  * manifest held for the run or because every test task of them was skipped,
- * and whether they are every planned file: such a run ran no test.
+ * and whether they are every requested file: such a run ran no test.
  *
- * @param dispatches - The run's dispatches
+ * @param run - The run's plan and dispatches
  */
-export function skippedFiles(dispatches: readonly DispatchResult[]): {
+export function skippedFiles({ plan, dispatches }: Pick<TestRunResult, 'plan' | 'dispatches'>): {
   skipped: string[];
   all: boolean;
 } {
   const planned = dispatches.flatMap((entry) => entry.files).filter((file) => file.planned);
   const skipped = planned.filter((file) => file.skipped).map((file) => file.test);
-  return { skipped, all: skipped.length > 0 && skipped.length === planned.length };
+  return {
+    skipped: [...(plan.leftOut ?? []), ...skipped],
+    all: skipped.length > 0 && skipped.length === planned.length,
+  };
 }
 
 /**
@@ -762,9 +791,10 @@ export function dispatchReason(verdict: HarnessVerdict): DispatchReason | undefi
 }
 
 /**
- * The reason of a run from those of its dispatches. A browser that could
- * not start judges nothing, so it makes the run inconclusive; beside a
- * dispatch that did fail, the failure is the run's reason.
+ * The reason of a run from those of its dispatches. A browser or a test
+ * server that could not start judges nothing, so it makes the run
+ * inconclusive; beside a dispatch that did fail, the failure is the run's
+ * reason.
  */
 function worstReason(reasons: readonly (DispatchReason | undefined)[]): FailureReason | undefined {
   return (
@@ -773,11 +803,11 @@ function worstReason(reasons: readonly (DispatchReason | undefined)[]): FailureR
   );
 }
 
-/** The reason of a run whose engine stayed put: the worst of its dispatches, and `no-tests` when the harness skipped every planned file. */
-function runReason(dispatches: readonly DispatchResult[]): FailureReason | undefined {
+/** The reason of a run whose engine stayed put: the worst of its dispatches, and `no-tests` when every file was skipped. */
+function runReason(run: Pick<TestRunResult, 'plan' | 'dispatches'>): FailureReason | undefined {
   return (
-    worstReason(dispatches.map((entry) => dispatchReason(entry.verdict))) ??
-    (skippedFiles(dispatches).all ? 'no-tests' : undefined)
+    worstReason(run.dispatches.map((entry) => dispatchReason(entry.verdict))) ??
+    (skippedFiles(run).all ? 'no-tests' : undefined)
   );
 }
 
@@ -804,77 +834,13 @@ function harnessStartupOf(
  */
 export function describeInconclusive(result: TestRunResult): string {
   if (result.engineMoved !== undefined) return 'the engine changed while the tests ran';
-  if (result.reason === 'server-startup') {
-    const line = result.dispatches.find(
-      (entry) => entry.verdict.signature?.verdictReason === 'server-startup'
-    )?.verdict.signature?.line;
-    return `a mochitest server failed (${line ?? 'server-startup'}) when the tests ran`;
-  }
+  const server = result.dispatches
+    .map((entry) => entry.verdict.signature)
+    .find((signature) => signature?.verdictReason === 'server-startup');
+  if (server !== undefined) return `a mochitest server failed (${server.line}) when the tests ran`;
   return result.harnessStartup !== undefined
     ? `the browser could not start for the harness (${result.harnessStartup.line}) when the tests ran`
     : 'the engine changed while the tests ran';
-}
-
-/**
- * What the runs of this process do in one engine. A gate runs several beside
- * each other in one workspace: they prepare one at a time, and a preparation
- * that changes the object directory (a build, a new test backend) first waits
- * until no harness of another run reads it.
- */
-interface EngineUse {
-  preparing: InTurn;
-  /** One promise per run from the end of its preparation, settled when its last harness has ended. */
-  harnesses: Set<Promise<void>>;
-}
-
-const engineUses = new Map<string, EngineUse>();
-
-/**
- * Prepares the engine for a run, in this process's turn for it, and counts
- * the run among those whose harnesses read the engine.
- *
- * @returns The build that ran, and what the run calls once its last harness has ended
- */
-async function prepareEngine(
-  workspace: Workspace,
-  plan: TestPlan,
-  options: RunOptions
-): Promise<{ built: BuildKind | undefined; ended: () => void }> {
-  const use = engineUses.get(workspace.engineDir) ?? { preparing: inTurns(), harnesses: new Set() };
-  engineUses.set(workspace.engineDir, use);
-  const idle = async (what: string): Promise<void> => {
-    if (use.harnesses.size === 0) return;
-    info(
-      `Waiting for the other test runs of this workspace to end their harnesses: ${what} changes what they read.`
-    );
-    await Promise.all(use.harnesses);
-  };
-  return use.preparing(async () => {
-    let built: BuildKind | undefined;
-    if (options.buildVerified !== true) {
-      // The check is made twice only where another run is at work.
-      if (use.harnesses.size > 0 && (await buildStaleness(workspace)).state !== 'fresh') {
-        await idle('a build');
-      }
-      built = (await ensureBuilt(workspace, options))?.kind;
-    }
-    const paths = plan.dispatches
-      .filter((entry) => entry.suite !== 'generic')
-      .flatMap((entry) => entry.paths);
-    await ensureTestManifests(workspace, paths, () => idle('a new test backend'));
-    let ended: () => void = () => undefined;
-    const harnesses = new Promise<void>((settle) => {
-      ended = settle;
-    });
-    use.harnesses.add(harnesses);
-    return {
-      built,
-      ended: () => {
-        use.harnesses.delete(harnesses);
-        ended();
-      },
-    };
-  });
 }
 
 async function dispatchAll(context: RunContext): Promise<DispatchResult[]> {
@@ -899,8 +865,13 @@ async function dispatchAll(context: RunContext): Promise<DispatchResult[]> {
       info(
         `${context.tag}Dispatch ${index + 1}/${order.length}${plan.repeat > 1 ? ` of run ${repetition}/${plan.repeat}` : ''}: ${label}`
       );
+      const where = { run: repetition, index: part.offset + index + 1 };
       results.push(
-        await runDispatch(context, dispatch, { run: repetition, index: part.offset + index + 1 })
+        ...(context.toTheLastFile
+          ? await runToTheLastFile(dispatch, (planned, rest) =>
+              runDispatch(context, planned, rest ? { ...where, rest } : where)
+            )
+          : [await runDispatch(context, dispatch, where)])
       );
     }
   }
@@ -932,6 +903,8 @@ interface RunShared {
   harnessPorts: RunOptions['harnessPorts'];
   app: RunApp | undefined;
   stopAtReds: RunOptions['stopAtReds'];
+  toTheLastFile: boolean;
+  onBrowser: RunOptions['onBrowser'];
 }
 
 /**
@@ -990,6 +963,7 @@ async function runPart(shared: RunShared, part: Part): Promise<PartOutcome> {
       temp,
       app: shared.app,
       stopAtReds: shared.stopAtReds,
+      toTheLastFile: shared.toTheLastFile,
       failurePatterns: shared.failurePatterns,
       reaped: 0,
     };
@@ -1001,7 +975,7 @@ async function runPart(shared: RunShared, part: Part): Promise<PartOutcome> {
         openRunPorts(host, {
           locks: workspace.project.host.locks,
           ports: workspace.project.config.test.mochitestPorts,
-          fallback: harnessFallsBack(runtests),
+          harnessMoves: harnessFallsBack(runtests),
           waitMs: shared.waitMs,
           mochitest: part.dispatches.some((entry) => entry.suite === 'mochitest'),
           generic: part.dispatches.some((entry) => entry.suite === 'generic'),
@@ -1037,16 +1011,17 @@ async function runPart(shared: RunShared, part: Part): Promise<PartOutcome> {
  */
 function runPartOnHost(shared: RunShared, part: Part, beside?: SideBySide): Promise<PartOutcome> {
   const { project, name } = shared.workspace;
+  const work = (): Promise<PartOutcome> => runPart(shared, part);
   return (beside?.part ?? under)(
     () =>
       holdBrowserSlot(project.host, {
         waitMs: shared.hostWaitMs,
         info: { command: 'test', checkout: project.root, workspace: name },
       }),
-    () =>
-      shared.windowed
-        ? withDisplay(project.host, shared.hostWaitMs, () => runPart(shared, part))
-        : runPart(shared, part)
+    () => {
+      shared.onBrowser?.();
+      return shared.windowed ? withDisplay(project.host, shared.hostWaitMs, work) : work();
+    }
   );
 }
 
@@ -1158,6 +1133,25 @@ async function validateRun(
 }
 
 /**
+ * Keeps what later runs take from a pass: how long its files took and, when
+ * all of it ran in this workspace's own engine as a commit holds it, the
+ * green.
+ */
+async function keepPass(
+  workspace: Workspace,
+  pass: { plan: TestPlan; tree: string; dispatches: DispatchResult[]; alone: boolean },
+  options: RunOptions
+): Promise<void> {
+  const { plan, tree, dispatches, alone } = pass;
+  // What came into the engine while the run built was looked at by nobody.
+  const seen = (options.knownEngineTree ?? tree) === tree;
+  if (options.unrecorded !== true && alone && seen && workspace.copy === undefined) {
+    await recordGreen(workspace, plan, tree, dispatches);
+  }
+  await saveDispatchDurations(workspace.project, dispatches);
+}
+
+/**
  * Runs a plan in a workspace and judges the result. Call it while holding
  * the workspace.
  *
@@ -1177,7 +1171,30 @@ export async function runTests(
   plan: TestPlan,
   options: RunOptions = {}
 ): Promise<TestRunResult> {
-  const { built, ended } = await prepareEngine(workspace, plan, options);
+  const prepared = await prepareEngine(workspace, plan, options);
+  const { built, ended, tree } = prepared;
+  try {
+    const { release, ...rest } = options;
+    const copied =
+      release === undefined || tree === undefined
+        ? undefined
+        : await withTestCopy(workspace, plan, { tree, release }, (copy) =>
+            runTests(copy, plan, rest)
+          );
+    if (copied === undefined) return await runHere(workspace, plan, rest, prepared);
+    return { ...copied, ...compactFields({ built }), copy: true };
+  } finally {
+    ended();
+  }
+}
+
+/** Runs a plan in the engine as `prepareEngine` left it, and judges the result. */
+async function runHere(
+  workspace: Workspace,
+  plan: TestPlan,
+  options: RunOptions,
+  { built, ended, tree: judged }: Awaited<ReturnType<typeof prepareEngine>>
+): Promise<TestRunResult> {
   let live: (() => void) | undefined;
   let sink: LogSink | undefined;
   let log: string | undefined;
@@ -1196,20 +1213,30 @@ export async function runTests(
       apart:
         plan.chunks !== undefined || options.beside === true || options.stopAtReds !== undefined,
       stopAtReds: options.stopAtReds,
+      toTheLastFile: options.toTheLastFile === true,
       waitMs: options.waitMs ?? 0,
       hostWaitMs: options.waitMs,
       windowed: plan.headed && plan.dispatches.some((entry) => entry.suite !== 'xpcshell'),
       harnessPorts: options.harnessPorts,
+      onBrowser: options.onBrowser,
       app: options.app,
       failurePatterns: (workspace.project.config.test.harnessFailurePatterns ?? []).map(
         (pattern) => new RegExp(pattern)
       ),
     };
-    const { reaped, tree } = await prepareHostAndTree(workspace, options);
+    const { reaped, tree } = await prepareHostAndTree(workspace, {
+      ...options,
+      knownEngineTree: judged,
+    });
     const helperTracker = createHelperWorkspaces(
       tree,
       (helperWs, { buildVerified }) =>
-        prepareEngine(helperWs, plan, { ...options, build: false, buildVerified }),
+        prepareEngine(helperWs, plan, {
+          ...options,
+          knownEngineTree: undefined,
+          build: false,
+          buildVerified,
+        }),
       options
     );
     const outcomes = await runParts(shared, parts, options.chunkWorkspaces, helperTracker);
@@ -1224,13 +1251,8 @@ export async function runTests(
     const dispatches = outcomes
       .flatMap((o) => o.dispatches)
       .sort((a, b) => a.run - b.run || a.index - b.index);
-    const engineMoved = await detectAllEngineMoves(
-      workspace,
-      tree,
-      helpers,
-      options.skipPostTreeCheck === true
-    );
-    let reason = engineMoved === undefined ? runReason(dispatches) : 'inconclusive';
+    const engineMoved = await detectAllEngineMoves(workspace, tree, helpers);
+    let reason = engineMoved === undefined ? runReason({ plan, dispatches }) : 'inconclusive';
     const startup = outcomes
       .map((o) => harnessStartupOf(o.dispatches, o.marionette))
       .find((entry) => entry !== undefined);
@@ -1241,15 +1263,8 @@ export async function runTests(
         : { chunks: await judgeChunks(outcomes, false) };
     if (validateExit !== undefined && validateExit !== 0) reason = 'validate';
     if (reason === undefined && options.app === undefined) {
-      const allPrimary = outcomes.every((o) => o.workspace === workspace);
-      if (options.skipPostTreeCheck !== true && allPrimary) {
-        await recordGreen(workspace, plan, tree, dispatches);
-      }
-      await saveDispatchDurations(
-        workspace.project.host,
-        workspace.project.checkout.key,
-        dispatches
-      );
+      const alone = outcomes.every((outcome) => outcome.workspace === workspace);
+      await keepPass(workspace, { plan, tree, dispatches, alone }, options);
     }
     const marionette = outcomes.map((o) => o.marionette).findLast((p) => p !== undefined);
     const unstartedFile = await writeUnstartedList(
@@ -1278,7 +1293,6 @@ export async function runTests(
       }),
     };
   } finally {
-    ended();
     live?.();
     await sink?.close();
     if (options.keepLog !== undefined && log !== undefined) {

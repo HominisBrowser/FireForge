@@ -4,18 +4,15 @@
  * project carries (custom widgets, overrides of stock widgets, stock widgets
  * it composes), where each deploys, the validation policy, and the typing
  * files Furnace generates. The token keys are declared by the `tokens` module.
- *
- * Edits go through the raw document, never the parsed configuration, so a
- * default the schema fills in is never written back, and only the changed
- * values are rewritten.
  */
 import { join, posix } from 'node:path';
 
 import type { FireForgeConfig } from '../config/schema/index.js';
 import { type ErrorDetails, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { readTextIfExists } from '../kernel/fs.js';
-import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
+import { isRecord, parseJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { foldCase } from '../kernel/text.js';
 import type { ProjectPaths } from '../project/project.js';
 import { tokenSettingsKeys } from '../tokens/model.js';
 
@@ -56,7 +53,6 @@ const overrideSchema = s.object({
   description: s.string(),
   basePath: RELATIVE_PATH.describe('Engine directory the stock component lives in'),
   baseVersion: s.string().describe('Firefox version the override was taken from'),
-  baseCommit: s.string().optional(),
 });
 
 const customSchema = s
@@ -113,7 +109,6 @@ const exceptionSchema = s
 const furnaceSchema = s
   .object({
     version: s.literal(1).default(1),
-    componentPrefix: s.string().describe('Prefix every custom component name starts with'),
     stock: s.array(NAME).describe('Stock components the project composes').default([]),
     overrides: s.record(overrideSchema, { key: NAME }).default({}),
     custom: s.record(customSchema, { key: NAME }).default({}),
@@ -150,7 +145,7 @@ export type OverrideComponent = FurnaceConfig['overrides'][string];
 /** One reviewed validation finding. */
 export type ValidationException = NonNullable<FurnaceConfig['validationExceptions']>[number];
 
-/** Cross-entry rules: names unique across sections, composes known and acyclic. */
+/** Cross-entry rules: names unique across sections, a target directory for each component, composes known and acyclic. */
 function configProblem(config: FurnaceConfig): string | undefined {
   const seen = new Set<string>();
   for (const name of [...config.stock, ...Object.keys(config.overrides)]) {
@@ -161,7 +156,14 @@ function configProblem(config: FurnaceConfig): string | undefined {
     if (seen.has(name)) return `names "${name}" both as custom and as stock or override`;
     seen.add(name);
   }
+  const targets = new Map<string, string>();
   for (const [name, entry] of Object.entries(config.custom)) {
+    const target = foldCase(posix.resolve('/', entry.targetPath));
+    const other = targets.get(target);
+    if (other !== undefined) {
+      return `gives custom "${other}" and custom "${name}" the same targetPath, where files of one name replace each other`;
+    }
+    targets.set(target, name);
     const unknown = entry.composes?.find((ref) => !seen.has(ref));
     if (unknown !== undefined) return `custom "${name}" composes unknown component "${unknown}"`;
   }
@@ -214,19 +216,10 @@ export function furnaceError(
   return new FireForgeError(code, message, { exitCode: ExitCode.FURNACE_ERROR, ...details });
 }
 
-/** A loaded `furnace.json`: the configuration and the document as written. */
-interface FurnaceDocument {
-  config: FurnaceConfig;
-  /** The raw document, for edits. */
-  document: JsonObject;
-  /** The file's text, or undefined when the file does not exist yet. */
-  text: string | undefined;
-}
-
 const invalid = (path: string): ErrorDetails & { code: string; source: string } => ({
   code: 'furnace-config-invalid',
   exitCode: ExitCode.CONFIG_ERROR,
-  hint: `Fix ${path}; docs/furnace.md describes its keys.`,
+  hint: `Fix ${path}; docs/configuration.md describes its keys.`,
   source: path,
 });
 
@@ -242,16 +235,15 @@ export function parseFurnaceConfig(document: unknown, source: string): FurnaceCo
 }
 
 /**
- * Reads `furnace.json`.
+ * Loads `furnace.json`; a project without one has no components.
  *
  * @param project - The project
- * @returns The document, or undefined when the project has no `furnace.json`
  * @throws `furnace-config-invalid` (exit code 2) for a file that does not parse or validate
  */
-async function readFurnaceDocument(project: FurnaceProject): Promise<FurnaceDocument | undefined> {
+export async function loadFurnaceConfig(project: FurnaceProject): Promise<FurnaceConfig> {
   const path = project.paths.furnace;
   const text = await readTextIfExists(path);
-  if (text === undefined) return undefined;
+  if (text === undefined) return emptyConfig();
   const document = parseJson(text, invalid(path));
   if (!isRecord(document)) {
     throw new FireForgeError('furnace-config-invalid', `${path} must hold a JSON object`, {
@@ -259,22 +251,12 @@ async function readFurnaceDocument(project: FurnaceProject): Promise<FurnaceDocu
       hint: 'Restore furnace.json from version control, or recreate its component entries.',
     });
   }
-  return { config: parseFurnaceConfig(document, path), document, text };
+  return parseFurnaceConfig(document, path);
 }
 
-/**
- * Loads `furnace.json`; a project without one has no components.
- *
- * @param project - The project
- * @throws `furnace-config-invalid` (exit code 2)
- */
-export async function loadFurnaceConfig(project: FurnaceProject): Promise<FurnaceConfig> {
-  return (await readFurnaceDocument(project))?.config ?? emptyConfig();
-}
-
-/** The configuration a project starts with. */
+/** The configuration of a project without the file. */
 function emptyConfig(): FurnaceConfig {
-  return parseFurnaceConfig({ version: 1, componentPrefix: 'moz-' }, 'the default furnace.json');
+  return parseFurnaceConfig({ version: 1 }, 'the default furnace.json');
 }
 
 /** The directory of a component's sources in the project. */
@@ -287,19 +269,14 @@ export function fragmentsDir(project: FurnaceProject): string {
   return join(project.paths.components, 'shared');
 }
 
-/** The engine directory a component's `.ftl` deploys into. */
-export function ftlDir(config: Pick<FurnaceConfig, 'ftlBasePath'>): string {
-  return config.ftlBasePath ?? DEFAULT_FTL_DIR;
+/** A directory `furnace.json` names, as engine paths spell it: without a trailing slash. */
+export function engineDirectory(path: string): string {
+  return posix.join(path, '.');
 }
 
-/**
- * The resource path a localized component loads its own `.ftl` by: the
- * Fluent directory below its `locales/<locale>/` segment.
- *
- * @param config - The configuration
- */
-export function ftlResourceDir(config: FurnaceConfig): string | undefined {
-  return /^.*?\/locales\/[^/]+\/(.+?)\/?$/.exec(ftlDir(config))?.[1];
+/** The engine directory a component's `.ftl` deploys into. */
+export function ftlDir(config: Pick<FurnaceConfig, 'ftlBasePath'>): string {
+  return engineDirectory(config.ftlBasePath ?? DEFAULT_FTL_DIR);
 }
 
 /**
@@ -311,8 +288,8 @@ export function ftlResourceDir(config: FurnaceConfig): string | undefined {
  */
 export function componentHostFiles(config: FurnaceConfig): string[] {
   const hosts = (dir: string, name: string): string[] => [
-    `${dir}/${name}.mjs`,
-    `${dir}/${name}.css`,
+    posix.join(dir, `${name}.mjs`),
+    posix.join(dir, `${name}.css`),
   ];
   return [
     ...Object.entries(config.custom).flatMap(([name, entry]) => hosts(entry.targetPath, name)),
@@ -320,26 +297,15 @@ export function componentHostFiles(config: FurnaceConfig): string[] {
   ];
 }
 
-/** The jar.mn source directory of a custom component, relative to `toolkit/content`. */
-export function jarSourceDir(targetPath: string): string {
-  return posix.relative(posix.dirname(WIDGETS_JAR), targetPath);
+/** An engine path as the source of a {@link WIDGETS_JAR} line names it: relative to the manifest. */
+export function jarSource(path: string): string {
+  return posix.relative(posix.dirname(WIDGETS_JAR), path);
 }
 
 /** The typing files `typecheckJsconfig` names. */
 export function jsconfigPaths(config: FurnaceConfig): string[] {
   const value = config.typecheckJsconfig;
   return value === undefined ? [] : typeof value === 'string' ? [value] : value;
-}
-
-/**
- * Why a name cannot be a custom element tag, or undefined when it can.
- *
- * @param name - The candidate
- */
-export function tagProblem(name: string): string | undefined {
-  return TAG.test(name)
-    ? undefined
-    : `"${name}" is not a custom element name: lowercase letters and digits in groups joined by single hyphens, at least two groups (such as "moz-my-widget").`;
 }
 
 /** A component of the configuration, located. */

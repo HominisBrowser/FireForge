@@ -16,8 +16,6 @@ import { type Queue, readQueue } from './queue.js';
 
 /** How the engine compares with the patch queue. */
 export interface QueueStatus {
-  readonly patches: number;
-  readonly digest: string;
   /** The first patch that does not apply to the engine's HEAD, when one does not. */
   readonly failure?: { readonly patch: string; readonly message: string };
   /** Every path the queue touches and every other changed path, sorted. */
@@ -29,8 +27,6 @@ export async function queueStatus(project: PatchProject): Promise<QueueStatus> {
   const queue = await readQueue(project.paths.patches);
   const projection = await projectQueue(project, queue);
   return {
-    patches: queue.patches.length,
-    digest: queue.digest,
     ...(projection.failure === undefined
       ? {}
       : { failure: { patch: projection.failure.patch, message: projection.failure.message } }),
@@ -45,14 +41,6 @@ export interface QueueProblem {
   /** The patch filename, when one patch is at fault. */
   readonly patch?: string;
   readonly message: string;
-}
-
-/** What {@link verifyQueue} found. */
-export interface QueueVerification {
-  readonly patches: number;
-  readonly problems: readonly QueueProblem[];
-  /** Whether the queue was replayed onto the engine (false without an engine). */
-  readonly replayed: boolean;
 }
 
 async function strayFiles(queue: Queue): Promise<QueueProblem[]> {
@@ -89,28 +77,22 @@ function bodyProblems(queue: Queue): QueueProblem[] {
 /**
  * Checks the stored queue: the manifest reads, every listed body exists and
  * parses, no stray patch files, no unsafe paths or content-less binary
- * sections, the ordering half of `patchPolicy` holds, and (with an engine)
- * the queue replays onto the engine's HEAD
+ * sections, and (with an engine) the queue replays onto the engine's HEAD
  * without any patch replacing an upstream file.
  *
  * @param project - A patch-mode project
+ * @returns The problems; empty when the queue is sound
  */
-export async function verifyQueue(project: PatchProject): Promise<QueueVerification> {
+export async function verifyQueue(project: PatchProject): Promise<QueueProblem[]> {
   let queue: Queue;
   try {
     queue = await readQueue(project.paths.patches);
   } catch (error: unknown) {
     if (!(error instanceof FireForgeError)) throw error;
-    return {
-      patches: 0,
-      problems: [{ code: error.code, message: error.message }],
-      replayed: false,
-    };
+    return [{ code: error.code, message: error.message }];
   }
   const problems = [...(await strayFiles(queue)), ...bodyProblems(queue)];
-  if (!(await isRepository(project.paths.engine))) {
-    return { patches: queue.patches.length, problems, replayed: false };
-  }
+  if (!(await isRepository(project.paths.engine))) return problems;
   const projection = await projectQueue(project, queue);
   for (const step of projection.steps) {
     for (const path of step.replaced) {
@@ -130,5 +112,5 @@ export async function verifyQueue(project: PatchProject): Promise<QueueVerificat
       message: `${patch} does not apply after the patches before it${named === '' ? `: ${message}` : `: ${named}`}`,
     });
   }
-  return { patches: queue.patches.length, problems, replayed: true };
+  return problems;
 }

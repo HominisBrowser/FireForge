@@ -12,16 +12,16 @@ import {
   seedPristine,
   useMachSandbox,
 } from '../testing/engine.js';
+import { SYNTHETIC_FIREFOX_FILES } from '../testing/firefox.js';
 import { initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { checkoutEngine, checkoutLacks, mutationRoots } from './changes.js';
+import { checkoutEngine, checkoutLacks, mutationRoots, ownedFiles } from './changes.js';
 
 const dir = useTempDir();
 useMachSandbox();
 
 const FURNACE = JSON.stringify({
   version: 1,
-  componentPrefix: 'moz-',
   custom: {
     'moz-acme-chip': {
       description: 'A chip',
@@ -39,6 +39,9 @@ const FURNACE = JSON.stringify({
     },
   },
 });
+
+/** The same, with a trailing slash after each directory. */
+const SLASHED = FURNACE.replaceAll(/(widgets\/[\w-]+)"/g, '$1/"');
 
 describe('mutationRoots', () => {
   it('names the source root, every component directory with the engine directory it fills, and the shared fragments', async () => {
@@ -75,9 +78,51 @@ describe('mutationRoots', () => {
     ]);
   });
 
+  it('names an engine directory without the trailing slash furnace.json may give it', async () => {
+    const project = await makeSourceProject(dir(), { files: { 'furnace.json': SLASHED } });
+    expect((await mutationRoots(project)).map(({ engine }) => engine)).toEqual([
+      '',
+      'toolkit/content/widgets/moz-acme-chip',
+      'toolkit/content/widgets/moz-card',
+      'components/shared',
+    ]);
+  });
+
   it('has no source root in patch mode, whose engine is edited in place', async () => {
     const project = await makeEngineProject(dir());
     expect(await mutationRoots(project)).toEqual([]);
+  });
+});
+
+describe('ownedFiles', () => {
+  it('holds the files components deploy with their fragments inlined, and the source root first', async () => {
+    const widgets = 'toolkit/content/widgets';
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': FURNACE,
+        'components/custom/moz-acme-chip/moz-acme-chip.css':
+          '/* @fireforge-include base.css */\n.chip { gap: 0; }\n',
+        'components/custom/moz-acme-chip/extra.css': '.component {}\n',
+        'components/overrides/moz-card/moz-card.css': ':host { gap: 0; }\n',
+        'components/shared/base.css': ':host { color: var(--acme-gone); }\n',
+        [`src/${widgets}/moz-acme-chip/extra.css`]: '.owned {}\n',
+        'src/browser/own.css': '.own {}\n',
+      },
+    });
+    const owned = await ownedFiles(project);
+    const held = await Promise.all(
+      owned.paths.map(async (path) => [path, await owned.read(path)] as const)
+    );
+    expect(held).toHaveLength(4);
+    expect(Object.fromEntries(held)).toEqual({
+      'browser/own.css': '.own {}\n',
+      [`${widgets}/moz-acme-chip/extra.css`]: '.owned {}\n',
+      [`${widgets}/moz-acme-chip/moz-acme-chip.css`]:
+        '/* @fireforge-include base.css */\n:host { color: var(--acme-gone); }\n/* @fireforge-end-include base.css */\n.chip { gap: 0; }\n',
+      [`${widgets}/moz-card/moz-card.css`]: ':host { gap: 0; }\n',
+    });
+    await writeTree(project.root, { 'furnace.json': SLASHED });
+    expect((await ownedFiles(project)).paths).toEqual(owned.paths);
   });
 });
 
@@ -112,6 +157,34 @@ describe('checkoutEngine in patch mode', () => {
     // A mutation a killed command left applied.
     await writeTree(project.root, { '.fireforge/journals/negative-control': '{}' });
     expect(await checkoutEngine(project)).toBeUndefined();
+  });
+});
+
+describe('checkoutEngine in source mode', () => {
+  it('answers requests made at once each for itself, also beside one it cannot read', async () => {
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': JSON.stringify({ ...(JSON.parse(FURNACE) as object), overrides: {} }),
+        'components/custom/moz-acme-chip/moz-acme-chip.css': '.chip { gap: 0; }\n',
+        'src/browser/own.js': 'own\n',
+      },
+    });
+    const engine = await checkoutEngine(project);
+    const read = async (path: string): Promise<string | undefined> => {
+      const bytes = await engine?.read(path);
+      return bytes === undefined ? undefined : Buffer.from(bytes).toString('utf8');
+    };
+    const wanted = {
+      'browser/own.js': 'own\n',
+      'toolkit/content/jar.mn': String(SYNTHETIC_FIREFOX_FILES['toolkit/content/jar.mn']),
+      'toolkit/content/widgets/moz-acme-chip/moz-acme-chip.css': '.chip { gap: 0; }\n',
+      'browser/absent.js': undefined,
+      // A directory is no file.
+      'toolkit/content': undefined,
+    };
+    expect(await Promise.all(Object.keys(wanted).map(read))).toEqual(Object.values(wanted));
+    const beside = await Promise.allSettled(['../outside.js', 'browser/own.js'].map(read));
+    expect(beside).toMatchObject([{ status: 'rejected' }, { status: 'fulfilled', value: 'own\n' }]);
   });
 });
 

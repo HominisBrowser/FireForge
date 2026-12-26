@@ -1,33 +1,13 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * The decisions only a person can make: which declared acceptances a commit
- * owes, and recording one.
+ * The decisions only a person can make: which declared acceptances a commit owes, and recording
+ * one. docs/gate.md has the rules.
  *
- * An acceptance is owed by every commit, unless it declares `paths`: then it
- * is owed only when a path that changed since the verified commit matches
- * one of them, so a change that touches nothing the person would look at
- * does not wait for them. With no verified commit there is nothing to
- * compare against, and it is owed.
- *
- * An acceptance that a lane names in `scenes.acceptance` is decided by that
- * lane's scene comparison instead, once the gate of the commit compared the
- * scenes with a baseline in this checkout: it is owed exactly when a scene
- * changed, was resized, added or removed. Until then (no comparison in this
- * checkout, no baseline, a comparison that failed, a lane that wrote no scene
- * now or then) the rules above decide.
- *
- * A recorded acceptance of changed scenes stands for what its person looked
- * at: the baseline, the changed scenes, and a digest of each capture file. When
- * the comparison in force names another baseline, other scenes or other
- * capture files, the acceptance is owed again. A comparison that failed owes
- * its acceptance and cannot be accepted.
- *
- * An acceptance that stands on a deep entry (its `evidence` names one, or a
- * deep lane names it in `scenes.acceptance`) is owed only by a gate that ran
- * the deep entries: a landing gate produced nothing of it to look at. Its
- * `paths` are matched against what changed since the last deep pass, not the
- * verified commit, because that is what the deep run is the first to show; with
- * no deep pass, or one that is not an ancestor, it is owed.
+ * An acceptance stands for the tree it was recorded on. One that a lane names in
+ * `scenes.acceptance` is decided by the scene comparison of the gate, and stands only for the
+ * baseline, the scenes and the capture files its person looked at. While there is no comparison in
+ * this checkout, the `paths` of the acceptance decide. An acceptance that rests on a deep entry is
+ * owed only by a gate that ran the deep entries, against what changed since the last deep pass.
  */
 import { userInfo } from 'node:os';
 
@@ -134,15 +114,12 @@ function standsOn(project: Project, acceptance: DeclaredAcceptance): string[] {
   ];
 }
 
-/** The paths changed since the last deep pass; undefined when there is none, it is no ancestor, or they cannot be read. */
-async function changedSinceDeep(
-  head: Head,
-  deepRef: string | undefined
-): Promise<string[] | undefined> {
-  if (deepRef === undefined) return undefined;
+/** The paths changed since the commit of a ref; undefined when there is none, it is no ancestor, or they cannot be read. */
+async function changedSince(head: Head, base: string | undefined): Promise<string[] | undefined> {
+  if (base === undefined) return undefined;
   try {
-    if (!(await isAncestor(head.repository, deepRef, head.commit))) return undefined;
-    return await changedPaths(head.repository, deepRef, head.commit);
+    if (!(await isAncestor(head.repository, base, head.commit))) return undefined;
+    return await changedPaths(head.repository, base, head.commit);
   } catch {
     return undefined;
   }
@@ -299,12 +276,9 @@ export async function acceptanceState(
   let sinceVerified: Promise<string[] | undefined> | undefined;
   let sinceDeep: Promise<string[] | undefined> | undefined;
   const verifiedChange = (): Promise<string[] | undefined> =>
-    (sinceVerified ??=
-      base === undefined
-        ? Promise.resolve(undefined)
-        : changedPaths(head.repository, base, head.commit).catch(() => undefined));
+    (sinceVerified ??= changedSince(head, base));
   const deepChange = (): Promise<string[] | undefined> =>
-    (sinceDeep ??= changedSinceDeep(head, deepRef));
+    (sinceDeep ??= changedSince(head, deepRef));
   const lanes = scenesLanes(project).filter((lane) => lane.scenes.acceptance !== undefined);
   const scenes = lanes.length === 0 ? [] : await comparisonsInForce(project, head, options.fresh);
   const deepIds = new Set(deepEntryIds(project));
@@ -375,6 +349,12 @@ export async function acceptanceState(
   return state;
 }
 
+/** The command that runs the named entries: a deep run when a landing gate leaves one of them out. */
+function gateOf(project: Project, ids: readonly string[]): string {
+  const deep = deepEntryIds(project);
+  return `fireforge gate${ids.some((id) => deep.includes(id)) ? ' --deep' : ''}`;
+}
+
 /**
  * What a person accepts with an acceptance that scene comparisons decide: per
  * lane, the scenes that differed. Undefined for an acceptance no lane names.
@@ -389,6 +369,10 @@ async function acceptedScenes(
 ): Promise<Acceptance['scenes']> {
   const lanes = scenesLanes(project).filter((lane) => lane.scenes.acceptance === id);
   if (lanes.length === 0) return undefined;
+  const gate = gateOf(
+    project,
+    lanes.map((lane) => `lane:${lane.id}`)
+  );
   const found = await headScenes(project, head);
   const missing = lanes.filter((lane) => !found.some((entry) => entry.lane === lane.id));
   if (missing.length > 0) {
@@ -397,7 +381,7 @@ async function acceptedScenes(
       'gate-scenes-missing',
       `"${id}" is decided by the scene comparison of ${named}, which the gate has not made for this commit in this checkout, so there is nothing to have looked at.`,
       {
-        hint: 'Run "fireforge gate" here first, look at the page it names (scenes.html in the lane\'s output directory), then accept.',
+        hint: `Run "${gate}" here first, look at the page it names (scenes.html in the lane's output directory), then accept.`,
       }
     );
   }
@@ -408,7 +392,7 @@ async function acceptedScenes(
       'gate-scenes-failed',
       `"${id}" is decided by the scene comparison of lane:${failed.lane}, which failed for this commit (${failed.document.error ?? ''}), so there is nothing to have looked at.`,
       {
-        hint: 'Run "fireforge gate" here again: it compares the lane\'s kept captures once more. Then look at the page it names, and accept.',
+        hint: `Run "${gate}" here again: it compares the lane's kept captures once more. Then look at the page it names, and accept.`,
       }
     );
   }
@@ -425,6 +409,8 @@ export interface AcceptResult {
   pending: string[];
   /** The entries that were red in the run recorded for the commit, which no acceptance makes good. */
   failed: string[];
+  /** Whether that run was a deep run: only another "gate --deep" then takes its pass to the deep ref. */
+  deep: boolean;
 }
 
 /**
@@ -458,13 +444,14 @@ export async function acceptGate(
   const head = await cleanHead(project);
   const evidence = entry.evidence ?? [];
   if (evidence.length > 0) {
+    const gate = gateOf(project, evidence);
     const result = await readResult(project, head.commit, head.tree);
     // The evidence is what a run of the gate as declared now produced, with the files it names as they are.
     if (result !== undefined && result.declaration !== (await inputsHash(project))) {
       throw new FireForgeError(
         'gate-evidence-missing',
         `The gate run recorded for this commit was made under another "gate" declaration, or with other contents of a control diff or console allow file it names, so it is no evidence for "${id}".`,
-        { hint: 'Run "fireforge gate" here again, look at what it produced, then accept.' }
+        { hint: `Run "${gate}" here again, look at what it produced, then accept.` }
       );
     }
     // A control that was carried did not run: there is nothing of it to have looked at. A lane
@@ -488,7 +475,7 @@ export async function acceptGate(
           (carried
             ? ' A control that was carried did not run, so it left nothing to look at.'
             : ''),
-        { hint: 'Run "fireforge gate" here first, look at what it produced, then accept.' }
+        { hint: `Run "${gate}" here first, look at what it produced, then accept.` }
       );
     }
   }
@@ -502,15 +489,16 @@ export async function acceptGate(
   };
   await recordAcceptance(head.repository, head.tree, id, acceptance);
   const ran = await readResult(project, head.commit, head.tree);
+  const deep = ran?.deep === true;
   return {
     id,
     commit: head.commit,
     tree: head.tree,
     acceptance,
-    pending: (await acceptanceState(project, head, undefined, { deep: ran?.deep === true }))
-      .pending,
+    pending: (await acceptanceState(project, head, undefined, { deep })).pending,
     failed: (ran?.entries ?? [])
       .filter((entry) => entry.status === 'fail' && entry.blocked === undefined)
       .map((entry) => entry.id),
+    deep,
   };
 }

@@ -296,28 +296,6 @@
     }
   },
   "patchPolicy": {
-    "ranges": [
-      {
-        "from": 1,
-        "to": 99,
-        "category": "branding"
-      },
-      {
-        "from": 100,
-        "to": 199,
-        "category": "infra"
-      },
-      {
-        "from": 200,
-        "to": 599,
-        "category": "ui"
-      },
-      {
-        "from": 600,
-        "to": 899,
-        "category": "ui"
-      }
-    ],
     "addOnlyMarker": "acme",
     "upstreamAllowlist": [
       {
@@ -358,8 +336,6 @@
     "mutationMode": "error",
     "reservedRanges": [
       {
-        "from": 900,
-        "to": 999,
         "allowed": [
           {
             "filename": "900-infra-bindgen-basic-string-workaround.patch",

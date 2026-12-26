@@ -7,7 +7,7 @@
  * controls and of nothing else the gate runs: a commit that changes only
  * those, and documents, leaves the product code, the lanes and every other
  * control as the verified commit proved them. {@link lightChange} says
- * whether a change is that small and which controls it makes run again.
+ * whether a change is that small and which controls it concerns.
  * {@link owedControls} names every declared control that has no standing
  * proof for the checkout, with the reason (`proofs.ts` judges each one).
  * Both inform: nothing here fails a gate. {@link judgeControls} is what
@@ -20,41 +20,27 @@ import { isDeepStrictEqual } from 'node:util';
 import { changedPaths } from '../git/diff.js';
 import { readBlobs } from '../git/objects.js';
 import { toError } from '../kernel/errors.js';
-import { toPosixPath } from '../kernel/fs.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
 import { isRecord, parseJson } from '../kernel/json.js';
 import { mapLimit } from '../kernel/time.js';
-import type { EngineReader } from '../lint/rule.js';
 import { checkoutEngine, mutationRoots } from '../mode/changes.js';
-import { parseTestManifest } from '../mozbuild/testManifest.js';
 import type { Project } from '../project/project.js';
 import { preflightControl } from '../test/controlDiff.js';
 import { planGtest } from '../test/gtest.js';
+import { posix } from './proofMapping.js';
 import { controlStandings, type OwedControl, type StandingHead } from './proofs.js';
-import { isTestFile } from './testDirectory.js';
-import {
-  harnessPaths,
-  isScript,
-  type Load,
-  type Messages,
-  messagesOf,
-  namesAFile,
-  scriptLoads,
-} from './testLoads.js';
 
 export type { OwedControl } from './proofs.js';
 
 /** A change that leaves the verified proof standing but for some controls. */
 export interface LightChange {
-  /** Declared controls whose diff or declaration changed: they run again. */
+  /** Declared controls whose diff or declaration changed. */
   rerun: string[];
   /** Every changed path is one `gate.documents` covers. */
   documentsOnly: boolean;
   /** True when none of the changed paths lie under code/component/patch/config roots. */
   codeUntouched: boolean;
 }
-
-const posix = (path: string): string => toPosixPath(path).replace(/^\.\//, '');
 
 /** The raw `fireforge.json` at a revision, split into `gate.controls` and the rest. */
 async function rawConfigAt(
@@ -192,7 +178,7 @@ function sidecarMatcher(controlsDir: string | undefined): (path: string) => bool
  * @param project - The project, whose declarations are those of `to`
  * @param from - The revision whose proof is carried
  * @param to - The revision being judged
- * @returns Undefined when anything else changed; otherwise the controls to run again
+ * @returns Undefined when anything else changed
  */
 export async function lightChange(
   project: Project,
@@ -291,197 +277,8 @@ export interface ControlJudgement {
   /** Declared controls judged. */
   judged: number;
   findings: ControlFinding[];
-  /** Whether the engine the checkout builds could be read: without it, hunks, tests and labels are not judged. */
+  /** Whether the engine the checkout builds could be read: without it, hunks and tests are not judged. */
   engine: boolean;
-}
-
-/** A function a test file declares by name, which is how it declares a task or a test. */
-const NAMED_FUNCTION = /\bfunction\s*\*?\s*([\w$]+)/g;
-
-/** Scripts read while following what a test loads, at most. */
-const SCRIPT_LIMIT = 64;
-
-/** Manifest file names that may install relative `support-files` from other directories into a test's directory. */
-const SUPPORT_MANIFESTS = [
-  'browser.toml',
-  'mochitest.toml',
-  'chrome.toml',
-  'a11y.toml',
-  'xpcshell.toml',
-  'browser.ini',
-  'mochitest.ini',
-  'chrome.ini',
-  'a11y.ini',
-  'xpcshell.ini',
-] as const;
-
-/** Maps installed script basenames from relative `support-files` entries in `directory`'s manifests to engine paths. */
-async function supportScripts(
-  engine: EngineReader,
-  directory: string
-): Promise<Map<string, string>> {
-  const mapped = new Map<string, string>();
-  const ambiguous = new Set<string>();
-  for (const name of SUPPORT_MANIFESTS) {
-    const manifestPath = `${directory}/${name}`;
-    const bytes = await engine.read(manifestPath);
-    if (bytes === undefined) continue;
-    let parsed;
-    try {
-      parsed = parseTestManifest(manifestPath, Buffer.from(bytes).toString('utf8'));
-    } catch {
-      continue;
-    }
-    for (const section of parsed.sections) {
-      for (const key of section.keys) {
-        if (key.name !== 'support-files') continue;
-        for (const item of key.items) {
-          const cleaned = item.value.trim();
-          // Skip globs, deferred `!/...` installs (placed elsewhere) and rooted `/...` installs.
-          if (
-            cleaned === '' ||
-            cleaned.includes('*') ||
-            cleaned.includes('?') ||
-            cleaned.startsWith('!/') ||
-            cleaned.startsWith('/')
-          ) {
-            continue;
-          }
-          const resolved = posixPath.normalize(`${directory}/${cleaned}`);
-          if (resolved.startsWith('../') || !isScript(resolved)) continue;
-          const base = posixPath.basename(resolved);
-          const existing = mapped.get(base);
-          if (existing !== undefined && existing !== resolved) {
-            ambiguous.add(base);
-          } else {
-            mapped.set(base, resolved);
-          }
-        }
-      }
-    }
-  }
-  for (const base of ambiguous) mapped.delete(base);
-  return mapped;
-}
-
-/** Memoized readers shared across one {@link judgeControls} run to avoid re-reading and re-parsing shared heads/manifests. */
-interface JudgeCache {
-  engine: EngineReader;
-  support: Map<string, Promise<Map<string, string>>>;
-  loads: Map<string, Load[] | undefined>;
-  messages: Map<string, Messages | undefined>;
-}
-
-function createJudgeCache(engine: EngineReader): JudgeCache {
-  const reads = new Map<string, Promise<Uint8Array | undefined>>();
-  const cachedEngine: EngineReader = {
-    read: (path: string) => {
-      let pending = reads.get(path);
-      if (pending === undefined) {
-        pending = engine.read(path);
-        reads.set(path, pending);
-      }
-      return pending;
-    },
-  };
-  return { engine: cachedEngine, support: new Map(), loads: new Map(), messages: new Map() };
-}
-
-/**
- * The texts of a test and of what it loads statically: `head.js` of its
- * directory, scripts installed via `support-files` in its directory's
- * manifests, and the scripts it and those load by a name written out (as
- * `proofs.ts` follows them). Undefined when one of them cannot be read or
- * parsed, or a load cannot be placed, so nothing can be said of a label.
- */
-async function testTexts(cache: JudgeCache, test: string): Promise<string[] | undefined> {
-  const directory = posixPath.dirname(test);
-  let supportPromise = cache.support.get(directory);
-  if (supportPromise === undefined) {
-    supportPromise = supportScripts(cache.engine, directory);
-    cache.support.set(directory, supportPromise);
-  }
-  const support = await supportPromise;
-  const texts: string[] = [];
-  const seen = new Set<string>();
-  const pending = [test, `${directory}/head.js`];
-  for (let path = pending.shift(); path !== undefined; path = pending.shift()) {
-    if (seen.has(path)) continue;
-    seen.add(path);
-    if (seen.size > SCRIPT_LIMIT) return undefined;
-    let bytes = await cache.engine.read(path);
-    if (bytes === undefined && path !== test) {
-      const redirected = support.get(posixPath.basename(path));
-      if (redirected !== undefined && !seen.has(redirected)) {
-        bytes = await cache.engine.read(redirected);
-        if (bytes !== undefined) seen.add(redirected);
-      }
-    }
-    if (bytes === undefined) {
-      if (path === test) return undefined;
-      continue;
-    }
-    const text = Buffer.from(bytes).toString('utf8');
-    let loads = cache.loads.get(text);
-    if (loads === undefined && !cache.loads.has(text)) {
-      loads = scriptLoads(text);
-      cache.loads.set(text, loads);
-    }
-    if (loads === undefined) return undefined;
-    texts.push(text);
-    for (const load of loads) {
-      if (load.kind === 'unknown') return undefined;
-      if (/^[a-z][\w+.-]*:/i.test(load.value)) {
-        pending.push(...harnessPaths(load.value));
-        continue;
-      }
-      const tail = posixPath.normalize(load.value).replace(/^(?:\.\/)+/, '');
-      if (!namesAFile(tail) || tail.startsWith('../') || !isScript(tail)) return undefined;
-      pending.push(`${directory}/${tail}`);
-    }
-  }
-  return texts;
-}
-
-/**
- * The labels of a control that name nothing its test can report: neither a
- * function the test file declares (the name a red is reported under) nor a
- * message the test or a script it loads writes, whole or as a template or a
- * `+` chain whose computed parts match anything. Empty when the test is not
- * one regular file, declares no function, or what it loads cannot all be read.
- */
-async function unknownLabels(
-  cache: JudgeCache,
-  test: string,
-  labels: readonly string[]
-): Promise<string[]> {
-  const path = toPosixPath(test)
-    .replace(/^\.\//, '')
-    .replace(/^engine\//, '');
-  if (!isTestFile(posixPath.basename(path)) || /[*?[\]{}]/.test(path)) return [];
-  const texts = await testTexts(cache, path).catch(() => undefined);
-  if (texts === undefined) return [];
-  const [own = ''] = texts;
-  const functions = new Set([...own.matchAll(NAMED_FUNCTION)].map(([, name = '']) => name));
-  // A test that declares no function is no test this can read: what it reports is the harness's.
-  if (functions.size === 0) return [];
-  const messages = texts.flatMap((text) => {
-    let found = cache.messages.get(text);
-    if (found === undefined && !cache.messages.has(text)) {
-      found = messagesOf(text);
-      cache.messages.set(text, found);
-    }
-    return found ?? [];
-  });
-  const literals = messages.flatMap((found) => found.literals);
-  const patterns = messages.flatMap((found) => found.patterns);
-  // A label is a whole message, or its part before the ` - <details>` a harness or `Assert` adds.
-  return labels.filter(
-    (label) =>
-      !functions.has(label) &&
-      !literals.some((literal) => literal === label || literal.startsWith(`${label} - `)) &&
-      !patterns.some((pattern) => pattern.test(label))
-  );
 }
 
 /** How many declared controls are judged at once: each waits on git reads, so more is faster up to the disk. */
@@ -490,48 +287,34 @@ export const CONTROLS_AT_ONCE = 8;
 /**
  * Judges every declared control as far as that needs no workspace: the
  * diff reads, each path it patches is an engine file of the project, its
- * hunks fit the file as the checkout builds it, its test exists, no label
- * lists several functions (the gate's own preflight), and every expected
- * label names a function the test declares or a message it or a script it
- * loads can write, whole or before the ` - <details>` a harness adds. A file a component deployment writes is judged only in a
- * workspace. Without the pristine source on this host, only the diff's own
- * reading and its paths are judged.
+ * hunks fit the file as the checkout builds it, its test exists, and no
+ * label lists several functions (the gate's own preflight). A file a
+ * component deployment writes is judged only in a workspace. Without the
+ * pristine source on this host, only the diff's own reading and its paths
+ * are judged.
  *
  * @param project - The project
  */
-export async function judgeControls(
-  project: Project,
-  engineOverride?: EngineReader
-): Promise<ControlJudgement> {
+export async function judgeControls(project: Project): Promise<ControlJudgement> {
   const declared = project.config.gate?.controls ?? [];
-  const rawEngine = engineOverride ?? (await checkoutEngine(project));
-  const cache = rawEngine === undefined ? undefined : createJudgeCache(rawEngine);
-  const engine = cache?.engine;
+  const engine = await checkoutEngine(project);
   const roots = await mutationRoots(project);
   // A judgement mostly waits for git to read a file, so several are at work at once; the findings keep the declared order.
   const found = await mapLimit(declared, CONTROLS_AT_ONCE, async (control) => {
-    const assertions = control.assertions ?? [];
     try {
       if (control.gtest !== undefined) planGtest({ filters: [control.gtest] });
       await preflightControl(project, {
         diff: control.diff,
-        expect: assertions,
+        expect: control.assertions ?? [],
         allow: control.allowed,
-        expectCrash: control.expectCrash === true,
         tests: control.test === undefined ? [] : [control.test],
         roots,
         engine,
       });
+      return [];
     } catch (error: unknown) {
       return [{ id: control.id, message: toError(error).message }];
     }
-    if (cache === undefined || control.test === undefined || assertions.length === 0) return [];
-    const labels = await unknownLabels(cache, control.test, assertions);
-    return labels.map((label) => ({
-      id: control.id,
-      message: `The label ${JSON.stringify(label)} is neither a function ${control.test} declares nor a message it or a script it loads writes, so no red can match it.`,
-    }));
   });
-  const findings: ControlFinding[] = found.flat();
-  return { judged: declared.length, findings, engine: engine !== undefined };
+  return { judged: declared.length, findings: found.flat(), engine: engine !== undefined };
 }

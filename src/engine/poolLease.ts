@@ -1,41 +1,13 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * How a command comes by a pool workspace for its duration.
+ * How a command comes by a pool workspace for its duration. docs/workspaces.md says which one it
+ * takes, in which order commands wait and when a static clone is made.
  *
- * A command says what it needs. One that builds, runs or tests needs a
- * build: it takes a built workspace before an unbuilt one, and never a
- * static one. One that only reads the source takes a static workspace
- * before an unbuilt one, and a built one last, so a check does not take a
- * warm build, or bring it to another checkout's source, while something
- * cheaper is free. Within each of those, a checkout returns to the workspace
- * it used last, then takes the one idle longest.
- *
- * When nothing a command can use is free it waits in arrival order with the
- * other commands on the same Firefox (`poolQueue.ts`): it takes a workspace
- * that came free only when no command that arrived earlier could use that
- * workspace. Reading the line and trying for a workspace are one turn that
- * one command at a time takes, so the order holds when several arrive at
- * once.
- *
- * A workspace whose record this FireForge cannot read is passed over, with
- * one warning per command that names it: another FireForge version on the
- * host probably wrote it. It is never the reason a new workspace is made: a
- * command that finds nothing it can use beside such a workspace stops and
- * says so, since making and building another would cost what the unreadable
- * one already holds.
- *
- * What a listing said about a workspace is checked again once its lease is
- * held: a workspace removed and created anew under the same name in between
- * may hold another Firefox, or be static.
- *
- * A command that reads only the source and comes by a built workspace
- * clones it into a static one, where the file system clones without using
- * space and the host allows another (`staticWorkspaces` in `host.json`), and
- * works in the clone. It holds the built workspace's lease from before the
- * copy until the clone is leased, and first undoes, under that lease, what
- * an earlier command left unfinished in the built workspace: a clone never
- * holds such a change, and never the journal that would undo it in the
- * workspace it was copied from.
+ * Reading the line and trying for a workspace are one turn that one command at a time takes, so the
+ * order holds when several arrive at once. What a listing said is checked again under the lease:
+ * another workspace may have taken the name. One whose record cannot be read is passed over and is
+ * never the reason a new one is made. A clone is made under the lease of its source, after what an
+ * earlier command left unfinished there was undone, so it never holds half a change.
  */
 import { GIB } from '../kernel/disk.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
@@ -48,8 +20,9 @@ import {
   tryAcquireLock,
 } from '../kernel/lock.js';
 import { info, verbose, warn } from '../kernel/log.js';
+import { arrivedBefore, type HeldTicket } from '../kernel/tickets.js';
 import { formatDuration, sleep } from '../kernel/time.js';
-import type { Project } from '../project/project.js';
+import type { HostPaths, Project } from '../project/project.js';
 import { updateState } from '../project/state.js';
 import { readHostConfig } from './hostLocks.js';
 import { pinKey } from './pin.js';
@@ -74,10 +47,8 @@ import {
   workspaceUser,
 } from './pool.js';
 import {
-  arrivedBefore,
   joinPoolQueue,
   type QueuedWaiter,
-  type QueueTicket,
   readPoolQueue,
   withQueueTurn,
   type WorkspaceNeed,
@@ -97,19 +68,12 @@ export interface LeaseOptions extends WorkspaceWait {
    */
   prepare?: ((workspace: Workspace) => Promise<unknown>) | undefined;
   /**
-   * Lease only a workspace this accepts, among those the pool already holds:
-   * none is created for a command that is this particular.
-   */
-  accept?: ((workspace: PoolWorkspace) => boolean) | undefined;
-  /**
-   * Says in the line that `accept` takes only a built workspace, so a free
-   * unbuilt one goes to a command that began waiting later.
-   */
-  built?: boolean | undefined;
-  /**
-   * Workspaces never to take. Said in the line as well, so a free one of them
+   * Lease only a built workspace, among those the pool already holds: none is
+   * created or renewed for it. Said in the line as well, so a free unbuilt one
    * goes to a command that began waiting later.
    */
+  built?: boolean | undefined;
+  /** Workspaces never to take, said in the line as `built` is. */
   except?: readonly string[] | undefined;
   /**
    * Lets the command give the lease back while it waits for a host lock and
@@ -156,6 +120,10 @@ const stoppedWait = (): FireForgeError =>
 /** Whether a command with this need may work in the workspace: a static one is never built in. */
 const serves = (workspace: Pick<PoolWorkspace, 'static'>, needs: WorkspaceNeed): boolean =>
   needs === 'source' || workspace.static !== true;
+
+/** Whether the options leave a workspace to this command. */
+const allows = (options: LeaseOptions, workspace: PoolWorkspace): boolean =>
+  (options.built !== true || workspace.built) && options.except?.includes(workspace.name) !== true;
 
 /** Where a workspace stands for a need; lower is taken first. */
 function tier(workspace: PoolWorkspace, needs: WorkspaceNeed): number {
@@ -205,6 +173,14 @@ function warnUnreadable(unreadable: readonly UnreadableWorkspace[]): void {
   }
 }
 
+/** The first name of the pool that is not taken: `prefix` and a number. The caller holds the pool lock. */
+async function freeName(host: Pick<HostPaths, 'workspaces'>, prefix: 'w' | 's'): Promise<string> {
+  const taken = new Set((await listDir(host.workspaces)).map((entry) => entry.name));
+  let index = 1;
+  while (taken.has(`${prefix}${index}`)) index += 1;
+  return `${prefix}${index}`;
+}
+
 async function candidates(project: Project, options: LeaseOptions): Promise<PoolWorkspace[]> {
   const key = pinKey(project.config.firefox);
   const needs = options.needs ?? 'build';
@@ -231,19 +207,14 @@ async function candidates(project: Project, options: LeaseOptions): Promise<Pool
     const pool = await readPool(project.host);
     ({ unreadable } = pool);
     return preference(
-      pool.workspaces.filter(
-        (workspace) =>
-          workspace.pin === key &&
-          options.except?.includes(workspace.name) !== true &&
-          options.accept?.(workspace) !== false
-      ),
+      pool.workspaces.filter((workspace) => workspace.pin === key && allows(options, workspace)),
       project.checkout.key,
       needs
     );
   };
   const found = await usable();
   warnUnreadable(unreadable);
-  if (found.length > 0 || options.accept !== undefined) return found;
+  if (found.length > 0 || options.built === true) return found;
   // A workspace this FireForge cannot read may be the very one the command
   // would use; making another beside it is not this command's to decide.
   if (unreadable.length > 0) throw unreadableError(unreadable);
@@ -255,11 +226,11 @@ async function candidates(project: Project, options: LeaseOptions): Promise<Pool
     async () => {
       const created = await usable();
       if (created.length > 0) return created;
-      const taken = new Set((await listDir(project.host.workspaces)).map((entry) => entry.name));
-      let index = 1;
-      while (taken.has(`w${index}`)) index += 1;
-      info(`The pool has no workspace for ${key}; creating "w${index}".`);
-      return [await createWorkspace(project.host, `w${index}`, { pin: project.config.firefox })];
+      const name = await freeName(project.host, 'w');
+      info(
+        `The pool has no workspace for ${key}; creating "${name}". It checks out all of Firefox's source files, which takes a few minutes.`
+      );
+      return [await createWorkspace(project.host, name, { pin: project.config.firefox })];
     },
     options.waitMs
   );
@@ -316,13 +287,11 @@ async function makeStatic(project: Project, from: PoolWorkspace): Promise<string
       host,
       async () => {
         if ((await statics()) >= staticWorkspaces) return undefined;
-        const taken = new Set((await listDir(host.workspaces)).map((entry) => entry.name));
-        let index = 1;
-        while (taken.has(`s${index}`)) index += 1;
+        const name = await freeName(host, 's');
         info(
-          `Cloning workspace "${from.name}" into the static workspace "s${index}", so commands that only read the source leave the built workspaces free. This is done once.`
+          `Cloning workspace "${from.name}" into the static workspace "${name}", so commands that only read the source leave the built workspaces free. This is done once and takes a few minutes.`
         );
-        const made = await createWorkspace(host, `s${index}`, {
+        const made = await createWorkspace(host, name, {
           pin: project.config.firefox,
           from: from.name,
           fromHeld: true,
@@ -366,7 +335,7 @@ async function tryLease(taking: Taking, name: string): Promise<Taken | undefined
       current !== undefined &&
       current.pin === pinKey(project.config.firefox) &&
       serves(current, taking.needs) &&
-      options.accept?.(current) !== false
+      allows(options, current)
     ) {
       return { workspace: current, lock };
     }
@@ -424,11 +393,11 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
   const startedAt = Date.now();
   let lastProgress = startedAt;
   let pollMs = 50;
-  let ticket: QueueTicket | undefined;
-  if (taking.needs === 'build' && options.name === undefined && options.accept === undefined) {
+  let ticket: HeldTicket | undefined;
+  if (taking.needs === 'build' && options.name === undefined && options.built !== true) {
     await renewOnDemand(project);
   }
-  const join = (): Promise<QueueTicket | undefined> =>
+  const join = (): Promise<HeldTicket | undefined> =>
     joinPoolQueue(project.host, key, {
       startedAt,
       checkout: project.root,
@@ -453,15 +422,15 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
         if (isAborted(options.signal)) return { taken: undefined, waiters: [] };
         // A waiter that was stopped has its place back from here on.
         await ticket?.heartbeat();
-        let waiters = await readPoolQueue(project.host, key, ticket?.ticket);
+        let waiters = await readPoolQueue(project.host, key, ticket?.name);
         // A newcomer that finds others waiting lines up behind them instead of
         // racing them for the next workspace that comes free.
         if (ticket === undefined && waiters.length > 0) {
           ticket = await join();
-          waiters = await readPoolQueue(project.host, key, ticket?.ticket);
+          waiters = await readPoolQueue(project.host, key, ticket?.name);
         }
         if (isAborted(options.signal)) return { taken: undefined, waiters };
-        const own = ticket?.ticket;
+        const own = ticket?.name;
         const ahead =
           own === undefined ? [] : waiters.filter((waiter) => arrivedBefore(waiter.ticket, own));
         const taken = await takeFree(taking, ordered, ahead);
@@ -469,14 +438,14 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
         // that arrives next finds this one in the line.
         if (taken === undefined && ticket === undefined && mayWait && !isAborted(options.signal)) {
           ticket = await join();
-          waiters = await readPoolQueue(project.host, key, ticket?.ticket);
+          waiters = await readPoolQueue(project.host, key, ticket?.name);
         }
         return { taken, waiters };
       });
       if (turn.taken !== undefined) return await preferStatic(taking, turn.taken);
       if (isAborted(options.signal)) throw stoppedWait();
       const { waiters } = turn;
-      const own = ticket?.ticket;
+      const own = ticket?.name;
 
       const held = ordered
         .map((workspace) =>
@@ -523,14 +492,16 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
 
 /**
  * Runs `body` in a pool workspace leased for its duration: a free workspace
- * on the project's pin, chosen by what the command needs (see the module comment).
- * When none it can use is free it waits in arrival order, naming the holders
- * and its place in the line. A pin with no workspace yet gets its first one
- * created.
+ * on the project's pin, chosen by what the command needs. When none it can use
+ * is free it waits in arrival order, naming the holders and its place in the
+ * line. A pin with no workspace yet gets its first one created.
  *
  * @param project - The project; its pin selects the workspaces, its checkout is the lessee
  * @param options - See {@link LeaseOptions}
- * @param body - The command's work
+ * @param body - The command's work. Its second argument gives the workspace
+ *   back for good, for a body that is done with it before its work ends: the
+ *   body does not touch it again. It answers false, and the lease stays, while
+ *   the engine holds a change only this command can undo (an open journal)
  * @throws `lock-timeout` (exit code 15) when no workspace came free in time,
  *   `workspace-not-found`, `workspace-pin-mismatch` or `workspace-static` for
  *   a named one, `pristine-missing` when the first workspace cannot be created
@@ -538,29 +509,30 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
 export async function leaseWorkspace<T>(
   project: Project,
   options: LeaseOptions,
-  body: (workspace: Workspace) => Promise<T>
+  body: (workspace: Workspace, release: () => Promise<boolean>) => Promise<T>
 ): Promise<T> {
   const first = await takeLease(project, options);
   // The lease as it stands: given back and taken again while the body runs.
   const held: { lock: HeldLock | undefined } = { lock: first.lock };
   const name = first.workspace.name;
   const at = place(project.host, name);
+  const giveBack = async (): Promise<boolean> => {
+    const { lock } = held;
+    if (lock === undefined) return true;
+    const open = await pendingJournals(at.dir);
+    if (open.length > 0) {
+      verbose(`Workspace "${name}" is kept: it holds ${open.join(', ')}.`);
+      return false;
+    }
+    held.lock = undefined;
+    await lock.release();
+    return true;
+  };
   try {
     const handle: LeaseHandle | undefined =
       options.giveBack === true
         ? {
-            async giveBack() {
-              const { lock } = held;
-              if (lock === undefined) return true;
-              const open = await pendingJournals(at.dir);
-              if (open.length > 0) {
-                verbose(`Workspace "${name}" is kept: it holds ${open.join(', ')}.`);
-                return false;
-              }
-              held.lock = undefined;
-              await lock.release();
-              return true;
-            },
+            giveBack,
             async retake(wait) {
               if (held.lock !== undefined) return true;
               const taking: Taking = {
@@ -592,7 +564,7 @@ export async function leaseWorkspace<T>(
     });
     if (isAborted(options.signal)) throw stoppedWait();
     await options.prepare?.(workspace);
-    return await body(workspace);
+    return await body(workspace, giveBack);
   } finally {
     await held.lock?.release();
   }

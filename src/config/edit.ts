@@ -15,6 +15,7 @@ import { join } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { writeFile } from '../kernel/fs.js';
+import type { Transaction } from '../kernel/journal.js';
 import {
   isRecord,
   type JsonObject,
@@ -230,16 +231,14 @@ function modeSwitch(target: JsonValue): FireForgeError {
 }
 
 /**
- * Sets one key of `fireforge.json` from command-line text. The value is typed
- * by the key's schema ({@link coerceConfigValue}), the whole resulting document
- * must validate, and only the changed value is rewritten. Concurrent edits are
- * serialised, so none is lost.
+ * Sets one key of `fireforge.json` from command-line text, typed by the key's
+ * schema ({@link coerceConfigValue}).
  *
  * @param projectRoot - The project directory
  * @param key - A key path such as `build.jobs`
  * @param text - The value as typed
- * @throws `config-unknown-key`, `config-invalid-value`, or `config-mode-switch` for a
- *   change of `mode` (exit code 8)
+ * @param waitMs - How long to wait for another edit
+ * @throws As {@link setConfigValues}
  */
 export async function setConfigValue(
   projectRoot: string,
@@ -247,21 +246,57 @@ export async function setConfigValue(
   text: string,
   waitMs?: number
 ): Promise<ConfigEdit> {
-  const segments = segmentsOf(key);
   const value = coerceConfigValue(key, text);
+  return {
+    path: key,
+    value,
+    changed: await setConfigValues(projectRoot, { [key]: value }, { waitMs }),
+  };
+}
+
+/** How {@link setConfigValues} writes. */
+export interface SetConfigOptions {
+  /** How long to wait for another edit. */
+  readonly waitMs?: number | undefined;
+  /** Make the write part of this transaction, which records the file only once no other edit is under way. */
+  readonly tx?: Transaction;
+}
+
+/**
+ * Sets keys of `fireforge.json` in one write, so nobody ever reads some of the
+ * new values beside some of the old. The whole resulting document must
+ * validate, and only the changed values are rewritten. Concurrent edits are
+ * serialised, so none is lost.
+ *
+ * @param projectRoot - The project directory
+ * @param values - The new values by key path
+ * @param options - See {@link SetConfigOptions}
+ * @returns Whether the file changed
+ * @throws `config-unknown-key`, `config-invalid-value`, or `config-mode-switch` for a
+ *   change of `mode` (exit code 8)
+ */
+export async function setConfigValues(
+  projectRoot: string,
+  values: Readonly<Record<string, JsonValue>>,
+  { waitMs, tx }: SetConfigOptions = {}
+): Promise<boolean> {
   const lock = join(projectRoot, '.fireforge', 'config.lock');
   const held = { label: CONFIG_FILE, info: { command: 'config set' } };
   return withLock(lock, waitMs === undefined ? held : { ...held, waitMs }, async () => {
     const current = await readConfigDocument(projectRoot);
-    if (key === 'mode' && value !== (current.document['mode'] ?? modeKey.fallback?.value)) {
-      throw modeSwitch(value);
+    let next = current.document;
+    for (const [key, value] of Object.entries(values)) {
+      if (key === 'mode' && value !== (next['mode'] ?? modeKey.fallback?.value)) {
+        throw modeSwitch(value);
+      }
+      next = withValue(next, key, segmentsOf(key), value);
     }
-    const next = withValue(current.document, key, segments, value);
     const result = configSchema.validate(await withControlsDir(projectRoot, next));
     if (!result.ok) throw invalidValue('', result.issues);
     const edited = editJsonText(current.text, next) ?? stringifyJson(next);
     const changed = edited !== current.text;
-    if (changed) await writeFile(join(projectRoot, CONFIG_FILE), edited);
-    return { path: key, value, changed };
+    const file = join(projectRoot, CONFIG_FILE);
+    if (changed) await (tx === undefined ? writeFile(file, edited) : tx.write(file, edited));
+    return changed;
   });
 }

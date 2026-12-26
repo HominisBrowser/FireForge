@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * What a lane of a full gate leaves for the controls that follow it: the
- * invocations it passed with nothing unexpected, the engine directory it ran
- * in, the engine tree and the build it tested and whether it ran with a
- * window, as `green.json` in the lane's output directory.
+ * What a lane of a full gate leaves for the controls that follow it, as
+ * `green.json` in the lane's output directory: for each workspace that ran
+ * tests of it, the invocations it passed there with nothing unexpected, the
+ * engine directory, the engine tree and the build they tested and whether
+ * they ran with a window.
  *
  * A control whose test file a lane of the same gate passed that way, on the
  * engine the control is about to mutate, has its unmutated run already: the
@@ -24,41 +25,44 @@ import type { GateEntry } from './record.js';
 
 const GREEN_FILE = 'green.json';
 
-const greenSchema = s.object({
-  from: s.string({ min: 1 }),
-  engineDir: s.string({ min: 1 }),
-  tree: s.string({ min: 1 }),
-  headed: s.boolean(),
-  // A record without the build it tested is not eligible.
-  build: s.string({ min: 1 }),
-  dispatches: s.array(
-    s.object({
-      suite: s.enum(['mochitest', 'xpcshell', 'generic']),
-      paths: s.array(s.string()),
-      restart: s.boolean(),
-    })
-  ),
-});
+const greensSchema = s.array(
+  s.object({
+    from: s.string({ min: 1 }),
+    engineDir: s.string({ min: 1 }),
+    tree: s.string({ min: 1 }),
+    headed: s.boolean(),
+    // A record without the build it tested is not eligible.
+    build: s.string({ min: 1 }),
+    dispatches: s.array(
+      s.object({
+        suite: s.enum(['mochitest', 'xpcshell', 'generic']),
+        paths: s.array(s.string()),
+        restart: s.boolean(),
+      })
+    ),
+  })
+);
 
 /**
  * Keeps what a lane passed beside its output. A file that cannot be written
  * only means the controls run their own unmutated tests.
  *
  * @param artifacts - The lane's output directory
- * @param green - What the lane passed
+ * @param greens - What the lane passed in each workspace that ran tests of it
  */
-export async function recordGreen(artifacts: string, green: GreenRun): Promise<void> {
-  if (green.dispatches.length === 0) return;
+export async function recordGreens(artifacts: string, greens: readonly GreenRun[]): Promise<void> {
+  const [first] = greens;
+  if (first === undefined) return;
   try {
-    await writeJson(join(artifacts, GREEN_FILE), green);
+    await writeJson(join(artifacts, GREEN_FILE), greens);
   } catch (error: unknown) {
-    verbose(`What ${green.from} passed was not kept for the controls: ${toError(error).message}`);
+    verbose(`What ${first.from} passed was not kept for the controls: ${toError(error).message}`);
   }
 }
 
 /**
  * What the lanes and stress runs among `entries` passed, for the controls of
- * the same gate: one record per entry that passed and left one.
+ * the same gate: the records of each entry that passed and left some.
  *
  * @param dir - The run's directory of outputs
  * @param entries - The entries that ended so far, run in this gate or taken from the run being continued
@@ -73,10 +77,12 @@ export async function readGreens(
   for (const entry of entries) {
     const lane = entry.id.startsWith('lane:') || entry.id.startsWith('stress:');
     if (!lane || entry.status !== 'pass' || entry.artifacts === undefined) continue;
-    const green = await readJsonIfExists(join(dir, entry.artifacts, GREEN_FILE), greenSchema).catch(
-      () => undefined
-    );
-    if (green?.from === entry.id) {
+    const greens = await readJsonIfExists(
+      join(dir, entry.artifacts, GREEN_FILE),
+      greensSchema
+    ).catch(() => undefined);
+    for (const green of greens ?? []) {
+      if (green.from !== entry.id) continue;
       const currentRun =
         options.reused?.has(entry.id) !== true &&
         green.build !== 'interrupted' &&

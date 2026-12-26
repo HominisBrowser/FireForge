@@ -10,7 +10,13 @@
 import type * as estree from 'estree';
 
 import { toError } from '../../kernel/errors.js';
-import { type JsComment, lineAt, parseJs, type Positioned } from '../../syntax/js.js';
+import {
+  type JsComment,
+  lineAt,
+  type ParsedProgram,
+  parseJs,
+  type Positioned,
+} from '../../syntax/js.js';
 
 /** One JSDoc problem; `classMethod` marks those of `jsdoc-class-method`. */
 export interface JsDocProblem {
@@ -21,16 +27,22 @@ export interface JsDocProblem {
 
 type FunctionNode = estree.FunctionDeclaration | estree.FunctionExpression;
 
+/**
+ * The JSDoc block that ends just before `start`: only whitespace and other
+ * comments, an `eslint-disable-next-line` say, may stand between.
+ */
 function attachedJsDoc(
   comments: readonly JsComment[],
   start: number,
   source: string
 ): JsComment | undefined {
+  let from = start;
   for (let i = comments.length - 1; i >= 0; i--) {
     const comment = comments[i];
-    if (comment === undefined || comment.end > start) continue;
-    if (comment.type !== 'Block' || !comment.value.startsWith('*')) return undefined;
-    return /^\s*$/.test(source.slice(comment.end, start)) ? comment : undefined;
+    if (comment === undefined || comment.end > from) continue;
+    if (!/^\s*$/.test(source.slice(comment.end, from))) return undefined;
+    if (comment.type === 'Block' && comment.value.startsWith('*')) return comment;
+    from = comment.start;
   }
   return undefined;
 }
@@ -125,7 +137,7 @@ function checkSignature(
 function checkFunction(
   walk: Walk,
   fn: Positioned<estree.FunctionDeclaration>,
-  start = fn.start
+  start: number
 ): void {
   const line = lineAt(walk.source, start);
   const label = `Function "${fn.id.name}" at line ${line}`;
@@ -170,7 +182,7 @@ function checkMethods(walk: Walk, cls: Positioned<estree.ClassDeclaration>): voi
   }
 }
 
-function checkClass(walk: Walk, cls: Positioned<estree.ClassDeclaration>, start = cls.start): void {
+function checkClass(walk: Walk, cls: Positioned<estree.ClassDeclaration>, start: number): void {
   const line = lineAt(walk.source, start);
   if (attachedJsDoc(walk.comments, start, walk.source) === undefined) {
     walk.problems.push({
@@ -182,15 +194,18 @@ function checkClass(walk: Walk, cls: Positioned<estree.ClassDeclaration>, start 
   checkMethods(walk, cls);
 }
 
+/** Judges a declaration's constants, or only the one an export list names. */
 function checkVariable(
   walk: Walk,
   declaration: Positioned<estree.VariableDeclaration>,
-  start = declaration.start
+  start: number,
+  listed?: string
 ): void {
   if (attachedJsDoc(walk.comments, start, walk.source) !== undefined) return;
   const line = lineAt(walk.source, start);
   for (const declarator of declaration.declarations) {
     const name = declarator.id.type === 'Identifier' ? declarator.id.name : '<destructured>';
+    if (listed !== undefined && name !== listed) continue;
     walk.problems.push({
       line,
       classMethod: false,
@@ -203,10 +218,15 @@ type TopLevel = Positioned<
   estree.FunctionDeclaration | estree.ClassDeclaration | estree.VariableDeclaration
 >;
 
-function checkDeclaration(walk: Walk, declaration: TopLevel, start?: number): void {
+function checkDeclaration(
+  walk: Walk,
+  declaration: TopLevel,
+  start = declaration.start,
+  listed?: string
+): void {
   if (declaration.type === 'FunctionDeclaration') checkFunction(walk, declaration, start);
   else if (declaration.type === 'ClassDeclaration') checkClass(walk, declaration, start);
-  else checkVariable(walk, declaration, start);
+  else checkVariable(walk, declaration, start, listed);
 }
 
 function localDeclaration(
@@ -229,11 +249,12 @@ function localDeclaration(
  * local declarations. Source that does not parse is one problem.
  *
  * @param source - The module source
+ * @param known - The source's program, when the caller has it
  */
-export function moduleJsDocProblems(source: string): JsDocProblem[] {
+export function moduleJsDocProblems(source: string, known?: ParsedProgram): JsDocProblem[] {
   let parsed;
   try {
-    parsed = parseJs(source, 'module');
+    parsed = known?.program.sourceType === 'module' ? known : parseJs(source, 'module');
   } catch (error) {
     return [
       {
@@ -254,8 +275,9 @@ export function moduleJsDocProblems(source: string): JsDocProblem[] {
     if (node.source) continue;
     for (const specifier of node.specifiers) {
       if (specifier.local.type !== 'Identifier') continue;
-      const local = localDeclaration(body, specifier.local.name) as TopLevel | undefined;
-      if (local !== undefined) checkDeclaration(walk, local);
+      const { name } = specifier.local;
+      const local = localDeclaration(body, name) as TopLevel | undefined;
+      if (local !== undefined) checkDeclaration(walk, local, local.start, name);
     }
   }
   return walk.problems;

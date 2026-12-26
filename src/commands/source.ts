@@ -282,10 +282,7 @@ const install = defineCommand({
       );
     }
     ctx.out.line(`merge.fireforge.driver = ${installed.driver}`);
-    for (const name of installed.removed) {
-      ctx.out.line(`Removed the stale driver merge.${name} from the repository's configuration.`);
-    }
-    ctx.out.json({ ...installed, removed: [...installed.removed] });
+    ctx.out.json({ ...installed });
   },
 });
 

@@ -53,8 +53,8 @@ describe('fireforge lint', () => {
     expect(document).toMatchObject({ schemaVersion: 1, pass: false, errors: 1 });
     expect(document.findings.map((finding) => finding.rule)).toContain('relative-import');
     expect(failed.stderr).toContain('Lint failed: ');
-    expect(failed.stderr).toContain('lintIgnore');
-  }, 60_000);
+    expect(failed.stderr).toContain('patchLint.waivers in fireforge.json');
+  });
 
   it('fails on warnings only past --max-warnings, and narrows to the paths named', async () => {
     const project = await makeSourceProject(dir(), {
@@ -91,7 +91,7 @@ describe('fireforge lint', () => {
       warnings: 1,
       findings: [{ rule: 'large-patch-files' }],
     });
-  }, 60_000);
+  });
 
   it('takes repository paths, and refuses a path that holds no owned file', async () => {
     const project = await makeSourceProject(dir(), {
@@ -108,7 +108,7 @@ describe('fireforge lint', () => {
     const missed = await cli(project.root, 'lint', 'src/', 'src/browser/gone.mjs');
     expect(missed.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(missed.stderr).toContain('No owned change is at browser/gone.mjs');
-  }, 60_000);
+  });
 });
 
 describe('a source-mode project with Furnace components', () => {
@@ -119,7 +119,6 @@ describe('a source-mode project with Furnace components', () => {
         'src/browser/a.mjs': `${HEADER}export {};\n`,
         'furnace.json': JSON.stringify({
           version: 1,
-          componentPrefix: 'moz-',
           custom: {
             'moz-acme-chip': {
               description: 'A chip',
@@ -210,7 +209,7 @@ describe('a source-mode project with Furnace components', () => {
     const validated = await cli(project.root, 'furnace', 'validate');
     expect(validated.stdout).not.toContain('deployment-stale');
     expect(validated.stdout).toContain('FIREFORGE-VERDICT: PASS');
-  }, 120_000);
+  });
 });
 
 describe('fireforge typecheck', () => {
@@ -226,7 +225,7 @@ describe('fireforge typecheck', () => {
     expect(result.stdout).toContain(
       "[owned files] engine/browser/A.sys.mjs:3 error TS2322: Type 'string' is not assignable to type 'number'."
     );
-  }, 120_000);
+  });
   it('checks an engine project that names project files beside the engine, wherever the workspace is', async () => {
     const jsconfig = {
       compilerOptions: {
@@ -267,7 +266,7 @@ describe('fireforge typecheck', () => {
       '[engine/browser/modules/mine/jsconfig.json] engine/browser/modules/mine/a.js:2:'
     );
     expect(failed.stdout).toContain('TS2345');
-  }, 120_000);
+  });
 });
 
 describe('the static checks beside a landing gate', () => {
@@ -288,7 +287,7 @@ describe('the static checks beside a landing gate', () => {
     const head = { commit: 'a'.repeat(40) } as unknown as Head;
     await withGateTurn(project, head, [VERIFIED_REF], { env: {} }, async () => {
       expect((await run('check', '--only', 'lint')).exitCode).toBe(ExitCode.SUCCESS);
-      await withQuiet(project.host, { mode: 'exclusive' }, async () => {
+      await withQuiet(project.host, {}, async () => {
         for (const args of [['check', '--only', 'lint'], ['typecheck']]) {
           const held = await run(...args);
           expect(held.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
@@ -297,5 +296,5 @@ describe('the static checks beside a landing gate', () => {
         }
       });
     });
-  }, 120_000);
+  });
 });

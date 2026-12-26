@@ -209,7 +209,7 @@ describe('renderScenesPage with renamed scenes', () => {
     );
   });
 
-  it('renders a browseable gallery when no baseline exists and marks historically unstable scenes', () => {
+  it('renders a browseable gallery when no baseline exists', () => {
     const gallery = renderScenesPage(
       document({
         baseline: null,
@@ -238,14 +238,6 @@ describe('renderScenesPage with renamed scenes', () => {
     expect(gallery).toContain('2 captured scene(s); no baseline to compare them with.');
     expect(gallery).toContain('src="captures/home.png"');
     expect(gallery).toContain('src="captures/menu.png"');
-
-    const withHistory = renderScenesPage(
-      document({
-        history: { panel: { sets: 5, distinct: 3 } },
-      }),
-      OUT
-    );
-    expect(withHistory).toContain('historically unstable (3 distinct hashes across 5 stored runs)');
   });
 });
 

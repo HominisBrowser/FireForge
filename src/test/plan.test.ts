@@ -414,12 +414,25 @@ describe('planTests', () => {
       headed: false,
     });
     expect(headlessPlan.tests.map((t) => t.path)).toEqual(['browser/headless-mix/browser_ok.js']);
+    expect(headlessPlan.leftOut).toEqual([
+      'browser/headless-mix/browser_native_only.js',
+      'browser/headless-mix/browser_runif_headed.js',
+    ]);
     const headedPlan = await planTests(root, {
       paths: ['browser/headless-mix'],
       dispatch: 'shards',
       headed: true,
     });
     expect(headedPlan.tests).toHaveLength(3);
+    expect(headedPlan.leftOut).toBeUndefined();
+    // With nothing else to run they are run: the harness runs a file it is given alone.
+    const alone = await planTests(root, {
+      paths: headlessPlan.leftOut ?? [],
+      dispatch: 'shards',
+      headed: false,
+    });
+    expect(alone.tests).toHaveLength(2);
+    expect(alone.leftOut).toBeUndefined();
   });
 
   it('retains compound INI skip-if expressions and ORed multi-item run-if expressions in headless sharded plans', async () => {

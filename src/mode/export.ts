@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * `export` in either mode. A source-mode project's owned changes are
- * written as a patch queue, proven to replay to the tree the checkout
- * builds. A patch-mode project captures engine edits no patch holds into a
- * new patch of its queue.
+ * `export`: a source-mode project's owned changes written as a patch queue,
+ * proven to replay to the tree the checkout builds.
  */
 import { basename } from 'node:path';
 
@@ -23,7 +21,7 @@ import { planQueueExport } from '../source/export.js';
 import { ownedChanges } from './changes.js';
 import { pinnedPristine } from './pristine.js';
 
-/** What {@link exportQueue} wrote. */
+/** What {@link exportChanges} wrote. */
 export type QueueExport = {
   /** The queue directory. */
   out: string;
@@ -136,7 +134,7 @@ export async function replaceDirectory(staging: string, target: string): Promise
  * @param project - A source-mode project
  * @param out - The queue directory
  * @throws `export-queue-mismatch` (exit code 6), `export-target-not-generated`
- *   or `export-target-has-other-files` (exit code 2)
+ *   or `export-target-has-other-files` (exit code 8)
  */
 async function writeVerified(project: SourceProject, out: string): Promise<QueueExport> {
   const pristine = await pinnedPristine(project);

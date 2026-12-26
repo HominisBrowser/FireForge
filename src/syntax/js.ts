@@ -137,13 +137,13 @@ function commentRanges(source: string, goal: JsGoal): JsComment[] | undefined {
 export function blankJsCommentsParsed(source: string): string | undefined {
   const comments = commentRanges(source, 'module') ?? commentRanges(source, 'script');
   if (comments === undefined) return undefined;
-  const chars = source.split('');
+  let blanked = '';
+  let copied = 0;
   for (const { start, end } of comments) {
-    for (let i = start; i < end; i++) {
-      if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
-    }
+    blanked += source.slice(copied, start) + source.slice(start, end).replace(/[^\r\n]/g, ' ');
+    copied = end;
   }
-  return chars.join('');
+  return blanked + source.slice(copied);
 }
 
 /**
@@ -206,6 +206,30 @@ export function isStringLiteral(
   node: estree.Node | null | undefined
 ): node is Positioned<estree.SimpleLiteral & { value: string }> {
   return node?.type === 'Literal' && typeof node.value === 'string';
+}
+
+/**
+ * The names a pattern binds: a declaration's, or a parameter's.
+ *
+ * @param pattern - The pattern, or the hole of an array pattern
+ */
+export function patternNames(pattern: estree.Node | null): string[] {
+  switch (pattern?.type) {
+    case 'Identifier':
+      return [pattern.name];
+    case 'AssignmentPattern':
+      return patternNames(pattern.left);
+    case 'RestElement':
+      return patternNames(pattern.argument);
+    case 'ArrayPattern':
+      return pattern.elements.flatMap(patternNames);
+    case 'ObjectPattern':
+      return pattern.properties.flatMap((property) =>
+        patternNames(property.type === 'RestElement' ? property : property.value)
+      );
+    default:
+      return [];
+  }
 }
 
 /** An import specifier and the 1-based line it is written on. */
@@ -353,6 +377,10 @@ function textSpecifiers(
   const quoted = `(["'])${FILLER}*\\1`;
   const patterns = [
     new RegExp(`\\bimport\\s+(?:[^'"]*?\\s+from\\s+)?${quoted}`, 'dg'),
+    new RegExp(
+      `\\bexport\\s*(?:\\*(?:\\s*as\\s+[\\w$]+)?|\\{[^{}'"]*\\})\\s*from\\s*${quoted}`,
+      'dg'
+    ),
     new RegExp(`\\bimport\\s*\\(\\s*${quoted}\\s*\\)`, 'dg'),
     new RegExp(`ChromeUtils\\.importESModule\\s*\\(\\s*${quoted}`, 'dg'),
   ];
@@ -375,13 +403,14 @@ function textSpecifiers(
   }
 }
 
-/** The module specifiers of a program that parsed, read from its import and call nodes. */
+/** The module specifiers of a program that parsed, read from its import, export and call nodes. */
 function programSpecifiers(
   program: estree.Program,
   add: (specifier: string | undefined, offset: number) => void
 ): void {
   walkJs(program, (node) => {
-    if (node.type === 'ImportDeclaration' || node.type === 'ImportExpression') {
+    // Only imports and re-exports have a `source`.
+    if ('source' in node) {
       if (isStringLiteral(node.source)) add(node.source.value, node.start);
     } else if (node.type === 'CallExpression') {
       const { callee } = node;
@@ -428,7 +457,7 @@ function programSpecifiers(
 
 /**
  * The module specifiers a source names: static, side-effect and dynamic
- * imports, `ChromeUtils.importESModule`, the values of a
+ * imports, re-exports, `ChromeUtils.importESModule`, the values of a
  * `defineESModuleGetters` map, and bare getter-property lines. A source
  * that parses as a program is read from its syntax tree, so import-looking
  * text in a string, template or comment is not a specifier and a quoted key
@@ -436,15 +465,15 @@ function programSpecifiers(
  * a change adds) is read as text with comments and string contents masked.
  *
  * @param source - Source text or a fragment of it
+ * @param parsed - The source's program, when the caller has it
  */
-export function importSpecifiers(source: string): Specifier[] {
+export function importSpecifiers(source: string, parsed = parseEither(source)): Specifier[] {
   const found = new Map<string, Specifier>();
   const add = (specifier: string | undefined, offset: number): void => {
     if (specifier === undefined || specifier === '') return;
     const line = lineAt(source, offset);
     found.set(`${specifier}\0${line}`, { specifier, line });
   };
-  const parsed = parseEither(source);
   if (parsed === undefined) textSpecifiers(source, add);
   else programSpecifiers(parsed.program, add);
   return [...found.values()];
@@ -474,10 +503,10 @@ function isChromeImport(node: estree.CallExpression): boolean {
  * calls. Source acorn cannot parse is scanned as comment-blanked text.
  *
  * @param source - JavaScript source
+ * @param parsed - The source's program, when the caller has it
  */
-export function relativeImportLines(source: string): number[] {
+export function relativeImportLines(source: string, parsed = parseEither(source)): number[] {
   const offsets: number[] = [];
-  const parsed = parseEither(source);
   if (parsed === undefined) {
     const blanked = blankJsComments(source);
     for (const match of blanked.matchAll(RELATIVE_FALLBACK)) {

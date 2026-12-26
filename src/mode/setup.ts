@@ -111,7 +111,6 @@ export async function createProject(
     await writeFile(join(root, file), content);
     written.push(file);
   };
-  await write(CONFIG_FILE, stringifyJson({ ...identity, ...source, firefox }));
   const templates = join(await packageRoot(), 'templates');
   for (const entry of await listDir(join(templates, 'configs'))) {
     await write(`configs/${entry.name}`, await readText(join(templates, 'configs', entry.name)));
@@ -131,6 +130,9 @@ export async function createProject(
   if (spec.mode === 'source') {
     await write(`${SOURCE_ROOT}/.gitattributes`, completedAttributes(undefined) ?? '');
   }
-  await ignore(root, spec.mode === 'source' ? ['.fireforge/'] : ['engine/', '.fireforge/']);
-  return written;
+  const engine = spec.mode === 'source' ? [] : ['engine/'];
+  await ignore(root, ['node_modules/', ...engine, '.fireforge/']);
+  // Last: it is what makes the directory a project, so a setup cut short can be run again.
+  await writeFile(join(root, CONFIG_FILE), stringifyJson({ ...identity, ...source, firefox }));
+  return [CONFIG_FILE, ...written];
 }

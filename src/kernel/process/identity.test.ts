@@ -18,10 +18,12 @@ import {
   listProcesses,
   ownIdentity,
   processHasExited,
+  type ProcessIdentity,
   processIdentity,
   signalIfAlive,
   snapshotFromProcfs,
   snapshotProcesses,
+  terminateByIdentity,
 } from './identity.js';
 
 const children: ChildProcess[] = [];
@@ -75,6 +77,25 @@ describe.skipIf(process.platform === 'win32')('process identity', () => {
     await expect(processHasExited(identity)).resolves.toBe(false);
     // Without a recorded start only the pid can be judged.
     await expect(processHasExited({ pid: identity.pid })).resolves.toBe(false);
+  });
+
+  it('ends a process that unwinds within the grace, and kills and names one that does not', async () => {
+    const stubborn = spawn(
+      process.execPath,
+      ['-e', 'process.on("SIGTERM", () => {}); console.log("up"); setTimeout(() => {}, 60000)'],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    children.push(stubborn);
+    await once(stubborn.stdout, 'data');
+    const willing = sleeper();
+    const identityOf = async (child: ChildProcess): Promise<ProcessIdentity> => {
+      const identity = await processIdentity(child.pid ?? 0);
+      if (identity === undefined) throw new Error('fixture not running');
+      return identity;
+    };
+    const targets = [await identityOf(willing), await identityOf(stubborn)];
+    const ended = await terminateByIdentity(targets, 10_000);
+    expect(ended).toEqual({ signalled: targets, killed: [targets[1]], survivors: [] });
   });
 
   it('answers for pids that cannot exist', async () => {

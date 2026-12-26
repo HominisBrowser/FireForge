@@ -12,22 +12,6 @@ export interface SourceLine {
   eol: string;
 }
 
-/** The outcome of an edit: the new text, and whether it differs from the input. */
-export interface ManifestEdit {
-  text: string;
-  changed: boolean;
-}
-
-/** An edit that places a line. */
-export interface Placement extends ManifestEdit {
-  /** The index of the first placed line, or of the existing entry when nothing changed. */
-  line: number;
-  /** The trimmed text of the entry the new one follows. */
-  previous?: string;
-  /** `after` named no usable anchor, so the entry went in sort order. */
-  afterFallback?: boolean;
-}
-
 /**
  * Splits text into lines that keep their endings.
  *
@@ -104,26 +88,16 @@ export function compareBytes(a: string, b: string): number {
 }
 
 /**
- * Where `key` goes in a list of keys. When the list is sorted under one of
- * the two orders (the preferred one first), the key goes before the first
- * greater key; when the list follows neither, order means nothing and the key
- * goes last.
+ * Where `key` goes in a list of keys. When the list is sorted (ignoring case,
+ * or else by bytes), the key goes before the first greater key; when it
+ * follows neither order, order means nothing and the key goes last.
  *
  * @param keys - Existing keys in file order
  * @param key - The key to place
- * @param prefer - The order to try first
  * @returns An index from 0 to `keys.length`
  */
-export function sortedInsertIndex(
-  keys: readonly string[],
-  key: string,
-  prefer: 'insensitive' | 'bytes' = 'insensitive'
-): number {
-  const orders =
-    prefer === 'insensitive'
-      ? [compareInsensitive, compareBytes]
-      : [compareBytes, compareInsensitive];
-  const order = orders.find((compare) =>
+export function sortedInsertIndex(keys: readonly string[], key: string): number {
+  const order = [compareInsensitive, compareBytes].find((compare) =>
     keys.every((item, i) => i === 0 || compare(keys[i - 1] ?? '', item) <= 0)
   );
   if (order === undefined) return keys.length;
@@ -136,12 +110,6 @@ export interface ListItem {
   /** The text between the quotes. */
   value: string;
   line: number;
-  /** Column range of the quoted literal, quotes included. */
-  start: number;
-  end: number;
-  quote: '"' | "'";
-  /** Nothing else is on its line except a comma and a comment, so a line edit can move it. */
-  ownLine: boolean;
 }
 
 /** The string items of a list and where it ends. */
@@ -164,18 +132,6 @@ function literalEnd(text: string, start: number): number | undefined {
   let end = start + 1;
   while (end < text.length && text.charAt(end) !== quote) end += text.charAt(end) === '\\' ? 2 : 1;
   return end >= text.length ? undefined : end;
-}
-
-/** The list item for the literal on line `line` between columns `start` and `end` (its quotes). */
-function listItem(text: string, line: number, start: number, end: number): ListItem {
-  return {
-    value: text.slice(start + 1, end),
-    line,
-    start,
-    end: end + 1,
-    quote: text.charAt(start) === "'" ? "'" : '"',
-    ownLine: text.slice(0, start).trim() === '' && /^\s*,?\s*(?:#.*)?$/.test(text.slice(end + 1)),
-  };
 }
 
 /**
@@ -215,7 +171,7 @@ export function scanStringList(
         if (depth === 1) {
           if (afterString) refuse(c);
           afterString = true;
-          items.push(listItem(text, at, c, end));
+          items.push({ value: text.slice(c + 1, end), line: at });
         }
         c = end;
       } else if ('([{'.includes(char)) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,8 +9,15 @@ import type { Workspace } from '../engine/workspace.js';
 import { ensureDir, exists } from '../kernel/fs.js';
 import { inTurns } from '../kernel/turns.js';
 import type { Project } from '../project/project.js';
-import { useTempDir } from '../testing/temp.js';
-import { declaredEntries, laneBrowsers, type RunContext } from './gateEntries.js';
+import type { TestPlan } from '../test/plan.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
+import {
+  type CopiedLane,
+  type Declared,
+  declaredEntries,
+  laneBrowsers,
+  type RunContext,
+} from './gateEntries.js';
 import type { GateEntry } from './record.js';
 
 const state = vi.hoisted(() => ({
@@ -22,6 +29,8 @@ const state = vi.hoisted(() => ({
   gtestEnv: undefined as Record<string, string> | undefined,
   /** The control runs that were recorded. */
   recorded: [] as string[],
+  /** The plan the last control ran. */
+  controlPlan: undefined as TestPlan | undefined,
   /** Why the run of the tests was red; a pass when undefined. */
   reason: undefined as string | undefined,
   /** Sequence of reasons for consecutive runTests calls (overrides `reason` when non-empty). */
@@ -30,50 +39,47 @@ const state = vi.hoisted(() => ({
   scenes: [] as (GateEntry['scenes'] | undefined)[],
   /** Count of writeResults calls. */
   resultsWritten: 0,
-  /** Dispatches returned by runTests when non-empty. */
-  dispatches: [] as unknown[],
-  /** Sampled host load override for high-load flake rerun tests. */
-  load: undefined as { load: number; cpus: number } | undefined,
-  /** Affected test paths returned by affectedTests. */
-  affected: [] as string[],
-  /** How consecutive validator runs end; each exits 3 and prints nothing when empty. */
-  validators: [] as { exitCode: number; line?: string }[],
-  /** Resolved ref map for resolveRevision (ref -> commit). */
-  refs: new Map<string, string>(),
-  /** Merge-base override returned by mergeBase. */
-  mergeBaseCommit: undefined as string | undefined,
-}));
-
-vi.mock('../git/repo.js', async (original) => ({
-  ...(await original<typeof import('../git/repo.js')>()),
-  resolveRevision: (_root: string, ref: string) => Promise.resolve(state.refs.get(ref)),
-  mergeBase: () => Promise.resolve(state.mergeBaseCommit),
+  /** The engines tests were planned in, and the plans that were run. */
+  planned: [] as unknown[],
+  ran: [] as { chunks?: { index: number }[] }[],
+  /** Why no test runs from a copy, when none does. */
+  refusal: undefined as string | undefined,
 }));
 
 vi.mock('../kernel/process/spawn.js', async (original) => ({
   ...(await original<typeof import('../kernel/process/spawn.js')>()),
-  run: (
-    program: string,
-    args: string[],
-    options: { env: Record<string, string>; onLine?: (line: string) => void }
-  ) => {
+  run: (program: string, args: string[], options: { env: Record<string, string> }) => {
     state.events.push(`${program} ${args.join(' ')} OUT=${options.env['OUT'] ?? ''}`);
-    const { exitCode, line } = state.validators.shift() ?? { exitCode: 3 };
-    if (line !== undefined) options.onLine?.(line);
-    return Promise.resolve({ exitCode });
+    return Promise.resolve({ exitCode: 3 });
   },
 }));
 
 vi.mock('../test/plan.js', async (original) => ({
   ...(await original<typeof import('../test/plan.js')>()),
-  planTests: (_engine: unknown, request: object) =>
-    Promise.resolve({
+  planTests: (engine: unknown, request: { browsers?: number }) => {
+    state.planned.push(engine);
+    const chunk = { tests: [], dispatches: [] };
+    return Promise.resolve({
       ...request,
       tests: [{ path: 'a.js' }],
       headed: false,
       repeat: 1,
       dispatches: [],
-    }),
+      ...((request.browsers ?? 1) < 2
+        ? {}
+        : { chunks: [1, 2].map((index) => ({ ...chunk, index })) }),
+    });
+  },
+}));
+
+vi.mock('../test/testCopy.js', async (original) => ({
+  ...(await original<typeof import('../test/testCopy.js')>()),
+  copyRefusal: () => Promise.resolve(state.refusal),
+}));
+
+vi.mock('../test/durations.js', async (original) => ({
+  ...(await original<typeof import('../test/durations.js')>()),
+  readTestDurations: () => Promise.resolve(new Map()),
 }));
 
 vi.mock('../test/run.js', async (original) => ({
@@ -82,9 +88,10 @@ vi.mock('../test/run.js', async (original) => ({
   holdsPortsExclusively: () => Promise.resolve(state.exclusive),
   runTests: (
     _workspace: unknown,
-    _plan: unknown,
+    plan: { chunks?: { index: number }[] },
     options: { validating?: typeof state.validating }
   ) => {
+    state.ran.push(plan);
     state.validating = options.validating;
     state.events.push('tests');
     const reason = state.reasons.length > 0 ? state.reasons.shift() : state.reason;
@@ -92,19 +99,9 @@ vi.mock('../test/run.js', async (original) => ({
       pass: reason === undefined,
       ...(reason === undefined ? {} : { reason }),
       tree: 'engine-tree',
-      dispatches: state.dispatches,
+      dispatches: [],
     });
   },
-}));
-
-vi.mock('./hostLoad.js', async (original) => ({
-  ...(await original<typeof import('./hostLoad.js')>()),
-  sampleLoad: () => state.load,
-}));
-
-vi.mock('./affected.js', async (original) => ({
-  ...(await original<typeof import('./affected.js')>()),
-  affectedTests: () => Promise.resolve({ tests: state.affected.map((path) => ({ path })) }),
 }));
 
 vi.mock('../test/gtest.js', async (original) => ({
@@ -123,8 +120,11 @@ vi.mock('../test/gtest.js', async (original) => ({
 
 vi.mock('../test/control.js', async (original) => ({
   ...(await original<typeof import('../test/control.js')>()),
-  runControl: () => Promise.resolve({ outcome: 'caught', engine: 'engine-tree' }),
-  greenDispatches: () => [],
+  runControl: (_workspace: unknown, plan: TestPlan) => {
+    state.controlPlan = plan;
+    return Promise.resolve({ outcome: 'caught', engine: 'engine-tree' });
+  },
+  greenDispatches: () => [{ suite: 'mochitest', paths: ['a.js'], restart: false }],
 }));
 
 vi.mock('../test/controlRecord.js', async (original) => ({
@@ -159,7 +159,7 @@ const project = {
   config: { test: {}, gate: { lanes: [{ id: 'a', files: ['a.js'], deep: false }] } },
 } as unknown as Project;
 
-const turns = { validator: inTurns(), ports: inTurns() };
+const turns = { validator: inTurns(), ports: inTurns(), reruns: { left: 0 } };
 
 const run = (from: Project = project): Promise<unknown> => {
   const [lane] = declaredEntries(from);
@@ -169,7 +169,7 @@ const run = (from: Project = project): Promise<unknown> => {
     session: undefined,
     source: 'feedback',
     turns: {
-      validator: turns.validator,
+      ...turns,
       ports: <T>(body: () => Promise<T>): Promise<T> => {
         state.events.push('ports turn');
         return turns.ports(body);
@@ -187,6 +187,9 @@ beforeEach(() => {
   state.reasons = [];
   state.scenes = [];
   state.resultsWritten = 0;
+  state.planned = [];
+  state.ran = [];
+  state.refusal = undefined;
 });
 
 describe('laneBrowsers', () => {
@@ -214,6 +217,7 @@ describe('laneBrowsers', () => {
     expect(laneBrowsers(gate(4), lane({ headed: true }))).toBeUndefined();
     expect(laneBrowsers(gate(4), lane({ headed: true, browsers: 2 }))).toBeUndefined();
     expect(laneBrowsers(gate(4), lane({ quiet: true }))).toBeUndefined();
+    expect(laneBrowsers(gate(4), lane({ quiet: true, browsers: 1 }))).toBe(1);
     expect(laneBrowsers(gate(4), lane({ quiet: true, browsers: 2 }))).toBe(2);
     expect(laneBrowsers(gate(4), lane({ browsers: 8 }), 1)).toBe(4);
     expect(laneBrowsers(gate(4), lane({ browsers: 8 }), 2)).toBe(8);
@@ -287,6 +291,90 @@ describe('a declared lane', () => {
   });
 });
 
+describe('a lane that runs from a test copy', () => {
+  /** The lane `declared` makes, as the gate declares it, with up to four browsers in a workspace. */
+  const declaredLane = (declared: Record<string, unknown>, root = project.root): Declared => {
+    const gate = { browsers: 4, lanes: [{ id: 'a', files: ['a.js'], deep: false, ...declared }] };
+    const [entry] = declaredEntries({
+      ...project,
+      root,
+      config: { test: {}, gate },
+    } as unknown as Project);
+    if (entry === undefined) throw new Error('no lane');
+    return entry;
+  };
+  const workspace = { name: 'w1', engineDir: '/engine', project } as unknown as Workspace;
+  const artifacts = (): string => join(dir(), 'lane-a');
+  const plan = async (entry: Declared): Promise<CopiedLane> => {
+    const made = await entry.fromCopy?.(workspace, artifacts());
+    if (made === undefined) throw new Error('no lane');
+    return made;
+  };
+
+  it('stays in the workspace when its validator may judge something else than its output', async () => {
+    const validate = (...words: string[]): Record<string, unknown> => ({
+      validate: { command: ['node', 'tools/judge.mjs', ...words] },
+    });
+    for (const words of [['{artifacts}/upload'], ['--in', '{lane}/captures']]) {
+      const made = await plan(declaredLane(validate(...words)));
+      expect(made.plan.validate?.command).toContain('node');
+      expect(made.refusal).toBeUndefined();
+    }
+    const refusal = async (declared: Record<string, unknown>): Promise<string | undefined> =>
+      (await plan(declaredLane(declared))).refusal;
+    expect(await refusal(validate('--all'))).toContain('names no output of the lane');
+    expect(await refusal({})).toBeUndefined();
+    state.refusal = 'only macOS has test copies';
+    expect(await refusal({})).toBe(state.refusal);
+  });
+
+  it('stays in the workspace when a script of its validator reads the engine', async () => {
+    await writeTree(dir(), {
+      'tools/judge.mjs': 'readdirSync(process.env.FIREFORGE_ENGINE);\n',
+      'tools/count.mjs': 'readdirSync(process.argv[2]);\n',
+    });
+    const refusal = async (script: string): Promise<string | undefined> => {
+      const command = ['node', script, '{artifacts}'];
+      return (await plan(declaredLane({ validate: { command } }, dir()))).refusal;
+    };
+    expect(await refusal('tools/judge.mjs')).toBe('its validator tools/judge.mjs reads the engine');
+    expect(await refusal('tools/count.mjs')).toBeUndefined();
+  });
+
+  it('runs the plan made in the workspace, and leaves its green to the workspace of the build', async () => {
+    const made = await plan(declaredLane({ browsers: 2, shuffle: true }));
+    expect(state.planned).toEqual(['/engine']);
+    // The gate clears the directory right before the lane runs.
+    await rm(artifacts(), { recursive: true });
+    const copied = {
+      ...workspace,
+      name: 'w1 (copy)',
+      engineDir: '/copies/1/engine',
+      copy: {
+        tree: 'engine-tree',
+        build: 'built',
+        workspace: { name: 'w1', engineDir: '/engine' },
+      },
+    };
+    const judged = await made.run(
+      { workspace: copied, waitMs: undefined, session: undefined, source: 'gate', turns },
+      artifacts()
+    );
+    expect(judged).toMatchObject({
+      pass: true,
+      tree: 'engine-tree',
+      detail: expect.stringContaining(`shuffle=${made.plan.shuffle}`) as string,
+    });
+    expect(state.planned).toEqual(['/engine']);
+    expect(state.ran).toEqual([made.plan]);
+    expect(await exists(join(artifacts(), 'chunk-2'))).toBe(true);
+    const greens = JSON.parse(await readFile(join(artifacts(), 'green.json'), 'utf8')) as unknown;
+    expect(greens).toEqual([
+      expect.objectContaining({ engineDir: '/engine', tree: 'engine-tree', build: 'built' }),
+    ]);
+  });
+});
+
 describe('a declared control', () => {
   const controlled = {
     ...project,
@@ -309,6 +397,28 @@ describe('a declared control', () => {
     expect(await runIn('engine-tree')).toMatchObject({ pass: true, control: 'caught' });
     expect(await runIn(undefined)).toMatchObject({ pass: true });
     expect(state.recorded).toEqual(['c', 'c']);
+  });
+
+  it('is planned beforehand only when how its lane runs a test names no output directory', async () => {
+    const runs = async (env: Record<string, string>): Promise<{ early: boolean; env: unknown }> => {
+      const gate = {
+        lanes: [{ id: 'l', files: ['a.js'], env }],
+        controls: [{ id: 'c', diff: 'c.diff', test: 'a.js', lane: 'l', assertions: ['x'] }],
+      };
+      const entry = declaredEntries({ ...controlled, config: { gate, test: {} } } as Project).find(
+        (candidate) => candidate.id === 'control:c'
+      );
+      const workspace = { engineDir: '/engine', name: 'w1' } as unknown as Workspace;
+      await entry?.run({ workspace, source: 'gate' } as RunContext, '/artifacts');
+      return { early: entry?.plan !== undefined, env: state.controlPlan?.env };
+    };
+    expect(await runs({ MODE: 'x' })).toEqual({ early: true, env: { MODE: 'x' } });
+    for (const named of ['{artifacts}', '{lane}']) {
+      expect(await runs({ OUT: `${named}/captures` })).toEqual({
+        early: false,
+        env: { OUT: '/artifacts/captures' },
+      });
+    }
   });
 
   it('parks a gtest control on session.engineTurn and clears cached build state after mutating the engine', async () => {
@@ -477,229 +587,5 @@ describe('scenes.recheckChanged', () => {
     );
     expect(rerun).toMatchObject({ pass: true, scenes: { differing: 0 } });
     expect(state.events).toEqual(['tests', 'tests']);
-  });
-});
-
-describe('high-load isolated flake recovery', () => {
-  beforeEach(() => {
-    state.events = [];
-    state.reasons = [];
-    state.reason = undefined;
-    state.dispatches = [];
-    state.load = undefined;
-    state.affected = [];
-  });
-
-  const makeLaneProject = (hostRoot: string, flakeRerunOnLoad?: boolean): Project =>
-    ({
-      root: '/project',
-      host: { root: hostRoot, locks: '/locks' },
-      config: {
-        test: {},
-        gate: {
-          ...(flakeRerunOnLoad === undefined ? {} : { flakeRerunOnLoad }),
-          lanes: [{ id: 'a', files: ['a.js'], deep: false }],
-        },
-      },
-    }) as unknown as Project;
-
-  const failedDispatch = (test: string): unknown => ({
-    verdict: { kind: 'test-failures' },
-    files: [{ test, planned: true, unexpected: true, failures: [] }],
-  });
-
-  const runFullLane = (from: Project, artifacts: string): Promise<unknown> => {
-    const [entry] = declaredEntries(from);
-    const context = {
-      workspace: { engineDir: '/engine', project: from } as unknown as Workspace,
-      waitMs: undefined,
-      session: undefined,
-      source: 'gate',
-      head: { commit: 'c'.repeat(40), tree: 't'.repeat(40) },
-      turns,
-      peakLoad: () => (state.load === undefined ? undefined : { load: state.load.load, at: 10 }),
-    } satisfies RunContext;
-    return entry?.run(context, artifacts) ?? Promise.resolve();
-  };
-
-  it('recovers an untouched failing file that passes in isolation when host load exceeds 2x CPUs and logs flakes.jsonl', async () => {
-    const hostRoot = join(dir(), 'host');
-    const artifacts = join(dir(), 'lane-flake');
-    await ensureDir(hostRoot);
-    await ensureDir(artifacts);
-    state.refs = new Map([['refs/fireforge/verified', 'a'.repeat(40)]]);
-    state.mergeBaseCommit = 'a'.repeat(40);
-    state.load = { load: 24, cpus: 8 };
-    state.affected = ['browser/other.js'];
-    state.dispatches = [failedDispatch('browser/untouched_flake.js')];
-    state.reasons = ['test-failures', undefined];
-
-    const judged = await runFullLane(makeLaneProject(hostRoot), artifacts);
-    expect(judged).toMatchObject({
-      pass: true,
-      flaky: ['browser/untouched_flake.js'],
-    });
-    expect(state.events).toEqual(['tests', 'tests']);
-    const log = await readFile(join(hostRoot, 'flakes.jsonl'), 'utf8');
-    expect(JSON.parse(log.trim())).toMatchObject({
-      lane: 'lane:a',
-      test: 'browser/untouched_flake.js',
-      cpus: 8,
-    });
-  });
-
-  it.each([
-    ['accepted', { exitCode: 0 }],
-    ['found something else', { exitCode: 1, line: 'red a.png is missing' }],
-  ])(
-    'names what the validator found after the isolated rerun, when it first %s',
-    async (_, first) => {
-      const hostRoot = join(dir(), 'host');
-      const artifacts = join(dir(), 'lane-flake');
-      await ensureDir(hostRoot);
-      await ensureDir(artifacts);
-      state.refs = new Map([['refs/fireforge/verified', 'a'.repeat(40)]]);
-      state.mergeBaseCommit = 'a'.repeat(40);
-      state.load = { load: 24, cpus: 8 };
-      state.dispatches = [failedDispatch('browser/untouched_flake.js')];
-      state.reasons = ['test-failures', undefined];
-      state.validators = [first, { exitCode: 2, line: 'red a.png is blank' }];
-      const project = makeLaneProject(hostRoot);
-      const [lane] = project.config.gate?.lanes ?? [];
-      Object.assign(lane ?? {}, {
-        validate: { command: ['node', 'judge.mjs'] },
-        ...(first.exitCode === 0 ? {} : { scenes: {} }),
-      });
-      expect(await runFullLane(project, artifacts)).toMatchObject({
-        pass: false,
-        detail: expect.stringContaining('its validator exited 2') as unknown,
-        findings: ['red a.png is blank'],
-      });
-    }
-  );
-
-  it('does not rerun when the failing file is affected, load is normal, or flakeRerunOnLoad is false', async () => {
-    const hostRoot = join(dir(), 'host-no');
-    const artifacts = join(dir(), 'lane-no');
-    await ensureDir(hostRoot);
-    await ensureDir(artifacts);
-    state.refs = new Map([['refs/fireforge/verified', 'a'.repeat(40)]]);
-    state.mergeBaseCommit = 'a'.repeat(40);
-    state.dispatches = [failedDispatch('browser/touched.js')];
-
-    // Affected file: never rerun even at high load.
-    state.load = { load: 24, cpus: 8 };
-    state.affected = ['browser/touched.js'];
-    state.reasons = ['test-failures'];
-    expect(await runFullLane(makeLaneProject(hostRoot), artifacts)).toMatchObject({ pass: false });
-    expect(state.events).toEqual(['tests']);
-
-    // Low load: never rerun.
-    state.events = [];
-    state.affected = [];
-    state.load = { load: 8, cpus: 8 };
-    state.reasons = ['test-failures'];
-    expect(await runFullLane(makeLaneProject(hostRoot), artifacts)).toMatchObject({ pass: false });
-    expect(state.events).toEqual(['tests']);
-
-    // Opted out via gate.flakeRerunOnLoad: false.
-    state.events = [];
-    state.load = { load: 24, cpus: 8 };
-    state.reasons = ['test-failures'];
-    expect(await runFullLane(makeLaneProject(hostRoot, false), artifacts)).toMatchObject({
-      pass: false,
-    });
-    expect(state.events).toEqual(['tests']);
-
-    // Unplanned unexpected failure (e.g. automation.py) or unattributed unexpected count (e.g. leak): never rerun.
-    state.events = [];
-    state.load = { load: 24, cpus: 8 };
-    state.dispatches = [
-      {
-        verdict: { kind: 'test-failures', unexpected: 2 },
-        files: [
-          {
-            test: 'browser/untouched.js',
-            planned: true,
-            unexpected: true,
-            failures: [{ assertion: 'x' }],
-          },
-          {
-            test: 'automation.py',
-            planned: false,
-            unexpected: true,
-            failures: [{ assertion: 'leak' }],
-          },
-        ],
-      },
-    ];
-    state.reasons = ['test-failures', undefined];
-    expect(await runFullLane(makeLaneProject(hostRoot), artifacts)).toMatchObject({ pass: false });
-    expect(state.events).toEqual(['tests']);
-
-    // Stress runs are never auto-recovered as flakes under high load.
-    state.events = [];
-    state.affected = [];
-    state.load = { load: 24, cpus: 8 };
-    state.dispatches = [failedDispatch('browser/untouched_flake.js')];
-    state.reasons = ['test-failures', undefined];
-    const stressProject = {
-      root: dir(),
-      host: { root: hostRoot },
-      config: {
-        test: {},
-        gate: {
-          stress: [{ id: 's', files: ['browser/untouched_flake.js'], repeat: 3 }],
-          flakeRerunOnLoad: true,
-        },
-      },
-    } as unknown as Project;
-    const stressEntry = declaredEntries(stressProject).find((item) => item.id === 'stress:s');
-    const stressResult = await stressEntry?.run(
-      {
-        workspace: { name: 'w1', engineDir: '/e', objDir: '/o' } as unknown as Workspace,
-        waitMs: undefined,
-        session: undefined,
-        source: 'gate',
-        head: { commit: 'c'.repeat(40), tree: 't'.repeat(40) },
-        turns,
-        peakLoad: () => ({ load: 24, at: 10 }),
-      } satisfies RunContext,
-      artifacts
-    );
-    expect(stressResult).toMatchObject({ pass: false });
-    expect(state.events).toEqual(['tests']);
-
-    // Deep lane with no refs/fireforge/deep yet fails closed instead of falling back to refs/fireforge/verified.
-    state.events = [];
-    state.refs = new Map([['refs/fireforge/verified', 'c'.repeat(40)]]);
-    state.mergeBaseCommit = 'c'.repeat(40);
-    state.reasons = ['test-failures', undefined];
-    const deepProject = {
-      root: dir(),
-      host: { root: hostRoot },
-      config: {
-        test: {},
-        gate: {
-          lanes: [{ id: 'd', files: ['browser/untouched_flake.js'], deep: true }],
-          flakeRerunOnLoad: true,
-        },
-      },
-    } as unknown as Project;
-    const deepEntry = declaredEntries(deepProject).find((item) => item.id === 'lane:d');
-    const deepResult = await deepEntry?.run(
-      {
-        workspace: { name: 'w1', engineDir: '/e', objDir: '/o' } as unknown as Workspace,
-        waitMs: undefined,
-        session: undefined,
-        source: 'gate',
-        head: { commit: 'c'.repeat(40), tree: 't'.repeat(40) },
-        turns,
-        peakLoad: () => ({ load: 24, at: 10 }),
-      } satisfies RunContext,
-      artifacts
-    );
-    expect(deepResult).toMatchObject({ pass: false });
-    expect(state.events).toEqual(['tests']);
   });
 });

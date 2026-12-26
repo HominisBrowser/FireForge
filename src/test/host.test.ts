@@ -17,10 +17,10 @@ import { isProcessAlive, terminateByIdentity } from '../kernel/process/identity.
 import { sleep } from '../kernel/time.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import {
   carriesMarker,
   ENGINE_MARKER,
-  freePort,
   harnessFallsBack,
   isHarnessCommand,
   leaseMarionettePort,
@@ -104,16 +104,10 @@ describe('ports', () => {
     const source = [
       'log.info("%s port %d already in use, falling back to port %d")',
       'for name, port in (("httpPort", 8888),): if self._port_in_use(port):',
-      'if self._port_in_use(marionette_port):',
     ].join('\n');
-    expect(harnessFallsBack(source)).toEqual({ servers: true, marionette: true });
-    expect(harnessFallsBack('nothing here')).toEqual({ servers: false, marionette: false });
-    expect(harnessFallsBack(undefined)).toEqual({ servers: false, marionette: false });
-  });
-
-  it('picks a free loopback port', async () => {
-    const port = await freePort();
-    expect(port).toBeGreaterThan(1024);
+    expect(harnessFallsBack(source)).toBe(true);
+    expect(harnessFallsBack('nothing here')).toBe(false);
+    expect(harnessFallsBack(undefined)).toBe(false);
   });
 });
 
@@ -152,15 +146,11 @@ function startDetached(script: string, env: Record<string, string>): number {
   return pid;
 }
 
-const visible = async (pid: number): Promise<void> => {
-  await vi.waitFor(
-    async () => {
-      const { stdout } = await run('/bin/ps', ['-o', 'ppid=,command=', '-p', String(pid)]);
-      if (!stdout.includes('node')) throw new Error('not running node yet');
-    },
-    { timeout: 10_000, interval: 50 }
-  );
-};
+const visible = (pid: number): Promise<void> =>
+  waitUntil(async () => {
+    const { stdout } = await run('/bin/ps', ['-o', 'ppid=,command=', '-p', String(pid)]);
+    return stdout.includes('node');
+  }, `PID ${pid} to run node`);
 
 describe.skipIf(process.platform === 'win32')('leftovers of earlier runs', () => {
   it("terminates this workspace's orphaned helpers and marked processes, never another workspace's", async () => {
@@ -189,9 +179,7 @@ describe.skipIf(process.platform === 'win32')('leftovers of earlier runs', () =>
     }));
     const orphanReparentedToInit = stdout.trim() === '1' || !isProcessAlive(orphan);
     expect(reaped).toBe(orphanReparentedToInit ? 2 : 1);
-    await vi.waitFor(() => {
-      expect(isProcessAlive(marked)).toBe(false);
-    });
+    await waitUntil(() => !isProcessAlive(marked), 'the marked process to end');
     if (orphanReparentedToInit) expect(isProcessAlive(orphan)).toBe(false);
     expect(isProcessAlive(foreign)).toBe(true);
     expect(isProcessAlive(foreignMarked)).toBe(true);
@@ -201,28 +189,35 @@ describe.skipIf(process.platform === 'win32')('leftovers of earlier runs', () =>
 });
 
 describe.skipIf(process.platform === 'win32')('the sweep after a run', () => {
-  it('terminates what this run started that names the workspace, and leaves the rest', async () => {
+  it('terminates what this run started that names the workspace or its application, and warns of the rest', async () => {
     const engine = join(dir(), 'engine');
     const helper = await helperScript(
       engine,
       'obj-fireforge/_tests/xpcshell/moz-http2/moz-http2.js'
     );
     const stray = startDetached(helper, { [RUN_MARKER]: 'run-1' });
+    const appDir = join(dir(), 'overlays', 'app-1', 'Fork.app');
+    const browser = startDetached(await helperScript(appDir, 'Contents/MacOS/browser.js'), {
+      [RUN_MARKER]: 'run-1',
+    });
     const otherRun = startDetached(helper, { [RUN_MARKER]: 'run-2' });
     const unanchored = startDetached(await helperScript(dir(), 'outside/helper.js'), {
       [RUN_MARKER]: 'run-1',
     });
-    for (const pid of [stray, otherRun, unanchored]) await visible(pid);
+    for (const pid of [stray, browser, otherRun, unanchored]) await visible(pid);
 
-    const { reaped, survivors } = await sweepRun(
-      { engineDir: engine, objDir: join(engine, 'obj-fireforge') },
+    const reaped = await sweepRun(
+      { engineDir: engine, objDir: join(engine, 'obj-fireforge'), appDir },
       'run-1'
     );
 
-    expect(reaped).toBe(1);
+    expect(reaped).toBe(2);
     expect(isProcessAlive(stray)).toBe(false);
+    expect(isProcessAlive(browser)).toBe(false);
     expect(isProcessAlive(otherRun)).toBe(true);
-    expect(survivors.map((entry) => entry.pid)).toEqual([unanchored]);
+    expect(isProcessAlive(unanchored)).toBe(true);
+    const warned = logged().match(/A process of this test run is still alive: PID \d+/g);
+    expect(warned).toEqual([`A process of this test run is still alive: PID ${unanchored}`]);
   });
 });
 
@@ -236,13 +231,13 @@ async function startListener(
   const listenEnv = { ...env, LISTEN_PORT: String(port) };
   const pid = orphan ? await startOrphan(script, listenEnv) : startDetached(script, listenEnv);
   await visible(pid);
-  await vi.waitFor(
-    async () => {
-      const { stdout } = await run('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp']);
-      if (!stdout.includes(`p${pid}`)) throw new Error('not listening yet');
-    },
-    { timeout: 10_000, interval: 100 }
-  );
+  await waitUntil(async () => {
+    // lsof exits 1 while it finds nothing.
+    const found = await run('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp']).catch(
+      () => undefined
+    );
+    return found?.stdout.includes(`p${pid}`) === true;
+  }, `PID ${pid} to listen on port ${port}`);
   return pid;
 }
 
@@ -263,11 +258,9 @@ async function lsofAvailable(): Promise<boolean> {
 const hasLsof = await lsofAvailable();
 
 describe.skipIf(process.platform === 'win32' || !hasLsof)('ports held by a process', () => {
-  const options = (port: number, waitMs: number): Parameters<typeof preparePorts>[1] => ({
+  const options = (waitMs: number): Parameters<typeof preparePorts>[2] => ({
     ports: 'fixed',
-    fallback: { servers: false, marionette: false },
     waitMs,
-    checkPorts: [port],
   });
   const workspaceOf = (root: string): { engineDir: string; objDir: string } => ({
     engineDir: root,
@@ -281,24 +274,22 @@ describe.skipIf(process.platform === 'win32' || !hasLsof)('ports held by a proce
 
   it('terminates a leftover that carries the engine marker and frees the port', async () => {
     const engine = join(dir(), 'engine');
-    const port = await freePort();
+    const port = (await ownRange(1)).first;
     const pid = await startListener(await listenerScript(engine, 'tools/held.js'), port, {
       [ENGINE_MARKER]: engine,
     });
 
-    await expect(preparePorts(workspaceOf(engine), options(port, 0))).resolves.toBeUndefined();
+    await expect(preparePorts(workspaceOf(engine), [port], options(0))).resolves.toBeUndefined();
 
-    await vi.waitFor(() => {
-      expect(isProcessAlive(pid)).toBe(false);
-    });
+    await waitUntil(() => !isProcessAlive(pid), 'the leftover to end');
   });
 
   it('does not take a bystander that merely names the workspace for a leftover', async () => {
     const engine = join(dir(), 'engine');
-    const port = await freePort();
+    const port = (await ownRange(1)).first;
     // An orphan on a host without a subreaper, whose command line names the workspace: still not a harness.
     const pid = await startListener(await listenerScript(engine, 'tools/notes.js'), port, {}, true);
-    await expect(preparePorts(workspaceOf(engine), options(port, 0))).rejects.toMatchObject({
+    await expect(preparePorts(workspaceOf(engine), [port], options(0))).rejects.toMatchObject({
       code: 'port-busy',
     });
 
@@ -307,17 +298,17 @@ describe.skipIf(process.platform === 'win32' || !hasLsof)('ports held by a proce
 
   it('refuses at once when a leftover cannot be terminated, whatever the budget', async () => {
     const engine = join(dir(), 'engine');
-    const port = await freePort();
+    const port = (await ownRange(1)).first;
     const pid = await startListener(await listenerScript(engine, 'tools/held.js'), port, {
       [ENGINE_MARKER]: engine,
     });
     vi.mocked(terminateByIdentity).mockImplementationOnce((targets) =>
-      Promise.resolve({ signalled: [...targets], survivors: [...targets] })
+      Promise.resolve({ signalled: [...targets], killed: [...targets], survivors: [...targets] })
     );
 
     const settled = async (): Promise<string | undefined> => {
       try {
-        await preparePorts(workspaceOf(engine), options(port, 60_000));
+        await preparePorts(workspaceOf(engine), [port], options(60_000));
         return 'resolved';
       } catch (error: unknown) {
         return error instanceof FireForgeError ? error.code : 'other';
@@ -327,10 +318,10 @@ describe.skipIf(process.platform === 'win32' || !hasLsof)('ports held by a proce
 
     expect(outcome).toBe('port-busy');
     expect(isProcessAlive(pid)).toBe(true);
-  }, 30_000);
+  });
 });
 
-/** A range of Marionette ports of this test's own, so parallel test files never meet. */
+/** A range of ports of this test's own, so parallel test files never meet. */
 async function ownRange(size: number): Promise<{ first: number; last: number }> {
   for (;;) {
     const first = 20_000 + Math.floor(Math.random() * 8_000);
@@ -402,7 +393,6 @@ describe('openRunPorts', () => {
     engineDir: join(dir(), 'engine'),
     objDir: join(dir(), 'engine', 'obj-fireforge'),
   });
-  const moving = { servers: true, marionette: true };
   const holdersOf = async (locks: string, name: string): Promise<number> =>
     (await readLockStatus(join(locks, name))).holders.length;
 
@@ -411,7 +401,7 @@ describe('openRunPorts', () => {
     const one = await openRunPorts(workspace(), {
       locks,
       ports: 'auto',
-      fallback: moving,
+      harnessMoves: true,
       waitMs: 0,
       mochitest: true,
       generic: false,
@@ -419,7 +409,7 @@ describe('openRunPorts', () => {
     const two = await openRunPorts(workspace(), {
       locks,
       ports: 'auto',
-      fallback: moving,
+      harnessMoves: true,
       waitMs: 0,
       mochitest: true,
       generic: false,
@@ -459,7 +449,7 @@ describe('openRunPorts', () => {
       const fixed = await openRunPorts(workspace(), {
         locks,
         ports: 'fixed',
-        fallback: moving,
+        harnessMoves: true,
         waitMs: 0,
         mochitest: false,
         generic: true,
@@ -476,7 +466,7 @@ describe('openRunPorts', () => {
           openRunPorts(workspace(), {
             locks,
             ports: 'auto',
-            fallback: { servers: false, marionette: false },
+            harnessMoves: false,
             waitMs: 0,
             mochitest: true,
             generic: false,
@@ -495,26 +485,56 @@ describe('openRunPorts', () => {
     const { first } = await ownRange(4);
     const harnessPorts = { marionette: first, servers: [first + 1, first + 2, first + 3] };
     const base = { locks, waitMs: 0, mochitest: true, generic: false, harnessPorts };
-    const auto = await openRunPorts(workspace(), { ...base, ports: 'auto', fallback: moving });
+    const auto = await openRunPorts(workspace(), { ...base, ports: 'auto', harnessMoves: true });
     try {
       // A fixed run does not start beside a moving one, which could bind a default port first.
       await expect(
-        openRunPorts(workspace(), { ...base, ports: 'fixed', fallback: moving })
+        openRunPorts(workspace(), { ...base, ports: 'fixed', harnessMoves: true })
       ).rejects.toMatchObject({ code: 'lock-timeout' });
     } finally {
       await auto.release();
     }
-    const fixed = await openRunPorts(workspace(), { ...base, ports: 'fixed', fallback: moving });
+    const fixed = await openRunPorts(workspace(), { ...base, ports: 'fixed', harnessMoves: true });
     try {
       // And a moving run waits for a fixed one, instead of taking the ports its tests name.
       await expect(
-        openRunPorts(workspace(), { ...base, ports: 'auto', fallback: moving })
+        openRunPorts(workspace(), { ...base, ports: 'auto', harnessMoves: true })
       ).rejects.toMatchObject({ code: 'lock-timeout' });
     } finally {
       await fixed.release();
     }
     for (const port of harnessPorts.servers) expect(await holdersOf(locks, `port-${port}`)).toBe(0);
   });
+
+  it.skipIf(process.platform === 'win32' || !hasLsof)(
+    'looks at the default server ports only for a run that needs them as they are',
+    async () => {
+      const locks = join(dir(), 'locks');
+      const { first } = await ownRange(4);
+      const harnessPorts = { marionette: first, servers: [first + 1, first + 2, first + 3] };
+      const { engineDir } = workspace();
+      const script = join(engineDir, 'tools/held.js');
+      await writeTree(engineDir, { 'tools/held.js': LISTENER });
+      const pid = await startListener(script, first + 2, { [ENGINE_MARKER]: engineDir });
+      const base = { locks, waitMs: 0, mochitest: true, generic: false, harnessPorts };
+      const moving = await openRunPorts(workspace(), {
+        ...base,
+        ports: 'auto',
+        harnessMoves: true,
+      });
+      expect(moving.serverPorts).toBeDefined();
+      await moving.release();
+      // The run has ports of its own, so whoever holds a default one is left alone.
+      expect(isProcessAlive(pid)).toBe(true);
+      const staying = await openRunPorts(workspace(), {
+        ...base,
+        ports: 'auto',
+        harnessMoves: false,
+      });
+      await staying.release();
+      await waitUntil(() => !isProcessAlive(pid), 'the leftover to end');
+    }
+  );
 
   it.skipIf(process.platform === 'win32' || !hasLsof)(
     'looks at the ports a fixed run needs once more under its start turn, and gives the turn back while it waits',
@@ -525,7 +545,7 @@ describe('openRunPorts', () => {
       const fixed = await openRunPorts(workspace(), {
         locks,
         ports: 'fixed',
-        fallback: moving,
+        harnessMoves: true,
         waitMs: 0,
         mochitest: true,
         generic: false,
@@ -550,7 +570,7 @@ describe('openRunPorts', () => {
     const ports = await openRunPorts(workspace(), {
       locks,
       ports: 'auto',
-      fallback: moving,
+      harnessMoves: true,
       waitMs: 0,
       mochitest: false,
       generic: false,
@@ -575,7 +595,7 @@ describe('openRunPorts', () => {
     const ports = await openRunPorts(workspace(), {
       locks,
       ports: 'auto',
-      fallback: moving,
+      harnessMoves: true,
       waitMs: 30_000,
       mochitest: false,
       generic: false,
@@ -592,9 +612,10 @@ describe('openRunPorts', () => {
     await waiting;
     expect(second).toBeDefined();
     second?.();
-    await vi.waitFor(async () => {
-      expect(await holdersOf(locks, 'harness-start')).toBe(0);
-    });
+    await waitUntil(
+      async () => (await holdersOf(locks, 'harness-start')) === 0,
+      'the start turn to be given back'
+    );
     await ports.release();
   });
 
@@ -616,7 +637,7 @@ describe('openRunPorts', () => {
     const ports = await openRunPorts(workspace(), {
       locks,
       ports: 'auto',
-      fallback: moving,
+      harnessMoves: true,
       waitMs: 5_000,
       mochitest: true,
       generic: false,

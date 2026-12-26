@@ -1,41 +1,48 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * What happens between SIGINT, SIGTERM or SIGHUP and the process exiting.
+ * What happens between SIGINT, SIGTERM or SIGHUP and the exit. `finally` blocks do not run across
+ * `process.exit`, so whatever must happen on an interrupt registers here for a phase
+ * ({@link ShutdownPhase}).
  *
- * `finally` blocks do not run across `process.exit`, so anything that must
- * happen on an interrupt (stop children, undo a half-made change, release a
- * lock) registers here, and the process entry drives the pipeline without
- * knowing who registered. The phases run in this order:
+ * A phase starts once every handler of the one before has finished. When one does not finish within
+ * its bound, the later phases are skipped: a child may still be writing, so no further undo starts
+ * and no lock is released. The journal stays for the next run. A failing handler is logged and
+ * never keeps the process from exiting. A second signal exits at once, unless it is the first one
+ * arriving twice.
  *
- *  1. `announce`  synchronously, in the signal's own tick, before anything
- *                 that can stall: a final line saying the run was killed.
- *  2. `stop`      in parallel: forward the signal to children and wait for
- *                 them.
- *  3. `rollback`  undo journaled changes. After `stop`, so no child is still
- *                 writing the files being restored.
- *  4. `restore`   put back temporary alterations while the locks are still
- *                 held, so the next holder never sees them.
- *  5. `release`   release locks.
- *  6. `finish`    close logs, remove scratch directories.
- *
- * Every handler is bounded and its failure is logged, never thrown: nothing
- * registered here can keep the process from exiting. A phase starts only once
- * every handler of the phase before it has finished. When one has not
- * finished within its bound, everything up to `finish` is skipped: a child
- * may still be writing, or an undo may still be restoring, so no undo starts
- * and no lock is released. The journal stays for the next run, and the locks
- * are taken over once this process is gone. A second signal while the
- * pipeline runs exits at once.
+ * From the first signal on `run` starts no child and a transaction makes no further change. A
+ * handler cannot start a child either.
  */
-import { ExitCode, toError } from './errors.js';
+import { constants } from 'node:os';
+
+import { ExitCode, FireForgeError, toError } from './errors.js';
 import { warn } from './log.js';
 import { settlesWithin } from './time.js';
+
+/**
+ * A signal by its number on this host.
+ *
+ * @param number - Such as 11, which gives `SIGSEGV`
+ */
+export const signalName = (number: number): string =>
+  Object.entries(constants.signals).find(([, value]) => value === number)?.[0] ??
+  `signal ${number}`;
 
 /** The signals the pipeline reacts to. */
 export type ShutdownSignal = 'SIGINT' | 'SIGTERM' | 'SIGHUP';
 
-/** When a handler runs. See the module description for the order. */
-export type ShutdownPhase = 'announce' | 'stop' | 'rollback' | 'restore' | 'release' | 'finish';
+/**
+ * When a handler runs. The phases follow each other in this order:
+ *
+ *  - `announce`: synchronously, in the signal's own tick, before anything that
+ *    can stall. The final line that says the run was interrupted.
+ *  - `stop`: forward the signal to the children and wait for them.
+ *  - `rollback`: undo journaled changes, once no child writes the files.
+ *  - `restore`: put back temporary alterations while the locks are held, so
+ *    the next holder never sees them.
+ *  - `release`: release locks.
+ */
+export type ShutdownPhase = 'announce' | 'stop' | 'rollback' | 'restore' | 'release';
 
 type Handler = (signal: ShutdownSignal) => void | Promise<void>;
 
@@ -49,6 +56,13 @@ const PHASES: readonly ShutdownPhase[] = ['stop', 'rollback', 'restore', 'releas
 
 /** Default bound on one handler. */
 const HANDLER_TIMEOUT_MS = 15_000;
+
+/**
+ * How long the first signal, arriving again, counts as the same one. A
+ * terminal sends Ctrl+C to every process in the foreground, and `npx` and
+ * `npm run` forward what they get as well, so one key press arrives twice.
+ */
+const REPEAT_MS = 1_000;
 
 const handlers = new Map<ShutdownPhase, Set<Registration>>();
 const forceHandlers = new Set<() => void>();
@@ -98,6 +112,15 @@ export function isShuttingDown(): boolean {
   return running !== undefined;
 }
 
+/**
+ * The error of work an interrupt ended or kept from starting.
+ *
+ * @param message - What did not happen
+ */
+export function interruptedError(message: string): FireForgeError {
+  return new FireForgeError('interrupted', message, { exitCode: ExitCode.TERMINATED });
+}
+
 /** Runs one handler within its bound. Returns false when it did not finish in time. */
 async function runBounded(
   phase: ShutdownPhase,
@@ -138,10 +161,9 @@ async function pipeline(signal: ShutdownSignal): Promise<void> {
   for (const phase of PHASES) {
     if (!(await runPhase(phase, signal))) {
       warn('Leaving the remaining undo and lock release to the next run.');
-      break;
+      return;
     }
   }
-  await runPhase('finish', signal);
 }
 
 /**
@@ -157,6 +179,8 @@ export function runShutdown(signal: ShutdownSignal): Promise<void> {
 /**
  * Forgets a finished pipeline, so one process can exercise it more than once.
  * Registrations are kept.
+ *
+ * @testonly
  */
 export function resetShutdown(): void {
   running = undefined;
@@ -180,15 +204,18 @@ const EXIT_CODES: Record<ShutdownSignal, number> = {
 /**
  * Installs the SIGINT, SIGTERM and SIGHUP listeners. The first signal runs
  * the pipeline and then exits with 130 (SIGINT) or 143. A signal that arrives while the
- * pipeline is running runs the force handlers and exits at once.
+ * pipeline is running runs the force handlers and exits at once; only the
+ * first signal arriving again within {@link REPEAT_MS} changes nothing.
  *
  * @param hooks - See {@link ExitHooks}
  * @returns A function that removes the listeners
  */
 export function installSignalHandlers(hooks: ExitHooks): () => void {
+  let first: { signal: ShutdownSignal; at: number } | undefined;
   const listeners = (Object.keys(EXIT_CODES) as ShutdownSignal[]).map((signal) => {
     const listener = (): void => {
       if (isShuttingDown()) {
+        if (first?.signal === signal && performance.now() - first.at < REPEAT_MS) return;
         for (const handler of forceHandlers) {
           try {
             handler();
@@ -199,6 +226,7 @@ export function installSignalHandlers(hooks: ExitHooks): () => void {
         hooks.forceExit(EXIT_CODES[signal]);
         return;
       }
+      first = { signal, at: performance.now() };
       void runShutdown(signal).finally(() => {
         hooks.exit(EXIT_CODES[signal]);
       });

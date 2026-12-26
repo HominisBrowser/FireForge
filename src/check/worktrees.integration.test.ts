@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -107,6 +107,11 @@ describe('listProjectWorktrees', () => {
       info: { checkout: sidebar, command: 'gate' },
     });
     const display = await acquireLock(join(project.host.locks, 'display'));
+    await mkdir(join(project.host.copies, '1'), { recursive: true });
+    const copy = await acquireLock(join(project.host.locks, 'copy-1'), {
+      groups: false,
+      info: { checkout: main, command: 'test', workspace: 'w1' },
+    });
     try {
       const listing = await withGateRun(inSidebar, heads.sidebar, 0, () =>
         listProjectWorktrees(project, env)
@@ -127,8 +132,12 @@ describe('listProjectWorktrees', () => {
         },
       ]);
       expect(rows['landed']).toEqual([]);
-      expect(listing.worktrees[0]?.running).toEqual([]);
+      // Tests that run from a copy hold no workspace, and are at work all the same.
+      expect(listing.worktrees[0]?.running).toMatchObject([
+        { command: 'test', workspace: 'w1 (copy)' },
+      ]);
     } finally {
+      await copy.release();
       await display.release();
       await lease.release();
     }

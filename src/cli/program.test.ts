@@ -42,7 +42,6 @@ const echo = defineCommand({
       args,
       opts,
       cwd: ctx.cwd,
-      interactive: ctx.interactive,
       verbose: log.isVerbose(),
     });
     ctx.out.line(`first=${args.first ?? ''}`);
@@ -176,7 +175,6 @@ describe('parsing', () => {
         waitLock: 30,
       },
       cwd: '/work',
-      interactive: false,
       verbose: false,
     });
   });

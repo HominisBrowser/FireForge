@@ -9,9 +9,9 @@
  *
  * - the test file itself changed;
  * - what it takes changed, by the rule a control's proof reads (`proofs.ts`):
- *   the part of its directory's manifests that applies to it, what that
- *   installs, the scripts it loads, and where that cannot be read the whole
- *   directory;
+ *   the part that applies to it of its directory's manifests and of those
+ *   above that list it, what that installs, the scripts it loads, and where
+ *   that cannot be read the whole directory;
  * - a file a declared negative control patches changed, and the control's
  *   `test` selects it;
  * - a path the project maps to tests (`test.affected`) changed.
@@ -25,7 +25,7 @@ import { join, posix as posixPath, relative } from 'node:path';
 
 import { captureWorktree } from '../git/capture.js';
 import { changedPaths } from '../git/diff.js';
-import { listTree, readBlobs } from '../git/objects.js';
+import { readBlobs } from '../git/objects.js';
 import { mergeBase, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { globToRegExp, matchesGlob } from '../kernel/glob.js';
@@ -35,8 +35,8 @@ import { listTests } from '../mozbuild/testManifest.js';
 import type { Project } from '../project/project.js';
 import { controlDiffPaths } from '../test/controlDiff.js';
 import { isGlob, normalizeRequest } from '../test/plan.js';
-import { heldAt, posix, type Root } from './proofMapping.js';
-import { testsReached } from './proofs.js';
+import { engineOf, heldAt, heldFiles, posix, repositoryPath, type Root } from './proofMapping.js';
+import { testReach } from './proofs.js';
 import { VERIFIED_REF } from './record.js';
 import { isManifestName } from './testDirectory.js';
 
@@ -121,12 +121,6 @@ async function baseOf(
   return { label: base.slice(0, 12), tree };
 }
 
-/** The engine path of a repository path under a root. */
-const engineOf = (root: Root, path: string): string => {
-  const rest = path.slice(root.directory.length + 1);
-  return root.engine === '' ? rest : `${root.engine}/${rest}`;
-};
-
 /**
  * The test files a manifest of the checkout lists and the checkout holds, by
  * engine path, with the repository path each is held at.
@@ -140,12 +134,8 @@ export async function ownedTests(
   tree: string,
   roots: readonly Root[]
 ): Promise<Map<string, string>> {
-  const entries = await listTree(repository, tree, { paths: roots.map((root) => root.directory) });
-  const files = new Set(
-    entries.filter((entry) => entry.type === 'blob').map((entry) => entry.path)
-  );
-  const manifests = [...files].filter((path) => isManifestName(path));
-  const specs = manifests.map((path) => `${tree}:${path}`);
+  const { files, manifests } = await heldFiles(repository, tree, roots);
+  const specs = [...manifests].map((path) => `${tree}:${path}`);
   const blobs = await readBlobs(repository, specs);
   const owned = new Map<string, string>();
   for (const path of manifests) {
@@ -165,7 +155,8 @@ export async function ownedTests(
 /**
  * The tests a declared `test` or a mapped `tests` entry selects: a glob by
  * the owned tests it matches, a directory or a manifest by the owned tests
- * below it, a file as itself (the project may not hold it).
+ * below it, a file as itself: the project may not hold it, and a manifest whose
+ * name does not say that it is one stands for the tests it lists.
  *
  * @param spec - The declared path, glob, directory or manifest
  * @param owned - From {@link ownedTests}
@@ -221,6 +212,8 @@ async function addControlAffected(
     changed: readonly string[];
     select: (spec: string, owner: string) => Promise<string[]>;
     found: Map<string, AffectedReason[]>;
+    /** Receives the changed paths a test is named for. */
+    led: Set<string>;
     notes: string[];
   }
 ): Promise<void> {
@@ -241,7 +234,9 @@ async function addControlAffected(
       );
       continue;
     }
-    if (!context.changed.some((path) => patched.includes(path))) continue;
+    const guarded = context.changed.filter((path) => patched.includes(path));
+    if (guarded.length === 0) continue;
+    for (const path of guarded) context.led.add(path);
     for (const test of await context.select(control.test, `control ${control.id}`)) {
       addReason(context.found, test, { kind: 'control', id: control.id });
     }
@@ -252,12 +247,12 @@ async function addControlAffected(
  * The test files a change affects.
  *
  * @param project - A source-mode project in a git repository
- * @param options - `since`: the revision the change is counted from, by default the merge base of HEAD and the verified commit; `until`: the revision it is counted to, by default the working tree (a replay of history names it)
+ * @param options - `since`: the revision the change is counted from, by default the merge base of HEAD and the verified commit
  * @throws `affected-base-missing` without `since` when there is no verified commit or merge base
  */
 export async function affectedTests(
   project: Project,
-  options: { since?: string; until?: string } = {}
+  options: { since?: string } = {}
 ): Promise<Affected> {
   const repository = project.checkout.worktree;
   if (project.mode !== 'source' || repository === undefined) {
@@ -268,17 +263,9 @@ export async function affectedTests(
     );
   }
   const offset = posix(relative(repository, project.root));
-  const at = (path: string): string => (offset === '' ? posix(path) : `${offset}/${posix(path)}`);
+  const at = (path: string): string => repositoryPath(offset, path);
   const base = await baseOf(repository, options.since);
-  const head =
-    options.until === undefined
-      ? await captureWorktree(repository)
-      : await resolveRevision(repository, options.until, 'tree');
-  if (head === undefined) {
-    throw new FireForgeError('invalid-argument', `${options.until ?? ''} is not a revision.`, {
-      exitCode: ExitCode.INVALID_ARGUMENT,
-    });
-  }
+  const head = await captureWorktree(repository);
   const inRepository = await changedPaths(repository, base.tree, head);
   const changed = inRepository
     .filter((path) => offset === '' || path.startsWith(`${offset}/`))
@@ -314,18 +301,19 @@ export async function affectedTests(
     return tests;
   };
 
+  const led = new Set<string>();
   // A test's own files and what it takes, read by the rule a control's proof reads.
   const relevant = inRepository.filter((path) =>
     roots.some((root) => path.startsWith(`${root.directory}/`))
   );
   if (relevant.length > 0) {
     const tests = await ownedOnce();
-    const reached = await testsReached(project, { base: base.tree, head }, relevant, [
-      ...tests.keys(),
-    ]);
+    const reach = await testReach(project, { base: base.tree, head });
+    const reached = await reach(relevant, [...tests.keys()]);
     for (const [test, paths] of reached) {
       const own = tests.get(test);
       for (const { path } of paths) {
+        led.add(offset === '' ? path : path.slice(offset.length + 1));
         if (path === own) addReason(found, test, { kind: 'changed' });
         else
           addReason(found, test, {
@@ -345,6 +333,7 @@ export async function affectedTests(
     changed,
     select,
     found,
+    led,
     notes,
   });
 
@@ -354,11 +343,26 @@ export async function affectedTests(
       changed.some((path) => matchesGlob(path, pattern, { basename: true }))
     );
     if (glob === undefined) continue;
+    for (const path of changed) {
+      if (entry.paths.some((pattern) => matchesGlob(path, pattern, { basename: true }))) {
+        led.add(path);
+      }
+    }
     for (const spec of entry.tests) {
       for (const test of await select(spec, `test.affected ${glob}`)) {
         addReason(found, test, { kind: 'mapped', glob });
       }
     }
+  }
+  const alone = changed.filter(
+    (path) => !led.has(path) && projectRoots.some((root) => path.startsWith(`${root.directory}/`))
+  );
+  if (alone.length > 0) {
+    const rest = alone.length - SHOWN_ALONE;
+    notes.push(
+      `${alone.length} changed file(s) lead to no test: ${alone.slice(0, SHOWN_ALONE).join(', ')}` +
+        `${rest > 0 ? ` and ${rest} more` : ''}. Name their tests in test.affected, or run them yourself.`
+    );
   }
   return result(found);
 }
@@ -384,6 +388,9 @@ export function renderAffected(result: Affected): string[] {
 
 /** Reasons a line names before it counts the rest. */
 const SHOWN_REASONS = 3;
+
+/** Changed files without a test named in one note. */
+const SHOWN_ALONE = 10;
 
 /** Counts how many affected tests each non-self reason pulled in, widest first. */
 export function topAffectedReasons(

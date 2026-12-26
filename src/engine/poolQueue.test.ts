@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ownIdentity } from '../kernel/process/identity.js';
+import { arrivedBefore } from '../kernel/tickets.js';
 import { useTempDir } from '../testing/temp.js';
-import { arrivedBefore, joinPoolQueue, readPoolQueue, readPoolWaiters } from './poolQueue.js';
+import { joinPoolQueue, readPoolQueue, readPoolWaiters } from './poolQueue.js';
 
 const dir = useTempDir();
 const host = (): { locks: string } => ({ locks: join(dir(), 'locks') });
@@ -63,7 +64,7 @@ describe('the line for a workspace', () => {
     const identity = await ownIdentity();
     expect(await readPoolQueue(host(), PIN)).toEqual([
       {
-        ticket: early?.ticket,
+        ticket: early?.name,
         pin: PIN,
         pid: process.pid,
         ...(identity === undefined ? {} : { start: identity.start }),
@@ -72,7 +73,7 @@ describe('the line for a workspace', () => {
         needs: 'build',
         workspace: 'w1',
       },
-      expect.objectContaining({ ticket: late?.ticket, command: 'check', needs: 'source' }),
+      expect.objectContaining({ ticket: late?.name, command: 'check', needs: 'source' }),
     ]);
     expect((await readPoolWaiters(host())).map((waiter) => waiter.checkout)).toEqual([
       '/work/early',

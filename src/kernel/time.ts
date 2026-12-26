@@ -2,17 +2,14 @@
 
 /**
  * The one awaitable delay. Built on the global `setTimeout` so fake timers
- * reach it. The timer holds the event loop open unless `unref` is set: an
- * unref'd delay between a SIGTERM and its escalation would let Node exit
- * mid-grace.
+ * reach it. The timer holds the event loop open: an unref'd delay between a
+ * SIGTERM and its escalation would let Node exit mid-grace.
  *
  * @param ms - Milliseconds to wait
- * @param options - `unref` for a delay that must not keep the process alive
  */
-export function sleep(ms: number, options: { unref?: boolean } = {}): Promise<void> {
+export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (options.unref === true) timer.unref();
+    setTimeout(resolve, ms);
   });
 }
 

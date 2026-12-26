@@ -9,6 +9,7 @@
  */
 import { readTextIfExists } from '../kernel/fs.js';
 import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
+import { signalName } from '../kernel/signals.js';
 
 /**
  * One red, as the harness labels it. `assertion` is mozlog's `subtest`: the
@@ -26,6 +27,13 @@ export interface AssertionFailure {
   expected: string;
   message?: string;
 }
+
+/** Longest text of a harness a result keeps, in characters. */
+const TEXT_LIMIT = 400;
+
+/** A text of a harness as a result keeps it: an assertion, a message or a line, cut where it is too long. */
+export const clip = (text: string): string =>
+  text.length <= TEXT_LIMIT ? text : `${text.slice(0, TEXT_LIMIT)}…`;
 
 /** One task (an `add_task` or `add_setup` function) of a browser test file, and how long it ran. */
 export interface TaskTime {
@@ -75,26 +83,57 @@ export interface RawTestLog {
   openFailures: ReadonlyMap<string, readonly AssertionFailure[]>;
   /** A suite started, a `suite_end` closed every `suite_start` in order, and no line before the last was anything but a record. */
   suiteCompleted: boolean;
-  /**
-   * Every test id the `suite_start` records announced, once each. mozlog
-   * writes `tests` as a map of group (a manifest) to ids, a list being the
-   * group `default`; groups go in sorted key order, the order mochitest runs
-   * its manifests in.
-   */
-  roster: string[];
+  /** The processes that leaked more than their threshold, each with how much; a debug build reports leaks. */
+  leaks: string[];
+  /** The first thing the harness counts in its exit status without a test to show for it. */
+  fault: string | undefined;
+  /** The signal the first browser that crashed died of. */
+  appExit: string | undefined;
 }
 
-function rosterOf(tests: unknown): string[] {
-  const groups: unknown[] = Array.isArray(tests)
-    ? [tests]
-    : isRecord(tests)
-      ? Object.keys(tests)
-          .sort()
-          .map((key) => tests[key])
-      : [];
-  return groups.flatMap((ids) =>
-    Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []
-  );
+/** What xpcshell puts before the path of a test whose manifest says `dupe-manifest`: the manifest's name. */
+const MANIFEST_PREFIX = /^[^/:]+\.(?:toml|ini):/;
+
+/**
+ * Whether a harness's test id names a planned path. Several ids can name one
+ * file: xpcshell runs a file once per manifest that lists it.
+ *
+ * @param id - The id, as the harness logs it
+ * @param path - The engine-relative path
+ */
+export function sameTest(id: string, path: string): boolean {
+  const name = id.replace(MANIFEST_PREFIX, '');
+  return name === path || name.endsWith(`/${path}`) || path.endsWith(`/${name}`);
+}
+
+/**
+ * The leak a `mozleak_total` record reports: more bytes than its process may
+ * leak. The harness counts it in neither its summary nor its exit status. A
+ * record without bytes says that the process wrote no total.
+ */
+function leakOf(record: Record<string, unknown>): string | undefined {
+  const { action, process, bytes, threshold } = record;
+  if (action !== 'mozleak_total') return undefined;
+  if (typeof bytes !== 'number' || typeof threshold !== 'number') return undefined;
+  if (bytes <= 0 || bytes <= threshold) return undefined;
+  return `${String(process)} leaked ${bytes} bytes (threshold ${threshold})`;
+}
+
+/** What a harness fails for beside its tests: an error it logged, or a browser that exited with a failure. */
+function faultOf(record: Record<string, unknown>): string | undefined {
+  const { action, level, message, process, exitcode } = record;
+  if (action === 'log' && (level === 'ERROR' || level === 'CRITICAL')) {
+    return String(message).split('\n', 1)[0];
+  }
+  return action === 'process_exit' && typeof exitcode === 'number' && exitcode !== 0
+    ? `${String(process)} exited with ${exitcode}`
+    : undefined;
+}
+
+/** The signal a record says the browser died of: the harness logs it as a negative exit code. */
+function appExitOf({ action, process, exitcode }: Record<string, unknown>): string | undefined {
+  if (action !== 'process_exit' || process !== 'Main app process') return undefined;
+  return typeof exitcode === 'number' && exitcode < 0 ? signalName(-exitcode) : undefined;
 }
 
 /** mozlog's own rule: a status listed as a known intermittent is not unexpected. */
@@ -274,6 +313,9 @@ function xpcshellThrows(
  * others and replays it after the file's end. An error an xpcshell task
  * threw is a red of that task ({@link xpcshellThrows}).
  *
+ * No two runs of one file are open at once: mozlog refuses the start of a
+ * file that is still running and logs an error in its place.
+ *
  * The suite counts as completed only when the log shows it: at least one
  * suite started, every `suite_end` closed a suite that was open, none is
  * left open, and no line before the last is something other than a record.
@@ -284,9 +326,8 @@ function xpcshellThrows(
 export function parseRawTestLog(text: string): RawTestLog {
   const results: RawTestResult[] = [];
   const started: string[] = [];
-  // Tests whose latest start has no end yet.
-  const open = new Set<string>();
-  const startTimes = new Map<string, number>();
+  // Tests whose latest start has no end yet, with the time that start carried.
+  const open = new Map<string, unknown>();
   // The reds of each file's run in progress, or of its last run once that ended.
   const failures = new Map<string, AssertionFailure[]>();
   const redsOf = (test: string): AssertionFailure[] => {
@@ -296,7 +337,9 @@ export function parseRawTestLog(text: string): RawTestLog {
     failures.set(test, fresh);
     return fresh;
   };
-  const roster = new Set<string>();
+  const leaks: string[] = [];
+  let fault: string | undefined;
+  let appExit: string | undefined;
   const suites = suiteTracker();
   const tasks = taskTimer();
   const thrown = xpcshellThrows(redsOf);
@@ -312,18 +355,19 @@ export function parseRawTestLog(text: string): RawTestLog {
     }
     const action = record['action'];
     suites.see(action);
-    if (action === 'suite_start') for (const id of rosterOf(record['tests'])) roster.add(id);
+    const leak = leakOf(record);
+    if (leak !== undefined) leaks.push(leak);
+    fault ??= faultOf(record);
+    appExit ??= appExitOf(record);
     thrown(record);
     const test = record['test'];
     const status = record['status'];
     if (typeof test !== 'string') continue;
     if (action === 'test_start') {
       started.push(test);
-      open.add(test);
+      open.set(test, record['time']);
       failures.set(test, []);
       tasks.end(test, undefined);
-      if (typeof record['time'] === 'number') startTimes.set(test, record['time']);
-      else startTimes.delete(test);
     } else if (action === 'log') {
       tasks.see(test, record);
     } else if (action === 'test_status' && typeof status === 'string' && isUnexpected(record)) {
@@ -336,7 +380,7 @@ export function parseRawTestLog(text: string): RawTestLog {
         ...(message === undefined ? {} : { message }),
       });
     } else if (action === 'test_end' && typeof status === 'string') {
-      const start = startTimes.get(test);
+      const start = open.get(test);
       const end = record['time'];
       const ran = tasks.end(test, end);
       open.delete(test);
@@ -353,7 +397,7 @@ export function parseRawTestLog(text: string): RawTestLog {
           ? { message: record['message'] }
           : {}),
         ...(typeof end === 'number'
-          ? { ...(start === undefined ? {} : { durationMs: end - start }), endedAt: end }
+          ? { ...(typeof start === 'number' ? { durationMs: end - start } : {}), endedAt: end }
           : {}),
         ...ran,
       });
@@ -364,10 +408,12 @@ export function parseRawTestLog(text: string): RawTestLog {
     results,
     started,
     skipped: results.filter((result) => result.status === 'SKIP').map((result) => result.test),
-    unfinished: [...open],
-    openFailures: new Map([...open].map((test) => [test, redsOf(test)])),
+    unfinished: [...open.keys()],
+    openFailures: new Map([...open.keys()].map((test) => [test, redsOf(test)])),
     suiteCompleted: suites.completed(),
-    roster: [...roster],
+    leaks,
+    fault,
+    appExit,
   };
 }
 

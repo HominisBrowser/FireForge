@@ -1,38 +1,14 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Gates of one repository that run from several worktrees.
- * `refs/fireforge/verified` and `refs/fireforge/deep` are shared by every
- * worktree, so a gate takes the repository's turn of each ref it can move
- * before it judges anything: a lock per ref in the git directory the
- * worktrees share, granted in arrival order. A gate that can move both takes
- * the turn of the verified ref first and then that of the deep ref, so two
- * gates never each hold one and wait for the other. A gate that finds a turn
- * held names the gate holding it and waits; once it has its turns it reads
- * the refs afresh, so a commit the other gate's move left behind is refused
- * before any work.
+ * Gates of one repository that run from several worktrees. They share `refs/fireforge/verified` and
+ * `refs/fireforge/deep`, so a gate takes the turn of each ref it can move: a lock per ref in the
+ * shared git directory. It takes the verified turn first and then the deep one, so two gates never
+ * each hold one and wait for the other. The refs are read only once the turns are held.
  *
- * Which turns a gate takes follows what it can move: a landing gate, a
- * documents-only and a controls-only one take the verified turn; a deep run
- * takes both, but one of the commit the verified ref is at moves only the
- * deep ref and takes only its turn. Such a run depends on the verified ref
- * only in that its commit stays in the ref's history: a landing gate may
- * advance the ref past it while it runs. A gate of the verified commit that
- * runs no deep entry moves
- * nothing and takes no turn.
- *
- * A running gate also watches the refs it may move, at each entry boundary.
- * A ref that advanced to an ancestor of the gated commit is no conflict: the
- * gate goes on and its compare-and-swap expects the newer value. A ref that
- * moved anywhere else stops the gate from starting further entries; the
- * entries that ended stay recorded, and the gate ends `gate-ref-moved`.
- *
- * A gate that has the verified ref's turn also holds a mark on the host,
- * shared with the landing gates of other clones and projects: the runs that
- * give way to a landing gate see it wherever it runs from
- * ({@link landingGates}). The mark orders nothing.
- *
- * Who runs where is read from each worktree's own gate locks and records, as
- * `worktree list` reads them ({@link gatesElsewhere}); the turn only orders.
+ * A running gate looks at its refs again at each entry boundary. A ref that moved to an ancestor of
+ * the gated commit is no conflict; any other move stops the gate from starting further entries. The
+ * landing mark on the host lets deep runs give way to a landing gate of any repository. It orders
+ * nothing.
  */
 import { join } from 'node:path';
 
@@ -63,6 +39,12 @@ export type GateRef = typeof VERIFIED_REF | typeof DEEP_REF;
 /** Names the lock in the lines of a wait: "the repository's gate turn lock". */
 const turnLabel = (ref: GateRef): string =>
   ref === VERIFIED_REF ? "repository's gate turn" : "repository's deep gate turn";
+
+/**
+ * The turns and the mark are about refs, which only the gate's own process
+ * moves: a harness that outlives a killed gate keeps none of them.
+ */
+const OWN_PROCESS_ONLY = { groups: false } as const;
 
 /** A turn's lock directory, in the git directory every worktree of the repository shares. */
 function turnPath(project: Project, ref: GateRef): string {
@@ -232,7 +214,7 @@ async function withOneTurn<T>(
   const label = turnLabel(ref);
   const env = options.env ?? process.env;
   if (options.concurrent === true) {
-    const taken = await tryAcquireLock(path, { label, info: lockInfo });
+    const taken = await tryAcquireLock(path, { ...OWN_PROCESS_ONLY, label, info: lockInfo });
     if (taken === undefined) {
       const status = await readLockStatus(path).catch(() => undefined);
       info(
@@ -256,6 +238,7 @@ async function withOneTurn<T>(
     );
   }
   const lock = await acquireLock(path, {
+    ...OWN_PROCESS_ONLY,
     label,
     waitMs: options.waitMs ?? COMMAND_WAIT_MS,
     info: lockInfo,
@@ -276,6 +259,7 @@ async function atWork<T>(
 ): Promise<T> {
   const mark = landing
     ? await acquireLock(landingPath(project), {
+        ...OWN_PROCESS_ONLY,
         mode: 'shared',
         label: 'landing gate',
         info: lockInfo,
@@ -438,8 +422,9 @@ export interface ReachedGate extends WorktreeGate {
  * The gates running or waiting in the other worktrees of the repository once
  * this gate has moved the verified ref to its commit, each with whether its
  * commit still descends from it. A deep run of a commit the ref moved past,
- * which holds the deep turn alone, is not reached and is left out. Read
- * fails open: it only informs.
+ * which holds the deep turn alone, or none while it gives way, is not
+ * reached and is left out. So is a landing gate that waits at such a commit:
+ * it ends at its turn and says why. Read fails open: it only informs.
  *
  * @param project - The project
  * @param head - The commit the ref moved to
@@ -452,25 +437,23 @@ export async function reachedGates(
 ): Promise<ReachedGate[]> {
   // fail-open-ok: the list only names who a landing reached; the ref has moved already.
   const others = await gatesElsewhere(project, env).catch(() => []);
-  const holders = async (ref: GateRef): Promise<LockHolder[]> =>
+  const turn = await readLockStatus(turnPath(project, VERIFIED_REF)).catch(() => undefined);
+  const holdsTurn = (gate: WorktreeGate): boolean =>
     // fail-open-ok: an unread turn leaves every gate in the list.
-    (await readLockStatus(turnPath(project, ref)).catch(() => undefined))?.holders ?? [];
-  const holds = (list: readonly LockHolder[], gate: WorktreeGate): boolean =>
-    list.some(
+    turn === undefined ||
+    turn.holders.some(
       (holder) =>
         holder.pid === gate.pid &&
         holder.info['checkout'] === gate.checkout &&
         holder.info['commit'] === gate.commit
     );
-  const [verifiedTurn, deepTurn] = await Promise.all([holders(VERIFIED_REF), holders(DEEP_REF)]);
   const reached = await Promise.all(
     others.map(async (gate) => {
       const commit = gate.commit;
       // A deep run of a verified commit the ref moved past keeps it in history: the move did not reach it.
       const passed =
         commit !== undefined &&
-        holds(deepTurn, gate) &&
-        !holds(verifiedTurn, gate) &&
+        !holdsTurn(gate) &&
         (await isAncestor(head.repository, commit, head.commit).catch(() => false));
       if (passed) return undefined;
       return {

@@ -1,29 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Negative controls: proof that tests catch what they claim to. A control
- * applies a reviewed mutation to the engine, builds what the mutation needs,
- * runs the tests, and requires every expected assertion to go red. Reds at
- * other assertions are reported and judge nothing. Then every byte is put
- * back. Since later reds judge nothing, the mutated run of a control over one
- * browser test file ends at the last expected one.
+ * Negative controls: proof that tests catch what they claim to. The unmutated tests must be green,
+ * then the mutation is applied and every expected assertion must go red. docs/testing.md has the
+ * rules for users.
  *
- * A control means something only if the same tests are green without the
- * mutation, so the unmutated tests run first, unless the workspace recorded
- * a green run of exactly these tests on exactly this engine state.
+ * The mutation lives in a journal transaction, so an error, a signal or a crash puts the engine
+ * back. A mutation that needed a build is followed by a build of the restored engine. When that
+ * fails, the staleness of the build refuses any test of it.
  *
- * The mutation lives inside a journal transaction that is undone however
- * the control ends: bytes, modes, links and created directories come back,
- * and a signal or a crash restores the engine too (a crash on the next
- * transaction over the same journal). When the mutation needed a build, the
- * restored engine is built again so the workspace does not keep a mutated
- * binary; if that build fails, the build's staleness still refuses any test
- * of it.
- *
- * A control that asks for it first tries its mutation over a clone of the
- * built application (`overlay.ts`), which touches neither the engine nor the
- * build. Only `caught` is taken from a clone: any other outcome there, and a
- * mutation that cannot travel that way, runs in the engine as described
- * above, and that run is the one reported.
+ * A control that asks for a clone tries its mutation there first (`overlay.ts`). Only `caught` is
+ * taken from a clone; every other outcome is judged by a run in the engine.
  */
 import { join } from 'node:path';
 
@@ -39,7 +25,6 @@ import { temporaryTransaction } from '../kernel/journal.js';
 import { info, warn } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import type { InTurn } from '../kernel/turns.js';
-import { isSignalExit, NO_OUTPUT_TIMEOUT } from './classify.js';
 import {
   labelOverlap,
   mutated as mutatedBytes,
@@ -55,12 +40,11 @@ import {
   withOverlay,
 } from './overlay.js';
 import { type PlannedDispatch, refusal, type TestPlan } from './plan.js';
-import type { AssertionFailure } from './rawLog.js';
+import { type AssertionFailure, clip } from './rawLog.js';
 import {
   buildIdentity,
   describeInconclusive,
   type DispatchResult,
-  type FileResult,
   isRecordedGreen,
   planKey,
   type RunOptions,
@@ -87,20 +71,18 @@ export interface ControlRequest {
    */
   diff: string;
   /**
-   * Labels of the reds the mutation must produce, every one and no other. A
-   * label is an assertion's message or the name of the test function it
-   * failed in.
+   * Labels of the reds the mutation must produce, every one of them; other
+   * reds are reported and judge nothing. A label is an assertion's message or
+   * the name of the test function it failed in.
    */
   expect: readonly string[];
   /**
-   * Labels of reds the mutation may also produce: a red they name is not held
-   * against the control, and none of them has to go red. For an assertion the
-   * same mutation breaks that the run cannot be relied on to reach, such as a
-   * later test function of an xpcshell file, which ends at its first failure.
+   * Labels of further reds the mutation is known to produce: they are left
+   * out of the reds reported as unexpected, and none of them has to go red.
+   * They decide one thing: a file that ended at its timeout is accounted for
+   * when one of them is what the harness said of that end.
    */
   allow?: readonly string[];
-  /** When true, the mutation must crash the test process rather than fail named assertions. */
-  expectCrash?: boolean;
   /**
    * Directories of the checkout whose files the engine holds, so a diff
    * taken from the checkout (`git diff`) names engine files.
@@ -135,8 +117,6 @@ export interface ControlResult {
   outcome: ControlOutcome;
   /** The test plan requested, preserved even when baseline fails or disk is low before mutation runs. */
   plan?: TestPlan;
-  /** Whether this control expected a process crash rather than named assertions. */
-  expectCrash?: boolean;
   /** Why it is not `caught`. */
   why?: string;
   /** The unmutated run; absent when a green run of the same tests on the same engine stood in. */
@@ -219,8 +199,6 @@ export interface ControlSession {
    * only while no other control of the workspace has a clone or its tests at
    * work. Without it a control changes the engine when it gets there.
    */
-  /** When true, forces engine-mutation execution rather than an app-bundle overlay (used by engine-only worker drains). */
-  forceEngine?: boolean;
   engineTurn?: InTurn;
 }
 
@@ -232,6 +210,13 @@ export function controlSession(workspace?: Workspace): ControlSession {
     inFlightBaselines: new Map(),
     ...(workspace === undefined ? {} : { overlayPool: createOverlayPool(workspace) }),
   };
+}
+
+/** Drops what a session knows of the engine and its build, which another engine tree makes untrue. */
+function forgetEngine(session: ControlSession): void {
+  session.engineTree = undefined;
+  session.buildFreshFor = undefined;
+  session.buildIdentity = undefined;
 }
 
 /** A red at an assertion that should have passed, as opposed to an unexpected pass. */
@@ -257,12 +242,8 @@ function assertionFailures(run: TestRunResult, repetition?: number): FileRed[] {
     );
 }
 
-/** Most reds a control result lists, and the longest text of one. */
+/** Most reds a control result lists. */
 const SEEN_LIMIT = 20;
-const SEEN_TEXT = 400;
-
-const clipped = (text: string): string =>
-  text.length <= SEEN_TEXT ? text : `${text.slice(0, SEEN_TEXT)}…`;
 
 /** The reds of a mutated run as a control result lists them: once each, bounded. */
 function seenReds(failures: readonly FileRed[]): SeenRed[] {
@@ -270,8 +251,8 @@ function seenReds(failures: readonly FileRed[]): SeenRed[] {
   for (const entry of failures) {
     const red: SeenRed = {
       test: entry.test,
-      name: clipped(entry.assertion),
-      ...(entry.message === undefined ? {} : { message: clipped(entry.message) }),
+      name: clip(entry.assertion),
+      ...(entry.message === undefined ? {} : { message: clip(entry.message) }),
     };
     seen.set(JSON.stringify(red), red);
   }
@@ -281,6 +262,20 @@ function seenReds(failures: readonly FileRed[]): SeenRed[] {
 /** How the harness opens the message of an exception a test did not catch. */
 const UNCAUGHT = 'Uncaught exception in test - ';
 
+/** What `Assert.throws` and `Assert.rejects` put before a test's own message when nothing was thrown. */
+const NOTHING_THROWN = /^Missing expected exception(?: \([^)]*\))?\.? /;
+
+/**
+ * What the harness said of a red beside its name: the message, of an
+ * uncaught exception also its own, and of a throw that did not happen also
+ * the message the test gave.
+ */
+function messagesOf({ message = '' }: AssertionFailure): string[] {
+  const uncaught = message.startsWith(UNCAUGHT) ? message.slice(UNCAUGHT.length) : '';
+  const given = NOTHING_THROWN.test(message) ? message.replace(NOTHING_THROWN, '') : '';
+  return [message, uncaught, given].filter((text) => text !== '');
+}
+
 /**
  * Whether a control's label names a red: the name the harness reports it
  * under (the test function it failed in, or the assertion's message where
@@ -288,38 +283,43 @@ const UNCAUGHT = 'Uncaught exception in test - ';
  * without the ` - <details>` a harness or `Assert` adds or the lines that
  * follow its first. An uncaught
  * exception's red (a timed-out `waitForCondition`) is also named by its
- * details: the exception's own message, with or without what follows it.
+ * details: the exception's own message, with or without what follows it. The
+ * red of a throw that did not happen is also named by the message the test
+ * gave `Assert.throws` or `Assert.rejects`.
  *
  * @param entry - The red
  * @param label - The label
  */
 export function matchesLabel(entry: AssertionFailure, label: string): boolean {
-  if (entry.assertion === label) return true;
-  const names = (text: string): boolean =>
-    text === label || text.startsWith(`${label} - `) || text.startsWith(`${label}\n`);
-  if (entry.message === undefined) return false;
-  const uncaught = entry.message.startsWith(UNCAUGHT) ? entry.message.slice(UNCAUGHT.length) : '';
-  return names(entry.message) || (uncaught !== '' && names(uncaught));
+  return (
+    entry.assertion === label ||
+    messagesOf(entry).some(
+      (text) => text === label || text.startsWith(`${label} - `) || text.startsWith(`${label}\n`)
+    )
+  );
 }
 
-/** Exact text match, or prefix match when `label` ends with `*` after a non-whitespace prefix. */
-function matchesAllowedText(text: string, label: string): boolean {
+/** What an allowed label ending with `*` names the beginning of; undefined for a label that names a whole text. */
+function allowedPrefix(label: string): string | undefined {
   const prefix = label.endsWith('*') ? label.slice(0, -1) : '';
-  return prefix.trim().length > 0 ? text.startsWith(prefix) : text === label;
+  return prefix.trim() === '' ? undefined : prefix;
 }
 
 /**
- * Whether an allowed label names a red: exact match via {@link matchesLabel},
- * or prefix match when `label` ends with `*` (e.g. a tripwire prefix whose
- * trailing leaked values vary across runs).
+ * Whether an allowed label names a red: as {@link matchesLabel} says, or by
+ * how the red begins when the label ends with `*` (e.g. a tripwire prefix
+ * whose trailing leaked values vary across runs).
  */
 function matchesAllowed(entry: AssertionFailure, label: string): boolean {
-  const prefix = label.endsWith('*') ? label.slice(0, -1) : '';
-  if (prefix.trim().length === 0) return matchesLabel(entry, label);
-  if (entry.assertion.startsWith(prefix)) return true;
-  if (entry.message === undefined) return false;
-  const uncaught = entry.message.startsWith(UNCAUGHT) ? entry.message.slice(UNCAUGHT.length) : '';
-  return entry.message.startsWith(prefix) || (uncaught !== '' && uncaught.startsWith(prefix));
+  const prefix = allowedPrefix(label);
+  if (prefix === undefined) return matchesLabel(entry, label);
+  return [entry.assertion, ...messagesOf(entry)].some((text) => text.startsWith(prefix));
+}
+
+/** Whether an allowed label is what the harness said of a file that ended at its timeout. */
+function namesTimeout(message: string, label: string): boolean {
+  const prefix = allowedPrefix(label);
+  return prefix === undefined ? message === label : message.startsWith(prefix);
 }
 
 /**
@@ -401,7 +401,7 @@ function xpcshellNote(
  *
  * @param expected - The labels that must go red
  * @param run - The mutated run
- * @param allowed - Labels a red may also carry
+ * @param allowed - Labels of further known reds, which the reason names
  */
 export function labelRefusal(
   expected: readonly string[],
@@ -447,7 +447,7 @@ const ENDED = new Set(['OK', 'PASS', 'FAIL', 'ERROR', 'SKIP']);
  *
  * @param expected - The labels
  * @param run - The mutated run
- * @param allowed - Labels a red may also carry
+ * @param allowed - Labels of further known reds, one of which can name the timeout
  */
 export function unaccounted(
   expected: readonly string[],
@@ -466,23 +466,22 @@ export function unaccounted(
     for (const file of dispatch.files) {
       const red = file.failures.some(isAssertionFailure);
       const cut = file.failures.find((entry) => !ENDED.has(entry.status));
+      const { message } = file;
       if (file.stoppedAtReds === true) continue;
       if (!file.started) found.push(`${file.test} never started`);
       else if (!file.finished) found.push(`${file.test} never finished`);
       else if (
         file.status === 'TIMEOUT' &&
-        file.message !== undefined &&
-        allowed.some((label) => matchesAllowedText(file.message ?? '', label))
+        message !== undefined &&
+        allowed.some((label) => namesTimeout(message, label))
       )
         continue;
       else if (file.status !== undefined && !ENDED.has(file.status)) {
         found.push(`${file.test} ended ${file.status}`);
       } else if (cut !== undefined) {
-        found.push(
-          `${file.test} with ${JSON.stringify(clipped(cut.assertion))} ending ${cut.status}`
-        );
+        found.push(`${file.test} with ${JSON.stringify(clip(cut.assertion))} ending ${cut.status}`);
       } else if (file.status !== undefined && file.status !== file.expected && !red) {
-        const said = file.message === undefined ? '' : ` (${clipped(file.message)})`;
+        const said = message === undefined ? '' : ` (${clip(message)})`;
         found.push(`${file.test} ended ${file.status} with no failing assertion${said}`);
       }
     }
@@ -549,35 +548,15 @@ export async function lacksRoom(workspace: Workspace): Promise<string | undefine
   );
 }
 
-/** Validates a control request's expect/allow/expectCrash invariants before mutating anything. */
+/** The allowed labels of a request whose labels can be judged, before anything is mutated. */
 function validateControlRequest(request: ControlRequest): readonly string[] {
   const allow = request.allow ?? [];
-  if (request.expectCrash === true) {
-    if (request.expect.length > 0 || allow.length > 0) {
-      throw refusal(
-        'negative-control',
-        'expectCrash cannot be combined with expect or allow labels.'
-      );
-    }
-    return allow;
-  }
   if (request.expect.length === 0) {
     throw refusal('negative-control', 'A control names at least one expected assertion.');
   }
   const both = labelOverlap(request.expect, allow);
   if (both !== undefined) throw refusal('negative-control', both);
   return allow;
-}
-
-/**
- * What ends the mutated run of a control at its expected reds: it is caught by
- * those and by no later one. One that expects a crash waits for the crash.
- */
-function stopOptions(request: ControlRequest): Pick<RunOptions, 'stopAtReds'> {
-  if (request.expectCrash === true) return {};
-  return {
-    stopAtReds: (reds) => judgeLabels(request.expect, reds.filter(isAssertionFailure)).matched,
-  };
 }
 
 /** Whether a mutated run was ended at the reds its control expected. */
@@ -610,27 +589,37 @@ export async function runControl(
   session?: ControlSession
 ): Promise<ControlResult> {
   const allow = validateControlRequest(request);
-  const { targets, hash: diff } = await mutationTargets(
-    workspace,
-    request.diff,
-    request.roots ?? []
-  );
+  const mutation = [workspace, request.diff, request.roots ?? []] as const;
+  let { targets, hash: diff } = await mutationTargets(...mutation);
   const paths = targets.map((target) => target.path);
   const full = await lacksRoom(workspace);
   if (full !== undefined) return { outcome: 'inconclusive', why: full, targets: paths, diff, plan };
-  const engine = session?.engineTree ?? (await captureWorktree(workspace.engineDir));
-  if (session !== undefined) session.engineTree = engine;
+  const found =
+    session?.engineTree ?? options.knownEngineTree ?? (await captureWorktree(workspace.engineDir));
+  if (session !== undefined) session.engineTree = found;
   const key = planKey(plan);
   // Controls at work beside each other share the workspace as the chunks of a split run do.
   const beside = session?.engineTurn === undefined ? options : { ...options, beside: true };
-  const unmutated = await unmutatedRun(workspace, plan, { engine, session, options: beside });
+  const unmutated = await unmutatedRun(workspace, plan, {
+    engine: found,
+    session,
+    options: beside,
+  });
   const baseline = unmutated.result;
+  // A run that built first looked at the engine again, and may have found another tree.
+  const engine = baseline?.tree ?? found;
   const refused = baseline === undefined ? undefined : baselineRefusal(baseline, paths, engine);
   if (refused !== undefined) return { ...refused, diff, baselineFrom: unmutated.from, plan };
+  // An edit made while the build waited is in the engine the tests were green on, so it stays in the mutated one.
+  if (engine !== found) ({ targets, hash: diff } = await mutationTargets(...mutation));
   if (session !== undefined && session.green.get(key)?.engine !== engine) {
     session.green.set(key, { engine, from: unmutated.from });
   }
-  const judged = { ...options, ...stopOptions(request) };
+  // A control is caught by its expected reds and by no later one, so they end its mutated run.
+  const judged: RunOptions = {
+    ...options,
+    stopAtReds: (reds) => judgeLabels(request.expect, reds.filter(isAssertionFailure)).matched,
+  };
   const judge = (run: MutatedRun, via: ControlVia): ControlResult => {
     const failures = assertionFailures(run.mutated);
     const base = {
@@ -647,16 +636,11 @@ export async function runControl(
           judgeLabels(request.expect, failures, allow).unrelated.map((entry) => entry.assertion)
         ),
       ],
-      ...(request.expectCrash === true ? { expectCrash: true } : {}),
       ...(request.overlay === 'on' ? { via } : {}),
       ...(stoppedAtReds(run.mutated) ? { stopped: true as const } : {}),
       ...(run.restoreBuild === undefined ? {} : { restoreBuild: run.restoreBuild }),
     };
-    return judgeMutated(
-      { expect: request.expect, allow, expectCrash: request.expectCrash === true },
-      run.mutated,
-      base
-    );
+    return judgeMutated({ expect: request.expect, allow }, run.mutated, base);
   };
   let overlay: string | undefined;
   if (request.overlay === 'on') {
@@ -671,17 +655,48 @@ export async function runControl(
       info(`The control runs in the engine: it is ${overlay}.`);
     } else {
       const result = judge(overlaid, 'overlay');
-      if (result.outcome === 'caught') return result;
+      if (settles(result, overlaid.mutated)) return result;
       overlay = `over a clone of the application it read ${result.outcome}${result.why === undefined ? '' : ` (${result.why})`}`;
       info(
         `Over a clone of the application the control read ${result.outcome}: only "caught" is taken from a clone, so it runs once more in the engine.`
       );
     }
   }
-  const turn: InTurn = session?.engineTurn ?? ((body) => body());
-  const mutated = await turn(() => runMutated(workspace, plan, targets, judged, session));
+  const mutated = await inEngineTurn(workspace, engine, session, () =>
+    runMutated(workspace, plan, targets, judged, session)
+  );
+  if (mutated === undefined) {
+    const why = 'the engine changed while the control waited for its turn to change it';
+    return { outcome: 'inconclusive', why, targets: paths, engine, diff, plan };
+  }
   return { ...judge(mutated, 'engine'), ...(overlay === undefined ? {} : { overlay }) };
 }
+
+/**
+ * Runs `mutate` when it is the control's turn to change the engine, or not at
+ * all when the engine is not `engine` by then: the tests of other controls ran
+ * while it waited.
+ */
+async function inEngineTurn(
+  workspace: Workspace,
+  engine: string,
+  session: ControlSession | undefined,
+  mutate: () => Promise<MutatedRun>
+): Promise<MutatedRun | undefined> {
+  if (session?.engineTurn === undefined) return mutate();
+  return session.engineTurn(async () => {
+    if ((await captureWorktree(workspace.engineDir)) === engine) return mutate();
+    forgetEngine(session);
+    return undefined;
+  });
+}
+
+/**
+ * Whether a run over a clone settles its control: it was caught, or the engine
+ * is not the one the mutation was read from, which no second run may mutate.
+ */
+const settles = (result: ControlResult, run: TestRunResult): boolean =>
+  result.outcome === 'caught' || run.engineMoved !== undefined;
 
 /**
  * Runs the tests against a clone of the built application that holds the
@@ -706,7 +721,7 @@ async function runOverlaid(
     return { refused: "the workspace's build still holds the mutation of an earlier control" };
   }
   if (session?.buildFreshFor !== engine) {
-    if ((await buildStaleness(workspace)).state !== 'fresh') {
+    if ((await buildStaleness(workspace, engine)).state !== 'fresh') {
       return { refused: 'the build does not match the engine' };
     }
     if (session !== undefined) session.buildFreshFor = engine;
@@ -728,19 +743,17 @@ async function runOverlaid(
         build: false,
         beside: true,
         app,
-        ...(session === undefined
-          ? {}
-          : {
-              knownEngineTree: engine,
-              buildVerified: true,
-              skipLeftovers: true,
-              skipPostTreeCheck: true,
-            }),
+        // The unmutated run, or the capture that found it recorded, left the engine at this tree.
+        knownEngineTree: engine,
+        buildVerified: true,
+        ...(session === undefined ? {} : { skipLeftovers: true }),
       });
     },
     { clone: request.clone, pool: session?.overlayPool }
   );
-  return 'refused' in ran ? ran : { mutated: ran };
+  if ('refused' in ran) return ran;
+  if (session !== undefined && ran.engineMoved !== undefined) forgetEngine(session);
+  return { mutated: ran };
 }
 
 /** A run of tests under a mutation, and the build of the restored engine when the mutation needed one. */
@@ -750,10 +763,35 @@ export interface MutatedRun {
 }
 
 /**
- * Runs the tests with a mutation applied, inside a journal transaction that
- * puts every byte back however the run ends. A mutation that was built
- * leaves the build of the restored engine to the session, or builds it here
- * without one.
+ * Runs `body` with a mutation in the engine, inside a journal transaction
+ * that puts every byte back however it ends. What the build of the restored
+ * engine needs is the caller's to know.
+ *
+ * @param workspace - The workspace, held by the caller
+ * @param targets - The files as {@link mutationTargets} read them
+ * @param body - The run of the tests
+ */
+export async function underMutation<T>(
+  workspace: Workspace,
+  targets: readonly Target[],
+  body: () => Promise<T>
+): Promise<T> {
+  const journal = join(workspace.stateDir, 'journals', 'negative-control');
+  const result = await temporaryTransaction(journal, 'a negative control', async (tx) => {
+    for (const target of targets) {
+      if (target.mutated === undefined) await tx.remove(target.absolute);
+      else await tx.write(target.absolute, target.mutated);
+    }
+    info(`Applied the control to ${targets.map((target) => target.path).join(', ')}.`);
+    return body();
+  });
+  info('Restored the engine.');
+  return result;
+}
+
+/**
+ * Runs the tests under a mutation. One that was built leaves the build of
+ * the restored engine to the session, or builds it here without one.
  */
 async function runMutated(
   workspace: Workspace,
@@ -762,27 +800,19 @@ async function runMutated(
   options: RunOptions,
   session?: ControlSession
 ): Promise<MutatedRun> {
-  const journal = join(workspace.stateDir, 'journals', 'negative-control');
   // A build an earlier control left mutated stays owed until a build of the restored engine.
   const owed = session?.restoreOwed === true;
   if (session !== undefined) {
     session.restoreOwed = true;
-    session.engineTree = undefined;
-    session.buildFreshFor = undefined;
-    session.buildIdentity = undefined;
+    forgetEngine(session);
   }
   let mutated: TestRunResult | undefined;
   let restoreBuild: ControlResult['restoreBuild'];
   try {
-    mutated = await temporaryTransaction(journal, 'a negative control', async (tx) => {
-      for (const target of targets) {
-        if (target.mutated === undefined) await tx.remove(target.absolute);
-        else await tx.write(target.absolute, target.mutated);
-      }
-      info(`Applied the control to ${targets.map((target) => target.path).join(', ')}.`);
-      return runTests(workspace, plan, { ...options, build: true });
-    });
-    info('Restored the engine.');
+    // Whatever tree the caller knew, the engine holds another one under the mutation.
+    mutated = await underMutation(workspace, targets, () =>
+      runTests(workspace, plan, { ...options, build: true, knownEngineTree: undefined })
+    );
   } finally {
     // A run that threw may have built the mutation before it did.
     const built = mutated === undefined || mutated.built !== undefined;
@@ -870,10 +900,10 @@ async function unmutatedRun(
         ? { ...options, build: true }
         : {
             ...options,
+            knownEngineTree: engine,
             ...(session === undefined
               ? {}
               : {
-                  knownEngineTree: engine,
                   ...(session.engineTurn === undefined
                     ? {}
                     : { beside: true, skipLeftovers: true }),
@@ -883,9 +913,13 @@ async function unmutatedRun(
                 }),
           }
     );
-    if (session !== undefined && baseline.built !== undefined) session.restoreOwed = false;
+    // An owed run that had nothing to build found the build to match the restored engine.
+    if (owed && (baseline.built !== undefined || baseline.engineMoved === undefined)) {
+      session.restoreOwed = false;
+    }
     if (session !== undefined && baseline.pass && baseline.engineMoved === undefined) {
-      session.green.set(key, { engine, from: 'run', result: baseline });
+      session.green.set(key, { engine: baseline.tree, from: 'run', result: baseline });
+      if (baseline.tree !== engine) session.engineTree = baseline.tree;
     }
     return { result: baseline, from: 'run' };
   };
@@ -919,108 +953,24 @@ function baselineRefusal(
   };
 }
 
-/** Harness or process crash markers in a test file's end message or failure output. */
-const CRASH_MESSAGE =
-  /xpcshell return code:\s*-\d+|PROCESS-CRASH|MOZ_CRASH|Main app process:\s*killed by SIG\w+|Crash dump filename|Thread \d+ \(crashed\)|Segmentation fault|\bSIG(?:SEGV|ABRT|BUS|ILL|FPE|TRAP)\b|minidump/i;
-
-/** Whether a mutated run timed out (file-level timeout or harness no-output timeout signature). */
-function hasTimeoutEvidence(mutated: TestRunResult, files: readonly FileResult[]): boolean {
-  if (files.some((file) => file.timedOut === true || file.status === 'TIMEOUT')) return true;
-  return mutated.dispatches.some(
-    (dispatch) =>
-      /timeout/i.test(dispatch.verdict.signature?.reason ?? '') ||
-      NO_OUTPUT_TIMEOUT.test(dispatch.verdict.failureLine ?? '') ||
-      (dispatch.verdict.failureBlocks ?? []).some((block) => NO_OUTPUT_TIMEOUT.test(block))
-  );
-}
-
-/** Whether a mutated run contains positive evidence of a process crash (not merely an opaque `crash` verdict). */
-function hasCrashEvidence(mutated: TestRunResult, files: readonly FileResult[]): boolean {
-  const dispatchCrash = mutated.dispatches.some(
-    (dispatch) =>
-      dispatch.silentSegfault ||
-      (typeof dispatch.exitCode === 'number' && isSignalExit(dispatch.exitCode)) ||
-      CRASH_MESSAGE.test(dispatch.verdict.failureLine ?? '') ||
-      CRASH_MESSAGE.test(dispatch.verdict.signature?.line ?? '') ||
-      (dispatch.verdict.failureBlocks ?? []).some((block) => CRASH_MESSAGE.test(block))
-  );
-  if (dispatchCrash) return true;
-  return files.some(
-    (file) =>
-      file.unexpected &&
-      file.started &&
-      (file.status === 'CRASH' || CRASH_MESSAGE.test(file.message ?? ''))
-  );
-}
-
-/** Judges a mutated run for a control that expects a process crash rather than named assertions. */
-function judgeCrashMutated(
-  mutated: TestRunResult,
-  base: Omit<ControlResult, 'outcome' | 'why'>
-): ControlResult {
-  const resultBase = { ...base, expectCrash: true };
-  const files = mutated.dispatches.flatMap((dispatch) => dispatch.files);
-  // Application and no-output timeouts report reason='crash', so reject timeouts first.
-  if (hasTimeoutEvidence(mutated, files)) {
-    return {
-      ...resultBase,
-      outcome: 'wrong-red',
-      why: 'expected a process crash; the run timed out instead of crashing',
-    };
-  }
-  const nonCrashAssertions = assertionFailures(mutated).filter(
-    (failure) => failure.status !== 'CRASH' && !CRASH_MESSAGE.test(failure.message ?? '')
-  );
-  if (nonCrashAssertions.length > 0) {
-    return {
-      ...resultBase,
-      outcome: 'wrong-red',
-      why: 'expected a process crash; the run failed assertions instead of crashing',
-    };
-  }
-  // A crash before any planned non-skipped test starts (e.g. startup segfault) is wrong-red, not caught.
-  const planned = files.filter((file) => file.planned);
-  if (planned.length > 0 && !planned.some((file) => file.started && !file.skipped)) {
-    const unstarted = planned.find((file) => !file.started || file.skipped);
-    return {
-      ...resultBase,
-      outcome: 'wrong-red',
-      why: `expected a process crash; ${unstarted?.test ?? 'the planned test'} did not start or finish before the process crashed`,
-    };
-  }
-  if (hasCrashEvidence(mutated, files)) {
-    return { ...resultBase, outcome: 'caught' };
-  }
-  const incomplete = files.find((file) => !file.started || !file.finished);
-  if (incomplete !== undefined) {
-    return {
-      ...resultBase,
-      outcome: 'wrong-red',
-      why: `expected a process crash; ${incomplete.test} did not start or finish cleanly without a crash signal`,
-    };
-  }
-  return {
-    ...resultBase,
-    outcome: 'wrong-red',
-    why: `expected a process crash; the run failed without crash evidence (reason=${mutated.reason ?? 'unknown'})`,
-  };
-}
-
 /** The outcome of a control from its mutated run. */
-export function judgeMutated(
-  labels: { expect: readonly string[]; allow: readonly string[]; expectCrash?: boolean },
+function judgeMutated(
+  labels: { expect: readonly string[]; allow: readonly string[] },
   mutated: TestRunResult,
   base: Omit<ControlResult, 'outcome' | 'why'>
 ): ControlResult {
-  const { expect, allow, expectCrash } = labels;
+  const { expect, allow } = labels;
   if (mutated.pass) {
     return { ...base, outcome: 'missed', why: 'the tests stayed green with the mutation applied' };
   }
-  if (mutated.reason === 'inconclusive' || mutated.reason === 'server-startup') {
+  // A part of the run that never started may hold the expected red, or another one.
+  const cut = mutated.dispatches.some(
+    ({ verdict }) => verdict.signature?.verdictReason !== undefined
+  );
+  if (mutated.reason === 'inconclusive' || (cut && mutated.reason !== 'crash')) {
     const why = `${describeInconclusive(mutated)} with the mutation`;
     return { ...base, outcome: 'inconclusive', why };
   }
-  if (expectCrash === true) return judgeCrashMutated(mutated, base);
   if (mutated.reason !== 'test-failures') {
     const wanted = expect.map((label) => JSON.stringify(label)).join(', ');
     return {
@@ -1057,25 +1007,21 @@ export async function proveBaselines(
   halted?: () => Promise<string | undefined>
 ): Promise<void> {
   const engine = session.engineTree ?? (await captureWorktree(workspace.engineDir));
-  // The tree above still stands for the engine until a run of tests has been made.
-  let ran = false;
   let moved = false;
   for (const plan of plans) {
     const key = planKey(plan);
     if (session.green.get(key)?.engine === engine) continue;
-    if (await isRecordedGreen(workspace, plan, ran ? undefined : engine)) {
+    if (await isRecordedGreen(workspace, plan, engine)) {
       session.green.set(key, { engine, from: 'recorded' });
       continue;
     }
     if ((await halted?.()) !== undefined) break;
     info('Running the tests of a control without its mutation first.');
-    ran = true;
-    const result = await runTests(workspace, plan, options);
-    if (result.engineMoved !== undefined) {
+    // The look after each run has found this tree, or the loop has ended.
+    const result = await runTests(workspace, plan, { ...options, knownEngineTree: engine });
+    if (result.engineMoved !== undefined || result.tree !== engine) {
       moved = true;
-      session.engineTree = undefined;
-      session.buildFreshFor = undefined;
-      session.buildIdentity = undefined;
+      forgetEngine(session);
       break;
     }
     // A red is not kept: the control runs these tests itself, where its caller can see how the run went.
@@ -1212,21 +1158,21 @@ const coveredBy = (
  * @param plan - The control's plan
  * @param runs - The passed runs of the same engine directory
  * @param engine - The engine tree the workspace holds now
- * @param build - The build identity the workspace holds now
+ * @param build - The build identity the workspace holds now; undefined takes a run of any build
  * @param rule - See {@link BaselineRule} (default `invocation`)
  */
 export function greenFor(
   plan: TestPlan,
   runs: readonly GreenRun[],
   engine: string,
-  build: string,
+  build: string | undefined,
   rule: BaselineRule = 'invocation'
 ): GreenRun | undefined {
   if (rule === 'run' || plan.repeat !== 1 || !runsPlain(plan)) return undefined;
   return runs.find(
     (candidate) =>
       candidate.tree === engine &&
-      candidate.build === build &&
+      (build === undefined || candidate.build === build) &&
       candidate.headed === plan.headed &&
       plan.dispatches.every((dispatch) =>
         candidate.dispatches.some((green) => coveredBy(green, dispatch, rule))
@@ -1267,7 +1213,7 @@ export async function adoptBaselines(
   if ((same.length === 0 && other.length === 0) || plans.length === 0 || rule === 'run') return [];
   const engine = session.engineTree ?? (await captureWorktree(workspace.engineDir));
   if (session.buildFreshFor !== engine) {
-    await ensureBuilt(workspace);
+    await ensureBuilt(workspace, { tree: engine });
     session.buildIdentity = undefined;
   }
   session.engineTree = engine;
@@ -1279,17 +1225,7 @@ export async function adoptBaselines(
     const key = planKey(plan);
     if (session.green.get(key)?.engine === engine) continue;
     const run =
-      greenFor(plan, same, engine, build, rule) ??
-      other.find(
-        (candidate) =>
-          plan.repeat === 1 &&
-          runsPlain(plan) &&
-          candidate.tree === engine &&
-          candidate.headed === plan.headed &&
-          plan.dispatches.every((dispatch) =>
-            candidate.dispatches.some((green) => coveredBy(green, dispatch, rule))
-          )
-      );
+      greenFor(plan, same, engine, build, rule) ?? greenFor(plan, other, engine, undefined, rule);
     if (run === undefined) continue;
     session.green.set(key, { engine, from: run.from });
     adopted.push(plan);

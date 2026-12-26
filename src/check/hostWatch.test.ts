@@ -113,12 +113,12 @@ describe('watchHost', () => {
   it('sees nothing on a host that keeps running with its network and its display', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
-    const watch = watchHost(host.sources);
+    const watch = watchHost(true, host.sources);
     await tick(host, 30);
     expect(await watch.stop(true)).toEqual([]);
   });
 
-  it('skips display polling completely when display watching is disabled', async () => {
+  it('reads no display for an entry without a window, and waits for none', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
     let displayCalls = 0;
@@ -129,11 +129,11 @@ describe('watchHost', () => {
         return Promise.resolve(false);
       },
     };
-    const watch = watchHost(sources, { display: false });
+    const watch = watchHost(false, sources);
     await tick(host, 10);
     expect(await watch.stop(true)).toEqual([]);
     expect(displayCalls).toBe(0);
-    expect(await hostBack(0, sources, { display: false })).toBe(true);
+    expect(await hostBack(false, 0, sources)).toBe(true);
     expect(displayCalls).toBe(0);
   });
 
@@ -142,7 +142,7 @@ describe('watchHost', () => {
       vi.useFakeTimers();
       const host = fakeHost();
       host.inputAgo(1_000);
-      const watch = watchHost(host.sources);
+      const watch = watchHost(false, host.sources);
       await tick(host, 10);
       expect(await watch.stop(true)).toEqual([]);
       expect(host.inputReads()).toBe(0);
@@ -154,7 +154,7 @@ describe('watchHost', () => {
       const host = fakeHost();
       // The last input was a minute before the run.
       host.inputAgo(60_000);
-      const watch = watchHost(host.sources, { input: true });
+      const watch = watchHost(true, host.sources);
       await tick(host, 5);
       // A key press 2 s before the next reading, 12 s in.
       host.advance(2_000);
@@ -173,7 +173,7 @@ describe('watchHost', () => {
       vi.useFakeTimers();
       const host = fakeHost();
       host.inputAgo(30_000);
-      const watch = watchHost(host.sources, { input: true });
+      const watch = watchHost(true, host.sources);
       await tick(host, 10);
       expect(await watch.stop()).toEqual([]);
       // The first reading, at the start: 30 s idle; later ones only more.
@@ -184,7 +184,7 @@ describe('watchHost', () => {
       vi.useFakeTimers();
       const host = fakeHost();
       host.inputAgo(undefined);
-      const watch = watchHost(host.sources, { input: true });
+      const watch = watchHost(true, host.sources);
       await tick(host, 10);
       expect(await watch.stop()).toEqual([]);
       expect(watch.leastIdle?.()).toBeUndefined();
@@ -203,7 +203,7 @@ describe('watchHost', () => {
   it('reads a tick that comes much too late as a suspension', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
-    const watch = watchHost(host.sources);
+    const watch = watchHost(true, host.sources);
     await tick(host, 5);
     // The process did not run for twelve minutes: the clock moved, no timer fired.
     host.advance(12 * 60_000);
@@ -214,7 +214,7 @@ describe('watchHost', () => {
   it('does not read a late tick on a loaded host as a suspension', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
-    const watch = watchHost(host.sources);
+    const watch = watchHost(true, host.sources);
     host.advance(20_000);
     await tick(host);
     expect(await watch.stop()).toEqual([]);
@@ -223,7 +223,7 @@ describe('watchHost', () => {
   it('records when the network went away and how long it stayed away', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
-    const watch = watchHost(host.sources);
+    const watch = watchHost(true, host.sources);
     await tick(host, 5);
     host.network(false);
     await tick(host, 10);
@@ -235,7 +235,7 @@ describe('watchHost', () => {
   it('leaves the length open for a network still away at the end', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
-    const watch = watchHost(host.sources);
+    const watch = watchHost(true, host.sources);
     await tick(host, 3);
     host.network(false);
     await tick(host, 3);
@@ -245,7 +245,7 @@ describe('watchHost', () => {
   it('does not count a network that was never there', async () => {
     vi.useFakeTimers();
     const host = fakeHost(false);
-    const watch = watchHost(host.sources);
+    const watch = watchHost(true, host.sources);
     await tick(host, 10);
     expect(await watch.stop()).toEqual([]);
   });
@@ -253,7 +253,7 @@ describe('watchHost', () => {
   it('records when no display was awake, read every ten seconds, and how long that lasted', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
-    const watch = watchHost(host.sources);
+    const watch = watchHost(true, host.sources);
     await tick(host, 6);
     host.display(false);
     await tick(host, 10);
@@ -265,14 +265,14 @@ describe('watchHost', () => {
   it('reads the display once more at the end only for a run the host could explain', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
-    const quick = watchHost(host.sources);
+    const quick = watchHost(true, host.sources);
     await tick(host);
     host.display(false);
     host.advance(1_000);
     expect(await quick.stop()).toEqual([]);
 
     host.display(true);
-    const thorough = watchHost(host.sources);
+    const thorough = watchHost(true, host.sources);
     await tick(host);
     host.display(false);
     host.advance(1_000);
@@ -292,8 +292,8 @@ describe('watchHost', () => {
     });
     const sources = { ...host.sources, display: read };
     // Both ask while the first reading is still under way: one program start serves both.
-    const first = watchHost(sources);
-    const second = watchHost(sources);
+    const first = watchHost(true, sources);
+    const second = watchHost(true, sources);
     expect(readings).toBe(1);
     finish?.(true);
     await tick(host, 5);
@@ -315,12 +315,12 @@ describe('watchHost', () => {
     vi.useFakeTimers();
     const asleep = fakeHost();
     asleep.display(false);
-    const first = watchHost(asleep.sources);
+    const first = watchHost(true, asleep.sources);
     await tick(asleep, 12);
     expect(await first.stop(true)).toEqual([]);
 
     const unknown = fakeHost();
-    const second = watchHost(unknown.sources);
+    const second = watchHost(true, unknown.sources);
     await tick(unknown, 6);
     unknown.display(undefined);
     await tick(unknown, 12);
@@ -330,7 +330,7 @@ describe('watchHost', () => {
   it('keeps a bounded number of disturbances', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
-    const watch = watchHost(host.sources);
+    const watch = watchHost(true, host.sources);
     for (let count = 0; count < 12; count += 1) {
       host.network(false);
       await tick(host);
@@ -344,22 +344,22 @@ describe('watchHost', () => {
 describe('hostBack', () => {
   it('answers at once for a host that is ready, and gives up at the limit', async () => {
     const ready = fakeHost(true);
-    expect(await hostBack(0, ready.sources)).toBe(true);
+    expect(await hostBack(true, 0, ready.sources)).toBe(true);
     const offline = fakeHost(false);
-    expect(await hostBack(0, offline.sources)).toBe(false);
+    expect(await hostBack(true, 0, offline.sources)).toBe(false);
     const dark = fakeHost(true);
     dark.display(false);
-    expect(await hostBack(0, dark.sources)).toBe(false);
+    expect(await hostBack(true, 0, dark.sources)).toBe(false);
     expect(dark.woken()).toBe(0);
     const unknown = fakeHost(true);
     unknown.display(undefined);
-    expect(await hostBack(0, unknown.sources)).toBe(true);
+    expect(await hostBack(true, 0, unknown.sources)).toBe(true);
   });
 
   it('wakes a sleeping display once and goes on when it is awake', async () => {
     const dark = fakeHost(true);
     dark.display(false);
-    expect(await hostBack(5_000, { ...dark.sources, tickMs: 1 })).toBe(true);
+    expect(await hostBack(true, 5_000, { ...dark.sources, tickMs: 1 })).toBe(true);
     expect(dark.woken()).toBe(1);
   });
 });
@@ -395,6 +395,7 @@ describe('decide', () => {
 
   /** A host whose successive runs saw `seen`, and whose network is back or not. */
   const readers = (seen: Disturbance[][], back = true): HostReaders => ({
+    headed: false,
     watch: () => ({ stop: () => Promise.resolve(seen.shift() ?? []) }),
     back: () => Promise.resolve(back),
   });
@@ -414,10 +415,10 @@ describe('decide', () => {
     const watches = [INPUT, []];
     const idles = [2.5, 40];
     const headed: HostReaders = {
-      input: true,
-      watch: (options) => ({
-        stop: () => Promise.resolve(options?.input === true ? (watches.shift() ?? []) : []),
-        leastIdle: () => (options?.input === true ? idles.shift() : undefined),
+      headed: true,
+      watch: () => ({
+        stop: () => Promise.resolve(watches.shift() ?? []),
+        leastIdle: () => idles.shift(),
       }),
       back: () => Promise.resolve(true),
     };
@@ -433,7 +434,7 @@ describe('decide', () => {
   it('keeps the least idle time of a red nobody disturbed, so the note can say no one was there', async () => {
     const once = work([false]);
     const quiet: HostReaders = {
-      input: true,
+      headed: true,
       watch: () => ({ stop: () => Promise.resolve([]), leastIdle: () => 480 }),
       back: () => Promise.resolve(true),
     };
@@ -572,7 +573,11 @@ describe('decide', () => {
 
   it('reads what a signal ended as an interrupt, not as a result, and runs nothing again', async () => {
     const stop = vi.fn(() => Promise.resolve(LOST));
-    const host: HostReaders = { watch: () => ({ stop }), back: () => Promise.resolve(true) };
+    const host: HostReaders = {
+      headed: false,
+      watch: () => ({ stop }),
+      back: () => Promise.resolve(true),
+    };
     const once = work([false, true]);
     const killed = (): Promise<boolean> => {
       shuttingDown.now = true;
@@ -589,6 +594,7 @@ describe('decide', () => {
   it('does not run again when the signal comes while it waits for the host', async () => {
     const once = work([false, true]);
     const host: HostReaders = {
+      headed: false,
       watch: () => ({ stop: () => Promise.resolve(LOST) }),
       back: (limitMs) => {
         if (limitMs === undefined) shuttingDown.now = true;
@@ -605,6 +611,7 @@ describe('decide', () => {
     const stop = vi.fn(() => Promise.resolve([]));
     await expect(
       decide('lane:a', () => Promise.reject(new Error('interrupted')), red, undefined, {
+        headed: false,
         watch: () => ({ stop }),
         back: () => Promise.resolve(true),
       })

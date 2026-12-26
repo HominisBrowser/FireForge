@@ -2,9 +2,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { preflightEntries, staleControls } from './gateCarry.js';
+import type { Project } from '../project/project.js';
+import { gatedEntries, preflightEntries } from './gateCarry.js';
 import type { Declared } from './gateEntries.js';
-import type { GateEntry } from './record.js';
 
 const entry = (id: string, preflight?: () => Promise<void>): Declared => ({
   id,
@@ -77,7 +77,7 @@ describe('preflightEntries', () => {
     const timeout = new Promise<never>((_, reject) => {
       setTimeout(() => {
         reject(new Error('the second control never began beside the first'));
-      }, 2_000);
+      });
     });
     await expect(Promise.race([refused, timeout])).rejects.toThrow(
       '2 declared controls cannot run:\n  control:one: first reason\n  control:two: second reason'
@@ -92,69 +92,21 @@ describe('preflightEntries', () => {
   });
 });
 
-const control = (id: string, deep = false): Declared => ({ ...entry(`control:${id}`), deep });
+describe('gatedEntries', () => {
+  const declared = [entry('lane:a'), entry('control:one'), entry('control:look'), entry('run:x')];
+  const project = {
+    config: { gate: { acceptance: [{ id: 'eye', reason: 'r', evidence: ['control:look'] }] } },
+  } as unknown as Project;
+  const ids = (asked: { deep: boolean; allControls: boolean }): string[] =>
+    gatedEntries(project, declared, asked).map(({ id }) => id);
 
-const ENTRY = (id: string, extra: Partial<GateEntry> = {}): GateEntry => ({
-  id: `control:${id}`,
-  status: 'pass',
-  detail: '',
-  durationMs: 1,
-  ...extra,
-});
-const carried = { tree: 't', at: '2026-01-01T00:00:00.000Z', source: 'shared' as const };
-
-describe('staleControls', () => {
-  const declared = [control('one'), control('two'), control('deep-one', true), entry('lane:a')];
-  const landing = { allControls: true, deep: false };
-
-  it('answers a gate that did not ask for every control, whatever the result carried', () => {
-    const found = { entries: [ENTRY('one', { carried }), ENTRY('two', { reused: true })] };
-    expect(staleControls(found, declared, { allControls: false, deep: false })).toBeUndefined();
+  it('leaves a landing gate the controls an acceptance names as evidence and no other', () => {
+    expect(ids({ deep: false, allControls: false })).toEqual(['lane:a', 'control:look', 'run:x']);
   });
 
-  it('answers a landing gate asked for every control when every landing control ran in the result', () => {
-    const found = { entries: [ENTRY('one'), ENTRY('two')] };
-    expect(staleControls(found, declared, landing)).toBeUndefined();
-    // A deep control a deep result carried is outside that scope.
-    const deepResult = {
-      deep: true,
-      entries: [ENTRY('one'), ENTRY('two'), ENTRY('deep-one', { carried })],
-    };
-    expect(staleControls(deepResult, declared, landing)).toBeUndefined();
-  });
-
-  it.each([
-    ['carried', [ENTRY('one'), ENTRY('two', { carried })]],
-    ['reused', [ENTRY('one', { reused: true }), ENTRY('two')]],
-    ['skipped', [ENTRY('one'), ENTRY('two', { status: 'skipped' })]],
-    ['absent', [ENTRY('one')]],
-  ])('does not answer a gate asked for every control when one is %s', (_name, entries) => {
-    expect(staleControls({ entries }, declared, landing)).toBe(
-      'not every control ran in it, and --all-controls asks for every one in its scope'
-    );
-  });
-
-  it('asks every declared control of a gate that runs the deep entries', () => {
-    const deep = { allControls: true, deep: true };
-    const ran = { deep: true, entries: [ENTRY('one'), ENTRY('two'), ENTRY('deep-one')] };
-    expect(staleControls(ran, declared, deep)).toBeUndefined();
-    for (const entries of [
-      [ENTRY('one'), ENTRY('two'), ENTRY('deep-one', { carried })],
-      [ENTRY('one'), ENTRY('two')],
-    ]) {
-      expect(staleControls({ deep: true, entries }, declared, deep)).toContain('not every control');
-    }
-  });
-
-  it('does not take a landing result that lists a deep control as carried', () => {
-    const found = { entries: [ENTRY('one'), ENTRY('two'), ENTRY('deep-one', { carried })] };
-    for (const asked of [landing, { allControls: false, deep: false }]) {
-      expect(staleControls(found, declared, asked)).toBe(
-        'it lists control:deep-one as carried, and a landing gate leaves that deep control to the deep run'
-      );
-    }
-    // A control of the landing tier that was carried is the result of a landing gate.
-    const fine = { entries: [ENTRY('one', { carried }), ENTRY('two')] };
-    expect(staleControls(fine, declared, { allControls: false, deep: false })).toBeUndefined();
+  it('gives a deep run and a gate asked for every control all of them', () => {
+    const all = ['lane:a', 'control:one', 'control:look', 'run:x'];
+    expect(ids({ deep: true, allControls: false })).toEqual(all);
+    expect(ids({ deep: false, allControls: true })).toEqual(all);
   });
 });

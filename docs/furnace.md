@@ -2,14 +2,13 @@
 
 # Furnace components
 
-Furnace manages the fork's UI components: custom elements the fork adds, and overrides of Firefox's stock widgets. Their sources live in the project under `components/`, described by `furnace.json`; Furnace deploys them into the engine a command builds in, validates them, reports deployment status, and generates the typing files that make them typed for the code that uses them. It works the same in both modes.
+Furnace manages the fork's UI components: custom elements the fork adds, and overrides of Firefox's stock widgets. Their sources lie in the project under `components/`, and `furnace.json` describes them. Furnace copies them into the engine and registers them there. It also checks them and generates their types. It works in both modes.
 
 ```sh
-npx fireforge furnace apply
-npx fireforge furnace status
-npx fireforge furnace validate
-npx fireforge furnace types
-npx fireforge build --ui
+npx fireforge build --ui            # deploys the components, then builds
+npx fireforge furnace validate      # checks them
+npx fireforge furnace types         # writes the typing files
+npx fireforge furnace status        # says whether the engine holds them
 ```
 
 ## Layout
@@ -22,50 +21,47 @@ components/
   shared/                    CSS fragments several components include
 ```
 
-`furnace.json` is created with `"componentPrefix": "moz-"` the first time a command writes it. Its full schema is in [configuration.md](configuration.md#furnacejson).
+You write `furnace.json` by hand. The smallest one is `{ "version": 1 }`, and each component adds an entry under `custom` or `overrides`. Its keys are in [configuration.md](configuration.md#furnacejson).
 
-## Authoring components
-
-Create, override, rename, or remove components directly under `components/` and `furnace.json`, then run `fireforge furnace types` to regenerate typing files and `fireforge furnace validate` to verify conventions (see `skills/fireforge-furnace-authoring/SKILL.md` for templates and step-by-step conventions).
+To create, override, rename or remove a component, edit `components/` and `furnace.json`, then run `furnace types` and `furnace validate`. The playbook `skills/fireforge-furnace-authoring/SKILL.md` gives the steps and templates.
 
 ## Deploying
 
-`build`, `test`, `run`, `package`, `watch` and `gate` deploy the components into their workspace before they start, so you rarely deploy by hand. `furnace apply` does it on its own:
+`build`, `test`, `run`, `package` and `gate` deploy the components before they start. To deploy without them:
 
 ```sh
 npx fireforge furnace apply --dry-run
 npx fireforge furnace apply
 ```
 
-Deployment compares what the components want the engine to hold with what it holds, and writes the difference in one transaction:
+Deployment writes only what differs, in one transaction:
 
-- each custom component's files into `toolkit/content/widgets/<tag>/` (or its `targetPath`), and its Fluent file into `ftlBasePath` (default `toolkit/locales/en-US/toolkit/global`);
-- each override's files over the stock files;
-- one `toolkit/content/jar.mn` line per module and stylesheet of a custom component, packaged as `chrome://global/content/elements/<file>`;
-- one `customElements.js` entry per registered element, in the list that matches how it loads (ES modules in the list imported on `DOMContentLoaded`).
+- The `.mjs` and `.css` files of a custom component go to its `targetPath`. The `<tag>.ftl` of a localized component without `sharedFtl` goes to `ftlBasePath`.
+- The `.mjs` and `.css` files of an override replace the stock files in its `basePath`. Its `.ftl` files go to `ftlBasePath`. A `css-only` override deploys only its `.css` files.
+- `toolkit/content/jar.mn` gets one line for each module and stylesheet of a custom component, which packages it as `chrome://global/content/elements/<file>`.
+- `customElements.js` gets one entry for each registered element.
 
-Registration is part of every deployment, in both modes. The `jar.mn` lines and the `customElements.js` entries are written into the engine of the workspace from the files each component's directory holds at that moment. A module or stylesheet added to a component is packaged by the next `build`, `test`, `run`, `package`, `watch` or `gate` with nothing to register by hand, and a file that leaves a component loses its line.
+You register nothing by hand: a file added to a component is packaged by the next build, and a file taken out loses its line. Files of other kinds and subdirectories are not copied. Two components that would deploy the same file are refused.
 
-- In **patch mode** the workspace is the project's `engine/`, and the lines are written into its `toolkit/content/jar.mn`.
-- In **source mode** the workspace is the leased pool workspace. The lines are written into its `toolkit/content/jar.mn` after the checkout's owned files are materialized, so they hold whether or not the checkout owns that file. A deployment never edits `src/toolkit/content/jar.mn` or `src/toolkit/content/customElements.js`: an owned copy needs no line for a component file. A line it does hold for a file of a component directory stays while a component has the file and is dropped from the workspace when none has.
+A deployed file that no component has any more is removed. The path goes back to the checkout's own copy, or to the upstream file, when there is one. A hand edit of a deployed file in the engine is overwritten.
 
-Deployment copies what it registers and nothing else. From a custom component's directory that is each `.mjs` and `.css` file and, for a localized component without `sharedFtl`, its `<tag>.ftl`; from an override's directory each `.mjs`, `.css` and `.ftl` file, or only the `.css` files of a `css-only` one. Files of any other kind and subdirectories stay in the project: `furnace validate` reports them (`undeployed-file`), and refuses a `chrome://global/content/elements/` URL that names a file nothing packages (`unpackaged-element-url`), since a browser that loads such a URL stops at startup.
+In source mode the engine is the one in the leased [workspace](workspaces.md). The two registration files are changed there, never in `src/`. If the project owns `src/toolkit/content/jar.mn` or `src/toolkit/content/customElements.js`, these need no entries for components. If they do hold entries of a component, take them out when you remove it, because the build stops at a line without a file.
 
-A deployment record in the workspace says what each component deployed, so a deployed file the component does not have, or a component `furnace.json` does not list, is taken away, and an override's file goes back to the upstream bytes. A path that any component still wants is never taken away, whichever component it moves from or to. A project without `furnace.json` is deployed too, as an empty set: in source mode, where a workspace serves any checkout, it takes away what another checkout deployed into it. Everything else is decided from the bytes on disk: an unchanged component costs a read and a hash, and a reset engine or a lost record is repaired by the next deployment.
-
-`furnace status` lists the components and whether the engine holds them as the project has them.
-
-`furnace apply --dry-run` and `furnace status` bring a source-mode workspace to the checkout's owned files but never deploy the components into it first, so they report the state the next deployment would start from. In source mode `furnace validate` deploys first, so it judges the files the project deploys. In patch mode it judges `engine/` as it stands and reports a component the engine does not hold as the project has it (`deployment-stale`); `furnace apply` deploys it.
+`furnace status` and `furnace apply --dry-run` report what the next deployment would change, and do not deploy. `furnace validate` deploys first in source mode. In patch mode it judges `engine/` as it is.
 
 ## Shared CSS fragments
 
-Shadow DOM gives every widget stylesheet its own copy of shared rules. Put them in `components/shared/` and include them from a component stylesheet with a directive on its own line:
+A widget in a shadow DOM needs its own copy of shared rules. Put such rules in `components/shared/` and include them with a comment on its own line of a component's stylesheet:
 
 ```css
 /* @fireforge-include base-button.css */
 ```
 
-The deployed copy has the fragment inlined after the directive and fenced by an end marker; the project's source keeps only the directive. A fragment may include fragments itself: they expand in place, a cycle of includes is refused, and a stylesheet holds each fragment once, at the first place it reaches it (a later include of it stays a bare directive). Editing a fragment changes the deployed content of every component that includes it, directly or through another fragment. A negative control is written against these sources and reaches the engine the same way: a diff of a component stylesheet may change an include line, and a diff of a fragment changes every stylesheet that includes it ([testing.md](testing.md#the-diff)).
+The deployed stylesheet has the fragment's text after the comment. The source keeps only the comment. A change to a fragment changes every component that includes it.
+
+A fragment may include other fragments, but not itself through them. A stylesheet holds each fragment once, at the first place that includes it.
+
+A negative control can change a component stylesheet, its include lines or a fragment ([testing.md](testing.md#the-diff)).
 
 ## Validating
 
@@ -74,43 +70,52 @@ npx fireforge furnace validate
 npx fireforge furnace validate moz-my-widget --max-warnings 0
 ```
 
-`furnace validate` checks every component against the rules below and ends with a verdict line. `unpackaged-element-url` reads URLs written out in the source, outside comments: one assembled at run time is not judged. Errors fail; warnings fail past `--max-warnings` (or `check.maxWarnings.furnace` inside `check`). The accessibility checks read the composed component (`<tag>.mjs` and its `<tag>-*.mjs` modules together) and are heuristics over source text.
+Errors fail the command. Warnings fail it only above `--max-warnings`, or above `check.maxWarnings.furnace` inside `check`.
 
-| Check                           | Severity | Finds                                                                                                                                                       |
-| ------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `missing-mjs`                   | error    | A custom component without `<tag>.mjs`                                                                                                                      |
-| `missing-css`                   | warning  | A component without `<tag>.css`                                                                                                                             |
-| `missing-ftl`                   | error    | A localized component without its `.ftl` (and no `sharedFtl`)                                                                                               |
-| `conflict-markers`              | error    | Unresolved merge conflict markers                                                                                                                           |
-| `filename-mismatch`             | error    | Files not named `<tag>.*` or `<tag>-*`                                                                                                                      |
-| `undeployed-file`               | warning  | A file or subdirectory of the component's directory that deployment does not copy into the engine                                                           |
-| `missing-fragment`              | error    | An include, direct or through a fragment, of a fragment `components/shared/` does not have                                                                  |
-| `no-aria-role`                  | warning  | Generic interactive markup without native semantics or `role=`                                                                                              |
-| `no-keyboard-handler`           | warning  | `@click` without a keyboard handler                                                                                                                         |
-| `hardcoded-text`                | warning  | Text that should be a `data-l10n-id` (a `// furnace-ignore: hardcoded-text` comment exempts a module)                                                       |
-| `no-delegates-focus`            | warning  | An interactive component without `delegatesFocus`                                                                                                           |
-| `positive-tabindex`             | warning  | A positive `tabindex`                                                                                                                                       |
-| `unlabelled-form-input`         | warning  | An input, select or textarea without a label: a wrapping `<label>` with text, `aria-label`, `aria-labelledby`, or a `<label for>` with text naming its `id` |
-| `icon-button-label`             | warning  | An icon-only `<moz-button>` without an accessible name; runs only when `optInChecks` lists it                                                               |
-| `relative-import`               | error    | A relative import instead of a `chrome://` or `resource://` URL                                                                                             |
-| `no-custom-element-define`      | error    | A module that never calls `customElements.define()`                                                                                                         |
-| `not-moz-lit-element`           | error    | A class that extends neither `MozLitElement` nor a class the engine's `lit-utils.mjs` exports and derives from it                                           |
-| `raw-color-value`               | error    | A raw colour instead of a design token                                                                                                                      |
-| `token-prefix-violation`        | error    | A `var()` outside the token prefix, `tokenAllowlist` and `runtimeVariables`                                                                                 |
-| `excessive-important`           | warning  | More than three `!important`                                                                                                                                |
-| `missing-reduced-motion`        | warning  | An animation or transition without a `prefers-reduced-motion` query                                                                                         |
-| `prefers-color-scheme`          | warning  | A `prefers-color-scheme` query; theme through tokens instead                                                                                                |
-| `compose-not-referenced`        | warning  | A `composes` entry the template and stylesheet never reference                                                                                              |
-| `override-base-version-drift`   | error    | An override taken from another Firefox version than the project builds                                                                                      |
-| `missing-component-dir`         | error    | A `furnace.json` entry whose directory is missing or empty                                                                                                  |
-| `component-floor`               | error    | Fewer components judged than `minComponents`                                                                                                                |
-| `typing-drift`                  | error    | A generated typing file out of date                                                                                                                         |
-| `deployment-stale`              | error    | The engine does not hold a component as the project has it                                                                                                  |
-| `unpackaged-element-url`        | error    | A `chrome://global/content/elements/` URL naming a file that nothing packages                                                                               |
-| `validation-exception-on-error` | error    | A `validationExceptions` entry that matches an error                                                                                                        |
-| `stale-validation-exception`    | warning  | A `validationExceptions` entry that matches nothing                                                                                                         |
+The checks read the source text, so the accessibility checks are heuristics. They read `<tag>.mjs` and the `<tag>-*.mjs` modules of a component together.
 
-`furnace.json#validationExceptions` accepts reviewed warnings: `{ "component", "check", "reason" }`, narrowed with `tag` or `file`. An exception never accepts an error.
+| Check                           | Severity | Finds                                                                      |
+| ------------------------------- | -------- | -------------------------------------------------------------------------- |
+| `missing-component-dir`         | error    | A `furnace.json` entry whose directory is missing or empty                 |
+| `missing-mjs`                   | error    | A custom component without `<tag>.mjs`                                     |
+| `missing-css`                   | warning  | A component without `<tag>.css`                                            |
+| `missing-ftl`                   | error    | A localized component without `<tag>.ftl` or `sharedFtl`                   |
+| `missing-fragment`              | error    | An include of a fragment that `components/shared/` lacks                   |
+| `filename-mismatch`             | error    | A module or stylesheet not named `<tag>.*` or `<tag>-*`                    |
+| `undeployed-file`               | warning  | A file or subdirectory that deployment does not copy                       |
+| `conflict-markers`              | error    | Merge conflict markers                                                     |
+| `no-custom-element-define`      | error    | A `<tag>.mjs` that never calls `customElements.define()`                   |
+| `not-moz-lit-element`           | error    | A class that extends neither `MozLitElement` nor a class derived from it   |
+| `relative-import`               | error    | A relative import in `<tag>.mjs`; use a `chrome://` or `resource://` URL   |
+| `unpackaged-element-url`        | error    | A `chrome://global/content/elements/` URL of a file nothing packages       |
+| `raw-color-value`               | error    | A raw colour instead of a design token                                     |
+| `token-prefix-violation`        | error    | A `var()` without the `tokenPrefix` that `furnace.json` sets               |
+| `prefers-color-scheme`          | warning  | A `prefers-color-scheme` query; use tokens for themes                      |
+| `missing-reduced-motion`        | warning  | An animation or transition without a `prefers-reduced-motion` query        |
+| `excessive-important`           | warning  | More than three `!important`                                               |
+| `no-aria-role`                  | warning  | A clickable `<div>` or `<span>` without a role                             |
+| `no-keyboard-handler`           | warning  | `@click` without a keyboard handler                                        |
+| `no-delegates-focus`            | warning  | An interactive component without `delegatesFocus`                          |
+| `positive-tabindex`             | warning  | A positive `tabindex`                                                      |
+| `unlabelled-form-input`         | warning  | An input, select or textarea without a label                               |
+| `icon-button-label`             | warning  | An icon-only `<moz-button>` without a name; only when `optInChecks` has it |
+| `hardcoded-text`                | warning  | Text that should be a `data-l10n-id`                                       |
+| `compose-not-referenced`        | warning  | A `composes` entry that the component never uses                           |
+| `override-base-version-drift`   | error    | An override whose `baseVersion` is not the project's Firefox version       |
+| `typing-drift`                  | error    | A [typing file](#typing-files) out of date                                 |
+| `deployment-stale`              | error    | Components not deployed as the project has them, or not deployable         |
+| `component-floor`               | error    | Fewer components than `minComponents`                                      |
+| `validation-exception-on-error` | error    | A `validationExceptions` entry for an error                                |
+| `stale-validation-exception`    | warning  | A `validationExceptions` entry that matches nothing                        |
+
+- While a component cannot be deployed, as with a missing directory, `unpackaged-element-url` and the comparison with the engine are left out. Everything else is still judged.
+- `unpackaged-element-url` does not see a URL that is put together at run time. Such a URL matters: a browser that loads one without a file stops at startup.
+- The names in `tokenAllowlist` and `runtimeVariables` may be used without the prefix. An override may also use the variables its upstream stylesheet uses.
+- A comment `// furnace-ignore: hardcoded-text` exempts its module from `hardcoded-text`.
+
+### Accepting a warning
+
+An entry in `validationExceptions` of `furnace.json` accepts a warning somebody has reviewed. It names the component, the check and the reason. `tag` narrows it to one element, or `file` to one file; an entry takes only one of them.
 
 ```json
 {
@@ -119,11 +124,13 @@ npx fireforge furnace validate moz-my-widget --max-warnings 0
       "component": "moz-my-widget",
       "check": "hardcoded-text",
       "file": "moz-my-widget-debug.mjs",
-      "reason": "Developer-only panel, not shipped in release"
+      "reason": "Developer-only panel, not shipped in a release"
     }
   ]
 }
 ```
+
+An error cannot be accepted.
 
 ## Typing files
 
@@ -132,11 +139,11 @@ npx fireforge furnace types
 npx fireforge furnace types --check
 ```
 
-`furnace types` writes two files from the components, so code that imports a component module or creates its element is typed:
+`furnace types` writes the files that two keys of `furnace.json` name. They give types to code that imports a component module or creates its element.
 
-- `typecheckJsconfig`: in each named `jsconfig.json`, a `compilerOptions.paths` entry per component module, mapping its chrome URL to its source in `components/custom/`. Other entries are left alone.
-- `typecheckTagMap`: a declaration file adding each registered element whose module exports its class to `HTMLElementTagNameMap`. Furnace owns the whole file.
+- `typecheckJsconfig` names one or more `jsconfig.json` files that exist. Each gets a `compilerOptions.paths` entry per component module, from its chrome URL to its source. Your other entries stay.
+- `typecheckTagMap` names a declaration file that Furnace owns as a whole. It adds each registered element to `HTMLElementTagNameMap` when its module exports its class.
 
-A path starting `engine/` names the project's tracked copy of that engine file (`engine/` itself in patch mode, `src/` in source mode); any other path is relative to the project root. `--check` writes nothing and fails while a file is out of date. `typecheck`, `furnace validate` and `doctor` all refuse or report stale typing files.
+A path that starts with `engine/` means that engine file: under `engine/` in patch mode and under `src/` in source mode. Any other path is relative to the project.
 
-See [authoring.md](authoring.md) for design tokens, manifest registration and chrome script wiring.
+`--check` writes nothing and fails when a file is out of date. `typecheck`, `furnace validate` and `doctor` report such a file too.

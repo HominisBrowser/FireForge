@@ -1,52 +1,54 @@
 ---
 name: fireforge-register-and-wire
-description: Register new Firefox fork files in jar.mn, moz.build, and test manifests, and wire chrome scripts into browser-main.js, browser-init.js, or browser.xhtml, verified deterministically by FireForge.
+description: Register new files of a FireForge project in jar.mn, moz.build and test manifests, and load chrome scripts from browser-main.js, browser-init.js or browser.xhtml.
 ---
 
-# Registering and Wiring Fork Files in FireForge
+# Registering and wiring files
 
-FireForge enforces registration and manifest ordering deterministically in `fireforge lint` and `fireforge check`. Author the manifest and chrome-wiring edits directly in `src/` instead of using a code generator.
+Firefox uses a new file only when a manifest lists it. Edit the manifests under `src/` by hand.
 
-## 1. Declare upstream files before editing
+## 1. Declare an upstream manifest first
 
-Before editing any upstream Firefox manifest or startup file (`jar.mn`, `moz.build`, `browser.toml`, `browser-main.js`, `browser-init.js`, `browser.xhtml`), claim it in source mode:
+Before you edit a manifest or startup file that Firefox has:
 
 ```bash
-npx fireforge override <engine-relative-path>
+npx fireforge override <engine-path>    # such as browser/base/jar.mn
 ```
 
-Check `src/<path>` exists afterwards. Never edit an upstream file without an override record under `upstream/overrides/`.
+This copies the file to `src/<engine-path>`. If you already edited it there, move your edit aside, run the command, and put it back.
 
-## 2. Registering files by kind
+## 2. List the file
 
-- **Browser chrome scripts/styles/markup (`src/browser/base/content/<file>`)**
-  - Edit `src/browser/base/jar.mn`.
-  - Add `content/browser/<file>    (content/<file>)` matching neighboring indentation and sort order.
-- **Shared browser stylesheets (`src/browser/themes/shared/<name>.css`)**
-  - Edit `src/browser/themes/shared/jar.inc.mn`.
-  - Add `skin/classic/browser/<name>.css    (../shared/<name>.css)` in sorted order.
-- **ES modules (`src/browser/modules/<dir>/<Mod>.sys.mjs`)**
-  - Edit the directory's `moz.build` (e.g., `src/browser/modules/<dir>/moz.build` or `src/browser/modules/moz.build`).
-  - Add the filename to `EXTRA_JS_MODULES += [...]` in case-insensitive alphabetical order (moz.build enforces sorted lists).
-  - If creating a new subdirectory `moz.build`, register the directory in the parent `moz.build`'s `DIRS += [...]`.
-- **Tests (`browser_*.js`, `test_*.js`, `test_*.html`)**
-  - Add a `["<filename>"]` section in byte-sorted order to the directory's manifest (`browser.toml`, `xpcshell.toml`, or `mochitest.toml`).
-  - List any helper/fixture files in `support-files = [...]` or `head = "..."`.
-  - If creating a new test manifest, register it in the nearest parent `moz.build` under `BROWSER_CHROME_MANIFESTS`, `XPCSHELL_TESTS_MANIFESTS`, or `MOCHITEST_MANIFESTS`.
+Copy the form and the order of the neighbouring lines.
 
-## 3. Wiring chrome scripts into the browser window
+| New file                            | Manifest                               | Entry                                              |
+| ----------------------------------- | -------------------------------------- | -------------------------------------------------- |
+| `src/browser/base/content/<file>`   | `src/browser/base/jar.mn`              | `content/browser/<file> (content/<file>)`          |
+| `src/browser/themes/shared/<f>.css` | `src/browser/themes/shared/jar.inc.mn` | `skin/classic/browser/<f>.css (../shared/<f>.css)` |
+| `src/browser/modules/<Mod>.sys.mjs` | `src/browser/modules/moz.build`        | `"<Mod>.sys.mjs"` in `EXTRA_JS_MODULES`            |
+| A test                              | The `.toml` in the test's directory    | `["<file>"]`                                       |
 
-1. Inspect neighboring entries in `src/browser/base/content/browser-main.js` (subscript/module loading), `src/browser/base/content/browser-init.js` (`_delayedStartup` / `onUnload` init & teardown hooks), and `src/browser/base/content/browser.xhtml` (`#include` directives for `.inc.xhtml` fragments).
-2. Match the exact loading pattern used by neighboring fork features (lazy `ChromeUtils.defineESModuleGetters` or `Services.scriptloader.loadSubScript` where appropriate).
-3. Include clean teardown in `onUnload` whenever listeners or observers are registered.
+- `moz.build` lists are sorted without regard to case. `lint` reports a wrong order.
+- A new directory with its own `moz.build` goes into `DIRS` of the parent's `moz.build`.
+- Helper files of a test go into `support-files` or `head` of the manifest.
+- A new test manifest goes into the nearest `moz.build`: `browser.toml` under `BROWSER_CHROME_MANIFESTS`, `xpcshell.toml` under `XPCSHELL_TESTS_MANIFESTS`, `mochitest.toml` under `MOCHITEST_MANIFESTS`.
+- Files of a Furnace component need no entry.
 
-## 4. Deterministic verification
+## 3. Load a script in the browser window
 
-Run these commands after editing:
+1. Load the script in `browser-main.js`, as its neighbours do.
+2. Start it in `_delayedStartup` of `browser-init.js`. Remove its listeners and observers in `onUnload` there.
+3. Put markup into a `.inc.xhtml` file and include it in `browser.xhtml` with `#include`.
+
+## 4. Check
 
 ```bash
 npx fireforge status --check
 npx fireforge lint
+npx fireforge build --ui
+npx fireforge test <test-path>
 ```
 
-`fireforge lint` verifies `unregistered-file`, `mozbuild-unsorted`, `missing-license-header`, and strict `checkJs` rules over every owned file.
+- `status` reports an upstream file edited without an override.
+- `lint` reports an entry for a missing file, an unsorted `moz.build` list, and an imported module that no `moz.build` lists.
+- `lint` does not notice a missing `jar.mn` or test entry. `build` warns about a changed file that is not packaged, and `test` refuses a test that no manifest lists.

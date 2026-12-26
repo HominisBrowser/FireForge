@@ -81,13 +81,10 @@ describe('chunkWorkspaces', () => {
     expect(endedCount).toBe(2);
     expect(helpers.used().map((entry) => entry.workspace.name)).toEqual(['w2']);
 
-    expect(await detectAllEngineMoves(primary, primaryTree, helpers.used(), false)).toBeUndefined();
+    expect(await detectAllEngineMoves(primary, primaryTree, helpers.used())).toBeUndefined();
     // Mutating the helper engine after execution is detected as post-run drift.
     await writeFile(join(helper.engineDir, 'a.js'), 'const a = 2;\n');
-    expect(await detectAllEngineMoves(primary, primaryTree, helpers.used(), false)).toEqual([
-      'a.js',
-    ]);
-    expect(await detectAllEngineMoves(primary, primaryTree, helpers.used(), true)).toBeUndefined();
+    expect(await detectAllEngineMoves(primary, primaryTree, helpers.used())).toEqual(['a.js']);
   });
 
   it('quarantines a helper whose tree mismatches or whose preparation fails and falls back to the owner', async () => {
@@ -95,6 +92,8 @@ describe('chunkWorkspaces', () => {
     const mismatched = await makeEngineWorkspace('w2', 'const a = 999;\n');
     const broken = await makeEngineWorkspace('w3', 'const a = 1;\n');
     const primaryTree = (await git(primary.engineDir, ['rev-parse', 'HEAD^{tree}'])).trim();
+    // As a run that was told its own engine's tree passes them.
+    const options = { skipLeftovers: true, knownEngineTree: primaryTree };
     let endedCount = 0;
     const helpers = createHelperWorkspaces(
       primaryTree,
@@ -106,7 +105,7 @@ describe('chunkWorkspaces', () => {
           },
         });
       },
-      { skipLeftovers: true }
+      options
     );
     const quarantined: string[] = [];
     const sequence = [mismatched, broken, primary];
@@ -132,8 +131,6 @@ describe('chunkWorkspaces', () => {
     // Neither mismatched w2 nor broken w3 ever executed tests; both were quarantined and released.
     expect(run).toHaveBeenCalledTimes(1);
     expect(quarantined).toEqual(['w2', 'w3']);
-    expect(helpers.isQuarantined(mismatched)).toBe(true);
-    expect(helpers.isQuarantined(broken)).toBe(true);
     expect(helpers.used()).toEqual([]);
     expect(endedCount).toBe(1);
     expect(leasesReleased).toBe(3);

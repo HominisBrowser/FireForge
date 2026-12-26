@@ -1,85 +1,93 @@
 ---
 name: fireforge-negative-controls
-description: Author minimal unified mutation diffs for FireForge negative controls and prove them once with fireforge test --control. Covers when a control is worth declaring as a permanent one.
+description: Write the mutation diff of a FireForge negative control, prove with fireforge test --control that a test fails when the behaviour it guards is broken, and decide whether to keep the control.
 ---
 
-# Authoring Negative Controls in FireForge
+# Negative controls
 
-A negative control is a minimal unified diff that breaks the exact behavior a test guards, proving the test fails for the right reason when the fix is removed. FireForge deterministically validates, applies, and executes controls (`fireforge test --control` and `fireforge gate`).
+A negative control breaks the behaviour a test guards and requires the test to fail at a named assertion. It shows that the test can fail for the right reason.
 
-## Once by default, declared rarely
+**Run a new control once.** When it ends with `control=caught`, name the mutation and the label in the commit message. Then you are done. Keep a control only in the cases of section 3.
 
-Run a new control **once** with `fireforge test --control`, see `control=caught`, and name the mutation and the label in the commit message. Then you are done: sections 1 and 2.
+## 1. Write the diff
 
-Declare it permanently (section 3) only if its guard protects one of these, and say which in your report:
-
-- a security or privacy boundary;
-- people's data against loss or corruption;
-- a regression that already happened and came back or reached people.
-
-A declared control costs every later landing that touches it and every Firefox upgrade. If you are unsure, do not declare it. If the project's own instructions ask for more declared controls, follow those.
-
-## 1. Generate a clean unified diff without mutating the working tree
-
-1. Identify the target file (either under `src/<engine-path>` or a Furnace component under `components/custom/...` / `components/overrides/...`) and compute the minimal mutation that disables the guarded behavior while keeping JavaScript/CSS syntactically valid.
-2. Produce a standard unified diff with `a/<path>` and `b/<path>` headers matching the path format your project uses (engine-relative paths such as `a/browser/base/content/foo.js`, or component paths if your control targets `components/...`):
-   ```bash
-   tmp=$(mktemp)
-   cp <target-file> "$tmp"
-   # Apply the minimal mutation to "$tmp"
-   git diff --no-index --no-ext-diff -- <target-file> "$tmp" \
-     | sed "s|a/<target-file>|a/<normalized-path>|g; s|b/$tmp|b/<normalized-path>|g" \
-     > <control-diff-path>
-   rm -f "$tmp"
-   ```
-   Ensure the diff has 3 lines of context, clean hunks, and leaves the target file parseable (Acorn checks JS syntax during preflight).
-
-## 2. Prove it
-
-1. Static check, which needs no workspace:
-   ```bash
-   npx fireforge test --control <diff> --check-only
-   ```
-2. The run. It must end with `control=caught`:
-   ```bash
-   npx fireforge test <test-path> --control <diff> --expect "<label>"
-   ```
-
-Keep the diff of a one-time control outside the repository, for example in a temporary directory.
-
-### Label matching & shared fragments
-
-- **`--expect` / `assertions` are strictly exact** (either the `add_task` function name or the full assertion message up to ` - <details>` or up to its first line break). Include any dynamic loop prefix verbatim, and keep the `Error: ` prefix when a browser test throws `new Error("...")` (e.g. a timed-out `waitForCondition`). On `wrong-red`, `control-red-msg=` on the verdict line shows a compact preview (truncated at 160 chars); read the full refusal summary for the exact label.
-- **`--allow` / `allowed` supports a trailing `*` prefix wildcard** (with a non-whitespace prefix, e.g. `"no unprefixed token:*"`) for known collateral reds; `--expect` never treats `*` as a wildcard. Extra reds never fail a control, so `allowed` is needed only to account for a file the mutation leaves to its timeout (`"Test timed out"`) or to keep known reds out of the unexpected ones.
-- **The mutated run of one browser test file ends at the last expected red**: nothing after it is run, judged or listed. To see every red a mutation causes, run the test file itself with the mutation applied.
-- **Shared CSS fragments (`components/shared/*.css`)**: a single control diff may mutate multiple shared fragments included by the same widget stylesheet and FireForge composes them into that deployed stylesheet once.
-
-## 3. Declare a permanent control
-
-Only for the three reasons above.
-
-If the project configures `gate.controlsDir` (for example `"controlsDir": "controls"`), write one JSON file per control beside its diff (e.g. `controls/feature-guard-broken.json`) so parallel branches never conflict on `fireforge.json` (`id` defaults to the filename stem when omitted). Otherwise, add an entry to `gate.controls` in `fireforge.json`:
-
-```json
-{
-  "id": "feature-guard-broken",
-  "diff": "controls/feature-guard-broken.diff",
-  "test": "browser/base/content/test/feature/browser_feature.js",
-  "assertions": ["expected failure label or test task name"]
-}
-```
-
-Use `"expectCrash": true` instead of `"assertions"` only for controls meant to trigger a process crash after a planned test starts.
-
-Commit the diff and the declaration, then check them. On a clean committed tree, a caught run of the same diff, test and labels is recorded as the declared control's shared proof, so the gate need not repeat it:
+Change a copy, not the working tree. Use a directory with a name of its own, because other work on the host may use `/tmp` too:
 
 ```bash
-npx fireforge check --only controls
-npx fireforge test <test-path> --control <diff> --expect "<label>"
+mkdir /tmp/<name>
+cp src/<path> /tmp/<name>/mutated.js
+$EDITOR /tmp/<name>/mutated.js         # the smallest change that breaks the behaviour
+git diff --no-index --no-ext-diff -- src/<path> /tmp/<name>/mutated.js > /tmp/<name>/control.diff
 ```
 
-## 4. When a declared control runs again
+- `git diff --no-index` exits 1 when the files differ. That is expected.
+- The first path names the file. It may be a file under `src/`, an engine path such as `browser/base/content/browser.js`, or a file under `components/`.
+- For a Furnace component, change the source under `components/`. A shared fragment (`components/shared/*.css`) changes every stylesheet that includes it. One diff may change several fragments.
+- JavaScript must still parse, or the control is refused.
 
-- A landing gate runs a control that is new, or whose diff, declaration, test or patched file changed since it was last caught. Run the same set beforehand with `npx fireforge gate --lane control:owed`.
-- A control owed only for something it shares with others (a head script, a support file, a manifest) is `deferred`: it does not hold the landing. The deep run, `npx fireforge gate --deep`, takes it.
-- A gate that is red before its controls starts none of them. Fix the red first.
+## 2. Run it
+
+Check the diff first. This needs no workspace:
+
+```bash
+npx fireforge test --control /tmp/<name>/control.diff --check-only
+```
+
+Then run the test with it:
+
+```bash
+npx fireforge test <test-path> --control /tmp/<name>/control.diff --expect "<label>"
+```
+
+The label must match exactly. It is one of:
+
+- the name of the test function given to `add_task`. It covers every assertion in that function.
+- the message of the assertion. Leave out the ` - <details>` that the harness appends, and any lines after the first. For an uncaught exception use its message, with the leading `Error: ` of a thrown `new Error("...")`.
+
+| Result         | What to do                                                                                  |
+| -------------- | ------------------------------------------------------------------------------------------- |
+| `caught`       | Done.                                                                                       |
+| `missed`       | The test stayed green. Strengthen the test, or make the mutation break what it guards.      |
+| `wrong-red`    | An expected label stayed green, or a file crashed or hung. The message lists what went red. |
+| `baseline-red` | The test fails without the mutation. Fix that first.                                        |
+| `inconclusive` | Nothing was judged. Run it again.                                                           |
+
+- Other reds do not fail a control. `--allow "<label>"` marks one as known. It may end in `*` to match a beginning.
+- A file that the mutation leaves hanging makes the control `wrong-red`, unless its label is allowed: `--allow "Test timed out"`.
+- The run of one browser test file ends as soon as every expected label is red, so later reds are not listed.
+- An xpcshell file ends at its first failing assertion. Expect only that one.
+
+## 3. Keep a control
+
+Declare a control only when its guard protects one of these, and say which:
+
+- a security or privacy boundary
+- people's data against loss or corruption
+- a regression that came back or reached people
+
+If you are unsure, do not declare it. The project's own instructions come first.
+
+1. Put the diff into the project, such as `controls/feature-guard-broken.diff`. In it, replace the temporary path by the path of the file.
+2. Declare it. If `fireforge.json` sets `gate.controlsDir`, write `<id>.json` into that directory. Otherwise add the entry to `gate.controls`.
+
+   ```json
+   {
+     "id": "feature-guard-broken",
+     "diff": "controls/feature-guard-broken.diff",
+     "test": "browser/base/content/test/feature/browser_feature.js",
+     "assertions": ["the panel stays closed"]
+   }
+   ```
+
+3. Check it, commit, and run it once on the clean commit. That run is its proof, so no gate has to repeat it. Give it the declared diff, test and labels, and no other options.
+
+   ```bash
+   npx fireforge check --only controls
+   npx fireforge test <test-path> --control controls/feature-guard-broken.diff --expect "the panel stays closed"
+   ```
+
+## 4. When a kept control runs again
+
+- `fireforge gate` runs no controls, except those an acceptance names as evidence. It refuses a commit on which the diff of a declared control does not apply. Then write the diff again.
+- `fireforge gate --deep` runs every control that is owed: one without a proof, or one whose diff, declaration, test or code changed after it.
+- `fireforge gate --lane control:owed` runs the owed ones as feedback.

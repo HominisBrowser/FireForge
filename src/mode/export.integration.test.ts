@@ -41,7 +41,7 @@ describe('export in source mode', () => {
     await exportChanges(project, { out: join(dir(), 'second') });
     await exportChanges(project, { out: join(dir(), 'second') });
     expect((await readdir(dir())).filter((name) => name.includes('fireforge-tmp'))).toEqual([]);
-  }, 60_000);
+  });
 });
 
 describe('export over a queue that holds a file named like a patch to come', () => {
@@ -63,7 +63,7 @@ describe('export over a queue that holds a file named like a patch to come', () 
       exitCode: ExitCode.INVALID_ARGUMENT,
     });
     expect(await readFile(join(out, coming[0] ?? ''), 'utf8')).toBe('mine\n');
-  }, 60_000);
+  });
 });
 
 describe('replaceDirectory', () => {

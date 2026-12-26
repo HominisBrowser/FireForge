@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Workspace } from '../engine/workspace.js';
 import type { Project } from '../project/project.js';
+import { waitUntil } from '../testing/wait.js';
 import { type SpareRun, withSparePool, withSpares } from './gateSpares.js';
 
 const state = vi.hoisted(() => ({
@@ -97,18 +98,15 @@ describe('gateSpares hot-join and cross-phase pool', () => {
       return 'done';
     });
 
-    await vi.waitFor(() => {
-      expect(events).toEqual(['body-start:0']);
-      expect(state.maxConcurrentPrepares).toBe(2);
-    });
+    await waitUntil(
+      () => events.length > 0 && state.maxConcurrentPrepares === 2,
+      'the body and both preparations'
+    );
+    expect(events).toEqual(['body-start:0']);
     g3.resolve();
-    await vi.waitFor(() => {
-      expect(events).toContain('joined:w3');
-    });
+    await waitUntil(() => events.includes('joined:w3'), 'the spare "w3"');
     g2.resolve();
-    await vi.waitFor(() => {
-      expect(events).toContain('joined:w2');
-    });
+    await waitUntil(() => events.includes('joined:w2'), 'the spare "w2"');
     finishBody.resolve();
     expect(await run).toBe('done');
     expect(state.released.sort()).toEqual(['w2', 'w3']);
@@ -141,9 +139,8 @@ describe('gateSpares hot-join and cross-phase pool', () => {
 
     g2.resolve();
     g3.resolve();
-    await vi.waitFor(() => {
-      expect(seenPhase1.sort()).toEqual(['w2', 'w3']);
-    });
+    await waitUntil(() => seenPhase1.length >= 2, 'both spares');
+    expect(seenPhase1.sort()).toEqual(['w2', 'w3']);
     phase1Done.resolve();
     await run;
 
@@ -173,13 +170,10 @@ describe('gateSpares hot-join and cross-phase pool', () => {
       await finishBody.promise;
     });
 
-    await vi.waitFor(() => {
-      expect(waitingAtStart).toBe(true);
-    });
+    await waitUntil(() => waitingAtStart, 'the start of the body');
     g2.resolve();
-    await vi.waitFor(() => {
-      expect(joined).toEqual(['w2']);
-    });
+    await waitUntil(() => joined.length > 0, 'the spare');
+    expect(joined).toEqual(['w2']);
     finishBody.resolve();
     await run;
   });

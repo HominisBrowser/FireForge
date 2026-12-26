@@ -32,7 +32,7 @@ import {
   textContent,
 } from '../project/changes.js';
 import type { PatchProject } from '../project/project.js';
-import { statesIn, type TreeState } from './apply.js';
+import { DOES_NOT_APPLY_HINT, statesIn, type TreeState } from './apply.js';
 import {
   classifyEngine,
   engineStates,
@@ -191,7 +191,7 @@ function requireApplies(projection: Projection): void {
     `The patch queue does not apply to the engine from ${failure.patch} on: ${failure.message}`,
     {
       exitCode: ExitCode.PATCH_ERROR,
-      hint: 'Run "fireforge import" to see the conflict and resolve it, or "fireforge rebase" after a pin change.',
+      hint: DOES_NOT_APPLY_HINT,
     }
   );
 }
@@ -201,13 +201,12 @@ function requireApplies(projection: Projection): void {
  * per path it changes. Content is read from the engine's object store.
  *
  * @param project - A patch-mode project with an engine
- * @param draft - A queue to judge instead of the stored one (see `queueOfDraft`)
  * @throws `queue-does-not-apply` (exit code 6) when the queue does not replay onto the engine's HEAD
  */
-export async function queueChanges(project: PatchProject, draft?: Queue): Promise<ChangeSet> {
+export async function queueChanges(project: PatchProject): Promise<ChangeSet> {
   const engine = project.paths.engine;
-  const queue = draft ?? (await loadQueue(project));
-  const projection = await projectQueue(project, queue, { cache: draft === undefined });
+  const queue = await loadQueue(project);
+  const projection = await projectQueue(project, queue);
   requireApplies(projection);
   const read = blobReader(engine);
   const sections = new Map<OwnedChange, string>();

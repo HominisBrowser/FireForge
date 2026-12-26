@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { chmod, mkdir, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useTempDir } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
@@ -97,7 +97,7 @@ function meetingPoint(count: number): { arrive(): Promise<void>; peak(): number 
       inside += 1;
       peak = Math.max(peak, inside);
       if (inside >= count) everyone();
-      await Promise.race([all, sleep(5_000, { unref: true })]);
+      await Promise.race([all, sleep(5_000)]);
       inside -= 1;
     },
     peak: () => peak,
@@ -364,6 +364,14 @@ describe('shared', () => {
     expect(meeting.peak()).toBe(3);
   });
 
+  it('lets in every shared taker that does not wait, however many come at once', async () => {
+    const takers = Array.from({ length: 8 }, () => tryAcquireLock(lockPath(), { mode: 'shared' }));
+    const taken = (await Promise.all(takers)).filter((lock) => lock !== undefined);
+    held.push(...taken);
+    expect(taken).toHaveLength(8);
+    expect(await tryAcquireLock(lockPath())).toBeUndefined();
+  });
+
   it('keeps an exclusive taker out until every shared holder is done', async () => {
     const events: string[] = [];
     const reader = await take({ mode: 'shared', info: { command: 'test' } });
@@ -481,6 +489,23 @@ describe('waiting', () => {
     expect((await readLockStatus(lockPath())).waiting).toBe(0);
   });
 
+  it('has the next in line look often, however long it has waited', async () => {
+    const first = await take();
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const queued = acquireLock(lockPath(), { waitMs: 60_000 });
+      // This test polls every 10 ms; every longer gap is one of the waiter.
+      const gaps = (): number[] =>
+        timers.mock.calls.map(([, ms]) => ms ?? 0).filter((ms) => ms > 10);
+      await until(() => Promise.resolve(gaps().length >= 6));
+      expect(Math.max(...gaps())).toBe(100);
+      await first.release();
+      held.push(await queued);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
   it('skips the ticket of a waiter that died, and removes it', async () => {
     const first = await take();
     await mkdir(join(lockPath(), 'waiters'), { recursive: true });
@@ -517,11 +542,11 @@ describe('waiting', () => {
     await until(() => waiting(1));
     await expect(acquireLock(lockPath(), { waitMs: 200, label: 'engine' })).rejects.toMatchObject({
       message: expect.stringMatching(
-        /1 ahead of you in a queue of 2 \(granted in arrival order\)\.$/
+        /1 ahead of you in a queue of 2 \(landing gates first, then in arrival order\)\.$/
       ) as string,
     });
     await ahead;
-  }, 10_000);
+  });
 
   it('grants a high-priority waiter ahead of normal waiters already in line', async () => {
     const holder = await take({ info: { command: 'build' } });
@@ -542,7 +567,7 @@ describe('waiting', () => {
     await holder.release();
     await Promise.all([normal, high]);
     expect(order).toEqual(['high', 'normal']);
-  }, 10_000);
+  });
 });
 
 describe('readLockStatus', () => {
@@ -582,5 +607,14 @@ describe('interrupts', () => {
     await runShutdown('SIGTERM');
     expect((await readLockStatus(lockPath())).holders).toEqual([]);
     expect((await readLockStatus(shared.path)).holders).toEqual([]);
+  });
+
+  it('waits for a release that has begun', async () => {
+    const lock = await take();
+    let released = false;
+    const releasing = lock.release().then(() => (released = true));
+    await runShutdown('SIGTERM');
+    expect(released).toBe(true);
+    await releasing;
   });
 });

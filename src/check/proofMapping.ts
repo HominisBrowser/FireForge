@@ -1,18 +1,33 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * Where a project's checkout files land in the engine: the source root and
- * each component's directory, as `furnace.json` maps them. A control's proof
- * and the tests a change affects both read paths through it.
+ * each component's directory, as `furnace.json` maps them, and which of the
+ * files a tree holds there are test manifests. A control's proof and the
+ * tests a change affects both read paths through it.
  */
 import { basename, relative } from 'node:path';
 
-import { ftlDir } from '../furnace/config.js';
+import { engineDirectory, ftlDir } from '../furnace/config.js';
+import { listTree, readBlobs } from '../git/objects.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { isRecord, parseJson } from '../kernel/json.js';
+import { mozBuildTestManifests } from '../mozbuild/mozbuild.js';
 import type { Project } from '../project/project.js';
+import { DEPLOYMENT_EDITED } from '../test/controlDiff.js';
+import { MANIFEST_FILE } from '../test/plan.js';
+import { isManifestName } from './testDirectory.js';
 
 /** A path with forward slashes and no leading `./`. */
 export const posix = (path: string): string => toPosixPath(path).replace(/^\.\//, '');
+
+/**
+ * A path of the project as its repository names it.
+ *
+ * @param prefix - The project directory inside the repository; empty when it is the top
+ * @param path - The project-relative path
+ */
+export const repositoryPath = (prefix: string, path: string): string =>
+  prefix === '' ? posix(path) : `${prefix}/${posix(path)}`;
 
 /** A directory of the checkout that stands for an engine directory, and where it lands. */
 export interface Root {
@@ -21,9 +36,6 @@ export interface Root {
   /** The engine directory its files land in; empty for the source root. */
   engine: string;
 }
-
-/** Registration files a component deployment edits in the engine, by file name. */
-const DEPLOYMENT_EDITED = new Set(['jar.mn', 'customElements.js']);
 
 /** Where a tree's checkout files land in the engine. */
 export interface Mapping {
@@ -96,13 +108,13 @@ export function mappingOf(project: Project, text: string | undefined): Mapping |
       const engine = isRecord(entry) ? entry[key] : undefined;
       // An entry that does not say where it deploys could deploy anywhere.
       if (typeof engine !== 'string') return undefined;
-      roots.push({ directory: `${components}/${kind}/${name}`, engine: posix(engine) });
+      roots.push({ directory: `${components}/${kind}/${name}`, engine: engineDirectory(engine) });
     }
   }
   const fluent = document['ftlBasePath'];
   return {
     roots,
-    fluent: posix(ftlDir(typeof fluent === 'string' ? { ftlBasePath: fluent } : {})),
+    fluent: ftlDir(typeof fluent === 'string' ? { ftlBasePath: fluent } : {}),
   };
 }
 
@@ -117,3 +129,45 @@ export function heldAt(root: Root, engine: string): string | undefined {
 /** The repository paths an engine file is held at, one per root it lands under. */
 export const filesAt = (roots: readonly Root[], engine: string): string[] =>
   roots.flatMap((root) => heldAt(root, engine) ?? []);
+
+/** The engine path of a repository path under a root. */
+export const engineOf = (root: Root, path: string): string => {
+  const rest = path.slice(root.directory.length + 1);
+  return root.engine === '' ? rest : `${root.engine}/${rest}`;
+};
+
+/**
+ * The files a tree holds below the roots, and which of them are test
+ * manifests. The test planner's rule (`plan.ts`) decides: a name that says so,
+ * or a `moz.build` in the directory or above that lists the file (`eval.toml`).
+ *
+ * @param repository - The repository's top directory
+ * @param tree - The tree read
+ * @param roots - The roots of the checkout, their directories as repository paths
+ */
+export async function heldFiles(
+  repository: string,
+  tree: string,
+  roots: readonly Root[]
+): Promise<{ files: Set<string>; manifests: Set<string> }> {
+  const entries = await listTree(repository, tree, { paths: roots.map((root) => root.directory) });
+  const files = entries.filter((entry) => entry.type === 'blob').map((entry) => entry.path);
+  const possible = files.filter((path) => MANIFEST_FILE.test(path));
+  // While every name says that the file is one, no moz.build is read.
+  const open = !possible.every((path) => isManifestName(path));
+  const builds = entries.filter(({ path }) => open && basename(path) === 'moz.build');
+  const oids = builds.map((build) => build.oid);
+  const texts = await readBlobs(repository, oids);
+  const listed = new Set<string>();
+  for (const { path: build, oid } of builds) {
+    const root = roots.find((one) => build.startsWith(`${one.directory}/`));
+    if (root === undefined) continue;
+    const engine = engineOf(root, build);
+    const below = engine.slice(0, -'moz.build'.length);
+    for (const { path } of mozBuildTestManifests(engine, texts.get(oid)?.toString('utf8') ?? '')) {
+      if (path.startsWith(below)) for (const held of filesAt(roots, path)) listed.add(held);
+    }
+  }
+  const manifests = possible.filter((path) => isManifestName(path) || listed.has(path));
+  return { files: new Set(files), manifests: new Set(manifests) };
+}

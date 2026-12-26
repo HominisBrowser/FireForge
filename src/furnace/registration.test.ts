@@ -25,7 +25,7 @@ describe('planJar', () => {
     const wanted = ['moz-chip.mjs', 'moz-chip.css'].map((file) =>
       elementJarEntry('widgets/moz-chip', file)
     );
-    const rows = lines(planJar(JAR, wanted, ['widgets/moz-chip']));
+    const rows = lines(planJar(JAR, wanted, []));
     const at = (needle: string): number => rows.findIndex((row) => row.includes(needle));
     expect(at('moz-card.mjs')).toBeLessThan(at('moz-chip.css'));
     expect(at('moz-chip.css')).toBeLessThan(at('moz-chip.mjs'));
@@ -39,8 +39,8 @@ describe('planJar', () => {
     const wanted = ['moz-card.css', 'moz-card.mjs'].map((file) =>
       elementJarEntry('widgets/moz-card', file)
     );
-    const once = planJar(JAR, wanted, ['widgets/moz-card']);
-    expect(planJar(once, wanted, ['widgets/moz-card'])).toBe(once);
+    const once = planJar(JAR, wanted, []);
+    expect(planJar(once, wanted, [])).toBe(once);
     expect(lines(once).filter((row) => row.includes('moz-card.css'))).toHaveLength(1);
     expect(lines(once).filter((row) => row.includes('moz-card.mjs'))).toHaveLength(1);
 
@@ -66,38 +66,41 @@ describe('planJar', () => {
       elementJarEntry('widgets/moz-hominis-bookmarks', 'moz-hominis-bookmarks-add.mjs'),
       elementJarEntry('widgets/moz-hominis-peek', 'moz-hominis-peek.css'),
     ];
-    const ownedDirs = [
-      'widgets/moz-hominis-checkbox',
-      'widgets/moz-hominis-workspace-switcher',
-      'widgets/moz-hominis-bookmarks',
-      'widgets/moz-hominis-peek',
-    ];
-    const incremental = planJar(
-      planJar(unsortedBase, firstBatch, ownedDirs),
-      secondBatch,
-      ownedDirs
-    );
-    const fresh = planJar(unsortedBase, secondBatch, ownedDirs);
+    const incremental = planJar(planJar(unsortedBase, firstBatch, []), secondBatch, []);
+    const fresh = planJar(unsortedBase, secondBatch, []);
     expect(incremental).toBe(fresh);
   });
 
-  it('drops owned lines that are not wanted and leaves everything else, prefix names included', () => {
+  it('drops the lines of files that are gone and leaves every other line of their directory', () => {
     const text = planJar(
       JAR,
-      [elementJarEntry('widgets/moz-card', 'moz-card.mjs')],
-      ['widgets/moz-card', 'widgets/moz-gone']
+      [elementJarEntry('widgets/moz-toggle', 'moz-toggle-extra.mjs')],
+      [elementJarEntry('widgets/moz-card', 'moz-card.css')]
     );
     expect(text).not.toContain('moz-card.css');
     expect(text).toContain('moz-card.mjs');
     expect(text).toContain('moz-toggle.mjs');
+    expect(text).toContain('moz-toggle-extra.mjs');
     expect(text).toContain('findbar.js');
+  });
+
+  it('leaves a line that packages a component’s file under another name', () => {
+    const other = '   content/global/skin/moz-card.css    (widgets/moz-card/moz-card.css)\n';
+    const jar = `${JAR}${other}`;
+    const card = [elementJarEntry('widgets/moz-card', 'moz-card.css')];
+    const own = 'content/global/elements/moz-card.css';
+    for (const text of [planJar(jar, card, []), planJar(jar, card, card)]) {
+      expect(text).toContain(other);
+      expect(text).toContain(own);
+    }
+    expect(planJar(jar, [], card)).toBe(jar.replace(/.*elements\/moz-card\.css.*\n/, ''));
   });
 
   it('refuses a target upstream registers with another source', () => {
     const clash = [
       { target: 'content/global/elements/moz-toggle.mjs', source: 'widgets/x/moz-toggle.mjs' },
     ];
-    expect(() => planJar(JAR, clash, ['widgets/x'])).toThrow(/different source/);
+    expect(() => planJar(JAR, clash, [])).toThrow(/different source/);
   });
 
   it('names the wanted lines a manifest lacks', () => {
@@ -174,6 +177,58 @@ describe('unregisterElement', () => {
     parses(text);
     expect(text).not.toContain('moz-toggle');
     expect(text).toContain('"moz-card"');
+  });
+
+  it('puts an element that was moved out of a subscript list back where the file beneath has it', () => {
+    const back = (beneath: string, ...tags: string[]): string =>
+      tags.reduce(
+        (text, tag) => unregisterElement(text, tag, beneath),
+        tags.reduce((text, tag) => registerElement(text, tag, 'ACME'), beneath)
+      );
+    const all = ['findbar', 'menulist', 'named-deck'];
+    for (const tag of all) expect(back(ELEMENTS, tag)).toBe(ELEMENTS);
+    expect(back(ELEMENTS, ...all)).toBe(ELEMENTS);
+    expect(back(ELEMENTS, ...all.toReversed())).toBe(ELEMENTS);
+    // A list on one line gets its entries back in their order, if not each blank.
+    const inline = ELEMENTS.replace(
+      /of \[\n\s*(.*),\n\s*(.*),\n\s*(.*),\n\s*\]/,
+      'of [$1, $2, $3]'
+    );
+    expect(inline).toContain('of [["findbar"');
+    const again = back(inline, ...all);
+    parses(again);
+    expect(again.replaceAll(/\s+/g, ' ')).toBe(inline.replaceAll(/\s+/g, ' '));
+  });
+
+  it('separates an entry it puts back from its neighbours, whichever of them ends without a comma', () => {
+    const [first, moved, last] = ['["a", "a.js"]', '["b", "b.js"]', '["c", "c.js"]'];
+    const file = (list: string, modules = ''): string =>
+      `for (let [t, s] of [${list}]) {}\n` +
+      `document.addEventListener("DOMContentLoaded", () => { for (let [t, s] of [${modules}]) {} });\n`;
+    const back = (list: string, beneath: string): string => {
+      const text = unregisterElement(file(list, '["b", "b.mjs"]'), 'b', file(beneath));
+      parses(text);
+      return text;
+    };
+    const tags = (text: string): string[] => elementEntries(text).map((entry) => entry.tag);
+    // The entry was the last one, and the engine has another behind its place.
+    expect(tags(back(`\n${first},\n${last},\n`, `\n${first},\n${moved}\n`))).toEqual([
+      'a',
+      'b',
+      'c',
+    ]);
+    expect(tags(back(`\n${last}\n`, `\n${moved} // last\n`))).toEqual(['b', 'c']);
+    // The entry before it is the engine's last one.
+    expect(tags(back(first, `${first}, ${moved}`))).toEqual(['a', 'b']);
+    expect(tags(back(`\n${first}\n`, `\n${first},\n${moved},\n`))).toEqual(['a', 'b']);
+    expect(tags(back(`${first}, ${last}`, `${first}, ${moved}`))).toEqual(['a', 'b', 'c']);
+    // A last entry gets no comma that the file beneath does not have.
+    expect(back(`\n${first}\n`, `\n${first},\n${moved}\n`)).toBe(file(`\n${first},\n${moved}\n`));
+  });
+
+  it('leaves an entry the file beneath has in the same list', () => {
+    expect(unregisterElement(ELEMENTS, 'moz-card', ELEMENTS)).toBe(ELEMENTS);
+    expect(unregisterElement(ELEMENTS, 'menulist', ELEMENTS)).toBe(ELEMENTS);
   });
 
   it('leaves a file without the tag alone, and never touches a same-named literal outside a list', () => {

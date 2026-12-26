@@ -3,12 +3,12 @@
  * Projects, pristine repositories and workspaces over the synthetic Firefox
  * tree, for tests that build, run or lease an engine with the stand-in `mach`.
  */
-import { rmSync } from 'node:fs';
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, type FileHandle, mkdir, open, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { afterEach, beforeEach, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, vi } from 'vitest';
 
+import { type FirefoxPin, pinKey } from '../engine/pin.js';
 import { type Workspace, workspaceAt } from '../engine/workspace.js';
 import { exists } from '../kernel/fs.js';
 import { configureLog, type LogConfig } from '../kernel/log.js';
@@ -22,12 +22,24 @@ import {
 import { MINIMAL_CONFIG, TEST_PIN, TEST_PIN_KEY } from './config.js';
 import { writeSyntheticFirefox } from './firefox.js';
 import { git, initRepo } from './git.js';
-import { type FileTree, makeTempDir, removeTempDir, writeTree } from './temp.js';
+import { type FileTree, makeTempDir, makeTemplateDir, removeTempDir, writeTree } from './temp.js';
+
+/**
+ * Lets the durable writes of a test file return without waiting for the
+ * disk. No test cuts the power, so none can tell, and a gate makes hundreds
+ * of them. The kernel's own tests flush for real.
+ */
+async function skipFlushes(): Promise<void> {
+  const handle = await open(process.execPath, 'r');
+  (Object.getPrototypeOf(handle) as FileHandle).sync = () => Promise.resolve();
+  await handle.close();
+}
 
 /**
  * Keeps the stand-in `mach` of the enclosing tests away from the host: its
- * state directory is a temporary one instead of `~/.mozbuild`, and what it
- * prints is collected instead of written to the test run's stderr.
+ * state directory is a temporary one instead of `~/.mozbuild`, what it
+ * prints is collected instead of written to the test run's stderr, and no
+ * write waits for the disk.
  *
  * @returns A getter for the diagnostics logged during the current test
  */
@@ -35,6 +47,7 @@ export function useMachSandbox(): () => string {
   let state = '';
   let logged = '';
   let previous: LogConfig = {};
+  beforeAll(skipFlushes);
   beforeEach(async () => {
     state = await makeTempDir('fireforge-mozbuild-');
     vi.stubEnv('MOZBUILD_STATE_PATH', state);
@@ -93,25 +106,22 @@ export async function makeEngineProject(
   return loadProject(root, { FIREFORGE_HOME: join(directory, 'home') });
 }
 
-let defaultPristineTemplate: Promise<{ repo: string; commit: string }> | undefined;
+/** The trees pristine repositories are cloned from, by the files added to them. */
+const pristineTrees = new Map<string, Promise<{ tree: string; commit: string }>>();
 
-function getDefaultPristineTemplate(): Promise<{ repo: string; commit: string }> {
-  if (defaultPristineTemplate !== undefined) return defaultPristineTemplate;
-  defaultPristineTemplate = (async () => {
-    const root = await makeTempDir('fireforge-pristine-tpl-');
-    process.once('exit', () => {
-      rmSync(root, { recursive: true, force: true });
-    });
-    const tree = join(root, 'tree');
-    const repo = join(root, 'bare');
-    await writeSyntheticFirefox(tree, { '.mach-state/binary-name': 'testbrowser' });
+/** The synthetic tree with `extra` as a repository, built once for all tests of a file that ask for the same one. */
+function pristineTree(extra: FileTree): Promise<{ tree: string; commit: string }> {
+  const key = JSON.stringify(extra);
+  const build = async (): Promise<{ tree: string; commit: string }> => {
+    const tree = await makeTemplateDir();
+    await writeSyntheticFirefox(tree, { '.mach-state/binary-name': 'testbrowser', ...extra });
+    // The stand-in's state is part of the checkout here, so every workspace's mach has its binary name.
     await writeFile(join(tree, '.gitignore'), 'obj-*/\nmozconfig\n.mach-state/commands.jsonl\n');
-    const commit = await initRepo(tree);
-    await git(root, ['clone', '--quiet', '--bare', tree, repo]);
-    await removeTempDir(tree);
-    return { repo, commit };
-  })();
-  return defaultPristineTemplate;
+    return { tree, commit: await initRepo(tree) };
+  };
+  const found = pristineTrees.get(key) ?? build();
+  pristineTrees.set(key, found);
+  return found;
 }
 
 let defaultEngineTemplate: Promise<string> | undefined;
@@ -119,16 +129,19 @@ let defaultEngineTemplate: Promise<string> | undefined;
 function getDefaultEngineTemplate(): Promise<string> {
   if (defaultEngineTemplate !== undefined) return defaultEngineTemplate;
   defaultEngineTemplate = (async () => {
-    const dir = await makeTempDir('fireforge-engine-tpl-');
-    process.once('exit', () => {
-      rmSync(dir, { recursive: true, force: true });
-    });
+    const dir = await makeTemplateDir();
     await writeSyntheticFirefox(dir, { '.mach-state/binary-name': 'testbrowser' });
     await initRepo(dir);
     return dir;
   })();
   return defaultEngineTemplate;
 }
+
+/** What an import records about an archive that matched its published digest. */
+const IMPORTED = { sha256: '0'.repeat(64), verification: 'published' };
+
+/** What names a pristine repository. */
+type SeededPin = Pick<FirefoxPin, 'version' | 'product' | 'candidate'>;
 
 /**
  * Creates the pristine repository of {@link TEST_PIN} on a host, the way an
@@ -138,28 +151,10 @@ function getDefaultEngineTemplate(): Promise<string> {
 export async function seedPristine(
   host: HostPaths,
   extra: FileTree = {},
-  pin: { version: string; product: string } = TEST_PIN
+  pin: SeededPin = TEST_PIN
 ): Promise<string> {
-  const repo = join(host.pristine, `${pin.product}-${pin.version}`);
-  if (Object.keys(extra).length === 0) {
-    const template = await getDefaultPristineTemplate();
-    if (!(await exists(repo))) {
-      await mkdir(dirname(repo), { recursive: true });
-      await cp(template.repo, repo, { recursive: true });
-      await writeFile(
-        join(repo, 'fireforge-pin.json'),
-        JSON.stringify({ firefox: pin, commit: template.commit })
-      );
-    }
-    return template.commit;
-  }
-  const tree = `${repo}.tree`;
-  await writeSyntheticFirefox(tree, { '.mach-state/binary-name': 'testbrowser', ...extra });
-  // The stand-in's state is part of the checkout here, so every workspace's mach has its binary name.
-  await writeFile(join(tree, '.gitignore'), 'obj-*/\nmozconfig\n.mach-state/commands.jsonl\n');
-  const commit = await initRepo(tree);
+  const { tree, commit } = await pristineTree(extra);
   await storePristine(host, pin, tree, commit);
-  await removeTempDir(tree);
   return commit;
 }
 
@@ -174,15 +169,19 @@ export async function seedPristine(
  */
 export async function storePristine(
   host: HostPaths,
-  pin: { version: string; product: string },
+  pin: SeededPin,
   source: string,
   commit: string
 ): Promise<void> {
-  const repo = join(host.pristine, `${pin.product}-${pin.version}`);
+  const repo = join(host.pristine, pinKey(pin));
   if (await exists(repo)) return;
   await mkdir(dirname(repo), { recursive: true });
-  await git(dirname(repo), ['clone', '--quiet', '--bare', source, repo]);
-  await writeFile(join(repo, 'fireforge-pin.json'), JSON.stringify({ firefox: pin, commit }));
+  // Copied, not linked: a test that damages an object of its repository leaves the source whole.
+  await git(dirname(repo), ['clone', '--quiet', '--bare', '--no-hardlinks', source, repo]);
+  await writeFile(
+    join(repo, 'fireforge-pin.json'),
+    JSON.stringify({ firefox: pin, commit, archive: IMPORTED })
+  );
 }
 
 /**

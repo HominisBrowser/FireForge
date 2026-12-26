@@ -337,11 +337,15 @@ export function signalIfAlive(
 export interface IdentityTermination {
   /** Processes a fresh snapshot showed with their recorded birth, which received SIGTERM. */
   signalled: ProcessIdentity[];
+  /** Signalled processes that were still alive after the grace, which received SIGKILL. */
+  killed: ProcessIdentity[];
   /** Signalled processes still alive with their birth afterwards; all of them when the table could not be read. */
   survivors: ProcessIdentity[];
 }
 
 const TERMINATION_POLL_MS = 100;
+/** How long the end is looked for that often; a longer grace is then polled once a second. */
+const PROMPT_END_MS = 5_000;
 const KILL_SETTLE_DELAY_MS = 300;
 
 /**
@@ -356,22 +360,26 @@ export async function terminateByIdentity(
   targets: readonly ProcessIdentity[],
   graceMs: number
 ): Promise<IdentityTermination> {
-  if (targets.length === 0) return { signalled: [], survivors: [] };
+  if (targets.length === 0) return { signalled: [], killed: [], survivors: [] };
   const first = await snapshotProcesses();
-  if (first === undefined) return { signalled: [], survivors: [...targets] };
+  if (first === undefined) return { signalled: [], killed: [], survivors: [...targets] };
   const signalled = targets.filter((target) => signalIfAlive(first, target, 'SIGTERM'));
   const aliveIn = (snapshot: ProcessSnapshot | undefined): ProcessIdentity[] =>
     snapshot === undefined ? [...signalled] : signalled.filter((t) => isAliveIn(snapshot, t));
   let current: ProcessSnapshot | undefined = first;
-  for (const deadline = Date.now() + graceMs; Date.now() < deadline;) {
-    await sleep(TERMINATION_POLL_MS);
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < graceMs) {
+    await sleep(Date.now() - startedAt < PROMPT_END_MS ? TERMINATION_POLL_MS : 1_000);
     current = await snapshotProcesses();
-    if (aliveIn(current).length === 0) return { signalled, survivors: [] };
+    if (aliveIn(current).length === 0) return { signalled, killed: [], survivors: [] };
   }
+  const killed: ProcessIdentity[] = [];
   if (current !== undefined) {
-    for (const target of aliveIn(current)) signalIfAlive(current, target, 'SIGKILL');
+    for (const target of aliveIn(current)) {
+      if (signalIfAlive(current, target, 'SIGKILL')) killed.push(target);
+    }
     await sleep(KILL_SETTLE_DELAY_MS);
     current = await snapshotProcesses();
   }
-  return { signalled, survivors: aliveIn(current) };
+  return { signalled, killed, survivors: aliveIn(current) };
 }

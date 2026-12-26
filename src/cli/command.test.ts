@@ -5,7 +5,6 @@ import { describe, expect, expectTypeOf, it } from 'vitest';
 
 import {
   arg,
-  confirmOptions,
   defineCommand,
   kebabCase,
   lockOptions,
@@ -35,8 +34,8 @@ const build = defineCommand({
     name: opt.string('Build name', { required: true }),
     out: opt.path('Output directory'),
     only: opt.list('Steps to run'),
+    yes: opt.flag('Proceed without asking', { short: 'y' }),
     ...lockOptions,
-    ...confirmOptions,
   },
   constraints: {
     exclusive: [['ui', 'full']],

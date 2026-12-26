@@ -4,15 +4,9 @@
  * arrival order. A workspace lease is one lock per workspace, and a command
  * may be able to use several of them, so the order cannot live in any one of
  * those locks: it lives here, as one ticket per waiter in a directory of the
- * host's `locks/`.
- *
- * A ticket's name starts with the time its command began to wait, so every
- * reader sorts the line the same way. A waiter rewrites its ticket while it
- * waits. A ticket whose process is gone is removed; one that has merely
- * stopped being rewritten (a stopped process) is skipped, since its owner
- * may resume. A waiter that was stopped keeps its place: the others pass it
- * while it does not run, and from the moment it rewrites its ticket again
- * it stands before everyone who arrived after it.
+ * host's `locks/` ({@link readTickets}). A waiter that was stopped keeps its
+ * place: the others pass it while it does not run, and from the moment it
+ * rewrites its ticket again it stands before everyone who arrived after it.
  *
  * Reading the line, deciding by it and trying for a workspace are one step
  * that one command at a time takes ({@link withQueueTurn}), and a command
@@ -27,14 +21,13 @@
  */
 import { join } from 'node:path';
 
-import { FireForgeError, toError } from '../kernel/errors.js';
-import { listDir, pathInfo, readTextIfExists, remove, writeFile } from '../kernel/fs.js';
-import { randomId } from '../kernel/hash.js';
-import { parseJson } from '../kernel/json.js';
+import { FireForgeError } from '../kernel/errors.js';
+import { listDir } from '../kernel/fs.js';
 import { acquireLock, type HeldLock } from '../kernel/lock.js';
 import { verbose } from '../kernel/log.js';
-import { isIdentityAlive, ownIdentity } from '../kernel/process/identity.js';
+import { ownIdentity } from '../kernel/process/identity.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { type HeldTicket, readTickets, takeTicket } from '../kernel/tickets.js';
 import type { HostPaths } from '../project/project.js';
 
 /** What a waiter asks for: any workspace it can build in, or only the source. */
@@ -76,20 +69,6 @@ export interface QueuedWaiter extends PoolWaiter {
   pin: string;
 }
 
-/** A waiter's own place in the line. */
-export interface QueueTicket {
-  readonly ticket: string;
-  /** Keeps the ticket fresh; call it on every poll. */
-  heartbeat(): Promise<void>;
-  /** Leaves the line. */
-  leave(): Promise<void>;
-}
-
-const HEARTBEAT_MS = 5_000;
-/** A ticket not rewritten for this long is skipped: six heartbeats of slack for a loaded host. */
-const STALE_MS = 30_000;
-const TICKET = /^(\d+)-(\d+)-/;
-
 const QUEUE_PREFIX = 'pool-queue-';
 const TURN_PREFIX = 'pool-turn-';
 /** How long a command waits for its turn at the line, which others hold for a few file operations. */
@@ -97,23 +76,6 @@ const TURN_WAIT_MS = 15_000;
 
 const queueDir = (host: Pick<HostPaths, 'locks'>, pin: string): string =>
   join(host.locks, `${QUEUE_PREFIX}${pin}`);
-
-/** Arrival order: the time the wait began, then the name, so every reader agrees. */
-function compareTickets(a: string, b: string): number {
-  const [startA, startB] = [Number(TICKET.exec(a)?.[1]), Number(TICKET.exec(b)?.[1])];
-  if (startA !== startB) return startA - startB;
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/**
- * Whether ticket `a` arrived before ticket `b`.
- *
- * @param a - A ticket name
- * @param b - Another
- */
-export function arrivedBefore(a: string, b: string): boolean {
-  return compareTickets(a, b) < 0;
-}
 
 /**
  * The live waiters for a workspace of a Firefox, in arrival order. Tickets
@@ -128,27 +90,10 @@ export async function readPoolQueue(
   pin: string,
   own?: string
 ): Promise<QueuedWaiter[]> {
-  const dir = queueDir(host, pin);
-  const now = Date.now();
-  const live: QueuedWaiter[] = [];
-  const entries = await listDir(dir).catch(() => []);
-  for (const { name } of entries) {
-    if (!TICKET.test(name)) continue;
-    const path = join(dir, name);
-    try {
-      const text = await readTextIfExists(path);
-      const modified = (await pathInfo(path))?.mtimeMs;
-      if (text === undefined || modified === undefined) continue;
-      const record = WaiterRecord.validate(parseJson(text));
-      if (!record.ok) continue;
-      if (name === own) live.push({ ...record.value, ticket: name, pin });
-      else if (!isIdentityAlive(record.value)) await remove(path);
-      else if (now - modified <= STALE_MS) live.push({ ...record.value, ticket: name, pin });
-    } catch {
-      // The ticket left the line between the listing and this read.
-    }
-  }
-  return live.sort((a, b) => compareTickets(a.ticket, b.ticket));
+  return (await readTickets(queueDir(host, pin), own)).flatMap(({ name, record }) => {
+    const waiter = WaiterRecord.validate(record);
+    return waiter.ok ? [{ ...waiter.value, ticket: name, pin }] : [];
+  });
 }
 
 /**
@@ -213,10 +158,8 @@ export async function joinPoolQueue(
   host: Pick<HostPaths, 'locks'>,
   pin: string,
   waiter: Omit<PoolWaiter, 'pid' | 'start' | 'since'> & { startedAt: number }
-): Promise<QueueTicket | undefined> {
+): Promise<HeldTicket | undefined> {
   const { startedAt, ...asked } = waiter;
-  const ticket = `${startedAt}-${process.pid}-${randomId()}`;
-  const path = join(queueDir(host, pin), ticket);
   const identity = await ownIdentity();
   const record: PoolWaiter = {
     pid: process.pid,
@@ -224,25 +167,5 @@ export async function joinPoolQueue(
     ...asked,
     since: new Date(startedAt).toISOString(),
   };
-  const write = (): Promise<void> => writeFile(path, JSON.stringify(record), { durable: false });
-  try {
-    await write();
-  } catch (error: unknown) {
-    verbose(`Could not join the line for a workspace of ${pin}: ${toError(error).message}`);
-    return undefined;
-  }
-  let lastBeat = Date.now();
-  return {
-    ticket,
-    async heartbeat() {
-      if (Date.now() - lastBeat < HEARTBEAT_MS) return;
-      lastBeat = Date.now();
-      // A rewrite, not a touch: it also recreates a ticket removed while this
-      // process was stopped long enough to look dead.
-      await write().catch(() => undefined);
-    },
-    async leave() {
-      await remove(path).catch(() => undefined);
-    },
-  };
+  return takeTicket(queueDir(host, pin), startedAt, record);
 }

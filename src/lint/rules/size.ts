@@ -91,6 +91,15 @@ export function codeLines(path: string, text: string): { code: boolean[]; parsed
   };
 }
 
+/** The code lines of each change's content, which three rules count. */
+const codeByChange = new WeakMap<OwnedChange, ReturnType<typeof codeLines>>();
+
+function codeOf(change: OwnedChange, text: string): ReturnType<typeof codeLines> {
+  const known = codeByChange.get(change) ?? codeLines(change.path, text);
+  codeByChange.set(change, known);
+  return known;
+}
+
 const fileTooLarge: Rule = {
   id: 'file-too-large',
   severity: 'warning',
@@ -103,7 +112,7 @@ const fileTooLarge: Rule = {
       let count = lines(file.text).length;
       let unit = 'lines';
       if (byCode) {
-        const counted = codeLines(file.path, file.text);
+        const counted = codeOf(file.change, file.text);
         if (counted.parsed) {
           count = lines(file.text).filter((_, i) => counted.code[i] === true).length;
           unit = 'code lines';
@@ -207,7 +216,7 @@ function diffLineCount(diff: FileDiff | undefined): number {
 async function addedCodeLines(context: RuleContext, step: OwnedChange): Promise<number> {
   if (step.kind === 'delete' || step.binary) return 0;
   const text = textContent(await step.after());
-  const mask = text === undefined ? undefined : codeLines(step.path, text).code;
+  const mask = text === undefined ? undefined : codeOf(step, text).code;
   const added = await context.owned.added(step);
   return added.filter((entry) => (mask ? mask[entry.line - 1] === true : !blank(entry.text)))
     .length;
@@ -247,6 +256,18 @@ async function measureGroup(context: RuleContext, groupId: string): Promise<Grou
     files: counted.length,
     registrationFiles: steps.length - counted.length,
   };
+}
+
+/** The size of each group of a run, shared by the two rules that judge it. */
+const sizesByRun = new WeakMap<RuleContext, Map<string, Promise<GroupSize>>>();
+
+/** {@link measureGroup}, once per group and run. */
+function sizeOf(context: RuleContext, groupId: string): Promise<GroupSize> {
+  const sizes = sizesByRun.get(context) ?? new Map<string, Promise<GroupSize>>();
+  sizesByRun.set(context, sizes);
+  const size = sizes.get(groupId) ?? measureGroup(context, groupId);
+  sizes.set(groupId, size);
+  return size;
 }
 
 const SPLIT_ADVICE = 'Consider splitting it into smaller, focused groups.';
@@ -293,7 +314,7 @@ function patchSizeRule(id: 'large-patch-lines' | 'large-patch-files'): Rule {
       const drafts: Draft[] = [];
       for (const group of context.changes.groups) {
         if (group.sized === false) continue;
-        const size = await measureGroup(context, group.id);
+        const size = await sizeOf(context, group.id);
         const thresholds = patchSizeBands(size.tier, overrides?.[size.tier]);
         const key = { key: 'patchLint.patchSizeThresholds', advice: SPLIT_ADVICE };
         if (id === 'large-patch-files') {

@@ -11,14 +11,15 @@
  */
 import { join } from 'node:path';
 
-import { isAncestor, resolveRevision } from '../git/repo.js';
-import { git } from '../git/run.js';
+import { dirtyPaths } from '../git/dirty.js';
+import { countAhead, isAncestor, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { ensureDir, exists, move, readTextIfExists, remove, writeFile } from '../kernel/fs.js';
+import { ensureDir, exists, move, remove } from '../kernel/fs.js';
 import { COMMAND_WAIT_MS, PROGRESS_EVERY_MS, withLock } from '../kernel/lock.js';
-import { info } from '../kernel/log.js';
+import { info, warn } from '../kernel/log.js';
 import { startDetached } from '../kernel/process/detach.js';
 import {
+  type IdentityTermination,
   isProcessAlive,
   processHasExited,
   type ProcessIdentity,
@@ -32,22 +33,22 @@ import { type OwedControl, owedControls } from './controls.js';
 import { acceptanceState, type NotOwed } from './gateAccept.js';
 import { type DeepStatus, deepStatus } from './gateDeep.js';
 import { declaredEntries, deepEntryIds } from './gateEntries.js';
-import { dirtyPaths, type Head, headCommit } from './gateHead.js';
+import { type Head, headCommit } from './gateHead.js';
 import { type EntryState, entryStates, shortRun } from './gateLanes.js';
-import { markStanding, standingPasses } from './gatePasses.js';
+import { markStanding, redsSince, standingPasses } from './gatePasses.js';
 import { headScenes } from './gateScenes.js';
 import {
   type Acceptance,
   describeRunning,
   detachedLock,
-  detachedPidFile,
   type EndedRun,
   type FeedbackEnd,
   forgetDetached,
   type GateEntry,
-  parseDetachedPid,
+  type NamedDetached,
   queuedRuns,
   readAcceptances,
+  readDetached,
   readEndedRun,
   readFeedbackEnds,
   readResult,
@@ -55,6 +56,7 @@ import {
   readRunningGates,
   type RunningGate,
   VERIFIED_REF,
+  writeDetached,
 } from './record.js';
 import { gatesElsewhere, type WorktreeGate } from './worktrees.js';
 
@@ -88,26 +90,27 @@ export interface GateStatus {
   controls: OwedControl[];
   /**
    * The declared controls that are not in `controls` and whose proof was not
-   * judged, because the working tree has uncommitted changes: a proof stands
-   * for a committed tree.
+   * judged, each with why: the working tree has uncommitted changes, and a
+   * proof stands for a committed tree, or the proofs could not be read.
    */
-  unjudged: string[];
+  unjudged: { id: string; detail: string }[];
   /** The scene comparisons the gate of HEAD made in this checkout, one per lane that has one. */
   scenes: SceneStatus[];
   /**
    * The declared lanes and stress runs, each with whether a gate of HEAD runs
    * it: `owed`, `not-owed` (its `paths` match no change since the verified
-   * commit, the commit needs only part of the gate, or it is verified
-   * already), `stood` (owed, and a pass at an ancestor stands for HEAD, so
-   * a gate of HEAD that is not `--fresh` does not run it), or `deep`.
+   * commit, the check alone decides the commit, or it is verified already
+   * and no lane was red since), `stood` (owed, and a pass at an ancestor
+   * stands for HEAD, so a gate of HEAD that is not `--fresh` does not run
+   * it), or `deep`.
    */
   lanes: EntryState[];
   /** Where the deep run stands for HEAD. */
   deep: DeepStatus;
   /** Gates running in this checkout right now, with its top directory; `onHead` marks the one judging HEAD. */
   running: (RunningGate & { onHead: boolean; checkout: string })[];
-  /** The gate started detached here that has yet to start, when there is one. */
-  starting?: StartingGate;
+  /** The gates started detached here that have yet to start. */
+  starting: StartingGate[];
   /**
    * Gates running from the other worktrees of the repository, each with its
    * checkout: those waiting for a turn of the repository's refs included.
@@ -165,16 +168,17 @@ export interface DetachedGate {
  * @param project - The project
  * @param command - The program that runs the gate and its argument vector
  * @param cwd - The directory the gate runs from
+ * @param kind - Whether it is a full gate or a feedback run
  */
 export async function detachGate(
   project: Project,
   command: readonly string[],
-  cwd: string
+  cwd: string,
+  kind: NamedDetached['kind']
 ): Promise<DetachedGate> {
   const [program = '', ...args] = command;
   const gateStateDir = join(project.paths.stateDir, 'gate');
   const output = join(gateStateDir, DETACHED_OUTPUT);
-  const detachedPidPath = detachedPidFile(project);
   await ensureDir(gateStateDir);
   const pid = await withLock(
     detachedLock(project),
@@ -186,18 +190,16 @@ export async function detachGate(
     async () => {
       // Rotate an earlier run's detached.log only once no gate is running or starting in this checkout.
       const active = await readRunningGates(project).catch(() => []);
-      const lastPidText = await readTextIfExists(detachedPidPath).catch(() => undefined);
-      const last = lastPidText === undefined ? undefined : parseDetachedPid(lastPidText);
-      const lastAlive = last !== undefined && !(await processHasExited(last));
-      if (active.length === 0 && !lastAlive && (await exists(output))) {
+      const alive = await aliveDetached(project).catch(() => []);
+      if (active.length === 0 && alive.length === 0 && (await exists(output))) {
         const previous = join(gateStateDir, DETACHED_PREV_OUTPUT);
         await remove(previous).catch(() => undefined);
         await move(output, previous).catch(() => undefined);
       }
       const started = await startDetached(program, args, { cwd, output });
-      const identity = await processIdentity(started);
-      const record = identity === undefined ? `${started}\n` : `${started} ${identity.start}\n`;
-      await writeFile(detachedPidPath, record).catch(() => undefined);
+      const start = (await processIdentity(started))?.start;
+      const named = { pid: started, kind, ...(start === undefined ? {} : { start }) };
+      await writeDetached(project, [...alive, named]).catch(() => undefined);
       return started;
     }
   );
@@ -224,20 +226,23 @@ export interface StartingGate {
   output: string;
 }
 
-/** The last gate started detached here, while it is alive. Read it before the running gates: one that is among them has started. */
-async function startingGate(project: Project): Promise<StartingGate | undefined> {
-  const dir = join(project.paths.stateDir, 'gate');
-  const text = await readTextIfExists(detachedPidFile(project));
-  const last = text === undefined ? undefined : parseDetachedPid(text);
-  return last === undefined || (await processHasExited(last))
-    ? undefined
-    : { pid: last.pid, output: join(dir, DETACHED_OUTPUT) };
+/** The gates started detached here that hold no run slot as far as the record says, while they are alive. */
+async function aliveDetached(project: Project): Promise<NamedDetached[]> {
+  const named = await readDetached(project);
+  const ended = await Promise.all(named.map((gate) => processHasExited(gate)));
+  return named.filter((_, index) => ended[index] === false);
+}
+
+/** {@link aliveDetached} as a status names them. Read it before the running gates: one that is among them has started. */
+async function startingGates(project: Project): Promise<StartingGate[]> {
+  const output = join(project.paths.stateDir, 'gate', DETACHED_OUTPUT);
+  return (await aliveDetached(project)).map(({ pid }) => ({ pid, output }));
 }
 
 /**
  * Waits while a full gate of `commit` or a feedback run runs in this
- * checkout, a gate started detached here has yet to take its run slot, or a
- * gate waits in line for the run slot of `commit`, which then
+ * checkout, a gate started detached here has yet to take the run slot, or a
+ * gate waits in line for that slot, which then
  * runs or reports what the one before it recorded. It ends early once the
  * gate of `commit` has an entry that is red for its verdict: that commit does
  * not land, whatever the rest of the run says. It reads the run's lock,
@@ -251,12 +256,12 @@ async function waitForGate(project: Project, commit: string, waitMs: number): Pr
   let lastProgress: number | undefined;
   for (;;) {
     // The line is read first: a gate leaves it only once it holds the slot, so none falls between the two reads.
-    const queued = await queuedRuns(project, commit).catch(() => 0);
-    const detached = await startingGate(project).catch(() => undefined);
+    const queued = await queuedRuns(project).catch(() => 0);
+    const detached = await startingGates(project).catch(() => []);
     const gates = await readRunningGates(project).catch(() => []);
     const running = gates.find((gate) => gate.kind === 'feedback' || gate.commit === commit);
     const red = gates.some((gate) => gate.commit === commit && gate.reds.length > 0);
-    const starting = gates.some((gate) => gate.pid === detached?.pid) ? undefined : detached;
+    const starting = detached.find(({ pid }) => !gates.some((gate) => gate.pid === pid));
     const waited = Date.now() - startedAt;
     const idle = running === undefined && queued === 0 && starting === undefined;
     if (red || idle || isShuttingDown()) return waited;
@@ -265,7 +270,7 @@ async function waitForGate(project: Project, commit: string, waitMs: number): Pr
       running === undefined
         ? queued === 0 && starting !== undefined
           ? `detached gate (PID ${starting.pid}) to start and end; ${starting.output} says what it waits for`
-          : `${what} waiting in line for its run slot`
+          : 'gate waiting in line for the run slot of this checkout'
         : `running ${what} (${describeRunning(running.pid, running.since, running.entries)})`;
     if (waited >= waitMs) {
       throw new FireForgeError(
@@ -311,13 +316,15 @@ async function laneStates(
     (entry) => entry.id.startsWith('lane:') || entry.id.startsWith('stress:')
   );
   if (lanes.length === 0) return [];
-  if (verified === head.commit) {
+  const deepRef = deep.commit ?? undefined;
+  const reds = await redsSince(head, lanes, { deep: false });
+  if (verified === head.commit && reds.size === 0) {
     const why = 'HEAD is the verified commit, so a gate of it runs nothing';
     return lanes.map((entry) => ({ id: entry.id, state: 'not-owed', why }));
   }
-  // A commit that needs only part of the gate runs no lane at all.
+  // A commit the check alone decides runs no lane at all.
   const light =
-    verified !== undefined && descends && verified !== head.commit
+    verified !== undefined && descends && reds.size === 0
       ? await shortRun(project, verified, head.commit).catch(() => undefined)
       : undefined;
   if (light !== undefined) {
@@ -326,7 +333,7 @@ async function laneStates(
       : 'only documents, control diffs and gate.controls changed since the verified commit';
     return lanes.map((entry) => ({ id: entry.id, state: 'not-owed', why }));
   }
-  const scope = { verified, deepRef: deep.commit ?? undefined, deep: false, allLanes: false };
+  const scope = { verified, deepRef, deep: false, allLanes: false, reds };
   const states = await entryStates(project, head, lanes, scope);
   // What a plain gate of HEAD would not run again: the owed entries an earlier pass stands for.
   const owed = new Set(states.filter((entry) => entry.state === 'owed').map((entry) => entry.id));
@@ -339,19 +346,27 @@ async function laneStates(
   return markStanding(states, standing);
 }
 
-/** How long `gate stop` gives SIGTERM before escalating to SIGKILL so locks and journals unwind cleanly. */
-const STOP_GRACE_MS = 15_000;
+/**
+ * How long `gate stop` gives a gate to end by itself before it kills it:
+ * the bounds of a gate's own shutdown together (`contributing/lifecycle.md`),
+ * so that one that still unwinds its journals and locks is left to it.
+ */
+const STOP_GRACE_MS = 290_000;
+/** How often a stop that still waits says so. */
+const STOP_PROGRESS_MS = 15_000;
 
 /** One running gate process in this checkout targeted by {@link stopGate}. */
 export interface StoppedGate {
   pid: number;
   kind: 'full' | 'feedback' | 'starting';
   commit?: string;
+  /** Set when it did not end by itself in time and was killed: what it left is undone by the next command. */
+  killed?: true;
 }
 
 /** What {@link stopGate} did. */
 export interface StopGateResult {
-  /** Gates of this checkout that were signalled and exited cleanly. */
+  /** Gates of this checkout that were signalled and have ended. */
   stopped: StoppedGate[];
 }
 
@@ -361,19 +376,21 @@ export interface StopGateOptions {
   pid?: number | undefined;
   /** Stop only feedback (`--lane`) runs of this checkout. */
   feedbackOnly?: boolean | undefined;
-  /** Milliseconds to wait after SIGTERM before SIGKILL (defaults to 15s). */
+  /** Milliseconds to wait after SIGTERM before SIGKILL (default {@link STOP_GRACE_MS}). */
   graceMs?: number | undefined;
 }
 
 interface StopCandidate extends StoppedGate {
   start?: string;
+  /** What a starting gate is going to be. */
+  starts?: NamedDetached['kind'];
 }
 
 /**
  * Stops running gate process(es) belonging strictly to this checkout.
  * Never signals processes from other checkouts or arbitrary PIDs: candidates
- * are taken exclusively from this checkout's active gate run locks (plus a
- * starting `detached.pid` with its recorded birth identity) and terminated by
+ * are taken exclusively from this checkout's active gate run locks (plus the
+ * starting ones `detached.pid` names with their birth identity) and terminated by
  * exact recorded process identity (`SIGTERM`, then `SIGKILL` after grace).
  *
  * @param project - The project
@@ -385,6 +402,8 @@ export async function stopGate(
   project: Project,
   options: StopGateOptions = {}
 ): Promise<StopGateResult> {
+  // Before the running ones: a gate leaves this record only once it holds its run slot.
+  const detached = await readDetached(project);
   const active = await readRunningGateIdentities(project);
   const candidates: StopCandidate[] = active
     .filter((entry) => entry.pid !== process.pid)
@@ -394,24 +413,15 @@ export async function stopGate(
       ...(entry.commit === undefined ? {} : { commit: entry.commit }),
       ...(entry.start === undefined ? {} : { start: entry.start }),
     }));
-  const detachedPidPath = detachedPidFile(project);
-  const lastPidText = await readTextIfExists(detachedPidPath);
-  const last = lastPidText === undefined ? undefined : parseDetachedPid(lastPidText);
-  if (
-    last !== undefined &&
-    last.pid !== process.pid &&
-    !candidates.some((entry) => entry.pid === last.pid) &&
-    last.start !== undefined
-  ) {
-    if (await processHasExited(last)) {
-      await remove(detachedPidPath).catch(() => undefined);
-    } else {
-      candidates.push({ pid: last.pid, kind: 'starting', start: last.start });
-    }
+  for (const { pid, kind, start } of detached) {
+    if (pid === process.pid || start === undefined) continue;
+    if (candidates.some((entry) => entry.pid === pid)) continue;
+    if (await processHasExited({ pid, start })) await forgetDetached(project, pid);
+    else candidates.push({ pid, kind: 'starting', starts: kind, start });
   }
   const filtered = candidates.filter(
     (entry) =>
-      (options.feedbackOnly !== true || entry.kind === 'feedback') &&
+      (options.feedbackOnly !== true || (entry.starts ?? entry.kind) === 'feedback') &&
       (options.pid === undefined || entry.pid === options.pid)
   );
   if (options.pid !== undefined && filtered.length === 0) {
@@ -461,31 +471,50 @@ export async function stopGate(
       },
     ])
   );
-  const result = await terminateByIdentity(identities, options.graceMs ?? STOP_GRACE_MS);
+  const result = await terminateNamed(identities, options.graceMs ?? STOP_GRACE_MS);
   const survivorPids = new Set(result.survivors.map((id) => id.pid));
-  const stopped = result.signalled
-    .filter((id) => !survivorPids.has(id.pid))
-    .map((id) => byPid.get(id.pid))
-    .filter((entry): entry is StoppedGate => entry !== undefined);
-  if (last !== undefined && stopped.some((entry) => entry.pid === last.pid)) {
-    await remove(detachedPidPath).catch(() => undefined);
-  }
+  const killed = new Set(result.killed.map((id) => id.pid));
+  const stopped = result.signalled.flatMap(({ pid }): StoppedGate[] => {
+    const entry = byPid.get(pid);
+    if (entry === undefined || survivorPids.has(pid)) return [];
+    return [killed.has(pid) ? { ...entry, killed: true } : entry];
+  });
+  for (const { pid } of stopped) await forgetDetached(project, pid);
   const survivors = [...survivorPids];
   if (result.signalled.length === 0 && survivors.length > 0) {
     throw new FireForgeError(
       'gate-stop-failed',
       `Could not read the host process table to verify gate process(es) (PID ${survivors.join(', ')}); nothing was signalled.`,
-      { exitCode: ExitCode.GENERAL_ERROR }
+      { hint: 'Retry; the gate may still be running, see "fireforge gate status".' }
     );
   }
   if (survivors.length > 0) {
     throw new FireForgeError(
       'gate-stop-failed',
       `Gate process(es) did not exit after termination: PID ${survivors.join(', ')}.`,
-      { exitCode: ExitCode.GENERAL_ERROR }
+      { hint: 'End the PIDs by hand, then run "fireforge gate status".' }
     );
   }
   return { stopped };
+}
+
+/** Terminates gates by identity, saying from time to time what is waited for. */
+async function terminateNamed(
+  gates: readonly ProcessIdentity[],
+  graceMs: number
+): Promise<IdentityTermination> {
+  const startedAt = Date.now();
+  const progress = setInterval(() => {
+    info(
+      `Waiting for PID ${gates.map(({ pid }) => pid).join(', ')} to end: ` +
+        `${formatDuration(Date.now() - startedAt)} of up to ${formatDuration(graceMs)}, then it is killed.`
+    );
+  }, STOP_PROGRESS_MS);
+  try {
+    return await terminateByIdentity(gates, graceMs);
+  } finally {
+    clearInterval(progress);
+  }
 }
 
 /**
@@ -516,14 +545,25 @@ export async function gateStatus(
           options.waitMs ?? COMMAND_WAIT_MS
         )
       : undefined;
+  // Read right after the wait and before anything slower, so that the report shows the gates it waited for as they were then.
+  const starting = await startingGates(project).catch(() => []);
+  const running = await readRunningGates(project).catch(() => []);
   const checkedOut = await headCommit(project);
   const { repository, commit: head, tree } = checkedOut;
   const verified = await resolveRevision(repository, VERIFIED_REF, 'commit');
   const descends = verified !== undefined && (await isAncestor(repository, verified, head));
   const result = await readResult(project, head, tree);
   const clean = (await dirtyPaths(repository)).length === 0;
+  let unjudged = clean
+    ? undefined
+    : 'the working tree has uncommitted changes, and a proof stands for a committed tree';
   const controls = await owedControls(project, clean ? { tree, commit: head } : undefined).catch(
-    () => []
+    (error: unknown) => {
+      const why = toError(error).message;
+      unjudged = `its proof could not be judged: ${why}`;
+      warn(`The proofs of the controls could not be judged: ${why}`);
+      return [];
+    }
   );
   const died = await readEndedRun(project, head).catch(() => undefined);
   const acceptances = await acceptanceState(project, checkedOut, verified ?? null, {
@@ -537,11 +577,10 @@ export async function gateStatus(
           ...NO_DEEP,
           scheduled: true,
           entries: deepEntryIds(project),
+          owed: true,
           error: toError(error).message,
         }
   );
-  const starting = await startingGate(project).catch(() => undefined);
-  const running = await readRunningGates(project).catch(() => []);
   return {
     head,
     clean,
@@ -556,9 +595,7 @@ export async function gateStatus(
             : 'diverged',
     ...(descends && verified !== head
       ? {
-          ahead: Number(
-            (await git(['rev-list', '--count', `${verified}..${head}`], { cwd: repository })).trim()
-          ),
+          ahead: await countAhead(repository, verified, head),
         }
       : {}),
     ...(result === undefined
@@ -577,11 +614,11 @@ export async function gateStatus(
     reopened: acceptances.reopened,
     notOwed: acceptances.notOwed,
     controls,
-    unjudged: clean
-      ? []
-      : (project.config.gate?.controls ?? [])
-          .map((control) => control.id)
-          .filter((id) => !controls.some((owed) => owed.id === id)),
+    unjudged: (project.config.gate?.controls ?? []).flatMap(({ id }) =>
+      unjudged === undefined || controls.some((owed) => owed.id === id)
+        ? []
+        : [{ id, detail: unjudged }]
+    ),
     scenes: (await headScenes(project, { commit: head, tree })).map(
       ({ lane, acceptance, document }) => ({
         lane,
@@ -593,9 +630,7 @@ export async function gateStatus(
     ),
     lanes: await laneStates(project, checkedOut, { verified, descends, deep }),
     deep,
-    ...(starting === undefined || running.some((gate) => gate.pid === starting.pid)
-      ? {}
-      : { starting }),
+    starting: starting.filter(({ pid }) => !running.some((gate) => gate.pid === pid)),
     running: running.map((gate) => ({
       ...gate,
       onHead: gate.commit === head,

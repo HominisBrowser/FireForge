@@ -183,7 +183,9 @@ export function planGroups(
         `Group "${draft.id}" would hold both "${other.description}" and "${draft.description}".`,
         {
           exitCode: ExitCode.CONFIG_ERROR,
-          hint: 'Give the exportQueue group another name than the component, or rename the component in its override records.',
+          hint:
+            'Give the exportQueue group another name than the component, rename the component in its ' +
+            'override records, or put one of the two directories in an exportQueue.groups entry of its own.',
         }
       );
     }

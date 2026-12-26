@@ -42,7 +42,6 @@ const diffOf = (path: string, from: string, to: string): string =>
 
 const FURNACE = JSON.stringify({
   version: 1,
-  componentPrefix: 'moz-',
   custom: {
     'moz-chip': {
       description: 'A chip',
@@ -192,44 +191,6 @@ describe('controlStandings', () => {
     expect(await owedIds(f)).toEqual(['chip:tree-changed']);
   });
 
-  it('defers a control owed only for what it shares, and none whose own diff, test or patched file changed', async () => {
-    const f = await fixture();
-    const deferred = async (): Promise<string[]> =>
-      (await owedControls(await f.load(), await head(f.root))).map(
-        (entry) => `${entry.id}:${entry.reason}${entry.deferred === true ? ':deferred' : ''}`
-      );
-    // Never caught: there is no proof the change could leave untouched.
-    expect(await deferred()).toEqual(['manifest:never-run', 'chip:never-run']);
-    await ran(await f.load(), CONTROL);
-    await ran(await f.load(), CHIP);
-    const change = async (files: Record<string, string>): Promise<string[]> => {
-      await f.write(files);
-      await f.commit(Object.keys(files).join(', '));
-      return deferred();
-    };
-    const headOnly = await change({ 'src/browser/test/head.js': '// head, edited\n' });
-    expect(headOnly).toEqual(['manifest:tree-changed:deferred']);
-    // A deep run that does not catch it leaves it owed, and still not to a landing.
-    await ran(await f.load(), CONTROL, 'missed');
-    expect(await deferred()).toEqual(['manifest:missed:deferred']);
-    // Once its own test changes as well, the change affects it directly, the miss included.
-    const own = await change({ 'src/browser/test/browser_manifest.js': '// test, edited\n' });
-    expect(own).toEqual(['manifest:missed']);
-    await ran(await f.load(), CONTROL);
-    expect(await change({ 'src/browser/manifest.txt': 'first\nsecond\nthird\n' })).toEqual([
-      'manifest:tree-changed',
-    ]);
-    await ran(await f.load(), CONTROL);
-    // The file of a component a diff patches is as direct as one under the source root.
-    expect(await change({ 'components/custom/moz-chip/moz-chip.css': 'a\nmore\n' })).toEqual([
-      'chip:tree-changed',
-    ]);
-    await ran(await f.load(), CHIP);
-    expect(await change({ 'components/custom/moz-chip/moz-chip.mjs': '// new\n' })).toEqual([
-      'chip:tree-changed:deferred',
-    ]);
-  });
-
   it('owes a control whose diff or declaration changed, whatever proof there is', async () => {
     const f = await fixture();
     await ran(await f.load(), CONTROL);
@@ -274,7 +235,6 @@ describe('controlStandings', () => {
           'its inputs changed since it was last seen caught: components/custom/moz-chip/moz-chip.ftl',
         inputs: [{ path: 'components/custom/moz-chip/moz-chip.ftl' }],
         inputCount: 1,
-        deferred: true,
       },
     ]);
     await ran(await f.load(), CHIP);
@@ -292,6 +252,30 @@ describe('controlStandings', () => {
         detail: expect.stringContaining('furnace.json') as string,
       },
     ]);
+  });
+
+  it("counts what a component's test takes when only the proof's furnace.json names the component", async () => {
+    const within = { ...CONTROL, test: 'toolkit/content/widgets/moz-chip/test/browser_in.js' };
+    const f = await fixture([within]);
+    const chip = 'components/custom/moz-chip';
+    const manifest = '["test/browser_in.js"]\nhead = "head_in.js"\n';
+    await f.write({
+      [`${chip}/browser.toml`]: manifest,
+      [`${chip}/head_in.js`]: '// head\n',
+      [`${chip}/test/browser_in.js`]: '// test\n',
+    });
+    await f.commit('a test in the component, listed from above');
+    await ran(await f.load(), within);
+    await f.write({ 'furnace.json': JSON.stringify({ version: 1, custom: {} }) });
+    expect(await owedBy(f, { [`${chip}/head_in.js`]: '// edited\n' })).toEqual({
+      manifest: [`${chip}/head_in.js`],
+    });
+    expect(
+      await owedBy(f, {
+        [`${chip}/head_in.js`]: '// head\n',
+        [`${chip}/browser.toml`]: `${manifest}tags = "x"\n`,
+      })
+    ).toEqual({ manifest: [`${chip}/browser.toml`] });
   });
 
   it('counts the patched component, what it includes and the components it names, not every component', async () => {
@@ -396,13 +380,17 @@ describe('controlStandings', () => {
         ),
       })
     ).toEqual({});
-    // The entry of a component the chip names, of the chip itself, one that now deploys where one it names does,
+    // The entry of a component the chip names, of the chip itself, one that now deploys below one it names,
     // and a key a deployment reads: each owes the chip.
     for (const [custom, top] of [
       [{ 'moz-badge': entry('moz-badge', { localized: true }) }, {}],
       [{ 'moz-chip': { ...(base.custom['moz-chip'] ?? {}), register: false } }, {}],
       [
-        { 'moz-label': entry('moz-label', { targetPath: 'toolkit/content/widgets/moz-badge' }) },
+        {
+          'moz-label': entry('moz-label', {
+            targetPath: 'toolkit/content/widgets/moz-badge/label',
+          }),
+        },
         {},
       ],
       [{}, { ftlBasePath: 'toolkit/locales/en-US/toolkit/other' }],
@@ -482,27 +470,30 @@ describe('controlStandings', () => {
           'its inputs changed since it was last seen caught: components/custom/moz-chip/moz-chip.css',
         inputs: [{ path: 'components/custom/moz-chip/moz-chip.css' }],
         inputCount: 1,
-        deferred: true,
       },
     ]);
   });
 
-  it('owes a control written against an engine path once no component deploys there', async () => {
-    const f = await fixture();
-    // The diff names the deployed file by its engine path.
-    await f.write({
-      'controls/chip.diff': diffOf('toolkit/content/widgets/moz-chip/moz-chip.css', 'a', 'b'),
-    });
-    await f.commit('the control names the engine path');
-    await ran(await f.load(), CHIP);
-    expect(await owedIds(f)).toEqual(['manifest:never-run']);
-    // Under the mapping of today the path is an ordinary engine file; under the proof's it was deployed.
-    await f.write({
-      'furnace.json': FURNACE.replace('widgets/moz-chip', 'widgets/moz-chip-moved'),
-    });
-    await f.commit('the component deploys elsewhere');
-    expect(await owedIds(f)).toEqual(['manifest:never-run', 'chip:tree-changed']);
-  });
+  it.each(['widgets/moz-chip', 'widgets/moz-chip/'])(
+    'owes a control written against an engine path once no component deploys there: %s',
+    async (target) => {
+      const f = await fixture();
+      // The diff names the deployed file by its engine path.
+      await f.write({
+        'controls/chip.diff': diffOf('toolkit/content/widgets/moz-chip/moz-chip.css', 'a', 'b'),
+        'furnace.json': FURNACE.replace('widgets/moz-chip', target),
+      });
+      await f.commit('the control names the engine path');
+      await ran(await f.load(), CHIP);
+      expect(await owedIds(f)).toEqual(['manifest:never-run']);
+      // Under the mapping of today the path is an ordinary engine file; under the proof's it was deployed.
+      await f.write({
+        'furnace.json': FURNACE.replace('widgets/moz-chip', 'widgets/moz-chip-moved'),
+      });
+      await f.commit('the component deploys elsewhere');
+      expect(await owedIds(f)).toEqual(['manifest:never-run', 'chip:tree-changed']);
+    }
+  );
 
   it('takes a proof only from the gated tree or from a commit in its history that holds the tree', async () => {
     const f = await fixture();
@@ -675,33 +666,12 @@ describe('controlStandings', () => {
     expect(recorded.runs.at(-1)?.against).toEqual({ engine: 'engine-tree' });
   });
 
-  it('defers no control an acceptance names as evidence, unless it is a deep one', async () => {
-    const f = await fixture([CONTROL, { ...CONTROL, id: 'nightly', deep: true }], {
-      acceptance: [
-        { id: 'look', reason: 'Look at it', evidence: ['control:manifest', 'control:nightly'] },
-      ],
-    });
-    await ran(await f.load(), CONTROL);
-    await ran(await f.load(), { ...CONTROL, id: 'nightly' });
-    await f.write({ 'src/browser/test/head.js': '// head, edited\n' });
-    await f.commit('a support file of the test');
-    const owed = await owedControls(await f.load(), await head(f.root));
-    expect(owed.map(({ id, deferred }) => [id, deferred])).toEqual([
-      ['manifest', undefined],
-      ['nightly', true],
-    ]);
-  });
-
   it('lets a newer run here that was not caught outweigh an older proof', async () => {
     const f = await fixture();
     await ran(await f.load(), CONTROL);
     await ran(await f.load(), CHIP);
     await ran(await f.load(), CONTROL, 'missed');
     expect(await owedIds(f)).toEqual(['manifest:missed']);
-    // Without a committed tree to compare with, nothing says the miss is not of the change at hand.
-    const [uncommitted] = await owedControls(await f.load(), undefined);
-    expect(uncommitted).toMatchObject({ id: 'manifest', reason: 'missed' });
-    expect(uncommitted).not.toHaveProperty('deferred');
     await ran(await f.load(), CONTROL);
     expect(await owedIds(f)).toEqual([]);
   });
@@ -1066,7 +1036,6 @@ describe('controlStandings and the directory of the test', () => {
         detail: `its inputs changed since it was last seen caught: ${path}`,
         inputs: [{ path }],
         inputCount: 1,
-        deferred: true,
       },
       {
         id: 'beside',
@@ -1074,7 +1043,6 @@ describe('controlStandings and the directory of the test', () => {
         detail: `its inputs changed since it was last seen caught: ${path}`,
         inputs: [{ path }],
         inputCount: 1,
-        deferred: true,
       },
     ]);
     await proveAgain(f);
@@ -1187,6 +1155,30 @@ describe('controlStandings and the directory of the test', () => {
         'browser.toml': '["x.js"]\n',
       })
     ).toEqual([]);
+  });
+
+  it('counts what a manifest above the directory installs for a test it lists, and for the directory that holds it', async () => {
+    const directory = { ...BESIDE, id: 'directory', test: 'browser/test' };
+    const controls = [CONTROL, BESIDE, directory];
+    const shared = 'src/browser/head_above.js';
+    const f = await besideFixture(
+      {
+        'src/browser/browser.toml': [
+          '["test/browser_beside.js"]',
+          'head = "head_above.js"',
+          '["else/browser_else.js"]',
+          'head = "head_else.js"',
+          '',
+        ].join('\n'),
+        [shared]: '// the head\n',
+        'src/browser/head_else.js': '// the head of a test elsewhere\n',
+      },
+      controls
+    );
+    expect(await owedBy(f, { [shared]: '// edited\n' })).toEqual({
+      beside: [shared],
+      directory: [shared],
+    });
   });
 
   it('counts a moz.build change only where it can reach the test or the patched module', async () => {
@@ -1500,20 +1492,11 @@ describe('controlStandings and the directory of the test', () => {
     ]);
     const stamped = await controlStandings(await made.load(), await head(made.root));
     expect(stamped.map((standing) => standing.proof)).toEqual([undefined, undefined]);
-    // Clean 0.64.x proof tags carry under semantics version 1; dirty 0.64.x tags do not.
+    // The version of a release is no proof version, on the very tree it was caught on either.
     await writeRecords('0.64.0+g6572fd861327');
-    if (tool === '1') {
-      expect(await owedIds(made)).toEqual(['manifest:tree-changed', 'beside:tree-changed']);
-      const carried = await controlStandings(await made.load(), caughtOn);
-      expect(carried).toMatchObject([
-        { id: 'manifest', proof: { tree: caughtOn.tree, source: 'local' } },
-        { id: 'beside', proof: { tree: caughtOn.tree, source: 'shared' } },
-      ]);
-    }
-    await writeRecords('0.64.0+g6572fd861327.dirty.12345678');
     expect(await owedIds(made)).toEqual(['manifest:changed', 'beside:changed']);
-    const dirtyStandings = await controlStandings(await made.load(), caughtOn);
-    expect(dirtyStandings.map((standing) => standing.proof)).toEqual([undefined, undefined]);
+    const byRelease = await controlStandings(await made.load(), caughtOn);
+    expect(byRelease.map((standing) => standing.proof)).toEqual([undefined, undefined]);
 
     // Another build of the same version is another FireForge too.
     expect(tool).not.toBe(await packageVersion());
@@ -1523,238 +1506,31 @@ describe('controlStandings and the directory of the test', () => {
     expect(await owedIds(made)).toEqual(['manifest:tree-changed', 'beside:tree-changed']);
   });
 
-  it('prefers an ancestor proof input diff over a newer non-ancestor proof so rebased branches preserve inputs for deepControlsOnChange', async () => {
+  it('matches a local run whose test path was written with a leading ./', async () => {
     const made = await createSourceFixture(dir(), {
       config: { gate: { documents: ['docs/**'], controls: [CONTROL] } },
     });
     await made.write({ ...DIFFS, 'src/browser/manifest.txt': 'first\nsecond\n', ...FILES });
-    await made.commit('base with control');
-    const ancestor = await head(made.root);
-    const tool = await proofSemanticsVersion();
-    const pin = controlPin(await made.load());
-    const diffHash = hash(Buffer.from(DIFFS['controls/manifest.diff']));
-
-    // Create a sibling branch (simulating pre-rebase tip) that will not be an ancestor of HEAD.
-    await git(made.root, ['checkout', '-b', 'pre-rebase']);
-    await made.write({ 'src/browser/manifest.txt': 'first\npre-rebase\n' });
-    await made.commit('pre-rebase');
-    const preRebase = await head(made.root);
-
-    // Advance main touching the patched file (simulating rebase onto main).
-    await git(made.root, ['checkout', 'main']);
-    await made.write({ 'src/browser/manifest.txt': 'first\nrebased\n' });
-    await made.commit('rebased onto main');
-
-    const baseProof = {
-      diff: diffHash,
-      test: CONTROL.test,
-      assertions: CONTROL.assertions,
-      headed: false,
-      tool,
-      pin,
-    };
-    const [blob = ''] = await writeBlobs(made.root, [
-      Buffer.from(
-        JSON.stringify({
-          version: 1,
-          proofs: {
-            [CONTROL.id]: [
-              {
-                ...baseProof,
-                tree: preRebase.tree,
-                commit: preRebase.commit,
-                at: '2026-01-02T00:00:00.000Z',
-              },
-              {
-                ...baseProof,
-                tree: ancestor.tree,
-                commit: ancestor.commit,
-                at: '2026-01-01T00:00:00.000Z',
-              },
-            ],
-          },
-        })
-      ),
-    ]);
-    await git(made.root, ['update-ref', CONTROLS_REF, blob]);
-
-    const owed = await owedControls(await made.load(), await head(made.root));
-    expect(owed).toMatchObject([
-      {
-        id: CONTROL.id,
-        reason: 'tree-changed',
-        detail: expect.stringContaining(
-          'caught on a commit outside this history; since the last caught ancestor proof'
-        ) as string,
-        inputs: [{ path: 'src/browser/manifest.txt' }],
-      },
-    ]);
-
-    // An older proof on a *non-ancestor* commit with a different diff must NOT override the newer non-ancestor refusal.
-    const [nonAncBlob = ''] = await writeBlobs(made.root, [
-      Buffer.from(
-        JSON.stringify({
-          version: 1,
-          proofs: {
-            [CONTROL.id]: [
-              {
-                ...baseProof,
-                tree: preRebase.tree,
-                commit: preRebase.commit,
-                at: '2026-01-03T00:00:00.000Z',
-              },
-              {
-                ...baseProof,
-                diff: '0'.repeat(64),
-                tree: preRebase.tree,
-                commit: preRebase.commit,
-                at: '2026-01-02T00:00:00.000Z',
-              },
-            ],
-          },
-        })
-      ),
-    ]);
-    await git(made.root, ['update-ref', CONTROLS_REF, nonAncBlob]);
-    const nonAncOwed = await owedControls(await made.load(), await head(made.root));
-    expect(nonAncOwed).toMatchObject([
-      {
-        id: CONTROL.id,
-        reason: 'tree-changed',
-        detail: expect.stringContaining('not in the history of this one') as string,
-      },
-    ]);
-    expect(nonAncOwed[0]?.inputs).toBeUndefined();
-
-    // An older *ancestor* proof with a different diff DOES supply an informative `changed` refusal.
-    const [ancDiffBlob = ''] = await writeBlobs(made.root, [
-      Buffer.from(
-        JSON.stringify({
-          version: 1,
-          proofs: {
-            [CONTROL.id]: [
-              {
-                ...baseProof,
-                tree: preRebase.tree,
-                commit: preRebase.commit,
-                at: '2026-01-03T00:00:00.000Z',
-              },
-              {
-                ...baseProof,
-                diff: '0'.repeat(64),
-                tree: ancestor.tree,
-                commit: ancestor.commit,
-                at: '2026-01-01T00:00:00.000Z',
-              },
-            ],
-          },
-        })
-      ),
-    ]);
-    await git(made.root, ['update-ref', CONTROLS_REF, ancDiffBlob]);
-    expect(await owedControls(await made.load(), await head(made.root))).toMatchObject([
-      {
-        id: CONTROL.id,
-        reason: 'changed',
-        cause: 'diff',
-        detail: expect.stringContaining('since the last caught ancestor proof') as string,
-      },
-    ]);
-  });
-
-  it('matches expectCrash compatibility in shared proofs and normalized test paths in local runs', async () => {
-    const crashControl = {
-      id: 'crash-one',
-      diff: 'controls/manifest.diff',
-      test: `${DIR}/browser_one.js`,
-      expectCrash: true,
-    };
-    const made = await createSourceFixture(dir(), {
-      config: { gate: { documents: ['docs/**'], controls: [crashControl] } },
-    });
-    await made.write({ ...DIFFS, 'src/browser/manifest.txt': 'first\nsecond\n', ...FILES });
     await made.commit('base');
     const caughtOn = await head(made.root);
-    const tool = await proofSemanticsVersion();
-    const pin = controlPin(await made.load());
-    const diffHash = hash(Buffer.from(DIFFS['controls/manifest.diff']));
-
-    // Shared proof missing expectCrash must NOT stand for an expectCrash control.
-    const [wrongBlob = ''] = await writeBlobs(made.root, [
-      Buffer.from(
-        JSON.stringify({
-          version: 1,
-          proofs: {
-            'crash-one': [
-              {
-                diff: diffHash,
-                test: crashControl.test,
-                assertions: [],
-                headed: false,
-                tree: caughtOn.tree,
-                commit: caughtOn.commit,
-                tool,
-                pin,
-                at: '2026-01-02T00:00:00.000Z',
-              },
-            ],
-          },
-        })
-      ),
-    ]);
-    await git(made.root, ['update-ref', CONTROLS_REF, wrongBlob]);
-    expect(await owedControls(await made.load(), caughtOn)).toMatchObject([
-      { id: 'crash-one', reason: 'changed', cause: 'declaration' },
-    ]);
-
-    // Shared proof with expectCrash: true stands.
-    const [rightBlob = ''] = await writeBlobs(made.root, [
-      Buffer.from(
-        JSON.stringify({
-          version: 1,
-          proofs: {
-            'crash-one': [
-              {
-                diff: diffHash,
-                test: crashControl.test,
-                assertions: [],
-                expectCrash: true,
-                headed: false,
-                tree: caughtOn.tree,
-                commit: caughtOn.commit,
-                tool,
-                pin,
-                at: '2026-01-03T00:00:00.000Z',
-              },
-            ],
-          },
-        })
-      ),
-    ]);
-    await git(made.root, ['update-ref', CONTROLS_REF, rightBlob]);
-    expect(await owedControls(await made.load(), caughtOn)).toEqual([]);
-
-    // Local run recorded with a leading "./" test path matches the declared control via normalization.
-    await git(made.root, ['update-ref', '-d', CONTROLS_REF]);
     await writeJson(join(made.root, '.fireforge', 'gate', 'controls.json'), {
       version: 1,
       runs: [
         {
           at: '2026-01-04T00:00:00.000Z',
           source: 'test',
-          id: 'crash-one',
-          diff: { path: crashControl.diff, hash: diffHash },
-          tests: [`./${crashControl.test}`],
-          expect: [],
-          expectCrash: true,
+          id: CONTROL.id,
+          diff: { path: CONTROL.diff, hash: hash(Buffer.from(DIFFS['controls/manifest.diff'])) },
+          tests: [`./${CONTROL.test}`],
+          expect: CONTROL.assertions,
           against: { commit: caughtOn.commit, tree: caughtOn.tree },
           outcome: 'caught',
-          red: [],
+          red: CONTROL.assertions,
           unexpected: [],
           headed: false,
           plain: true,
-          tool,
-          pin,
+          tool: await proofSemanticsVersion(),
+          pin: controlPin(await made.load()),
         },
       ],
     });

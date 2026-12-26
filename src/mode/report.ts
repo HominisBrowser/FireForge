@@ -6,6 +6,7 @@
 import type { ProjectMode } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { Project } from '../project/project.js';
+import { DOES_NOT_APPLY_HINT } from '../queue/apply.js';
 import type { EnginePath } from '../queue/baseline.js';
 import { queueStatus, verifyQueue } from '../queue/status.js';
 import { sourceStatus, verifySource } from '../source/changes.js';
@@ -64,7 +65,7 @@ const PENDING: Readonly<
   unmanaged: () => ({
     code: 'unmanaged',
     message: 'changed, and no patch holds it',
-    hint: 'fireforge import --force',
+    hint: 'Remove the edit in engine/, or author it in source mode and export the queue again.',
   }),
   unapplied: () => ({
     code: 'unapplied',
@@ -120,7 +121,7 @@ export async function status(project: Project): Promise<StatusReport> {
       code: 'does-not-apply',
       subject: report.failure.patch,
       message: report.failure.message,
-      hint: 'fireforge import',
+      hint: DOES_NOT_APPLY_HINT,
     });
   }
   for (const entry of report.paths) {
@@ -169,7 +170,7 @@ export async function verify(project: Project): Promise<VerifyReport> {
       })),
     };
   }
-  const { problems } = await verifyQueue(project);
+  const problems = await verifyQueue(project);
   return {
     mode: 'patches',
     problems: problems.map((problem) => ({

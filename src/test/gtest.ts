@@ -17,7 +17,7 @@
 import { join } from 'node:path';
 
 import { usageError } from '../cli/command.js';
-import { buildGtestVariant, ensureBuilt } from '../engine/build.js';
+import { buildGtestVariant, ensureBuiltTree } from '../engine/build.js';
 import { holdBrowserSlot } from '../engine/hostLocks.js';
 import { runMach } from '../engine/mach.js';
 import type { BuildKind } from '../engine/staleness.js';
@@ -26,7 +26,6 @@ import { captureWorktree } from '../git/capture.js';
 import { changedPaths } from '../git/diff.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { copyFile, readTextIfExists } from '../kernel/fs.js';
-import { temporaryTransaction } from '../kernel/journal.js';
 import type { JsonObject } from '../kernel/json.js';
 import { info, warn } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
@@ -37,6 +36,7 @@ import {
   lacksRoom,
   mutationTargets,
   rebuild,
+  underMutation,
 } from './control.js';
 import { labelOverlap, type MutationRoot } from './controlDiff.js';
 import {
@@ -48,17 +48,21 @@ import {
 } from './gtestLog.js';
 import { ENGINE_MARKER, reapLeftovers, RUN_MARKER, sweepRun } from './host.js';
 import { refusal } from './plan.js';
-import type { AssertionFailure } from './rawLog.js';
+import { type AssertionFailure, clip } from './rawLog.js';
 import { type FailureReason, type RunOptions } from './run.js';
 import { logSink, openRunDirectory } from './runDirectory.js';
-import { furtherReds, type TestReport, type VerdictFields } from './verdict.js';
+import {
+  controlFailure,
+  controlReason,
+  furtherReds,
+  type TestReport,
+  type VerdictFields,
+} from './verdict.js';
 
 /** How long one gtest process may run before it is ended, unless the caller says otherwise. */
 export const DEFAULT_GTEST_TIMEOUT_MS = 20 * 60_000;
 /** Most failed checks one test lists in the results document and the lines a person reads. */
 const MAX_FAILURES_PER_TEST = 10;
-/** Longest message kept in either, in characters. */
-const MAX_FAILURE_TEXT = 400;
 
 /** What a googletest filter may hold: test names, wildcards, `:` between patterns and `-` before the excluded ones. */
 const FILTER = /^[A-Za-z0-9_.*?/:-]+$/;
@@ -176,7 +180,7 @@ export interface GtestResult {
   engineMoved?: string[];
 }
 
-const REASON_ORDER = ['crash', 'no-tests', 'test-failures'] as const;
+const REASON_ORDER = ['crash', 'test-failures', 'no-tests'] as const;
 
 /**
  * Runs the engine's gtest cases a filter selects, in a workspace, and judges
@@ -197,7 +201,12 @@ export async function runGtest(
   options: RunOptions = {}
 ): Promise<GtestResult> {
   const plan = planGtest(request);
-  const built = (await ensureBuilt(workspace, options))?.kind;
+  // Taken before the variant is built: an edit made since then is an engine that moved.
+  const { built, tree } = await ensureBuiltTree(workspace, {
+    build: options.build,
+    waitMs: options.waitMs,
+    tree: options.knownEngineTree,
+  });
   info('Building the gtest variant of the engine library (make decides what is out of date).');
   await buildGtestVariant(workspace, { waitMs: options.waitMs });
   // The gtest process is a browser at work to the host, as a harness's is.
@@ -214,7 +223,6 @@ export async function runGtest(
   const host = { engineDir: workspace.engineDir, objDir: workspace.objDir };
   try {
     let reaped = await reapLeftovers(host);
-    const tree = await captureWorktree(workspace.engineDir);
     const runs: GtestRunResult[] = [];
     for (let run = 1; run <= plan.repeat; run += 1) {
       const rawLog = join(dir, `run${run}.gtest.jsonl`);
@@ -236,7 +244,7 @@ export async function runGtest(
           sink.line(line);
         },
         afterExit: async () => {
-          reaped += (await sweepRun(host, id)).reaped;
+          reaped += await sweepRun(host, id);
         },
       });
       reaped += result.outlived;
@@ -284,10 +292,6 @@ export async function runGtest(
       });
     }
   }
-}
-
-function clip(text: string): string {
-  return text.length <= MAX_FAILURE_TEXT ? text : `${text.slice(0, MAX_FAILURE_TEXT)}…`;
 }
 
 const count = (cases: readonly GtestCase[], status: GtestCase['status']): number =>
@@ -463,7 +467,7 @@ export interface GtestControlRequest {
   diff: string;
   /** Test names (`Suite.Test`) or failure messages the mutation must redden. */
   expect: readonly string[];
-  /** Additional test names or failure messages the mutation may also redden. */
+  /** Test names or failure messages the mutation is known to redden as well: left out of the unexpected ones. */
   allow?: readonly string[];
   /** Checkout directories mapped into the engine. */
   roots?: readonly MutationRoot[];
@@ -483,6 +487,8 @@ export interface GtestControlResult {
   diff?: string;
   red?: string[];
   unexpected?: string[];
+  /** The cases had to stay green under the diff: `caught` says that they did. */
+  green?: true;
 }
 
 /** Adapts failed gtest cases to assertion-failure entries so label matching matches mochitest/xpcshell controls. */
@@ -593,16 +599,14 @@ export async function runGtestControl(
   }
   const both = labelOverlap(control.expect, allow);
   if (both !== undefined) throw refusal('negative-control', both);
-  const { targets, hash: diff } = await mutationTargets(
-    workspace,
-    control.diff,
-    control.roots ?? []
-  );
+  const mutation = [workspace, control.diff, control.roots ?? []] as const;
+  let { targets, hash: diff } = await mutationTargets(...mutation);
   const paths = targets.map((target) => target.path);
   const full = await lacksRoom(workspace);
   if (full !== undefined) return { outcome: 'inconclusive', why: full, targets: paths, diff };
+  const found = options.knownEngineTree ?? (await captureWorktree(workspace.engineDir));
+  let engine = found;
   let baseline: GtestResult | undefined;
-  let engine: string | undefined;
   if (control.expectGreen !== true) {
     info('Running gtest without the mutation first: a control needs it green.');
     baseline = await runGtest(workspace, request, options);
@@ -627,22 +631,16 @@ export async function runGtestControl(
         diff,
       };
     }
-  } else {
-    engine = await captureWorktree(workspace.engineDir);
+    // An edit made while the build waited is in the engine the cases were green on, so it stays in the mutated one.
+    if (engine !== found) ({ targets, hash: diff } = await mutationTargets(...mutation));
   }
-  const journal = join(workspace.stateDir, 'journals', 'negative-control');
-  let mutated: GtestResult | undefined;
+  let mutated: GtestResult;
   let restoreBuild: 'done' | 'failed' | undefined;
   try {
-    mutated = await temporaryTransaction(journal, 'a gtest negative control', async (tx) => {
-      for (const target of targets) {
-        if (target.mutated === undefined) await tx.remove(target.absolute);
-        else await tx.write(target.absolute, target.mutated);
-      }
-      info(`Applied the gtest control to ${paths.join(', ')}.`);
-      return runGtest(workspace, request, { ...options, build: true });
-    });
-    info('Restored the engine.');
+    // Whatever tree the caller knew, the engine holds another one under the mutation.
+    mutated = await underMutation(workspace, targets, () =>
+      runGtest(workspace, request, { ...options, build: true, knownEngineTree: undefined })
+    );
   } finally {
     if (!isShuttingDown()) restoreBuild = await rebuild(workspace, options);
   }
@@ -653,6 +651,7 @@ export async function runGtestControl(
     targets: paths,
     engine,
     diff,
+    ...(control.expectGreen === true ? { green: true as const } : {}),
     red: [...new Set(failures.map((entry) => entry.assertion))],
     unexpected: [
       ...new Set(
@@ -670,8 +669,11 @@ export function gtestControlReport(
   extra: VerdictFields = {}
 ): TestReport {
   const pass = result.outcome === 'caught';
+  const held = pass ? 'held' : 'not-held';
+  const control =
+    result.green === true && result.outcome !== 'inconclusive' ? held : result.outcome;
   const lines = [
-    `${pass ? 'PASS' : 'FAIL'} gtest control=${result.outcome} targets=${result.targets.join(',')}`,
+    `${pass ? 'PASS' : 'FAIL'} gtest control=${control} targets=${result.targets.join(',')}`,
   ];
   if (result.why !== undefined) lines.push(`  ${result.why}`);
   lines.push(...furtherReds(result).map((line) => `  ${line}`));
@@ -681,7 +683,7 @@ export function gtestControlReport(
   const document: JsonObject = {
     verdict: pass ? 'pass' : 'fail',
     pass,
-    control: result.outcome,
+    control,
     suite: 'gtest',
     ...(result.why === undefined ? {} : { why: result.why }),
     targets: result.targets,
@@ -694,22 +696,20 @@ export function gtestControlReport(
     ...(result.mutated === undefined ? {} : { mutated: resultsDocument(result.mutated) }),
   };
   const fields: VerdictFields = {
-    control: result.outcome,
+    reason: control === 'not-held' ? 'control-not-held' : controlReason(result.outcome),
+    control,
     targets: result.targets.length,
     log: result.mutated?.log ?? result.baseline?.log,
     ...extra,
   };
-  const failure = pass
-    ? undefined
-    : result.outcome === 'inconclusive'
-      ? new FireForgeError('control-inconclusive', result.why ?? 'gtest control was inconclusive', {
-          exitCode: ExitCode.INCONCLUSIVE,
-        })
-      : new FireForgeError(
-          'negative-control',
-          `gtest control did not pass (${result.outcome})${result.why === undefined ? '' : `: ${result.why}`}`,
+  const failure =
+    control === 'not-held'
+      ? new FireForgeError(
+          'control-not-held',
+          `The gtest cases did not stay green with the diff applied: ${result.why ?? ''}.`,
           { exitCode: ExitCode.BUILD_ERROR }
-        );
+        )
+      : controlFailure(result);
   return {
     lines,
     document,

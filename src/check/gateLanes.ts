@@ -1,32 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Which declared entries a gate of a commit runs, and which it leaves out.
+ * Which declared entries a gate of a commit runs. docs/gate.md lists what owes an entry a run. A
+ * deep entry is measured against the last deep pass, every other one against the verified commit.
+ * An entry that is left out never counts against the commit.
  *
- * A lane or a stress run that declares `paths` says which repository paths
- * can affect it. It is owed only when a path that changed since the commit
- * that proved it matches one of them: the verified commit, or for a deep
- * entry the commit of the last deep pass. Everything is owed whatever the
- * paths say when there is no such commit or it is not an ancestor, when
- * `fireforge.json` changed outside `gate.controls`, when the pinned Firefox
- * or the FireForge the project pins changed (`gateRange.ts`), when every
- * lane was asked for, and when an acceptance the commit may owe stands on
- * the lane. A lane's own tests always count: a change in the directory of
- * one of its `files`, as the checkout holds that directory, owes the lane
- * whatever its `paths` name, and so does a change of a repository file its
- * validator command or its environment names. A lane without `paths` is
- * always owed.
- *
- * A deep entry is left out of a landing gate altogether and runs in a deep
- * run. Neither kind of entry left out counts against the commit.
- *
- * The same rule, with the commit of an earlier pass of an entry as its base
- * instead of the verified commit, says whether that pass stands for HEAD
- * (`owedSincePass`, used by `gatePasses.ts`). Against a pass it also owes
- * the entry for a change of anything its tests take (`gateTakes.ts`).
- * Against the verified commit `paths` stays the project's promise of what
- * reaches the tests from elsewhere; a pass stands in place of a run the
- * change since the verified commit owes, so it is held to what the tests
- * read as well.
+ * The same rule with the commit of an earlier pass as its base says whether that pass stands
+ * ({@link owedSincePass}).
  */
 import { basename, posix as posixPath, relative } from 'node:path';
 
@@ -40,11 +19,11 @@ import type { Project } from '../project/project.js';
 import { normalizeRequest } from '../test/plan.js';
 import { type LightChange, lightChange } from './controls.js';
 import { acceptanceNeeds, namedPaths } from './gateAccept.js';
+import { evidenceOf } from './gateCarry.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { type RangeChange, rangeChange } from './gateRange.js';
 import { namedChange, namedFiles, testTakes } from './gateTakes.js';
-import { controlStandings, type OwedControl } from './proofs.js';
 import type { NotRun } from './record.js';
 import { isTestFile } from './testDirectory.js';
 
@@ -63,6 +42,14 @@ export interface EntryState {
   commit?: string;
 }
 
+/** What the recorded reds say of an entry (`redsSince` in `gatePasses.ts`, `deepRedsSince` in `gateDeep.ts`). */
+export interface RedSince {
+  /** Why the entry is owed whatever its `paths` say. */
+  why: string;
+  /** No pass from before this time stands (ISO). */
+  here: string;
+}
+
 /** What a gate knows when it decides what to run. */
 export interface RunScope {
   /** The verified commit, when there is one. */
@@ -73,13 +60,15 @@ export interface RunScope {
   deep: boolean;
   /** Run every lane whatever paths it declares. */
   allLanes: boolean;
+  /** The entries that were red and that nothing has answered, by entry ID; for a deep run also what red deep runs named. */
+  reds: ReadonlyMap<string, RedSince>;
 }
 
 /**
- * The change from the verified commit to `commit` when it takes the shorter
- * run of documents, control diffs and `gate.controls`, or undefined when it
- * takes the full run. A person who accepted on the output of a control that
- * changed looks at it again: that takes the full run.
+ * The change from the verified commit to `commit` when the check alone
+ * decides it: only documents, control diffs and `gate.controls` changed.
+ * Undefined when it takes the full run, as it does when a control changed
+ * whose output an acceptance names: a person looks at that output again.
  */
 export async function shortRun(
   project: Project,
@@ -87,20 +76,20 @@ export async function shortRun(
   commit: string
 ): Promise<LightChange | undefined> {
   const light = await lightChange(project, verified, commit);
-  const evidence = (project.config.gate?.acceptance ?? []).flatMap((entry) => entry.evidence ?? []);
-  return light?.rerun.some((id) => evidence.includes(`control:${id}`)) === false
-    ? light
-    : undefined;
+  const evidence = evidenceOf(project);
+  return light?.rerun.some((id) => evidence.has(`control:${id}`)) === false ? light : undefined;
 }
 
 /** What changed since a base commit, or why that cannot be asked of it. */
-type Since = { change: RangeChange } | { unknown: 'none' | 'diverged' | 'unreadable' };
+type Since =
+  { base: string; change: RangeChange } | { unknown: 'none' | 'diverged' | 'unreadable' };
 
 async function since(project: Project, head: Head, base: string | undefined): Promise<Since> {
   if (base === undefined) return { unknown: 'none' };
   try {
     if (!(await isAncestor(head.repository, base, head.commit))) return { unknown: 'diverged' };
-    return { change: await rangeChange(head.repository, project.paths.config, base, head.commit) };
+    const change = await rangeChange(head.repository, project.paths.config, base, head.commit);
+    return { base, change };
   } catch (error: unknown) {
     // A comparison that cannot be made excuses nothing.
     verbose(`The change since ${base} was not read: ${toError(error).message}`);
@@ -152,12 +141,11 @@ function testDirectory(raw: string): string {
 
 /**
  * Judges one entry against one base commit, under the rule of
- * {@link entryStates}. `takes` adds what the entry's tests take
- * (`gateTakes.ts`), which a pass at the base stands on.
+ * {@link entryStates}.
  */
 type Judge = (
   entry: Declared,
-  base: { commit: string | undefined; proved: string; landing: string | undefined; takes: boolean }
+  base: { commit: string | undefined; proved: string; landing: string | undefined }
 ) => Promise<EntryState>;
 
 /** Builds a predicate matching paths that are strictly test files belonging to sibling lanes. */
@@ -244,9 +232,9 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
     return known;
   };
   const takenBy = testTakes(project, head);
-  return async (entry, { commit: base, proved, landing, takes }) => {
+  return async (entry, { commit, proved, landing }) => {
     const { id, paths = [] } = entry;
-    const found = await sinceBase(base);
+    const found = await sinceBase(commit);
     if ('unknown' in found) {
       const why = {
         none: entry.deep ? 'no deep run has passed yet' : 'no commit is verified yet',
@@ -255,7 +243,7 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
       }[found.unknown];
       return { id, state: 'owed', why };
     }
-    const { change } = found;
+    const { base, change } = found;
     if (change.wide !== undefined) {
       return { id, state: 'owed', why: `${change.wide} since ${proved}` };
     }
@@ -286,36 +274,25 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
         why: `${named}, which its validator or its environment names, changed since ${proved}`,
       };
     }
-    const taken =
-      takes && base !== undefined
-        ? await takenBy(entry, { commit: base, proved }, change.paths)
-        : undefined;
-    if (taken !== undefined) return { id, state: 'owed', why: taken };
     const isSiblingTest = siblingTestOnly(project, id, directories, inEngine);
     const match = change.paths.find(
       (path) => !isSiblingTest(path) && matchesAnyGlob(path, paths, { basename: true })
     );
-    return match === undefined
-      ? {
-          id,
-          state: 'not-owed',
-          why: `no path changed since ${proved} (${(base ?? '').slice(0, 12)}) matches its paths (${namedPaths(paths)})`,
-        }
-      : { id, state: 'owed', why: `${match} changed since ${proved}` };
+    if (match !== undefined) return { id, state: 'owed', why: `${match} changed since ${proved}` };
+    const taken = await takenBy(entry, { commit: base, proved }, change.paths);
+    if (taken !== undefined) return { id, state: 'owed', why: taken };
+    return {
+      id,
+      state: 'not-owed',
+      why: `no path changed since ${proved} (${base.slice(0, 12)}) matches its paths (${namedPaths(paths)})`,
+    };
   };
 }
 
-/** Whether an owed control is owed because its own diff, declaration, test or patched files changed (not something it shares, a tool/pin bump or unreadable history). */
-function isOwnControlChange(owed: OwedControl): boolean {
-  if (owed.deferred === true) return false;
-  if (owed.reason === 'tree-changed') return (owed.inputs?.length ?? 0) > 0;
-  return owed.reason === 'changed' && (owed.cause === 'diff' || owed.cause === 'declaration');
-}
-
 /**
- * For every declared entry, whether a gate of `head` runs it. Controls are
- * `owed` here unless they are deep: whether a proof of one stands is asked
- * elsewhere.
+ * For every declared entry, whether a gate of `head` runs it. A control is
+ * always `owed` here: whether the gate runs controls at all, and whether a
+ * proof of one stands, is asked elsewhere (`gateCarry.ts`).
  *
  * @param project - The project
  * @param head - The commit
@@ -329,28 +306,10 @@ export async function entryStates(
   scope: RunScope
 ): Promise<EntryState[]> {
   const judge = owedRule(project, head, scope);
-  const hasDeepControl = declared.some((entry) => entry.deep && entry.id.startsWith('control:'));
-  const changedDeepControls =
-    !scope.deep && hasDeepControl && project.config.gate?.deepControlsOnChange === true
-      ? new Map(
-          (await controlStandings(project, head))
-            .filter((standing) => standing.owed !== undefined && isOwnControlChange(standing.owed))
-            .map((standing) => [`control:${standing.id}`, standing.owed?.detail ?? ''])
-        )
-      : undefined;
   const states: EntryState[] = [];
   for (const entry of declared) {
     const { id, paths } = entry;
     if (entry.deep && !scope.deep) {
-      const changedWhy = changedDeepControls?.get(id);
-      if (changedWhy !== undefined) {
-        states.push({
-          id,
-          state: 'owed',
-          why: `deepControlsOnChange: ${changedWhy}`,
-        });
-        continue;
-      }
       states.push({
         id,
         state: 'deep',
@@ -368,7 +327,11 @@ export async function entryStates(
     }
     const commit = entry.deep ? scope.deepRef : scope.verified;
     const proved = entry.deep ? 'the last deep pass' : 'the verified commit';
-    states.push(await judge(entry, { commit, proved, landing: scope.verified, takes: false }));
+    const state = await judge(entry, { commit, proved, landing: scope.verified });
+    const red = scope.reds.get(id);
+    states.push(
+      state.state === 'not-owed' && red !== undefined ? { id, state: 'owed', why: red.why } : state
+    );
   }
   return states;
 }
@@ -376,11 +339,9 @@ export async function entryStates(
 /**
  * Whether an entry with `paths` is owed since an earlier commit at which it
  * passed, under exactly the rule {@link entryStates} applies against the
- * verified commit: the same wide changes, the same directories of its tests,
- * the same files its validator and environment name, and the acceptances that
- * stand on it with their paths matched against what changed since that
- * commit; and besides, what its test files take (`gateTakes.ts`). The
- * returned judge reads each range once.
+ * verified commit, the acceptances that stand on it with their paths matched
+ * against what changed since that commit. The returned judge reads each range
+ * once.
  *
  * @param project - The project
  * @param head - The commit
@@ -393,8 +354,7 @@ export function owedSincePass(
   scope: RunScope
 ): (entry: Declared, commit: string) => Promise<EntryState> {
   const judge = owedRule(project, head, scope);
-  return (entry, commit) =>
-    judge(entry, { commit, proved: 'its pass', landing: commit, takes: true });
+  return (entry, commit) => judge(entry, { commit, proved: 'its pass', landing: commit });
 }
 
 /**

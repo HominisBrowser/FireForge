@@ -16,6 +16,7 @@ import { formatDuration } from '../kernel/time.js';
 import { renewWorkspaces } from '../mode/renew.js';
 import { buildNewWorkspace, listAllWorkspaces } from '../mode/workspace.js';
 import { hostPaths, loadProject, loadProjectIfAny } from '../project/project.js';
+import { type ListedCopy, listTestCopies } from '../test/testCopy.js';
 
 /** The options of every command that works in a workspace. */
 export const workspaceOptions = {
@@ -47,9 +48,18 @@ function row(workspace: PoolWorkspace, old: OldWorkspace | undefined): string {
     old === undefined
       ? ''
       : old.renewable
-        ? `  old: ${old.reason}; "fireforge workspace renew" replaces it`
+        ? `  old: ${old.reason}; "fireforge workspace renew" ${workspace.built ? 'replaces' : 'removes'} it`
         : `  old, kept: ${old.reason}`;
   return `${workspace.name}  ${workspace.pin}  ${kind}  ${state}  ${last}${asked}${aged}`;
+}
+
+/** A test copy: who runs tests from it, or that the next run of tests removes it. */
+function copyRow({ name, dir, holders: [holder] }: ListedCopy): string {
+  if (holder === undefined) {
+    return `test copy ${name}  ${dir}  left by a killed command; the next run of tests removes it`;
+  }
+  const { command = 'a command', checkout = 'an unknown checkout' } = holder.info;
+  return `${name}  PID ${holder.pid}  ${command}  ${checkout}  since ${holder.requestedAt}`;
 }
 
 /** One holder of a lock as `--json` reports it: who, since when, and for which checkout and command. */
@@ -106,12 +116,14 @@ const list = defineCommand({
     }
     if (unreadable.length > 0) {
       ctx.out.line(
-        'Another FireForge version probably wrote an unreadable record: every checkout on this host should use the same version. "workspace remove" deletes such a workspace; "workspace repair" keeps its build and drops what this version cannot read.'
+        'Another FireForge version probably wrote an unreadable record: every checkout on this host should use the same version. "workspace remove" deletes such a workspace.'
       );
     }
     if (engine === undefined && pool.length + unreadable.length === 0) {
       ctx.out.line('The pool is empty.');
     }
+    const copies = await listTestCopies(host);
+    for (const copy of copies) ctx.out.line(copyRow(copy));
     for (const [index, waiter] of waiters.entries()) {
       const wanted = waiter.workspace === undefined ? '' : ` for "${waiter.workspace}"`;
       ctx.out.line(
@@ -173,6 +185,11 @@ const list = defineCommand({
         path: workspace.dir,
         reason: workspace.reason,
       })),
+      copies: copies.map((copy) => ({
+        name: copy.name,
+        path: copy.dir,
+        ...lockDocument({ ...copy, unidentified: 0 }),
+      })),
       waiters: waiters.map((waiter) => ({
         pid: waiter.pid,
         pin: waiter.pin,
@@ -190,14 +207,12 @@ const add = defineCommand({
   name: 'add',
   summary: "Create a workspace on the project's Firefox",
   description:
-    'Checks the pinned Firefox out of the pristine repository. With --from, clones the engine of ' +
-    'another workspace copy-on-write instead, with what is recorded about its content. Either way ' +
-    'the new workspace needs a full build: an object directory is tied to the path it was ' +
-    'configured at, so a build is never copied or moved to another workspace. --build runs that ' +
-    'build in the same command, and refuses before creating anything when host.json allows no ' +
-    'further workspace ("maxWorkspaces") or the build would leave less free space than ' +
-    '"minFreeGb". --static creates a workspace that is never built, for the commands that only ' +
-    'read the source.',
+    'Checks the pinned Firefox out of the pristine repository. --from clones the engine of ' +
+    'another workspace copy-on-write instead. Either way the new workspace needs a full build, ' +
+    'because a build works only at the path it was configured for. --build runs that build at ' +
+    'once; it refuses before creating anything when host.json allows no further workspace ' +
+    '("maxWorkspaces") or when too little space would stay free ("minFreeGb"). --static ' +
+    'creates a workspace that is never built, for the commands that only read the source.',
   args: { name: arg.string('Name of the new workspace') },
   options: {
     from: opt.string("Clone this workspace's engine, without its builds", { valueName: 'name' }),
@@ -299,21 +314,17 @@ const renew = defineCommand({
   name: 'renew',
   summary: 'Replace the workspaces left on a Firefox the project no longer builds on',
   description:
-    "A workspace is old when it holds another Firefox than this project's fireforge.json pins, " +
-    'it served this repository, no git worktree of the repository pins that Firefox in its own ' +
-    'fireforge.json, and no command leases it and no process runs from it. renew removes every ' +
-    'old workspace, then creates and builds a workspace on the current Firefox for each built ' +
-    'one it removed, under the same name, one after another, within "maxWorkspaces" and ' +
-    '"minFreeGb" of host.json. A static one is only removed. A pristine repository that no ' +
-    'workspace left in the pool and no worktree uses is removed too. With --prune-pristine it ' +
-    'also removes every pristine repository that serves no workspace and no worktree, whatever ' +
-    'it served (the dry run names them either way): a repository records no project, so ' +
-    'without the flag they are only named. It names every old workspace it left and why, and ' +
-    'exits 0 when nothing is old.',
+    'Removes the workspaces this repository left on another Firefox. Then creates and builds ' +
+    "one on the project's Firefox for each built one it removed, under the same name. A " +
+    'workspace stays while a worktree builds on its Firefox, while something uses it, or while ' +
+    'it holds changes FireForge did not make. A static workspace is only removed. A pristine ' +
+    'repository that only the removed ones used goes too; any other unused one is named and ' +
+    'stays without --prune-pristine. Everything that stays is listed with the reason. See ' +
+    'docs/workspaces.md.',
   options: {
     dryRun: opt.flag('Say what would be removed, left and created, and change nothing'),
     prunePristine: opt.flag(
-      'Also remove the pristine repositories no workspace and no worktree of the repository uses'
+      'Also remove every other pristine repository that no workspace and no worktree uses'
     ),
     build: opt.flag(
       'Build each replacement now; --no-build creates them and leaves the builds for later',
@@ -368,25 +379,15 @@ const repair = defineCommand({
     'Restores every file of the engine, removes what was added, and forgets what was recorded ' +
     "about the engine's content (materialized files, deployed components, test runs), so the " +
     "next command that leases the workspace applies the project's source afresh. The object " +
-    'directory and the release build stay. A workspace whose record this FireForge cannot read ' +
-    '(another version wrote it) is repaired into one it can: what this version does not know is ' +
-    'dropped from the record and named.',
+    'directory and the release build stay.',
   args: { name: arg.string('The workspace') },
   json: true,
   run: async (ctx, { name }) => {
-    const { dropped, buildDropped } = await repairWorkspace(hostPaths(ctx.env), name);
-    ctx.out.line(`Reset workspace "${name}" to the pristine source`);
-    if (dropped.length > 0) {
-      ctx.out.line(
-        `Its record held what this FireForge does not read (${dropped.join(', ')}); that was dropped, and whatever another version meant by it no longer holds for the workspace.`
-      );
-    }
-    if (buildDropped) {
-      ctx.out.line(
-        'Its build record was not one this FireForge reads and was dropped: the next build of the workspace is a full one.'
-      );
-    }
-    ctx.out.json({ name, repaired: true, dropped, buildDropped });
+    await repairWorkspace(hostPaths(ctx.env), name);
+    ctx.out.line(
+      `Reset workspace "${name}" to the pristine source. Its next full build compiles again whatever uses a file of the project.`
+    );
+    ctx.out.json({ name, repaired: true });
   },
 });
 

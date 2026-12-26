@@ -50,7 +50,7 @@ function stylesheetUrls(file: string, content: string): string[] {
 }
 
 async function jarTargets(owned: OwnedFiles): Promise<Map<string, string>> {
-  const targets = new Map<string, string>();
+  const targets = new Map(owned.packaged);
   for (const manifest of owned.paths.filter((path) => manifestKind(path) === 'jar')) {
     for (const entry of parseJar((await owned.read(manifest)) ?? '').entries) {
       if (entry.source === undefined || entry.localized) continue;

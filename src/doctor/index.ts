@@ -10,16 +10,19 @@ import { join, resolve } from 'node:path';
 
 import { readCallMs } from '../check/hostSpeed.js';
 import type { FireForgeConfig } from '../config/schema/index.js';
-import { readHostConfig } from '../engine/hostLocks.js';
+import { readHostConfig, readHostLocks } from '../engine/hostLocks.js';
+import { pinKey } from '../engine/pin.js';
 import { listWorkspaces, workspaceLockPath } from '../engine/pool.js';
+import { machPython } from '../engine/python.js';
 import { engineLockPath } from '../engine/workspace.js';
 import { loadFurnaceConfig } from '../furnace/config.js';
 import { typingDrift } from '../furnace/typing.js';
+import { findScanner } from '../git/scan.js';
 import { diskReader, GIB, gib } from '../kernel/disk.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { exists, listDir } from '../kernel/fs.js';
 import { inspectJournal, recoverJournal } from '../kernel/journal.js';
-import { type HeldLock, readLockStatus, tryAcquireLock } from '../kernel/lock.js';
+import { type HeldLock, type LockStatus, readLockStatus, tryAcquireLock } from '../kernel/lock.js';
 import { findExecutable, run } from '../kernel/process/spawn.js';
 import { diagnose, type Diagnosis } from '../mode/diagnose.js';
 import { trackedFiles } from '../mode/tracked.js';
@@ -74,8 +77,24 @@ const failed = (error: unknown): Answer => ({
   ...(error instanceof FireForgeError && error.hint !== undefined ? { fix: error.hint } : {}),
 });
 
-async function python(): Promise<Answer> {
-  const found = await findExecutable('python3');
+/** The engine whose `mach` the project runs, once there is one. */
+async function machEngine({ host, project }: Context): Promise<string | undefined> {
+  if (project === undefined) return undefined;
+  const pin = pinKey(project.config.firefox);
+  const engines =
+    project.mode === 'patches'
+      ? [project.paths.engine]
+      : (await listWorkspaces(host))
+          .filter((workspace) => workspace.pin === pin)
+          .map((workspace) => workspace.engineDir);
+  for (const engine of engines) if (await exists(join(engine, 'mach'))) return engine;
+  return undefined;
+}
+
+/** The Python the project's `mach` accepts, or any `python3` while there is no engine to ask. */
+async function python(context: Context): Promise<Answer> {
+  const engine = await machEngine(context);
+  const found = await findExecutable(engine === undefined ? 'python3' : await machPython(engine));
   return found === undefined
     ? {
         status: 'fail',
@@ -94,22 +113,21 @@ interface JournalFile {
 
 /**
  * The locks a project's own journal is written under, matching the locks its
- * writer acquires (centralized in `JOURNALS` / `LOCKS`).
+ * writer acquires (centralized in `JOURNALS` / `LOCKS`). Nothing writes a
+ * furnace-edit journal, but one that is there names tracked files, whose
+ * writers take the source lock or, in patch mode, the engine.
  */
 function projectLocks(project: Project, name: string): readonly string[] {
   const { stateDir } = project.paths;
-  if (name === JOURNALS.furnaceEdit) return [join(stateDir, LOCKS.furnaceEdit)];
-  if (name === JOURNALS.furnaceDeploy) return [join(stateDir, LOCKS.furnaceDeploy)];
-  if (name === JOURNALS.sourceEdit) return [join(stateDir, LOCKS.sourceEdit)];
-  if (name === JOURNALS.trackedEdit && project.mode === 'source') {
-    return [join(stateDir, LOCKS.trackedEdit)];
+  if (name === JOURNALS.furnaceEdit) {
+    return [project.mode === 'source' ? join(stateDir, LOCKS.sourceEdit) : engineLockPath(project)];
   }
-  const engineWork: readonly string[] = [
-    JOURNALS.engine,
-    JOURNALS.queue,
-    JOURNALS.trackedEdit,
-    JOURNALS.sourceMaterialize,
-  ];
+  // A deployment writes into the engine, which others may be reading.
+  if (name === JOURNALS.furnaceDeploy) {
+    return [engineLockPath(project), join(stateDir, LOCKS.furnaceDeploy)];
+  }
+  if (name === JOURNALS.sourceEdit) return [join(stateDir, LOCKS.sourceEdit)];
+  const engineWork: readonly string[] = [JOURNALS.engine, JOURNALS.sourceMaterialize];
   if (project.mode === 'patches' && (engineWork.includes(name) || name.startsWith('journals/'))) {
     return [engineLockPath(project)];
   }
@@ -221,15 +239,16 @@ async function journals(context: Context): Promise<Answer> {
 }
 
 async function locks({ host, project }: Context): Promise<Answer> {
-  const paths = [
-    ...(project === undefined ? [] : [engineLockPath(project)]),
-    join(host.locks, 'display'),
-    join(host.locks, 'build'),
-  ];
+  const states = Object.entries<LockStatus>({ ...(await readHostLocks(host)) }).map(
+    ([name, lock]): [string, LockStatus] => [join(host.locks, name), lock]
+  );
+  if (project !== undefined) {
+    const path = engineLockPath(project);
+    states.unshift([path, await readLockStatus(path)]);
+  }
   const held: string[] = [];
   const unreadable: string[] = [];
-  for (const path of paths) {
-    const lock = await readLockStatus(path);
+  for (const [path, lock] of states) {
     if (lock.unidentified > 0) unreadable.push(path);
     for (const holder of lock.holders) {
       const command = holder.info['command'];
@@ -245,7 +264,8 @@ async function locks({ host, project }: Context): Promise<Answer> {
       fix: 'When no fireforge command is running, delete those directories.',
     };
   }
-  return { status: 'ok', detail: held.length === 0 ? 'None held' : `Held: ${held.join('; ')}` };
+  const detail = held.length === 0 ? 'No engine or host lock held' : `Held: ${held.join('; ')}`;
+  return { status: 'ok', detail: `${detail} ("fireforge workspace list" shows the leases)` };
 }
 
 async function disk({ host, project }: Context): Promise<Answer | undefined> {
@@ -274,6 +294,18 @@ async function speed({ host }: Context): Promise<Answer | undefined> {
         status: 'warn',
         detail: `${detail}; "fireforge gate" starts no work on a host this slow`,
         fix: 'Restart the host or close what loads it. "slowCallMs" in host.json changes the limit; 0 turns the check off.',
+      };
+}
+
+async function scanner({ host }: Context): Promise<Answer | undefined> {
+  if (process.platform !== 'darwin' || !(await exists(host.root))) return undefined;
+  const found = await findScanner();
+  return 'program' in found
+    ? { status: 'ok', detail: 'Compiled' }
+    : {
+        status: 'warn',
+        detail: `Git looks for changes in its place, which is slower: ${found.reason}`,
+        fix: 'It is compiled with the C compiler of the command line tools: "xcode-select --install".',
       };
 }
 
@@ -352,6 +384,7 @@ const HOST_CHECKS: readonly Check[] = [
   { id: 'locks', title: 'Locks', run: locks },
   { id: 'disk', title: 'Disk space', run: disk },
   { id: 'speed', title: 'Host speed', run: speed },
+  { id: 'scanner', title: 'Engine scanner', run: scanner },
   { id: 'typing', title: 'Component typing files', run: typing },
 ];
 

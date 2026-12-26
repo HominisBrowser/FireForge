@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * A change a command that died left applied in a workspace's engine (a
- * negative control's mutation, a component deployment cut short) is taken
- * back by the next command that takes the workspace, before anything judges
- * or builds the engine.
+ * negative control's mutation, an import or a component deployment cut short)
+ * is taken back by the next command that takes the workspace, before anything
+ * judges or builds the engine.
  */
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -26,8 +26,9 @@ import { withWorkspace } from './workspace.js';
 const dir = useTempDir();
 useMachSandbox();
 
-/** The journal of a negative control's mutation, and of a component deployment, in a workspace's state directory. */
+/** The journals of a negative control's mutation, an import and a component deployment in a workspace's state directory. */
 const CONTROL = { file: 'journals/negative-control', label: 'a negative control' };
+const IMPORT = { file: 'engine.journal', label: 'the patch queue import' };
 const DEPLOYMENT = { file: 'furnace-deployment.journal', label: 'the component deployment' };
 
 /**
@@ -70,16 +71,19 @@ describe('a mutation left applied in a workspace', () => {
     });
   });
 
-  it('is put back before a command works in a patch-mode engine', async () => {
-    const project = await makeEngineProject(dir());
-    const made = await makeProjectEngine(project, { 'browser/extra.js': 'original\n' });
-    await leaveMutation(made, 'browser/extra.js', 'mutated\n');
-    await withWorkspace(project, { command: 'build' }, async (workspace) => {
-      expect(await readFile(join(workspace.engineDir, 'browser/extra.js'), 'utf8')).toBe(
-        'original\n'
-      );
-    });
-  });
+  it.each([CONTROL, IMPORT])(
+    'is put back before a command works in a patch-mode engine: $label',
+    async (kind) => {
+      const project = await makeEngineProject(dir());
+      const made = await makeProjectEngine(project, { 'browser/extra.js': 'original\n' });
+      await leaveMutation(made, 'browser/extra.js', 'mutated\n', kind);
+      await withWorkspace(project, { command: 'build' }, async (workspace) => {
+        expect(await readFile(join(workspace.engineDir, 'browser/extra.js'), 'utf8')).toBe(
+          'original\n'
+        );
+      });
+    }
+  );
 });
 
 describe('a component deployment cut short in a pool workspace', () => {

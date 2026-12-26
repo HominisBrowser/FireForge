@@ -56,7 +56,6 @@ export async function runCli(
         stderr += text;
         options.onStderr?.(text);
       },
-      interactive: false,
     }
   );
   return { exitCode, stdout, stderr };

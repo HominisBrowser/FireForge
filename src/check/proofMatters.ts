@@ -65,7 +65,7 @@ function changeOf<T>(
  * @param context - The judgement's context
  * @param inputs - The control's inputs
  * @param trees - The tree the proof was made on and the tree it is weighed for
- * @param change - A changed input of the control, with which input it is
+ * @param change - A changed input of the control, with what it is to it
  * @param reach - What the components the diff patches reach, as repository paths; undefined when it cannot be read
  */
 export async function matters(
@@ -78,7 +78,6 @@ export async function matters(
   try {
     switch (change.cause) {
       case 'moz.build':
-      case 'moz.build-above':
         return await mozBuildMatters(context, inputs, trees, change.path);
       case 'furnace.json':
         return await furnaceMatters(context, inputs, trees, change.path, reach);
@@ -133,7 +132,8 @@ async function mozBuildMatters(
  * The keys of `furnace.json` that no deployment reads: they steer validation,
  * the token checks, how a component is named when it is created and the
  * typing files written into the checkout, not what is written into the
- * engine.
+ * engine. `componentPrefix` and `tokenHostDocuments` are not in the schema,
+ * and stay here because a stored proof may rest on a commit that sets them.
  */
 const UNDEPLOYED: ReadonlySet<string> = new Set([
   'componentPrefix',

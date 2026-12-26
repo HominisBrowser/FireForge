@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, normalize } from 'node:path';
 
 import { exists } from '../kernel/fs.js';
-import { chunkPaths, git, gitBytes, gitResult, listPaths, nulFields } from './run.js';
+import { git, gitBytes, gitResult, listPaths, nulFields } from './run.js';
 
 /** One `git status` entry. */
 export interface StatusEntry {
@@ -66,25 +66,17 @@ export function userExcludesFile(
  * files listed one by one rather than as directories.
  *
  * @param cwd - The repository
- * @param options - `paths` limits the report; `untracked: false` leaves
- *   untracked files out; `excludesFile` names a file of ignore patterns read
- *   besides the repository's own (see {@link userExcludesFile})
+ * @param options - `paths` limits the report; `excludesFile` names a file of
+ *   ignore patterns read besides the repository's own (see {@link userExcludesFile})
  */
 export async function status(
   cwd: string,
   options: {
     paths?: readonly string[];
-    untracked?: boolean;
     excludesFile?: string | undefined;
   } = {}
 ): Promise<StatusEntry[]> {
-  const args = [
-    'status',
-    '--porcelain=v1',
-    '-z',
-    '--no-renames',
-    `--untracked-files=${options.untracked === false ? 'no' : 'all'}`,
-  ];
+  const args = ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'];
   const records = await listPaths(args, options.paths, {
     cwd,
     ...(options.excludesFile === undefined
@@ -100,28 +92,59 @@ export async function status(
   return [...entries.values()];
 }
 
-/** Which files {@link listFiles} lists. */
-export type FileSet = 'tracked' | 'untracked' | 'ignored';
-
-const FILE_SET_ARGS: Readonly<Record<FileSet, readonly string[]>> = {
+const FILE_SET_ARGS = {
   tracked: ['--cached'],
-  untracked: ['--others', '--exclude-standard'],
   ignored: ['--others', '--ignored', '--exclude-standard'],
-};
+} as const;
 
 /**
  * Lists files under `paths` (or the whole repository): tracked in the index,
- * untracked and not ignored, or untracked and ignored.
+ * or untracked and ignored.
  *
  * @param cwd - The repository
  * @param options - `which` (default `tracked`) and `paths`
  */
 export async function listFiles(
   cwd: string,
-  options: { which?: FileSet; paths?: readonly string[] } = {}
+  options: { which?: keyof typeof FILE_SET_ARGS; paths?: readonly string[] } = {}
 ): Promise<string[]> {
   const args = ['ls-files', '-z', ...FILE_SET_ARGS[options.which ?? 'tracked']];
   return (await listPaths(args, options.paths, { cwd })).sort();
+}
+
+/**
+ * The tracked files whose index entry has a flag, by which git was told not to
+ * look at them (`skip-worktree`, `assume-unchanged`): {@link status} and every
+ * diff with the working tree leave their edits out. Unmerged files are listed too.
+ *
+ * @param cwd - The repository
+ * @param index - The index to read instead of the repository's own
+ */
+export async function flaggedFiles(cwd: string, index?: string): Promise<string[]> {
+  return (await flaggedEntries(cwd, index)).map((entry) => entry.path);
+}
+
+/** {@link flaggedFiles}, each with whether `skip-worktree` is among its flags: the mark of what a sparse checkout leaves out. */
+export async function flaggedEntries(
+  cwd: string,
+  index?: string
+): Promise<{ path: string; skipped: boolean }[]> {
+  const args = ['ls-files', '-v', '-z'];
+  const entries = await gitBytes(args, { cwd, ...(index !== undefined && { index }) });
+  const flagged: { path: string; skipped: boolean }[] = [];
+  // Each entry is a letter, a space and the path. `H` is a plain one; `S`, `h`, `s` and the rest are flagged.
+  let at = 0;
+  for (let end = entries.indexOf(0); end !== -1; end = entries.indexOf(0, at)) {
+    const letter = entries.toString('latin1', at, at + 1);
+    if (letter !== 'H') {
+      flagged.push({
+        path: entries.toString('utf8', at + 2, end),
+        skipped: letter.toUpperCase() === 'S',
+      });
+    }
+    at = end + 1;
+  }
+  return flagged;
 }
 
 /**
@@ -154,36 +177,21 @@ export async function checkAttributes(
 }
 
 /**
- * Deletes untracked files and directories under `paths` (or everywhere).
+ * Deletes the untracked files and directories that are not ignored.
  *
  * @param cwd - The repository
- * @param options - `paths`; `ignored` deletes ignored files too
  */
-export async function cleanPaths(
-  cwd: string,
-  options: { paths?: readonly string[]; ignored?: boolean } = {}
-): Promise<void> {
-  const args = ['clean', '-f', '-d', '-q', ...(options.ignored === true ? ['-x'] : [])];
-  if (options.paths === undefined) {
-    await git(args, { cwd });
-    return;
-  }
-  for (const chunk of chunkPaths(options.paths)) await git([...args, '--', ...chunk], { cwd });
+export async function cleanWorktree(cwd: string): Promise<void> {
+  await git(['clean', '-f', '-d', '-q'], { cwd });
 }
 
 /**
  * Moves the current branch (or detached HEAD) to `commit` and makes the
- * index match it. `hard` also makes the working tree's tracked files match;
- * otherwise the working tree is untouched.
+ * index and the working tree's tracked files match it.
  *
  * @param cwd - The repository
  * @param commit - Default `HEAD`
- * @param mode - Default `hard`
  */
-export async function reset(
-  cwd: string,
-  commit = 'HEAD',
-  mode: 'hard' | 'mixed' = 'hard'
-): Promise<void> {
-  await git(['reset', '--quiet', `--${mode}`, commit, '--'], { cwd });
+export async function reset(cwd: string, commit = 'HEAD'): Promise<void> {
+  await git(['reset', '--quiet', '--hard', commit, '--'], { cwd });
 }

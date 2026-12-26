@@ -4,9 +4,16 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { acquireLock, readLockStatus } from '../kernel/lock.js';
+import { s } from '../kernel/schema.js';
+import { JOURNALS } from '../project/project.js';
+import { defineStateSection, readState, updateState } from '../project/state.js';
 import { git } from '../testing/git.js';
 import { createPatchProject, type PatchFixture } from '../testing/patch-project.js';
-import { useTempDir } from '../testing/temp.js';
+import { sourceUrl, startScript } from '../testing/script.js';
+import { leaveHalfDone } from '../testing/source.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { importQueue } from './import.js';
 import { writeQueue } from './queue.js';
 import { queueStatus } from './status.js';
@@ -45,6 +52,41 @@ describe('importQueue', () => {
     const again = await importQueue(project);
     expect(again.written).toEqual([]);
     expect(await fixture.read(BROWSER)).toBe('export const browserTitle = "patched";\n');
+  });
+
+  it('undoes a component deployment cut short before it looks at the engine', async () => {
+    const fixture = await twoPatches();
+    const project = await fixture.project();
+    const deployed = { [`engine/${BROWSER}`]: 'half deployed\n' };
+    await leaveHalfDone(project, deployed, JOURNALS.furnaceDeploy);
+    expect((await importQueue(project)).written).toEqual([BROWSER, MOZBUILD]);
+  });
+
+  it('takes back nothing of the project state that was written after it was killed waiting for it', async () => {
+    const fixture = await twoPatches();
+    const project = await fixture.project();
+    const { root, stateDir } = project.paths;
+    await writeTree(stateDir, {
+      'killed.mts': `import { loadProject } from '${sourceUrl('project/project.ts')}';
+import { importQueue } from '${sourceUrl('queue/import.ts')}';
+await importQueue(await loadProject(process.cwd()));
+`,
+    });
+    const lock = join(stateDir, 'state.lock');
+    const other = await acquireLock(lock);
+    const killed = startScript(join(stateDir, 'killed.mts'), [], { cwd: root });
+    await waitUntil(
+      async () => (await readLockStatus(lock)).waiting === 1,
+      'the import to wait for the project state'
+    );
+    killed.kill('SIGKILL');
+    await killed.result;
+    await other.release();
+
+    const build = defineStateSection('build', s.object({ count: s.int() }));
+    await updateState(project, build, () => ({ count: 1 }));
+    expect((await importQueue(project)).written).toEqual([BROWSER, MOZBUILD]);
+    expect(await readState(project, build)).toEqual({ count: 1 });
   });
 
   it('keeps edits to files the queue does not touch', async () => {

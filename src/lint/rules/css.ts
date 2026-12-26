@@ -6,17 +6,23 @@
  *
  * A scale names CSS properties, the token prefixes that are its steps, and
  * the literals that are no step at all (`0`, `auto`, a percentage). A value
- * is judged per atom after peeling `var()` innermost-first, so a fallback is
- * held to the same scale as the token it backs. `calc()`, `min()`, `max()`
- * and `clamp()` are transparent; inside them `allowInCalc` literals are
- * legal and `offsetCap` px may be subtracted from a token. Declarations in
- * descriptor at-rules (`@font-face`, `@property`, `@page`, ...) are not
- * property declarations and are not judged.
+ * is judged per atom after peeling each `var()`, so a fallback is held to the
+ * same scale as the token it backs. `calc()`, `min()`, `max()` and `clamp()`
+ * are transparent; inside them `allowInCalc` literals are legal and
+ * `offsetCap` px may be subtracted from a token. Declarations in descriptor
+ * at-rules (`@font-face`, `@property`, `@page`, ...) are not property
+ * declarations and are not judged.
  */
 import { matchesPropertyName, type PatchLintConfig } from '../../config/schema/lint.js';
 import { matchesAnyGlob } from '../../kernel/glob.js';
 import { escapeRegExp } from '../../kernel/text.js';
-import { type CssBlock, foreignVariables, parseCss, rawColors } from '../../syntax/css.js';
+import {
+  balanced,
+  type CssBlock,
+  foreignVariables,
+  parseCss,
+  rawColors,
+} from '../../syntax/css.js';
 import { fragmentExpansions } from '../../syntax/fragments.js';
 import type { OwnedFile } from '../input.js';
 import type { Draft, Rule, RuleContext } from '../rule.js';
@@ -172,6 +178,9 @@ function valueAtoms(value: string): { text: string; inMath: boolean }[] {
   return atoms;
 }
 
+/** A `var()` reference and its fallback. */
+const VARIABLE = new RegExp(`var\\(\\s*(--[\\w-]+)\\s*(?:,(${balanced(3)}))?\\)`);
+
 /**
  * The first atom of a value that is off a scale, or undefined when every
  * atom resolves to it.
@@ -182,8 +191,7 @@ function valueAtoms(value: string): { text: string; inMath: boolean }[] {
 export function offScaleAtom(value: string, scale: TokenScale): string | undefined {
   let rest = value.replace(/!\s*important\s*$/i, '');
   const prefixes = prefixesOf(scale);
-  const variable = /var\(\s*(--[\w-]+)\s*(?:,([^()]*))?\)/;
-  for (let match = variable.exec(rest); match !== null; match = variable.exec(rest)) {
+  for (let match = VARIABLE.exec(rest); match !== null; match = VARIABLE.exec(rest)) {
     const name = match[1] ?? '';
     const onScale = prefixes.some((prefix) => name.startsWith(prefix));
     if (!onScale && !matchesPropertyName(name, scale.allow ?? [])) return `var(${name})`;

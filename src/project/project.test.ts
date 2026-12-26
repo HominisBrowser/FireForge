@@ -111,6 +111,7 @@ describe('hostPaths', () => {
     expect(hostPaths({ FIREFORGE_HOME: '/srv/ff' })).toEqual({
       root: '/srv/ff',
       pristine: join('/srv/ff', 'pristine'),
+      copies: join('/srv/ff', 'copies'),
       workspaces: join('/srv/ff', 'workspaces'),
       locks: join('/srv/ff', 'locks'),
       cache: join('/srv/ff', 'cache'),

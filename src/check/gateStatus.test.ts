@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureDir, exists } from '../kernel/fs.js';
 import type { Project } from '../project/project.js';
 import { useTempDir } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { detachGate, stopGate } from './gateStatus.js';
 
 const state = vi.hoisted(() => ({
@@ -16,6 +17,7 @@ const state = vi.hoisted(() => ({
   running: [] as { pid: number; start?: string; kind: 'full' | 'feedback'; commit?: string }[],
   signalled: [] as { pid: number; start: string }[],
   survivors: [] as number[],
+  killed: [] as number[],
   snapshotFailed: false,
 }));
 
@@ -45,11 +47,12 @@ vi.mock('../kernel/process/identity.js', async (original) => ({
   },
   terminateByIdentity: (targets: readonly { pid: number; start: string }[]) => {
     if (state.snapshotFailed) {
-      return Promise.resolve({ signalled: [], survivors: [...targets] });
+      return Promise.resolve({ signalled: [], killed: [], survivors: [...targets] });
     }
     for (const target of targets) state.signalled.push(target);
     return Promise.resolve({
       signalled: [...targets],
+      killed: targets.filter((target) => state.killed.includes(target.pid)),
       survivors: targets.filter((target) => state.survivors.includes(target.pid)),
     });
   },
@@ -93,6 +96,7 @@ beforeEach(() => {
   state.running = [];
   state.signalled = [];
   state.survivors = [];
+  state.killed = [];
   state.snapshotFailed = false;
 });
 
@@ -104,7 +108,7 @@ describe('detachGate log rotation', () => {
     await writeFile(join(gateDir, 'detached.log'), 'old-run\n');
     await writeFile(join(gateDir, 'detached.pid'), '999999 start-999999\n');
 
-    const detached = await detachGate(project, ['node', 'gate.js'], project.root);
+    const detached = await detachGate(project, ['node', 'gate.js'], project.root, 'full');
     expect(detached).toEqual({
       pid: 424242,
       output: join(gateDir, 'detached.log'),
@@ -122,7 +126,7 @@ describe('detachGate log rotation', () => {
     state.alivePids.add(424242);
     state.running = [{ pid: 424242, start: 'start-424242', kind: 'full', commit: 'a'.repeat(40) }];
 
-    const detached = await detachGate(project, ['node', 'gate.js'], project.root);
+    const detached = await detachGate(project, ['node', 'gate.js'], project.root, 'full');
     expect(detached.state).toBe('running');
     expect(await exists(join(gateDir, 'detached.pid'))).toBe(false);
   });
@@ -135,7 +139,7 @@ describe('detachGate log rotation', () => {
     await writeFile(join(gateDir, 'detached.pid'), '111111 start-111111\n');
     state.alivePids.add(111111);
 
-    await detachGate(project, ['node', 'gate.js'], project.root);
+    await detachGate(project, ['node', 'gate.js'], project.root, 'full');
     expect(await exists(join(gateDir, 'detached.prev.log'))).toBe(false);
     expect(await readFile(join(gateDir, 'detached.log'), 'utf8')).toBe('still-running\nnew-run\n');
   });
@@ -210,6 +214,59 @@ describe('stopGate', () => {
     expect(await exists(join(gateDir, 'detached.pid'))).toBe(false);
   });
 
+  it('finds every detached gate that is still starting, and with --feedback the feedback runs among them', async () => {
+    const project = makeProject();
+    const file = join(project.paths.stateDir, 'gate', 'detached.pid');
+    const starts: Promise<unknown>[] = [];
+    for (const [pid, kind] of [
+      [3001, 'full'],
+      [3002, 'feedback'],
+    ] as const) {
+      state.nextPid = pid;
+      state.alivePids.add(pid);
+      starts.push(detachGate(project, ['node', 'gate.js'], project.root, kind));
+      await waitUntil(
+        async () => (await exists(file)) && (await readFile(file, 'utf8')).includes(`${pid}`),
+        `the record to name PID ${pid}`
+      );
+    }
+    await expect(stopGate(project, { feedbackOnly: true, pid: 3001 })).rejects.toThrow(
+      'not a feedback run'
+    );
+    expect(await stopGate(project, { feedbackOnly: true })).toEqual({
+      stopped: [{ pid: 3002, kind: 'starting' }],
+    });
+    expect(await stopGate(project)).toEqual({ stopped: [{ pid: 3001, kind: 'starting' }] });
+    expect(state.signalled.map(({ pid }) => pid)).toEqual([3002, 3001]);
+    expect(await exists(file)).toBe(false);
+    state.alivePids.clear();
+    await Promise.all(starts);
+  });
+
+  it('names a gate it had to kill, and only that one', async () => {
+    state.running = [
+      { pid: 1001, start: 'boot:1001', kind: 'full', commit: 'a'.repeat(40) },
+      { pid: 1002, start: 'boot:1002', kind: 'feedback' },
+    ];
+    state.killed = [1001];
+    expect(await stopGate(makeProject())).toEqual({
+      stopped: [
+        { pid: 1001, kind: 'full', commit: 'a'.repeat(40), killed: true },
+        { pid: 1002, kind: 'feedback' },
+      ],
+    });
+  });
+
+  it('says what is left to do about a gate that outlived its termination', async () => {
+    state.running = [{ pid: 1001, start: 'boot:1001', kind: 'full' }];
+    state.survivors = [1001];
+    await expect(stopGate(makeProject())).rejects.toMatchObject({
+      code: 'gate-stop-failed',
+      message: expect.stringContaining('PID 1001') as unknown,
+      hint: expect.stringContaining('by hand') as unknown,
+    });
+  });
+
   it('refuses to signal when lock birth identity is missing or process table snapshot fails', async () => {
     const project = makeProject();
     state.running = [{ pid: 3001, kind: 'feedback' }];
@@ -219,7 +276,10 @@ describe('stopGate', () => {
 
     state.running = [{ pid: 3002, start: 'boot:3002', kind: 'feedback' }];
     state.snapshotFailed = true;
-    await expect(stopGate(project)).rejects.toMatchObject({ code: 'gate-stop-failed' });
-    await expect(stopGate(project)).rejects.toThrow('nothing was signalled');
+    await expect(stopGate(project)).rejects.toMatchObject({
+      code: 'gate-stop-failed',
+      message: expect.stringContaining('nothing was signalled') as unknown,
+      hint: expect.stringContaining('fireforge gate status') as unknown,
+    });
   });
 });

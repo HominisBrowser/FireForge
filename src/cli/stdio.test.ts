@@ -26,21 +26,27 @@ class FakeStream extends EventEmitter implements DrainableStream {
   }
 }
 
+/** Whether a wait is over before any timer had to end it: awaiting it alone would also pass at its bound. */
+async function isOver(waiting: Promise<void>): Promise<boolean> {
+  let over = false;
+  void waiting.then(() => (over = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  return over;
+}
+
 describe('drainStdio', () => {
   it('resolves at once when nothing is queued', async () => {
     const stream = new FakeStream(0);
-    await drainStdio(10_000, [stream]);
+    expect(await isOver(drainStdio(10_000, [stream]))).toBe(true);
     expect(stream.listenerCount('close')).toBe(0);
   });
 
   it('waits for the queue to empty and removes its listeners', async () => {
     const stream = new FakeStream(100_000);
-    let drained = false;
-    const waiting = drainStdio(10_000, [stream]).then(() => (drained = true));
-    await Promise.resolve();
-    expect(drained).toBe(false);
+    const waiting = drainStdio(10_000, [stream]);
+    expect(await isOver(waiting)).toBe(false);
     stream.flush();
-    await waiting;
+    expect(await isOver(waiting)).toBe(true);
     expect(stream.listenerCount('error') + stream.listenerCount('close')).toBe(0);
   });
 
@@ -50,7 +56,7 @@ describe('drainStdio', () => {
     const waiting = drainStdio(10_000, [closed, failed]);
     closed.emit('close');
     failed.emit('error');
-    await waiting;
+    expect(await isOver(waiting)).toBe(true);
   });
 
   it('finishes when a pending write stays below the high-water mark, so no drain is emitted', async () => {

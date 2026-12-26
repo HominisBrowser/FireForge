@@ -36,7 +36,6 @@ async function validate(
   const f = await makeFurnaceFixture(dir(), {
     furnace: {
       version: 1,
-      componentPrefix: 'moz-',
       tokenPrefix: '--acme-',
       custom: { 'moz-acme-x': entry },
       ...furnace,
@@ -225,7 +224,7 @@ describe('validateComponents', () => {
 
   it('judges the deployment when given the engine', async () => {
     const f = await makeFurnaceFixture(dir(), {
-      furnace: { version: 1, componentPrefix: 'moz-', custom: { 'moz-acme-x': entry } },
+      furnace: { version: 1, custom: { 'moz-acme-x': entry } },
       files: {
         'components/custom/moz-acme-x/moz-acme-x.mjs': CLEAN_MJS,
         'components/custom/moz-acme-x/moz-acme-x.css': CLEAN_CSS,
@@ -239,9 +238,24 @@ describe('validateComponents', () => {
     ).toEqual([]);
   });
 
+  it.each(['toolkit/content/widgets/moz-card', 'toolkit/content/widgets/moz-card/'])(
+    'accepts in an override the variables of the stylesheet it replaces in %s',
+    async (basePath) => {
+      const override = { type: 'css-only', description: '', baseVersion: '153.7.0esr', basePath };
+      const f = await makeFurnaceFixture(dir(), {
+        furnace: { version: 1, tokenPrefix: '--acme-', overrides: { 'moz-card': override } },
+        files: { 'components/overrides/moz-card/moz-card.css': 'a { gap: var(--stock); }\n' },
+        engine: { 'toolkit/content/widgets/moz-card/moz-card.css': 'b { top: var(--stock); }\n' },
+      });
+      await applyComponents(f.project, f.workspace);
+      const report = await validateComponents(f.project, f.tracked, { workspace: f.workspace });
+      expect(checks(report)).toEqual([]);
+    }
+  );
+
   it('reports a fragment missing behind another fragment', async () => {
     const f = await makeFurnaceFixture(dir(), {
-      furnace: { version: 1, componentPrefix: 'moz-', custom: { 'moz-acme-x': entry } },
+      furnace: { version: 1, custom: { 'moz-acme-x': entry } },
       files: {
         'components/custom/moz-acme-x/moz-acme-x.mjs': CLEAN_MJS,
         'components/custom/moz-acme-x/moz-acme-x.css': '/* @fireforge-include band.css */\n',
@@ -258,7 +272,7 @@ describe('validateComponents', () => {
     const mjs = (base: string): string =>
       `export default class MozAcmeX extends ${base} {}\ncustomElements.define("moz-acme-x", MozAcmeX);\n`;
     const f = await makeFurnaceFixture(dir(), {
-      furnace: { version: 1, componentPrefix: 'moz-', custom: { 'moz-acme-x': entry } },
+      furnace: { version: 1, custom: { 'moz-acme-x': entry } },
       engine: {
         'toolkit/content/widgets/lit-utils.mjs': [
           'export class MozLitElement extends LitElement {}',
@@ -325,7 +339,6 @@ describe('validateComponents', () => {
     const f = await makeFurnaceFixture(dir(), {
       furnace: {
         version: 1,
-        componentPrefix: 'moz-',
         tokenPrefix: '--acme-',
         custom: {
           'moz-acme-x': entry,
@@ -373,6 +386,61 @@ describe('validateComponents', () => {
 
   it('reports a configured component without a directory', async () => {
     expect(checks(await validate({}))).toEqual(['missing-component-dir']);
+  });
+
+  const OVERRIDE = { type: 'css-only', description: '', baseVersion: '153.7.0esr' };
+  it.each<[string, object, Record<string, string>, string[]]>([
+    [
+      'a component without a directory',
+      {
+        custom: {
+          'moz-acme-x': entry,
+          'moz-acme-gone': { ...entry, targetPath: 'toolkit/content/widgets/moz-acme-gone' },
+        },
+      },
+      {},
+      ['raw-color-value', 'missing-component-dir'],
+    ],
+    [
+      'a missing fragment',
+      {},
+      { 'custom/moz-acme-x/moz-acme-x-part.css': '/* @fireforge-include gone.css */\n' },
+      ['missing-fragment', 'raw-color-value'],
+    ],
+    [
+      'fragments that include each other',
+      {},
+      {
+        'custom/moz-acme-x/moz-acme-x-part.css': '/* @fireforge-include a.css */\n',
+        'shared/a.css': '/* @fireforge-include a.css */\n',
+      },
+      ['raw-color-value', 'deployment-stale'],
+    ],
+    [
+      'an override that deploys nothing',
+      { overrides: { 'moz-card': { ...OVERRIDE, basePath: 'toolkit/content/widgets/moz-card' } } },
+      { 'overrides/moz-card/notes.txt': 'later' },
+      ['missing-css', 'undeployed-file', 'raw-color-value', 'deployment-stale'],
+    ],
+    [
+      'an override of a directory the engine lacks',
+      { overrides: { 'moz-card': { ...OVERRIDE, basePath: 'toolkit/content/widgets/gone' } } },
+      { 'overrides/moz-card/moz-card.css': '' },
+      ['raw-color-value', 'deployment-stale'],
+    ],
+  ])('reports %s with everything else, given the engine', async (_what, furnace, files, found) => {
+    const f = await makeFurnaceFixture(dir(), {
+      furnace: { version: 1, custom: { 'moz-acme-x': entry }, ...furnace },
+      files: {
+        'components/custom/moz-acme-x/moz-acme-x.mjs': CLEAN_MJS,
+        'components/custom/moz-acme-x/moz-acme-x.css': ':host { color: #fff; }\n',
+        ...Object.fromEntries(
+          Object.entries(files).map(([name, text]) => [`components/${name}`, text])
+        ),
+      },
+    });
+    const report = await validateComponents(f.project, f.tracked, { workspace: f.workspace });
+    expect(checks(report).sort()).toEqual([...found].sort());
   });
 });
 

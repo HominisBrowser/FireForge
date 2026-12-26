@@ -84,10 +84,10 @@ describe('storeScenes', () => {
     expect((await storedSets(host(), REPOSITORY, 'popups')).map((set) => set.commit)).toEqual([
       commit('a'),
     ]);
-    // The directory of a commit stays when its last lane is gone: a writer may be filling it.
+    // The directory of a commit goes with its last lane.
     await store('9', ['home']);
     expect((await readdir(repositoryDir())).sort()).toEqual(
-      ['7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'].map((letter) => commit(letter))
+      ['7', '8', '9', 'a', 'd', 'e', 'f'].map((letter) => commit(letter))
     );
   });
 
@@ -113,6 +113,14 @@ describe('storeScenes', () => {
     const stored = await store('a', ['home']);
     await writeFile(join(stored.dir, 'set.json'), '{ not json');
     await expect(storedSets(host(), REPOSITORY, 'captures')).rejects.toThrow();
+  });
+
+  it('leaves a set whose record it cannot read, and drops the old ones beside it', async () => {
+    const newer = await store('0', ['home']);
+    await writeFile(join(newer.dir, 'set.json'), '{ "schemaVersion": 2 }');
+    for (const letter of ['a', 'b', 'c', 'd', 'e', 'f']) await store(letter, ['home']);
+    expect((await store('7', ['home'])).dropped).toEqual([commit('a')]);
+    expect((await readdir(newer.dir)).sort()).toEqual(['home.png', 'set.json']);
   });
 
   it('removes what a store that died left behind, once it is old', async () => {

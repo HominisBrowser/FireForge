@@ -11,32 +11,31 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
-import { readMachLog } from '../testing/firefox.js';
-import { commitAll, git, initRepo } from '../testing/git.js';
+import { cliJson as json } from '../testing/cli.js';
+import { makeEngineProject, seedPristine } from '../testing/engine.js';
+import { type Entry, head, refAt, tests, useGateHost, verdict } from '../testing/gate.js';
+import { commitAll, initRepo } from '../testing/git.js';
 import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 import type * as HostWatch from './hostWatch.js';
 
 /** What the host did during each successive run of an entry, by entry ID; a run not listed saw nothing. */
 const hostDid = vi.hoisted(() => new Map<string, HostWatch.Disturbance[][]>());
 /** The least idle time each successive run of an entry reads, by entry ID; an entry with none reads nothing. */
 const hostIdle = vi.hoisted(() => new Map<string, number[]>());
-/** Whether the watch of an entry's latest run was asked to watch for input, by entry ID. */
-const inputWatched = vi.hoisted(() => new Map<string, boolean>());
+/** Whether an entry's latest run was watched as one with a window, by entry ID. */
+const headedRuns = vi.hoisted(() => new Map<string, boolean>());
 
 vi.mock('./hostWatch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof HostWatch>();
   const decide: typeof actual.decide = (id, work, red, between, readers) =>
     actual.decide(id, work, red, between, {
-      ...(readers?.input === true ? { input: true } : {}),
-      watch: (options) => {
-        inputWatched.set(id, options?.input === true);
+      headed: readers.headed,
+      watch: () => {
+        headedRuns.set(id, readers.headed);
         return {
           stop: () => Promise.resolve(hostDid.get(id)?.shift() ?? []),
-          leastIdle: () => (options?.input === true ? hostIdle.get(id)?.shift() : undefined),
+          leastIdle: () => (readers.headed ? hostIdle.get(id)?.shift() : undefined),
         };
       },
       back: () => Promise.resolve(true),
@@ -49,40 +48,17 @@ vi.mock('./hostLoad.js', () => ({
   busiestOutsider: () => Promise.resolve(undefined),
 }));
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 beforeEach(() => {
   hostDid.clear();
   hostIdle.clear();
-  inputWatched.clear();
+  headedRuns.clear();
 });
 
 const { browserA: A, browserB: B } = TEST_PATHS;
-const REF = 'refs/fireforge/verified';
 const LOST: HostWatch.Disturbance[] = [{ kind: 'network-lost', after: 1500, seconds: 40 }];
 const SLEPT: HostWatch.Disturbance[] = [{ kind: 'suspended', after: 60, seconds: 600 }];
-const DARK: HostWatch.Disturbance[] = [{ kind: 'display-asleep', after: 30 }];
 const TYPED: HostWatch.Disturbance[] = [{ kind: 'input', after: 12, seconds: 0 }];
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
-
-const head = async (project: { root: string }): Promise<string> =>
-  (await git(project.root, ['rev-parse', 'HEAD'])).trim();
-
-const refAt = async (project: { root: string }): Promise<string> =>
-  (await git(project.root, ['rev-parse', '--verify', '--quiet', REF]).catch(() => '')).trim();
-
-const tests = async (engine: string): Promise<string[]> =>
-  (await readMachLog(engine)).flatMap((call) =>
-    (call.args[0] === 'mochitest' ? [A, B] : []).filter((file) => call.args.includes(file))
-  );
-
-type Entry = Record<string, unknown> & { id: string };
 
 const recorded = async (project: { root: string }): Promise<Record<string, Entry>> => {
   const path = join(project.root, '.fireforge', 'gate', await head(project), 'result.json');
@@ -182,21 +158,9 @@ describe('fireforge gate on a host that was disturbed', () => {
     });
     expect(entries['lane:a']?.['blocked']).toBeUndefined();
     expect(entries['lane:b']?.['rerun']).toBeUndefined();
-  }, 240_000);
-
-  it('runs a lane that was red while no display was awake once more, and records what it saw', async () => {
-    const made = await project(1);
-    hostDid.set('lane:a', [DARK]);
-    const result = await cli(made, 'gate');
-    expect(result.exitCode).toBe(ExitCode.SUCCESS);
-    expect(result.stdout).toMatch(
-      /^lane:a +pass .*while no display was awake 30s in and none woke; its output is in disturbed\/lane-a\]$/m
-    );
-    expect((await recorded(made))['lane:a']).toMatchObject({ rerun: { disturbed: DARK } });
     // The recorded result is read back with what the host did in it.
     const status = json(await cli(made, 'gate', 'status', '--json'));
     expect(status['result']).toMatchObject({ pass: true });
-    expect(await tests(made.engine)).toEqual([A, A, B]);
   }, 240_000);
 
   it('runs a headed lane that was red while input reached the host once more, and records what it saw', async () => {
@@ -211,10 +175,10 @@ describe('fireforge gate on a host that was disturbed', () => {
       status: 'pass',
       rerun: { disturbed: TYPED },
     });
-    // Input is watched for the headed lane and for no other entry.
-    expect(inputWatched.get('lane:a')).toBe(true);
-    expect(inputWatched.get('lane:b')).toBe(false);
-    expect(inputWatched.get('build')).toBe(false);
+    // The headed lane is watched as one, and no other entry is.
+    expect(headedRuns.get('lane:a')).toBe(true);
+    expect(headedRuns.get('lane:b')).toBe(false);
+    expect(headedRuns.get('build')).toBe(false);
     expect(await tests(made.engine)).toEqual([A, A, B]);
   }, 240_000);
 
@@ -230,15 +194,6 @@ describe('fireforge gate on a host that was disturbed', () => {
     expect(await tests(made.engine)).toEqual([A, B]);
   }, 240_000);
 
-  it('watches no input for a lane without a window', async () => {
-    const made = await project(1);
-    hostIdle.set('lane:a', [3]);
-    const result = await cli(made, 'gate');
-    expect(result.exitCode).toBe(ExitCode.BUILD_ERROR);
-    expect(inputWatched.get('lane:a')).toBe(false);
-    expect((await recorded(made))['lane:a']?.['load']).not.toHaveProperty('idle');
-  }, 240_000);
-
   it('lets a red stand whose failing test file had ended before the network went away', async () => {
     const made = await project(0, true);
     hostDid.set('lane:b', [LOST]);
@@ -248,21 +203,12 @@ describe('fireforge gate on a host that was disturbed', () => {
       `FIREFORGE-VERDICT: FAIL result=failed reason=gate-failed failed=lane:b commit=${await head(made)}`
     );
     const why = `the host was disturbed only after the failing tests had ended: ${B} ended 0s in, and the network went away 25m 0s in for 40s`;
-    expect(result.stdout).toContain(`reason=test-failures [not run again: ${why}`);
+    expect(result.stdout).toContain(` [not run again: ${why}`);
     expect(result.stderr).not.toContain('it runs once more');
-    expect(await tests(made.engine)).toEqual([A, B]);
+    // The lane ran once, and its red file once more by itself, which was red again.
+    expect(await tests(made.engine)).toEqual([A, B, B]);
     expect((await recorded(made))['lane:b']).toMatchObject({ status: 'fail', notExcused: why });
     expect((await recorded(made))['lane:b']?.['rerun']).toBeUndefined();
-  }, 240_000);
-
-  it('does not run a pass again, whatever the host did meanwhile', async () => {
-    const made = await project(0);
-    hostDid.set('lane:a', [SLEPT]);
-    hostDid.set('build', [LOST]);
-    const result = await cli(made, 'gate', '--json');
-    expect(json(result)).toMatchObject({ outcome: 'verified' });
-    expect(await tests(made.engine)).toEqual([A, B]);
-    expect((await recorded(made))['lane:a']?.['rerun']).toBeUndefined();
   }, 240_000);
 
   it('reads a second red on a quiet host as the commit being red', async () => {
@@ -369,7 +315,7 @@ describe('fireforge gate after a gate that was killed', () => {
         startedAt: new Date().toISOString(),
         full: true,
         total: 4,
-        current: { id: 'lane:b', position: 4, since: new Date().toISOString() },
+        running: [{ id: 'lane:b', position: 4, since: new Date().toISOString() }],
         entries: result.entries.filter(keep),
       })
     );

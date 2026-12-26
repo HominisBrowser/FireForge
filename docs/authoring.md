@@ -2,58 +2,74 @@
 
 # Authoring: tokens, registration, wiring
 
-FireForge enforces conventions for design tokens, build manifests, and chrome wiring via static checks (`token lint`, `token coverage`, `lint`, `furnace validate`, `check`) and ships concise agent skill playbooks under `skills/` explaining how to edit those files directly:
+Firefox uses a new file only when a build manifest lists it, and a new token only when the token file declares it. You make these edits by hand. FireForge checks them.
 
-- `skills/fireforge-design-tokens/SKILL.md` — adding and theming CSS custom properties in the token file
-- `skills/fireforge-register-and-wire/SKILL.md` — registering files in `jar.mn`, `moz.build`, and test manifests, and wiring chrome subscripts / DOM fragments
-- `skills/fireforge-furnace-authoring/SKILL.md` — creating, overriding, renaming, and removing Furnace components under `components/`
-- `skills/fireforge-negative-controls/SKILL.md` — writing minimal negative-control diffs
+Four short playbooks in the package describe the steps. They are written for coding agents and useful to people:
 
-In source mode, declare an override record (`fireforge override <path> --classification registration`) before editing an upstream build manifest or chrome file ([source-workflow.md](source-workflow.md#declaring-an-upstream-file-override)).
+| Playbook in `skills/`                  | Covers                                                            |
+| -------------------------------------- | ----------------------------------------------------------------- |
+| `fireforge-register-and-wire/SKILL.md` | Listing files in build manifests, and loading scripts in a window |
+| `fireforge-design-tokens/SKILL.md`     | Adding and theming design tokens                                  |
+| `fireforge-furnace-authoring/SKILL.md` | Creating, overriding, renaming and removing Furnace components    |
+| `fireforge-negative-controls/SKILL.md` | Proving that a test fails when the behaviour it guards is broken  |
 
-### Making the playbooks available to an agent
+## Build-manifest registration and chrome wiring
 
-Installing the package registers nothing. The playbooks are files under `node_modules/@hominis/fireforge/skills/`, and coding agents do not look for skills there. A project connects them in one of two ways:
+| File                                  | Manifest                                   |
+| ------------------------------------- | ------------------------------------------ |
+| Scripts, styles and markup of windows | `jar.mn`                                   |
+| `.sys.mjs` modules                    | `moz.build`                                |
+| Tests                                 | `browser.toml`, `xpcshell.toml` and others |
 
-- **Refer to them** from a skill or an instruction file of the project (`.claude/skills/<name>/SKILL.md`, `CLAUDE.md`), by path. The project's own skill then decides when it applies and adds its own rules, and the playbook supplies the mechanics. Prefer this where the project has rules of its own on the subject.
-- **Link them** into the directory the agent reads, which makes each a skill of its own that the agent finds by its description, and that a person can call by name (`/fireforge-register-and-wire` in Claude Code):
+Furnace registers its components itself.
 
-  ```sh
-  mkdir -p .claude/skills
-  ln -s ../../node_modules/@hominis/fireforge/skills/fireforge-register-and-wire .claude/skills/
-  ```
+In source mode an upstream manifest needs an [override](source-workflow.md#declaring-an-upstream-file-override) before you edit it.
 
-Either way the text follows the installed version. Do not link a playbook that a skill of the project already refers to: the agent would find two skills for one task.
+These checks find mistakes:
+
+- `lint` reports an entry for a file that does not exist (`dangling-registration`) and a module that no `moz.build` installs where its resource URL looks (`unregistered-system-module`).
+- `build` warns about changed front-end files that nothing packages.
+- `test` refuses a test file that no manifest lists.
 
 ## Design tokens: `token`
 
-A design token is a CSS custom property the project declares in one token file and uses everywhere else. The token commands read two keys of `furnace.json`:
-
-- `tokenFile`: the engine path of the token file. Default `browser/themes/shared/<binaryName>-tokens.css`.
-- `tokenPrefix`: the prefix every project token starts with. Default `--<binaryName>-`.
-
-The token file's base `:root` block is divided into categories by banner comments, one line (`/* = Spacing = */`) or a boxed block whose first text line is the name. Themed blocks (the dark `@media (prefers-color-scheme: dark)` mirror, `:root[<variant>]` blocks) override values.
-
-### Checking token use
+A design token is a CSS custom property, such as `--mybrowser-space-small`. The project declares its tokens in one token file and uses them everywhere else.
 
 ```sh
 npx fireforge token lint
 npx fireforge token coverage --min 80
 ```
 
-`token lint` runs two checks:
+`token lint` finds two faults:
 
-- `token-lockstep`: a themed block declares only tokens the base `:root` declares; otherwise every other theme resolves the token to nothing.
-- `token-undeclared`: a `var(--<prefix>...)` in the token file or an owned stylesheet names a token nothing declares. Declarations in the same sheet or in a sibling sheet, a reference with a fallback, and the names in `tokenAllowlist` and `runtimeVariables` do not count.
+- `token-lockstep`: a themed block of the token file, such as `@media (prefers-color-scheme: dark)`, declares a token that the base `:root` block does not. In every other theme that token is empty.
+- `token-undeclared`: a stylesheet uses a project token that nothing declares, and gives no fallback.
 
-Sibling sheets are stylesheets that load together: linked from one document (`<link rel="stylesheet">`, `<?xml-stylesheet?>`), or one `@import`ing the other. `tokenSiblingSheets` adds pairings no link shows.
+`token coverage` measures how much of the project's stylesheets uses tokens. It divides the uses of project tokens by those uses plus raw colours and unknown custom properties. `--min <percent>` fails below that share.
 
-`token coverage` measures how many values in the owned stylesheets come from a project token, against raw colours and custom properties nobody the project knows declares. `--min <percent>` fails below that share. Both run as steps of `fireforge check` (`token-lint`, `token-coverage`, with `check.minTokenCoverage`).
+Both judge the stylesheets the project creates or changes and those its Furnace components deploy. A component's stylesheet is judged as deployed, with its [fragments](furnace.md#shared-css-fragments) in place, so a line number counts in that text.
 
-Inside owned changes, the lint rules `raw-color-value`, `token-prefix-violation` and `token-scale` enforce token use line by line ([quality.md](quality.md#rules)).
+[`check`](quality.md#check) runs `token lint`. It does not run `token coverage`.
 
-## Build-manifest registration and chrome wiring
+Two keys of `furnace.json` name the tokens:
 
-Files Firefox packages or runs must be listed in the appropriate manifest (`jar.mn` for chrome content/skin/widgets, `moz.build` for `.sys.mjs` modules and test manifests, `browser.toml`/`xpcshell.toml` for test files). Follow `skills/fireforge-register-and-wire/SKILL.md` when adding or wiring new scripts and fragments.
+- `tokenFile` is the engine path of the token file. The default is `browser/themes/shared/<binaryName>-tokens.css`.
+- `tokenPrefix` is what every project token starts with. The default is `--<binaryName>-`.
 
-Lint's `dangling-registration` and `unregistered-system-module` rules catch registrations that name missing files and modules nothing installs, and `build` audits unpackaged owned files.
+A token may also be declared in the stylesheet that uses it, or in one that loads beside it: two stylesheets linked from one document, or one that imports the other. `tokenSiblingSheets` names pairs that no link shows. `runtimeVariables` and `tokenAllowlist` list custom properties that need no declaration ([configuration.md](configuration.md#furnacejson)).
+
+The lint rules `raw-color-value`, `token-prefix-violation` and `token-scale` judge the stylesheets you change ([quality.md](quality.md#rules)). The token file is where raw colours belong, so name it in [`patchLint.rawColorAllowlist`](quality.md#raw-colours).
+
+## Making the playbooks available to an agent
+
+The playbooks lie in `node_modules/@hominis/fireforge/skills/`. Coding agents do not look there, so connect them in one of two ways:
+
+- **Refer to them** by path from a skill or an instruction file of the project, such as `.claude/skills/<name>/SKILL.md` or `CLAUDE.md`. Choose this when the project has its own rules on the subject.
+- **Link them** into the directory the agent reads. The agent then finds each by its description, and you can call it by name, such as `/fireforge-register-and-wire` in Claude Code:
+
+  ```sh
+  mkdir -p .claude/skills
+  ln -s ../../node_modules/@hominis/fireforge/skills/fireforge-register-and-wire .claude/skills/
+  ```
+
+Do not do both for one playbook, or the agent finds two skills for one task. Either way the text is that of the installed version.

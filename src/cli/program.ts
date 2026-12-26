@@ -38,9 +38,8 @@ export interface ProgramIo {
   env: Readonly<Record<string, string | undefined>>;
   /** Receives stdout text. */
   stdout: (text: string) => void;
-  /** Receives stderr text. Unset means the process's own stderr, with live progress indicators. */
+  /** Receives stderr text. Unset means the process's own stderr. */
   stderr?: (text: string) => void;
-  interactive: boolean;
 }
 
 interface Invocation {
@@ -242,7 +241,7 @@ async function execute(
   try {
     if (command.verdict) out.expectVerdict();
     const { args, opts } = resolveInvocation(command, raw, io.cwd);
-    const context: CommandContext = { cwd: io.cwd, env: io.env, out, interactive: io.interactive };
+    const context: CommandContext = { cwd: io.cwd, env: io.env, out };
     await run(context, args, opts);
     return ExitCode.SUCCESS;
   } catch (error: unknown) {

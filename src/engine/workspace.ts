@@ -44,6 +44,16 @@ export interface Workspace {
    * engine and for a lease that must be held throughout.
    */
   readonly lease?: LeaseHandle | undefined;
+  /**
+   * Set when the directories are a test copy's (`src/test/testCopy.ts`) and
+   * not the workspace's own: the engine tree and the build it was made from,
+   * and where. It holds no source tree to look at and no `./mach`.
+   */
+  readonly copy?: {
+    readonly tree: string;
+    readonly build: string;
+    readonly workspace: Pick<Workspace, 'name' | 'engineDir'>;
+  };
 }
 
 /**

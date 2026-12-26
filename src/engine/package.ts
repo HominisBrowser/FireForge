@@ -8,6 +8,9 @@
  */
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 
+import { cliVersion } from '../cli/version.js';
+import { dirtyPaths } from '../git/dirty.js';
+import { resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
   cloneTree,
@@ -28,6 +31,7 @@ import { hash } from '../kernel/hash.js';
 import { writeJson } from '../kernel/json.js';
 import { info, step, warn } from '../kernel/log.js';
 import { escapeRegExp } from '../kernel/text.js';
+import type { Project } from '../project/project.js';
 import { readHostConfig, withCompileLocks } from './hostLocks.js';
 import { machFailure, runMach } from './mach.js';
 import { renderMozconfig } from './mozconfig.js';
@@ -337,6 +341,29 @@ async function releaseSecrets(
   return { [secrets.variable]: directory };
 }
 
+/**
+ * The checkout a release is built from. Asked for as the release starts, just
+ * after the checkout was brought into the workspace: the checkout may move on
+ * while the release builds.
+ *
+ * @returns Nothing for a project outside a git repository
+ */
+async function releaseSource(project: Project): Promise<{ commit?: string; clean?: boolean }> {
+  const { worktree } = project.checkout;
+  if (worktree === undefined) return {};
+  const commit = await resolveRevision(worktree, 'HEAD', 'commit');
+  if (commit === undefined) return {};
+  const changed = await dirtyPaths(worktree);
+  if (changed.length > 0) {
+    const shown = changed.slice(0, 5);
+    warn(
+      `This release is built from a checkout that is not clean: ${changed.length} path(s) differ from commit ${commit.slice(0, 12)} ` +
+        `(${shown.join(', ')}${changed.length > shown.length ? ', ...' : ''}). ${RELEASE_RECORD} records it.`
+    );
+  }
+  return { commit, clean: changed.length === 0 };
+}
+
 async function packageRelease(
   workspace: Workspace,
   options: PackageOptions
@@ -365,6 +392,7 @@ async function packageRelease(
     );
   }
   const secrets = await releaseSecrets(workspace, release.secrets);
+  const source = await releaseSource(project);
   const objDir = workspace.releaseObjDir;
   const outputDir = options.outputDir ?? join(project.paths.stateDir, 'release-output');
   await requireSeparate(objDir, outputDir);
@@ -409,6 +437,8 @@ async function packageRelease(
     }
     const { product, version, sha256, candidate } = project.config.firefox;
     await writeJson(join(staging, RELEASE_RECORD), {
+      ...source,
+      fireforge: await cliVersion(),
       pin: { product, version, sha256, candidate },
       overlay: { path: release.overlay, sha256: hash(overlay) },
       buildDate,
@@ -450,7 +480,8 @@ async function packageRelease(
  * @throws `build-missing`, `mach-failed`, `release-secrets-missing`,
  *   `release-output-missing`, `release-output-dangling-link`,
  *   `release-output-link-loop` (exit code 5); `release-not-configured`,
- *   `release-overlay-missing`, `release-output-overlaps-build` (exit code 2)
+ *   `release-overlay-missing` (exit code 2); `release-output-overlaps-build`
+ *   (exit code 8)
  */
 export function packageBrowser(
   workspace: Workspace,

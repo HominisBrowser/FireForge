@@ -22,7 +22,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
-import { exists } from './fs.js';
+import { exists, tempPathFor } from './fs.js';
 import {
   inspectJournal,
   recoverJournal,
@@ -112,6 +112,24 @@ describe('commit', () => {
     }
   );
 
+  it('writes several files in one go, with their modes and the directories they need', async () => {
+    await transaction(journal(), 'the update', (tx) =>
+      tx.writeFiles([
+        { path: work('a.txt'), content: 'a2' },
+        { path: work('sub/b.txt'), content: Buffer.from('b2'), mode: 0o700 },
+        { path: work('new/dir/n.txt'), content: 'n1' },
+      ])
+    );
+    expect(await readTree(work())).toEqual({
+      ...BEFORE,
+      'a.txt': 'a2',
+      'sub/b.txt': 'b2',
+      'new/dir/n.txt': 'n1',
+    });
+    if (process.platform !== 'win32')
+      expect((await stat(work('sub/b.txt'))).mode & 0o777).toBe(0o700);
+  });
+
   it('refuses a relative path as a bug in the caller', async () => {
     await expect(
       transaction(journal(), 'the update', (tx) => tx.write('relative.txt', 'x'))
@@ -155,6 +173,35 @@ describe('rollback when the body throws', () => {
       expect((await stat(work('sub/b.txt'))).mode & 0o777).toBe(0o640);
     expect(await exists(work('new'))).toBe(false);
     expect(await exists(journal())).toBe(false);
+  });
+
+  it('records a whole batch before it touches a file of it, and undoes a batch that was written', async () => {
+    let tree: Record<string, string> | undefined;
+    let recorded = '';
+    await expect(
+      transaction(journal(), 'the update', async (tx) => {
+        await tx.writeFiles([
+          { path: work('a.txt'), content: 'a2' },
+          { path: work('new/n.txt'), content: 'n1' },
+        ]);
+        try {
+          // A file stands where the last one needs a directory.
+          await tx.writeFiles([
+            { path: work('sub/b.txt'), content: 'b2' },
+            { path: work('a.txt/below.txt'), content: 'x' },
+          ]);
+        } finally {
+          tree = await readTree(work());
+          recorded = await readFile(journal(), 'utf8');
+        }
+      })
+    ).rejects.toThrow();
+    expect(tree).toEqual({ ...BEFORE, 'a.txt': 'a2', 'new/n.txt': 'n1' });
+    for (const path of [work('sub/b.txt'), work('a.txt/below.txt')]) {
+      expect(recorded).toContain(JSON.stringify(path));
+    }
+    expect(await readTree(work())).toEqual(BEFORE);
+    expect(await exists(work('new'))).toBe(false);
   });
 
   it('brings back a removed tree, empty directories and symlinks included', async () => {
@@ -437,6 +484,52 @@ describe('recovery after a crash', () => {
     expect(await recoverJournal(journal())).toBe(false);
   });
 
+  it('undoes a file that holds the first of two writes, the second recorded but never made', async () => {
+    await crashedJournal(async (tx) => {
+      await tx.write(work('a.txt'), 'a2');
+      await tx.write(work('a.txt'), 'a3');
+    });
+    await writeFile(work('a.txt'), 'a2');
+    expect(await recoverJournal(journal())).toBe(true);
+    expect(await readTree(work())).toEqual(BEFORE);
+  });
+
+  it('undoes a batch of files that was cut short between two of them', async () => {
+    const batch = [
+      { path: work('a.txt'), content: 'a2' },
+      { path: work('sub/b.txt'), content: 'b2' },
+      { path: work('new/n.txt'), content: 'n1' },
+    ];
+    await crashedJournal((tx) => tx.writeFiles(batch));
+    // The first file was replaced, and the crash came before the others were.
+    await writeFile(work('sub/b.txt'), 'b1');
+    await rm(work('new'), { recursive: true });
+    expect(await recoverJournal(journal())).toBe(true);
+    expect(await readTree(work())).toEqual(BEFORE);
+    // A file of the batch that was edited since is not overwritten.
+    await crashedJournal((tx) => tx.writeFiles(batch));
+    await writeFile(work('sub/b.txt'), 'edited by hand since');
+    await expect(recoverJournal(journal())).rejects.toMatchObject({
+      code: 'journal-conflict',
+      message: expect.stringContaining(work('sub/b.txt')) as string,
+    });
+  });
+
+  it('removes what a killed process had staged beside its files, and nothing else', async () => {
+    const paths = [work('a.txt'), work('new/n.txt')];
+    await crashedJournal((tx) => tx.writeFiles(paths.map((path) => ({ path, content: 'x' }))));
+    // The crash came before the first file was replaced.
+    await writeFile(work('a.txt'), 'a1');
+    await rm(work('new/n.txt'));
+    for (const path of paths) await writeFile(tempPathFor(path), 'x');
+    const foreign = tempPathFor(work('other.txt'));
+    await writeFile(foreign, 'the write of somebody else');
+    expect(await recoverJournal(journal())).toBe(true);
+    await rm(foreign);
+    expect(await readTree(work())).toEqual(BEFORE);
+    expect(await exists(work('new'))).toBe(false);
+  });
+
   it('refuses to overwrite a file edited after the crash, naming the way out', async () => {
     await crashedJournal(async (tx) => {
       await tx.write(work('a.txt'), 'a2');
@@ -479,6 +572,77 @@ describe('recovery after a crash', () => {
     expect(await readTree(work())).toEqual(BEFORE);
   });
 
+  it('refuses to delete what somebody put where a link was removed or made', async () => {
+    await symlink('a.txt', work('link'));
+    await crashedJournal(async (tx) => {
+      await tx.remove(work('link'));
+      await tx.change([work('made')], () => symlink('a.txt', work('made')));
+    });
+    const refused = (path: string): Promise<void> =>
+      expect(recoverJournal(journal())).rejects.toMatchObject({
+        code: 'journal-conflict',
+        message: expect.stringContaining(
+          `1 of its file(s) were edited since:\n  ${path}`
+        ) as string,
+      });
+    await writeTree(work('link'), { 'mine.txt': 'my new file' });
+    await refused(work('link'));
+    expect(await readFile(work('link/mine.txt'), 'utf8')).toBe('my new file');
+    await rm(work('link'), { recursive: true });
+    await symlink('sub', work('link'));
+    await refused(work('link'));
+    // The link is back as it was, so there is nothing to lose there.
+    await rm(work('link'));
+    await symlink('a.txt', work('link'));
+    await rm(work('made'));
+    await mkdir(work('made'));
+    await refused(work('made'));
+    await rm(work('made'), { recursive: true });
+    await symlink('a.txt', work('made'));
+    expect(await recoverJournal(journal())).toBe(true);
+    expect(await exists(work('made'))).toBe(false);
+    expect(await readlink(work('link'))).toBe('a.txt');
+  });
+
+  it.each(['a file', 'a link'])(
+    'puts back %s that it had replaced by a directory',
+    async (what) => {
+      if (what === 'a link') {
+        await rm(work('a.txt'));
+        await symlink('sub', work('a.txt'));
+      }
+      await crashedJournal(async (tx) => {
+        await tx.remove(work('a.txt'));
+        await tx.writeFiles([
+          { path: work('a.txt/deep/one.txt'), content: '1' },
+          { path: work('a.txt/two.txt'), content: '2' },
+        ]);
+      });
+      expect(await recoverJournal(journal())).toBe(true);
+      if (what === 'a link') expect(await readlink(work('a.txt'))).toBe('sub');
+      else expect(await readTree(work())).toEqual(BEFORE);
+    }
+  );
+
+  it('refuses to delete what somebody added to a directory that took the place of a file', async () => {
+    await crashedJournal(async (tx) => {
+      await tx.remove(work('a.txt'));
+      await tx.write(work('a.txt/deep/one.txt'), '1');
+    });
+    const mine = work('a.txt/deep/mine.txt');
+    await writeFile(mine, 'my new file');
+    // A write that was cut short is nobody's.
+    await writeFile(tempPathFor(work('a.txt/deep/one.txt')), '1');
+    await expect(recoverJournal(journal())).rejects.toMatchObject({
+      code: 'journal-conflict',
+      message: expect.stringContaining(`1 of its file(s) were edited since:\n  ${mine}`) as string,
+    });
+    expect(await readFile(mine, 'utf8')).toBe('my new file');
+    await rm(mine);
+    expect(await recoverJournal(journal())).toBe(true);
+    expect(await readTree(work())).toEqual(BEFORE);
+  });
+
   it('restores a path whose external change was cut short, whatever it holds', async () => {
     await crashedJournal(async (tx) => {
       await tx.write(work('a.txt'), 'a2');
@@ -504,6 +668,39 @@ describe('recovery after a crash', () => {
       journal(),
       `${await readFile(journal(), 'utf8')}{"op":"save","path":"${work('sub/b.txt')}","bef`
     );
+    expect(await recoverJournal(journal())).toBe(true);
+    expect(await readTree(work())).toEqual(BEFORE);
+  });
+
+  it('leaves alone what somebody made since where the record of a step was cut short', async () => {
+    const batch = ['new/n.txt', 'new.txt'];
+    await crashedJournal((tx) =>
+      tx.writeFiles(batch.map((path) => ({ path: work(path), content: 'x' })))
+    );
+    const text = await readFile(journal(), 'utf8');
+    // The record comes before the first file is written, so whatever is there is somebody's.
+    const mine = Object.fromEntries(batch.map((path) => [path, 'my own']));
+    await writeTree(work(), mine);
+    const cuts = [...text.matchAll(/"op"/g)].map((match) => match.index);
+    expect(cuts.length).toBeGreaterThan(batch.length);
+    for (const cut of [...cuts, text.trimEnd().length - 1]) {
+      await writeFile(journal(), text.slice(0, cut));
+      expect(await recoverJournal(journal())).toBe(true);
+      expect(await readTree(work())).toEqual({ ...BEFORE, ...mine });
+    }
+  });
+
+  it('reads a journal whose steps have a line for each note', async () => {
+    await crashedJournal(async (tx) => {
+      await tx.write(work('a.txt'), 'a2');
+      await tx.remove(work('sub'));
+      await tx.write(work('new/n.txt'), 'n1');
+    });
+    const [header = '', ...steps] = (await readFile(journal(), 'utf8')).trimEnd().split('\n');
+    const notes = steps.flatMap((step) => JSON.parse(step) as object[]);
+    expect(notes.length).toBeGreaterThan(steps.length);
+    const lines = [header, ...notes.map((note) => JSON.stringify(note)), ''];
+    await writeFile(journal(), lines.join('\n'));
     expect(await recoverJournal(journal())).toBe(true);
     expect(await readTree(work())).toEqual(BEFORE);
   });

@@ -15,7 +15,7 @@
  * exception can accept one module. The checks are heuristics over source
  * text; a `// furnace-ignore: hardcoded-text` comment exempts a module.
  */
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 
 import { listDir, readTextIfExists } from '../kernel/fs.js';
 import { escapeRegExp } from '../kernel/text.js';
@@ -44,7 +44,13 @@ import {
   type ValidationException,
   WIDGETS_JAR,
 } from './config.js';
-import { customDeploys, deploymentStatus, type FurnaceWorkspace, upstreamFiles } from './deploy.js';
+import {
+  customDeploys,
+  deploymentStatus,
+  type FurnaceWorkspace,
+  isUndeployable,
+  upstreamFiles,
+} from './deploy.js';
 import { reachedFragments } from './fragments.js';
 import { elementUrlFiles, packagedElements, undeployedEntries } from './packaging.js';
 import { typingDrift } from './typing.js';
@@ -673,7 +679,7 @@ async function gatherFacts(
         : [];
   let inherited: Set<string> | undefined;
   if (override !== undefined && workspace !== undefined) {
-    const path = `${override.basePath}/${name}.css`;
+    const path = posix.join(override.basePath, `${name}.css`);
     const upstream = (await upstreamFiles(workspace, [path])).get(path)?.toString('utf8') ?? '';
     inherited = new Set(cssVarReferences(parseCss(upstream)).map((reference) => reference.name));
   }
@@ -844,6 +850,12 @@ async function unpackagedElementUrls(
   return findings;
 }
 
+/** The checks that name what keeps the components from being deployed. */
+const NOTHING_TO_DEPLOY: ReadonlySet<string> = new Set([
+  'missing-component-dir',
+  'missing-fragment',
+]);
+
 /** What {@link validateComponents} judges. */
 export interface ValidateOptions {
   /** Judge only this component (the component floor and project checks are skipped). */
@@ -851,7 +863,9 @@ export interface ValidateOptions {
   /**
    * The engine the project deploys into. With it, overrides inherit the
    * token exemptions of their upstream stylesheet, and the deployment and
-   * the element URLs are judged; without it, all three are skipped.
+   * the element URLs are judged; without it, all three are skipped. While
+   * the components cannot be deployed there is no deployment and no
+   * `jar.mn` to judge, and that they cannot is itself a finding.
    */
   workspace?: FurnaceWorkspace;
 }
@@ -873,6 +887,8 @@ export async function validateComponents(
     options.component === undefined
       ? components(config)
       : [findComponent(config, options.component)];
+  const judged = (component: string): boolean =>
+    options.component === undefined || component === options.component;
   const findings: Finding[] = [];
   const gathered: Facts[] = [];
   for (const { name, kind } of selected) {
@@ -908,25 +924,34 @@ export async function validateComponents(
     }
   }
   if (options.workspace !== undefined) {
-    findings.push(...(await unpackagedElementUrls(project, config, options.workspace, gathered)));
-    const status = await deploymentStatus(project, options.workspace);
-    const judged = new Set(selected.map((component) => component.name));
-    for (const component of status.components) {
-      if (
-        component.status === 'current' ||
-        (options.component !== undefined && !judged.has(component.name))
-      )
-        continue;
-      findings.push({
-        component: component.name,
-        severity: 'error',
-        check: 'deployment-stale',
-        message: `The engine does not hold the component as the project has it: ${component.reasons.join('; ')}. Run "fireforge furnace apply".`,
-      });
+    const status = await deploymentStatus(project, options.workspace).catch((error: unknown) => {
+      if (isUndeployable(error)) return error;
+      throw error;
+    });
+    if (status instanceof Error) {
+      if (!findings.some((finding) => NOTHING_TO_DEPLOY.has(finding.check))) {
+        findings.push({
+          component: 'furnace',
+          severity: 'error',
+          check: 'deployment-stale',
+          message: ['The components cannot be deployed:', status.message, status.hint ?? '']
+            .join(' ')
+            .trim(),
+        });
+      }
+    } else {
+      findings.push(...(await unpackagedElementUrls(project, config, options.workspace, gathered)));
+      for (const component of status.components) {
+        if (component.status === 'current' || !judged(component.name)) continue;
+        findings.push({
+          component: component.name,
+          severity: 'error',
+          check: 'deployment-stale',
+          message: `The engine does not hold the component as the project has it: ${component.reasons.join('; ')}. Run "fireforge furnace apply".`,
+        });
+      }
     }
   }
-  const judged = (component: string): boolean =>
-    options.component === undefined ? true : component === options.component;
   const outcome = applyExceptions(findings, config.validationExceptions ?? [], judged);
   const errors = outcome.findings.filter((finding) => finding.severity === 'error').length;
   return {

@@ -47,8 +47,6 @@ export interface TreeApplied {
   readonly applied: true;
   /** The resulting tree. */
   readonly tree: string;
-  /** Context-reduction steps used: 0 exact, k means `-C(3-k)`. */
-  readonly fuzz: number;
   /** Paths the tree already had that a new-file section replaced. */
   readonly replaced: readonly string[];
 }
@@ -58,24 +56,12 @@ export interface ApplyRefused {
   readonly applied: false;
   /** The files git (or the path checks) named. */
   readonly conflicts: readonly ApplyConflict[];
-  /** The explanation, from the exact attempt. */
+  /** The explanation. */
   readonly message: string;
 }
 
 /** The outcome of {@link applyToTree}. */
 export type TreeApplyOutcome = TreeApplied | ApplyRefused;
-
-/**
- * Whether engine path `path` is `root` or lies under it. The empty root
- * covers every path.
- *
- * @param root - An engine file or directory, a trailing slash allowed
- * @param path - An engine path
- */
-export function covers(root: string, path: string): boolean {
-  const prefix = root.replace(/\/+$/, '');
-  return prefix === '' || path === prefix || path.startsWith(`${prefix}/`);
-}
 
 /** Why an engine path in a patch is unsafe to write, or undefined. */
 function unsafePath(path: string): string | undefined {
@@ -118,9 +104,9 @@ async function applyExact(
   repo: string,
   tree: string,
   body: Uint8Array
-): Promise<{ tree: string; fuzz: number } | { conflicts: ApplyConflict[]; message: string }> {
-  const exact = await apply(repo, body, { target: { tree } });
-  if (exact.applied && exact.tree !== undefined) return { tree: exact.tree, fuzz: 0 };
+): Promise<{ tree: string } | { conflicts: ApplyConflict[]; message: string }> {
+  const exact = await apply(repo, body, tree);
+  if (exact.tree !== undefined) return { tree: exact.tree };
   return { conflicts: exact.conflicts, message: exact.stderr.trim() };
 }
 
@@ -223,16 +209,13 @@ export interface ReplayStep {
   readonly patch: string;
   /** The tree after this patch. */
   readonly tree: string;
-  readonly fuzz: number;
   readonly replaced: readonly string[];
   /** What the patch did to each path it changed: the path's new state, or null when removed. */
   readonly changes: ReadonlyArray<{ path: string; state: TreeState | null }>;
 }
 
-/** A patch a replay could not apply. */
+/** The patch a replay stopped at. */
 export interface ReplayFailure {
-  /** Position of the patch in the list replayed. */
-  readonly index: number;
   readonly patch: string;
   readonly conflicts: readonly ApplyConflict[];
   readonly message: string;
@@ -242,40 +225,31 @@ export interface ReplayFailure {
 export interface ReplayResult {
   /** One per patch that applied, in order. */
   readonly steps: readonly ReplayStep[];
-  /** The patches that did not apply. Without `keepGoing`, at most one: the replay stopped there. */
-  readonly failures: readonly ReplayFailure[];
+  /** The first patch that did not apply, when one did not: the replay stopped there. */
+  readonly failure?: ReplayFailure;
   /** The tree after the last patch that applied. */
   readonly tree: string;
 }
 
 /**
- * Applies patches in order, each to the tree the previous one produced.
+ * Applies patches in order, each to the tree the previous one produced, up to
+ * the first that does not apply.
  *
  * @param repo - The repository
- * @param start - The tree to start from (see {@link sparseTree})
+ * @param start - The tree to start from (see {@link sparseTree}); it holds the
+ *   upstream files a new-file section may replace
  * @param patches - The patches, in apply order
- * @param options - `fuzz` allows reduced context; `keepGoing` continues past
- *   a patch that does not apply, from the tree before it, so later verdicts
- *   are still reported (and may follow from the earlier failure); `upstream`
- *   is the tree holding the upstream files a new-file section may replace,
- *   when `start` already holds earlier patches' work (default `start`)
  */
 export async function replay(
   repo: string,
   start: string,
-  patches: readonly (ApplicablePatch & { readonly files: readonly string[] })[],
-  options: { keepGoing?: boolean; upstream?: string } = {}
+  patches: readonly (ApplicablePatch & { readonly files: readonly string[] })[]
 ): Promise<ReplayResult> {
-  const allPaths = pathsOf(patches);
-  const current = await statesIn(repo, start, allPaths);
-  const upstream =
-    options.upstream === undefined || options.upstream === start
-      ? new Map(current)
-      : await statesIn(repo, options.upstream, allPaths);
+  const upstream = await statesIn(repo, start, pathsOf(patches));
+  const current = new Map(upstream);
   const steps: ReplayStep[] = [];
-  const failures: ReplayFailure[] = [];
   let tree = start;
-  for (const [index, patch] of patches.entries()) {
+  for (const patch of patches) {
     const replaceable = new Set(
       patch.files.filter((path) => {
         const state = upstream.get(path) ?? null;
@@ -285,14 +259,8 @@ export async function replay(
     );
     const outcome = await applyToTree(repo, tree, patch, { replaceable });
     if (!outcome.applied) {
-      failures.push({
-        index,
-        patch: patch.filename,
-        conflicts: outcome.conflicts,
-        message: outcome.message,
-      });
-      if (options.keepGoing === true) continue;
-      break;
+      const { conflicts, message } = outcome;
+      return { steps, tree, failure: { patch: patch.filename, conflicts, message } };
     }
     const after = await statesIn(repo, outcome.tree, patch.files);
     const changes: Array<{ path: string; state: TreeState | null }> = [];
@@ -306,14 +274,17 @@ export async function replay(
     steps.push({
       patch: patch.filename,
       tree: outcome.tree,
-      fuzz: outcome.fuzz,
       replaced: outcome.replaced,
       changes,
     });
     tree = outcome.tree;
   }
-  return { steps, failures, tree };
+  return { steps, tree };
 }
+
+/** What helps against a queue that does not apply to `engine/`. */
+export const DOES_NOT_APPLY_HINT =
+  'Run "fireforge download --force" when engine/ is not at the Firefox fireforge.json pins; otherwise export the queue again from its source-mode project.';
 
 /**
  * Applies the queue stored in a directory onto a commit, index-only, and
@@ -330,14 +301,14 @@ export async function replayQueue(repo: string, commit: string, queueDir: string
   const queue = await readQueue(queueDir);
   const paths = pathsOf(queue.patches);
   const result = await replay(repo, await sparseTree(repo, commit, paths), queue.patches);
-  const failure = result.failures[0];
+  const { failure } = result;
   if (failure !== undefined) {
     throw new FireForgeError(
       'queue-does-not-apply',
       `${failure.patch} does not apply to ${commit}: ${failure.message}`,
       {
         exitCode: ExitCode.PATCH_ERROR,
-        hint: 'Run "fireforge import", fix the engine where it stops, then "fireforge resolve".',
+        hint: 'Nothing was written. Report this: an export must reproduce the owned files.',
       }
     );
   }

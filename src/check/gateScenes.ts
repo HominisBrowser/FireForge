@@ -22,12 +22,11 @@ import {
   leadingPlaceholder,
 } from '../config/schema/gate.js';
 import { countAhead, isAncestor, resolveRevision } from '../git/repo.js';
-import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { FireForgeError, toError } from '../kernel/errors.js';
 import { pathInfo, remove, writeFile } from '../kernel/fs.js';
 import { hashFile } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { info, warn } from '../kernel/log.js';
-import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
 import {
   compareScenes,
@@ -38,7 +37,13 @@ import {
   scenesDocument,
 } from '../scenes/compare.js';
 import { renderScenesPage } from '../scenes/page.js';
-import { type StoredSet, storedSets, storeScenes } from '../scenes/store.js';
+import {
+  type ExportedScenes,
+  exportStoredScenes,
+  type StoredSet,
+  storedSets,
+  storeScenes,
+} from '../scenes/store.js';
 import { gateDir, type GateEntry, VERIFIED_REF } from './record.js';
 
 const DOCUMENT_FILE = 'scenes.json';
@@ -68,16 +73,29 @@ export const scenesDir = (lane: ScenesLane, artifacts: string): string =>
     lane.scenes.dir.slice((leadingPlaceholder(lane.scenes.dir) ?? ARTIFACTS_PLACEHOLDER).length)
   );
 
+/** What a lane's scenes are compared with, and how a line names it. */
+interface Baseline {
+  /** The commit whose stored set it is, or null for a directory. */
+  commit: string | null;
+  dir: string;
+  label: string;
+}
+
+const storedBaseline = ({ commit, dir }: StoredSet): Baseline => ({
+  commit,
+  dir,
+  label: commit.slice(0, 12),
+});
+
+/** The stored sets of a lane, newest first. */
+const setsOf = async ({ checkout, host }: Project, lane: string): Promise<StoredSet[]> =>
+  checkout.commonDir === undefined ? [] : storedSets(host, checkout.commonDir, lane);
+
 /** The stored set a lane's scenes are compared with, or undefined when the store holds none that fits. */
-async function findBaseline(
-  project: Project,
-  lane: string,
-  sets?: readonly StoredSet[]
-): Promise<StoredSet | undefined> {
-  const { worktree, commonDir } = project.checkout;
-  if (worktree === undefined || commonDir === undefined) return undefined;
-  const available = sets ?? (await storedSets(project.host, commonDir, lane));
-  if (available.length === 0) return undefined;
+async function findBaseline(project: Project, lane: string): Promise<Baseline | undefined> {
+  const { worktree } = project.checkout;
+  const available = await setsOf(project, lane);
+  if (worktree === undefined || available.length === 0) return undefined;
   const verified = await resolveRevision(worktree, VERIFIED_REF, 'commit');
   const headCommit = await resolveRevision(worktree, 'HEAD', 'commit');
   const atVerified = available.find((set) => set.commit === verified);
@@ -86,7 +104,7 @@ async function findBaseline(
     verified !== undefined &&
     (verified === headCommit || (await isAncestor(worktree, verified, 'HEAD').catch(() => false)))
   ) {
-    return atVerified;
+    return storedBaseline(atVerified);
   }
   let nearest: { set: StoredSet; distance: number } | undefined;
   for (const set of available) {
@@ -95,110 +113,59 @@ async function findBaseline(
     const distance = await countAhead(worktree, set.commit, 'HEAD');
     if (nearest === undefined || distance < nearest.distance) nearest = { set, distance };
   }
-  return nearest?.set;
+  return nearest === undefined ? undefined : storedBaseline(nearest.set);
 }
 
 /**
- * Validates an explicit `--against <commit|dir>` target up front for feedback
- * runs before leasing a workspace, rejecting missing targets, missing stored
- * sets, or directories overlapping `.fireforge/gate/feedback*`.
+ * What `--against` names for a lane: a directory, or a commit with a stored set.
+ *
+ * @throws `invalid-argument` (exit code 8) when it names neither
+ */
+async function namedBaseline(project: Project, lane: string, against: string): Promise<Baseline> {
+  const dir = resolve(project.root, against);
+  if ((await pathInfo(dir))?.kind === 'directory') return { commit: null, dir, label: dir };
+  const { worktree } = project.checkout;
+  const commit =
+    worktree === undefined ? undefined : await resolveRevision(worktree, against, 'commit');
+  if (commit === undefined) {
+    throw usageError(`--against "${against}" is neither an existing directory nor a git commit.`);
+  }
+  const found = (await setsOf(project, lane)).find((set) => set.commit === commit);
+  if (found === undefined) {
+    throw usageError(
+      `No stored scene set for ${commit.slice(0, 12)} on lane:${lane}.`,
+      'Pass a commit verified with stored scenes, or a directory containing PNG captures.'
+    );
+  }
+  return storedBaseline(found);
+}
+
+/**
+ * Refuses a `--against` that a feedback run could compare nothing with, before
+ * it leases a workspace.
+ *
+ * @param project - The project
+ * @param lanes - The selected lanes that declare scenes
+ * @param against - A directory or a git revision
+ * @throws `invalid-argument` (exit code 8) for a target that is neither a
+ *   directory nor a commit with a stored set of each lane, or a directory
+ *   the run overwrites
  */
 export async function validateAgainstBaseline(
   project: Project,
-  selectedSceneLaneIds: readonly string[],
+  lanes: readonly string[],
   against: string
 ): Promise<void> {
-  const dir = resolve(project.root, against);
-  if ((await pathInfo(dir))?.kind === 'directory') {
-    const feedbackRoot = resolve(project.paths.stateDir, 'gate');
-    const rel = relative(feedbackRoot, dir);
-    if (!rel.startsWith('..') && /^feedback(?:-\d+)?(?:[/\\]|$)/.test(rel)) {
-      throw new FireForgeError(
-        'invalid-argument',
+  for (const lane of lanes) {
+    const { commit, dir } = await namedBaseline(project, lane, against);
+    const inGate = relative(resolve(project.paths.stateDir, 'gate'), dir);
+    if (commit === null && /^feedback(?:-\d+)?(?:[/\\]|$)/.test(inGate)) {
+      throw usageError(
         `--against "${against}" points inside the active feedback directory (${dir}), which this run overwrites.`,
-        {
-          exitCode: ExitCode.INVALID_ARGUMENT,
-          hint: 'Copy the baseline captures outside .fireforge/gate/feedback* before passing --against.',
-        }
-      );
-    }
-    return;
-  }
-  const { worktree } = project.checkout;
-  const commit =
-    worktree === undefined ? undefined : await resolveRevision(worktree, against, 'commit');
-  if (commit === undefined) {
-    throw new FireForgeError(
-      'invalid-argument',
-      `--against "${against}" is neither an existing directory nor a git commit.`,
-      { exitCode: ExitCode.INVALID_ARGUMENT }
-    );
-  }
-  const commonDir = project.checkout.commonDir;
-  for (const laneId of selectedSceneLaneIds) {
-    const sets = commonDir === undefined ? [] : await storedSets(project.host, commonDir, laneId);
-    if (!sets.some((set) => set.commit === commit)) {
-      throw new FireForgeError(
-        'invalid-argument',
-        `No stored scene set for ${commit.slice(0, 12)} on lane:${laneId}.`,
-        {
-          exitCode: ExitCode.INVALID_ARGUMENT,
-          hint: 'Pass a commit verified with stored scenes, or a directory containing PNG captures.',
-        }
+        'Copy the baseline captures outside .fireforge/gate/feedback* before passing --against.'
       );
     }
   }
-}
-
-/** Resolves an explicit `--against` target (directory path or git revision with a stored set) or falls back to {@link findBaseline}. */
-async function resolveBaseline(
-  project: Project,
-  lane: string,
-  sets: readonly StoredSet[],
-  against?: string
-): Promise<{ commit: string | null; dir: string; label: string } | undefined> {
-  if (against === undefined) {
-    const found = await findBaseline(project, lane, sets);
-    return found === undefined
-      ? undefined
-      : { commit: found.commit, dir: found.dir, label: found.commit.slice(0, 12) };
-  }
-  const dir = resolve(project.root, against);
-  if ((await pathInfo(dir))?.kind === 'directory') {
-    return { commit: null, dir, label: dir };
-  }
-  const { worktree } = project.checkout;
-  const commit =
-    worktree === undefined ? undefined : await resolveRevision(worktree, against, 'commit');
-  if (commit === undefined) {
-    throw new Error(`--against "${against}" is neither an existing directory nor a git commit`);
-  }
-  const found = sets.find((set) => set.commit === commit);
-  if (found === undefined) {
-    throw new Error(`no stored scene set for ${commit.slice(0, 12)} on lane:${lane}`);
-  }
-  return { commit: found.commit, dir: found.dir, label: found.commit.slice(0, 12) };
-}
-
-/** Checks differing scenes against recent stored sets to flag historically unstable scenes. */
-async function sceneHistory(
-  sets: readonly StoredSet[],
-  names: readonly string[]
-): Promise<Record<string, { sets: number; distinct: number }> | undefined> {
-  if (sets.length < 2 || names.length === 0) return undefined;
-  const unstable: Record<string, { sets: number; distinct: number }> = {};
-  await mapLimit(names, 4, async (name) => {
-    const hashes = new Set<string>();
-    let seen = 0;
-    for (const set of sets) {
-      const digest = await hashFile(sceneFile(set.dir, name)).catch(() => undefined);
-      if (digest === undefined) continue;
-      seen += 1;
-      hashes.add(digest);
-    }
-    if (seen >= 2 && hashes.size >= 2) unstable[name] = { sets: seen, distinct: hashes.size };
-  });
-  return Object.keys(unstable).length === 0 ? undefined : unstable;
 }
 
 const NO_COUNTS = {
@@ -265,11 +232,10 @@ async function compareInto(
   let page: string | undefined;
   let names: string[] = [];
   try {
-    const sets =
-      project.checkout.commonDir === undefined
-        ? []
-        : await storedSets(project.host, project.checkout.commonDir, lane.id);
-    const baseline = await resolveBaseline(project, lane.id, sets, against);
+    const baseline =
+      against === undefined
+        ? await findBaseline(project, lane.id)
+        : await namedBaseline(project, lane.id, against);
     names = await sceneNames(after);
     const count = names.length;
     if (count === 0) warn(`scenes: lane:${lane.id} wrote no PNG file directly into ${after}`);
@@ -283,14 +249,6 @@ async function compareInto(
       );
     } else {
       const comparison = await compareScenes(baseline.dir, after, lane.scenes);
-      const checkedNames = [
-        ...new Set([
-          ...comparison.changed.map((s) => s.name),
-          ...comparison.resized.map((s) => s.name),
-          ...comparison.small.map((s) => s.name),
-        ]),
-      ];
-      const history = await sceneHistory(sets, checkedNames);
       page = join(artifacts, PAGE_FILE);
       document = {
         schemaVersion: 1,
@@ -298,13 +256,9 @@ async function compareInto(
         baseline: baseline.commit,
         ...comparison,
         page,
-        ...(history === undefined ? {} : { history }),
       };
-      const unstableCount = history === undefined ? 0 : Object.keys(history).length;
-      const unstableNote =
-        unstableCount === 0 ? '' : `, ${unstableCount} historically unstable across stored runs`;
       info(
-        `scenes: ${comparison.counts.after} compared with ${baseline.label}: ${describeCounts(comparison.counts)}${unstableNote}; page ${page}`
+        `scenes: ${comparison.counts.after} compared with ${baseline.label}: ${describeCounts(comparison.counts)}; page ${page}`
       );
       for (const finding of comparison.findings) warn(`scenes: lane:${lane.id}: ${finding}`);
     }
@@ -497,7 +451,7 @@ export async function refreshScenes(
       if (kept.counts.after > 0 && (await sceneNames(captures)).length === 0) {
         // The captures the comparison was made from are gone: nothing can say what changed.
         const gone = 'the captures of the run are no longer there to compare again';
-        document = { ...kept, error: gone, baseline: null, differing: 0, page: null };
+        document = { ...kept, ...uncompared(kept.after, kept.counts.after), error: gone };
         await remove(join(artifacts, PAGE_FILE)).catch(() => undefined);
         await writeJson(path, document).catch((error: unknown) => {
           saveError = toError(error).message.split('\n')[0] ?? '';
@@ -687,6 +641,48 @@ export async function storeVerifiedScenes(
       );
     }
   }
+}
+
+/**
+ * Copies scenes stored for a commit out of the host's scene store.
+ *
+ * @param project - The project whose gate stored them
+ * @param request - `commit`: a git revision, `verified` or `latest`; `lane`:
+ *   by default the first that declares scenes; `scenes`: their names, none
+ *   for every one; `to`: the directory they go to
+ * @throws `invalid-argument` (exit code 8) when no lane declares scenes, and
+ *   `scenes-export-missing` when the store does not hold what was asked for
+ */
+export async function exportScenes(
+  project: Project,
+  request: { commit: string; lane?: string | undefined; scenes: readonly string[]; to: string }
+): Promise<ExportedScenes> {
+  const { worktree, commonDir } = project.checkout;
+  if (worktree === undefined || commonDir === undefined) {
+    throw new FireForgeError(
+      'scenes-export-missing',
+      'No git repository was found for this project.',
+      { hint: 'Run "git init" and commit the project.' }
+    );
+  }
+  const lane = request.lane ?? scenesLanes(project)[0]?.id;
+  if (lane === undefined) {
+    throw usageError('No gate lane declares scenes; pass --lane <id> explicitly.');
+  }
+  let { commit } = request;
+  if (commit === 'verified') {
+    const verified = await resolveRevision(worktree, VERIFIED_REF, 'commit');
+    if (verified === undefined) {
+      throw new FireForgeError('scenes-export-missing', 'No commit is verified yet.', {
+        hint: 'Run "fireforge gate" on this checkout first.',
+      });
+    }
+    commit = verified;
+  } else if (commit !== 'latest') {
+    // The store may hold a commit the repository has dropped: its hash is looked up as it was given.
+    commit = (await resolveRevision(worktree, commit, 'commit').catch(() => undefined)) ?? commit;
+  }
+  return exportStoredScenes(project.host, { ...request, repository: commonDir, commit, lane });
 }
 
 /**

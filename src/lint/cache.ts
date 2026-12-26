@@ -1,41 +1,30 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * The TypeScript result cache. An entry is keyed by everything that shapes
- * a program except file content (compiler version and options, roots, shim,
- * the set of resolvable modules), and records the digest of every file the
- * program read. It answers only while each of those files still has that
- * digest, so a hit is exactly the result a rebuild would give. Entries are
+ * The result cache of the strict type pass. An entry is keyed by everything
+ * the pass goes in with: FireForge's build, the compiler's version and
+ * options, the programs, and the text of every file in them. The same input
+ * has the same answer, and any change is another key. Entries are
  * disposable: an unreadable one is a miss and is overwritten, and a cache
  * that cannot be read, written or pruned costs speed, never the run. Such a
  * failure goes to the caller's `onFailure` instead of being thrown.
  */
 import { join } from 'node:path';
 
+import { cliVersion } from '../cli/version.js';
 import { toError } from '../kernel/errors.js';
-import { listDir, readTextIfExists, remove, writeFile } from '../kernel/fs.js';
+import {
+  exists,
+  listDir,
+  pathInfo,
+  readTextIfExists,
+  remove,
+  touchFile,
+  writeFile,
+} from '../kernel/fs.js';
+import { hash } from '../kernel/hash.js';
 import { parseJson, stringifyJson } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
-import { s } from '../kernel/schema.js';
-
-/** A finding as the cache stores it. */
-export interface CachedFinding {
-  readonly path: string;
-  readonly line: number;
-  readonly severity: 'error' | 'warning';
-  readonly message: string;
-}
-
-const entrySchema = s.object({
-  inputs: s.record(s.string()),
-  findings: s.array(
-    s.object({
-      path: s.string(),
-      line: s.int({ min: 1 }),
-      severity: s.enum(['error', 'warning']),
-      message: s.string(),
-    })
-  ),
-});
+import type { Schema } from '../kernel/schema.js';
 
 /** Receives the failure of a cache operation that was survived as a miss. */
 export type CacheFailure = (error: unknown) => void;
@@ -56,22 +45,32 @@ export function cacheWarner(cacheDir: string): CacheFailure {
   };
 }
 
+/**
+ * The key of a pass: a digest of its input and of the FireForge build, whose
+ * judgement of the diagnostics is part of every result.
+ *
+ * @param parts - The input, as JSON values
+ */
+export async function cacheKey(parts: readonly unknown[]): Promise<string> {
+  return hash(JSON.stringify([await cliVersion(), ...parts]));
+}
+
 const fileOf = (cacheDir: string, key: string): string => join(cacheDir, `${key}.json`);
 
 /**
- * The cached findings of a program, when every file it read is unchanged.
+ * The result recorded under a key.
  *
  * @param cacheDir - The cache directory, or undefined for no cache
- * @param key - The program's key
- * @param digests - Current content digest per path
+ * @param key - From {@link cacheKey}
+ * @param schema - What a result looks like
  * @param onFailure - Told of a cache that could not be read, which is a miss
  */
-export async function readCached(
+export async function readCached<T>(
   cacheDir: string | undefined,
   key: string,
-  digests: ReadonlyMap<string, string>,
+  schema: Schema<T>,
   onFailure?: CacheFailure
-): Promise<CachedFinding[] | undefined> {
+): Promise<T | undefined> {
   if (cacheDir === undefined) return undefined;
   let text: string | undefined;
   try {
@@ -81,77 +80,62 @@ export async function readCached(
     return undefined;
   }
   if (text === undefined) return undefined;
-  let value: unknown;
   try {
-    value = parseJson(text);
+    const result = schema.validate(parseJson(text));
+    return result.ok ? result.value : undefined;
   } catch {
     return undefined;
   }
-  const result = entrySchema.validate(value);
-  if (!result.ok) return undefined;
-  const fresh = Object.entries(result.value.inputs).every(
-    ([path, digest]) => digests.get(path) === digest
-  );
-  return fresh ? result.value.findings : undefined;
-}
-
-/** What a program's cache entry records. */
-export interface CacheEntry {
-  /** The paths the program read. */
-  readonly read: readonly string[];
-  /** Current content digest per path. */
-  readonly digests: ReadonlyMap<string, string>;
-  /** The program's findings. */
-  readonly findings: readonly CachedFinding[];
 }
 
 /**
- * Records a program's findings with the digests of the files it read.
+ * Records a result.
  *
  * @param cacheDir - The cache directory, or undefined for no cache
- * @param key - The program's key
- * @param entry - See {@link CacheEntry}
+ * @param key - From {@link cacheKey}
+ * @param result - The result, as a JSON value
  * @param onFailure - Told of a cache that could not be written, which is skipped
  */
 export async function writeCached(
   cacheDir: string | undefined,
   key: string,
-  { read, digests, findings }: CacheEntry,
+  result: unknown,
   onFailure?: CacheFailure
 ): Promise<void> {
   if (cacheDir === undefined) return;
-  const inputs = Object.fromEntries(read.map((path) => [path, digests.get(path) ?? '']));
   try {
-    await writeFile(fileOf(cacheDir, key), stringifyJson({ inputs, findings }), {
-      durable: false,
-    });
+    await writeFile(fileOf(cacheDir, key), stringifyJson(result), { durable: false });
   } catch (error) {
     onFailure?.(error);
   }
 }
 
 /**
- * Removes every entry but the given keys: after a run over every owned
- * file, what it did not use describes programs that no longer exist.
+ * Removes every entry but the two used last, after a run over every owned
+ * file. In patch mode `lint` judges the queue and `typecheck` the working
+ * tree, so two entries answer in turn; the others are of input that no longer
+ * exists.
  *
  * @param cacheDir - The cache directory
- * @param keep - Keys the run used
+ * @param key - The key the run used
  * @param onFailure - Told of a cache that could not be pruned, which is left as it is
  */
 export async function pruneCache(
   cacheDir: string,
-  keep: ReadonlySet<string>,
+  key: string,
   onFailure?: CacheFailure
 ): Promise<void> {
   try {
-    const entries = await listDir(cacheDir);
-    await Promise.all(
-      entries
-        .filter(
-          (entry) => entry.name.endsWith('.json') && !keep.has(entry.name.slice(0, -'.json'.length))
-        )
-        .map((entry) => remove(join(cacheDir, entry.name)))
-    );
+    const own = fileOf(cacheDir, key);
+    if (await exists(own)) await touchFile(own);
+    const entries: { path: string; usedAt: number }[] = [];
+    for (const { name } of await listDir(cacheDir)) {
+      const path = join(cacheDir, name);
+      if (name.endsWith('.json'))
+        entries.push({ path, usedAt: (await pathInfo(path))?.mtimeMs ?? 0 });
+    }
+    entries.sort((a, b) => b.usedAt - a.usedAt);
+    await Promise.all(entries.slice(2).map(({ path }) => remove(path)));
   } catch (error) {
     onFailure?.(error);
   }

@@ -11,12 +11,6 @@ import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { FileDiff, Hunk } from './model.js';
 import { hunkSides } from './query.js';
 
-/** How {@link applyFileDiff} applies a section. */
-export interface ApplyFileOptions {
-  /** Undo the section instead: its new side is expected and replaced by its old. */
-  reverse?: boolean;
-}
-
 interface Content {
   lines: string[];
   /** The last line ends with a newline (vacuously true for an empty file). */
@@ -47,7 +41,7 @@ function toByteString(file: FileDiff, line: string): string {
     : Buffer.from(line, 'utf8').toString('latin1');
 }
 
-function blockOf(file: FileDiff, hunk: Hunk, reverse: boolean): Block {
+function blockOf(file: FileDiff, hunk: Hunk): Block {
   const sides = hunkSides(hunk);
   if (sides.old.length !== hunk.oldCount || sides.new.length !== hunk.newCount) {
     throw new FireForgeError(
@@ -56,17 +50,15 @@ function blockOf(file: FileDiff, hunk: Hunk, reverse: boolean): Block {
       { exitCode: ExitCode.PATCH_ERROR, hint: 'The patch was edited by hand; regenerate it.' }
     );
   }
-  const old = sides.old.map((line) => toByteString(file, line));
-  const next = sides.new.map((line) => toByteString(file, line));
-  // A side of zero lines names the line before the change (`@@ -4,0 +5,2 @@`).
-  const start = reverse
-    ? hunk.newStart - (hunk.newCount === 0 ? 0 : 1)
-    : hunk.oldStart - (hunk.oldCount === 0 ? 0 : 1);
-  const [from, to] = reverse ? [next, old] : [old, next];
-  const [fromNoNewline, toNoNewline] = reverse
-    ? [sides.newNoNewline, sides.oldNoNewline]
-    : [sides.oldNoNewline, sides.newNoNewline];
-  return { hunk, from, to, fromNoNewline, toNoNewline, start };
+  return {
+    hunk,
+    from: sides.old.map((line) => toByteString(file, line)),
+    to: sides.new.map((line) => toByteString(file, line)),
+    fromNoNewline: sides.oldNoNewline,
+    toNoNewline: sides.newNoNewline,
+    // A side of zero lines names the line before the change (`@@ -4,0 +5,2 @@`).
+    start: hunk.oldStart - (hunk.oldCount === 0 ? 0 : 1),
+  };
 }
 
 function matchesAt(lines: readonly string[], block: readonly string[], at: number): boolean {
@@ -140,18 +132,12 @@ function readContent(bytes: Uint8Array): Content {
  *
  * @param file - The section
  * @param content - The file's bytes, or undefined when it does not exist
- * @param options - See {@link ApplyFileOptions}
  * @returns The new bytes, or undefined when the section deletes the file
  * @throws FireForgeError `diff-apply-conflict` when the content does not fit,
  *   `diff-corrupt` for a hunk whose counts disagree with its body, `diff-binary`
  *   for a binary section
  */
-export function applyFileDiff(
-  file: FileDiff,
-  content: Uint8Array | undefined,
-  options: ApplyFileOptions = {}
-): Buffer | undefined {
-  const reverse = options.reverse === true;
+export function applyFileDiff(file: FileDiff, content: Uint8Array | undefined): Buffer | undefined {
   if (file.binary !== undefined) {
     throw new FireForgeError(
       'diff-binary',
@@ -161,14 +147,13 @@ export function applyFileDiff(
       }
     );
   }
-  const creates = file.status === (reverse ? 'deleted' : 'added');
-  const removes = file.status === (reverse ? 'added' : 'deleted');
+  const creates = file.status === 'added';
   if (content === undefined && !creates) throw conflict(file, 'the file does not exist.');
   if (content !== undefined && creates) throw conflict(file, 'the file already exists.');
   const state = content === undefined ? { lines: [], finalNewline: true } : readContent(content);
   const place = { offset: 0, floor: 0 };
-  for (const hunk of file.hunks) applyBlock(file, state, blockOf(file, hunk, reverse), place);
-  if (removes) {
+  for (const hunk of file.hunks) applyBlock(file, state, blockOf(file, hunk), place);
+  if (file.status === 'deleted') {
     if (state.lines.length > 0) throw conflict(file, 'the file holds more than the patch removes.');
     return undefined;
   }

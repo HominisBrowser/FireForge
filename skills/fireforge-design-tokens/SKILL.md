@@ -1,33 +1,37 @@
 ---
 name: fireforge-design-tokens
-description: Add, inspect, or modify CSS design tokens in a FireForge project while preserving theme lockstep, verified deterministically with fireforge token lint and coverage.
+description: Add, change or theme the CSS design tokens of a FireForge project, and check them with fireforge token lint.
 ---
 
-# Authoring Design Tokens in FireForge
+# Design tokens
 
-FireForge deterministically enforces theme lockstep (`token-lockstep`), undeclared references (`token-undeclared`), and token coverage (`fireforge token lint` and `fireforge token coverage`). Edit the project's token stylesheet directly.
+A design token is a CSS custom property that the project declares in its token file. Edit that file by hand.
 
-## 1. Locate the token file and prefix
+## 1. Find the file and the prefix
 
-Check `furnace.json` for:
+`furnace.json` names them. Without these keys the defaults apply:
 
-- `tokenFile` (defaults to `browser/themes/shared/<binaryName>-tokens.css` under `src/` in source mode or `engine/` in patch mode).
-- `tokenPrefix` (defaults to `--<binaryName>-`).
-- `tokenAllowlist`, `runtimeVariables`, `platformPrefixes`, and `tokenSiblingSheets`.
+- `tokenFile`: `browser/themes/shared/<binaryName>-tokens.css`. It is an engine path, so the file lies under `src/` in source mode.
+- `tokenPrefix`: `--<binaryName>-`
 
-## 2. Adding or updating a token
+`binaryName` is in `fireforge.json`.
 
-1. Read the token file to see its existing category banner comments (`/* === Spacing === */`) and themed blocks (`@media (prefers-color-scheme: dark)`, `:root[data-theme="dark"]`, `:root[data-theme="light"]`, or skin variants).
-2. Add the declaration in the base `:root { ... }` block using the project prefix:
-   - **Static / platform-adaptive values** (spacing, radii, `light-dark(...)`, or `var(--...)` pointing to adaptive tokens): declare in base `:root` only.
-   - **Explicit light/dark overrides**: declare the light default in base `:root`, and mirror the dark value in `@media (prefers-color-scheme: dark) { :root { ... } }` and any explicit `:root[data-theme="dark"]` / `:root[data-theme="light"]` blocks present in the file.
-3. Never declare a custom property in a themed block (`@media (prefers-color-scheme: dark)` or `:root[...]`) without also declaring it in the base `:root` block — `token-lockstep` fails on theme-only declarations.
+## 2. Add or change a token
 
-## 3. Deterministic verification
+1. Declare the token in the base `:root` block, beside tokens of its kind. Start its name with the prefix.
+2. If its value differs by theme, repeat it in each themed block of the file, such as `@media (prefers-color-scheme: dark)` and `:root[data-theme="dark"]`. A value written with `light-dark()` or taken from another themed token needs no repeat.
+
+Never declare a token only in a themed block.
+
+The token file is the one stylesheet that holds raw colours. `lint` reports them (`raw-color-value`) unless `patchLint.rawColorAllowlist` in `fireforge.json` names the file.
+
+## 3. Check
 
 ```bash
 npx fireforge token lint
-npx fireforge token coverage
 ```
 
-Both checks also run automatically inside `fireforge check` and `fireforge gate`.
+- `token-lockstep`: a themed block declares a token that the base `:root` block does not. Add it to the base block.
+- `token-undeclared`: a stylesheet uses a token that nothing declares. Correct the name or declare it. If a script sets it at run time, add it to `runtimeVariables` in `furnace.json`.
+
+`fireforge check` and the gate run `token lint` too. `fireforge token coverage` measures how much the stylesheets use tokens. Neither of them runs it.

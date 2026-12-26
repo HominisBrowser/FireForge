@@ -35,9 +35,9 @@ export const ExitCode = {
   SMOKE_LAUNCH_FAILURE: 13,
   /** A result exists but cannot be trusted. Re-run it; do not report it as red. */
   INCONCLUSIVE: 14,
-  /** A lock wait expired, so the work never started. Re-queue it. */
+  /** A lock wait expired, so the work was not done. Run it again. */
   LOCK_TIMEOUT: 15,
-  /** The user interrupted the command or a prompt (128 + SIGINT). */
+  /** The user interrupted the command (128 + SIGINT). */
   USER_CANCELLED: 130,
   /** The command was asked to stop (128 + SIGTERM). */
   TERMINATED: 143,
@@ -74,10 +74,7 @@ export class FireForgeError extends Error {
   }
 }
 
-/**
- * The user interrupted an interactive prompt. A prompt answered "no" is not a
- * cancellation: that run chose not to proceed and exits 0.
- */
+/** An interrupt ended a wait before the work it was for had started. It is reported without an error line. */
 export class CancelledError extends FireForgeError {
   constructor(message = 'Cancelled.') {
     super('cancelled', message, { exitCode: ExitCode.USER_CANCELLED });

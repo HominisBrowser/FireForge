@@ -19,7 +19,9 @@
 import { join } from 'node:path';
 
 import { ExitCode, FireForgeError, invariant } from '../kernel/errors.js';
-import { readJsonIfExists, writeJson } from '../kernel/json.js';
+import { writeFile } from '../kernel/fs.js';
+import type { Transaction } from '../kernel/journal.js';
+import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
 import { s, type Schema } from '../kernel/schema.js';
 import type { ProjectPaths } from './project.js';
@@ -29,8 +31,8 @@ export interface StateSection<T> {
   /** Top-level key of the section. */
   readonly key: string;
   readonly schema: Schema<T>;
-  /** What to run when the section is invalid, such as `fireforge doctor`. */
-  readonly repair: string;
+  /** What to run when the section is invalid, such as `fireforge doctor`, when a command repairs it. */
+  readonly repair: string | undefined;
 }
 
 /**
@@ -38,12 +40,12 @@ export interface StateSection<T> {
  *
  * @param key - Top-level key, unique across modules
  * @param schema - What the section holds
- * @param repair - The command that repairs an invalid section
+ * @param repair - The command that repairs an invalid section; without one the document has to go
  */
 export function defineStateSection<T>(
   key: string,
   schema: Schema<T>,
-  repair: string
+  repair?: string
 ): StateSection<T> {
   return { key, schema, repair };
 }
@@ -52,11 +54,14 @@ type StatePaths = Pick<ProjectPaths, 'state' | 'stateDir'>;
 
 const StateDocument = s.record(s.unknown());
 
+const moveAside = (paths: StatePaths): string =>
+  `Move ${paths.state} aside; each command recreates the state it needs.`;
+
 async function readDocument(paths: StatePaths): Promise<Record<string, unknown>> {
   const document = await readJsonIfExists(paths.state, StateDocument, {
     code: 'state-invalid',
     exitCode: ExitCode.CONFIG_ERROR,
-    hint: `Move ${paths.state} aside; each command recreates the state it needs.`,
+    hint: moveAside(paths),
   });
   return document ?? {};
 }
@@ -76,7 +81,7 @@ function sectionOf<T>(
   });
   throw new FireForgeError('state-invalid', `${paths.state}: ${lines.join('; ')}`, {
     exitCode: ExitCode.CONFIG_ERROR,
-    hint: `Run "${section.repair}" to repair it.`,
+    hint: section.repair === undefined ? moveAside(paths) : `Run "${section.repair}" to repair it.`,
   });
 }
 
@@ -134,6 +139,8 @@ export async function readStateIfReadable<T>(
 export interface UpdateStateOptions {
   /** Treat a current section that fails its schema as absent, and replace it, instead of refusing. */
   replaceUnreadable?: boolean;
+  /** Make the write part of this transaction, which records the document only once no other update is under way. */
+  tx?: Transaction;
 }
 
 /**
@@ -169,7 +176,9 @@ export async function updateState<T>(
       () => `the update of state section "${section.key}" does not match its schema`
     );
     // An undefined value is dropped by serialisation, which removes the section.
-    await writeJson(paths.state, { ...document, [section.key]: next });
+    const text = stringifyJson({ ...document, [section.key]: next });
+    const { tx } = options;
+    await (tx === undefined ? writeFile(paths.state, text) : tx.write(paths.state, text));
     return next;
   });
 }

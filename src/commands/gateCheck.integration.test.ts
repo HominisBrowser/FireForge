@@ -11,32 +11,16 @@ import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { cliJson as json } from '../testing/cli.js';
+import { makeEngineProject, seedPristine } from '../testing/engine.js';
 import { type MachScript, SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
-import { git, initRepo } from '../testing/git.js';
+import { entries, refAt, useGateHost, verdict } from '../testing/gate.js';
+import { initRepo } from '../testing/git.js';
 import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
-import { useTempDir } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
-const REF = 'refs/fireforge/verified';
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
-
-type Entry = Record<string, unknown> & { id: string };
-const entries = (result: CliResult): Entry[] => json(result)['entries'] as Entry[];
-
-const refAt = async (project: { root: string }): Promise<string> =>
-  (await git(project.root, ['rev-parse', '--verify', '--quiet', REF]).catch(() => '')).trim();
 
 /**
  * A step of the check that passes once the engine's mach was asked for a
@@ -132,10 +116,10 @@ describe('fireforge gate and its check', () => {
     );
     const ran = await cli(made, 'gate');
     expect(ran.exitCode).toBe(ExitCode.GENERAL_ERROR);
-    // The exit code and the error are those of a gate whose check alone is red.
+    // The exit code, the error and the reason are those of a gate whose check alone is red.
     expect(ran.stderr).toContain('gate-check-failed');
     expect(verdict(ran)).toMatch(
-      /^FIREFORGE-VERDICT: FAIL result=failed reason=gate-failed failed=check commit=/
+      /^FIREFORGE-VERDICT: FAIL result=failed reason=gate-check-failed failed=check commit=/
     );
     // The check's row comes first, before the build's and the lanes'.
     const rows = ran.stdout.split('\n');

@@ -145,7 +145,7 @@ describe('refreshScenes', () => {
         changed: [],
         resized: [],
         added: [],
-        removed: [],
+        removed: ['gone.png'],
         volatile: [],
         page: null,
       })

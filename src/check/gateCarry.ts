@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * The declared controls a full gate does not run again, because a proof of
- * each stands for the gated tree: the control was caught on a committed
- * tree, and none of its inputs changed between that tree and this one
- * (`proofs.ts` holds the rule). Such a control is in the report as a pass
- * that was carried, with the tree and time it was caught.
+ * Which declared controls a gate runs.
  *
- * A landing gate runs an owed control only when the change affects it
- * directly: it is new, or its diff, its declaration, its test or a file it
- * patches changed since it was last caught. The others it leaves to the deep
- * run (`fireforge gate --deep`) as `deferred`.
+ * A control says something about a test, not about the commit, so a landing
+ * gate runs none. A deep run (`fireforge gate --deep`) runs every control
+ * that is owed: one without a proof that stands for the gated tree. A proof
+ * stands when the control was caught on a committed tree and none of its
+ * inputs changed between that tree and this one (`proofs.ts` holds the
+ * rule); such a control is in the report as a pass that was carried, with
+ * the tree and time it was caught.
  *
- * A control whose output an acceptance names as evidence is never carried or
- * deferred: a person is to look at what this run of it produced.
+ * A control whose output an acceptance names as evidence runs in every full
+ * gate and is never carried: a person is to look at what this run of it
+ * produced.
  */
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { info, verbose } from '../kernel/log.js';
@@ -20,69 +20,78 @@ import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
 import { CONTROLS_AT_ONCE } from './controls.js';
 import type { Declared } from './gateEntries.js';
-import { controlStandings } from './proofs.js';
-import type { GateEntry, NotRun } from './record.js';
+import { controlStandings, notCaught } from './proofs.js';
+import type { GateEntry } from './record.js';
 
-/** The controls a gate does not run: those that stand as caught, and those it leaves to the deep run. */
-export interface ControlsLeft {
-  /** By entry ID, as the entries the report shows for them. */
+/** Whether an entry ID is a control's. */
+export const isControl = (id: string): boolean => id.startsWith('control:');
+
+/** The entries an acceptance names as evidence: a person is to look at what each run of them produced. */
+export const evidenceOf = (project: Project): Set<string> =>
+  new Set((project.config.gate?.acceptance ?? []).flatMap((entry) => entry.evidence ?? []));
+
+/**
+ * The declared entries a gate looks at: all of them for a deep run and for a
+ * gate asked for every control, and otherwise all but the controls no
+ * acceptance names as evidence.
+ *
+ * @param project - The project
+ * @param declared - Every declared entry
+ * @param asked - What the gate was asked for
+ */
+export function gatedEntries(
+  project: Project,
+  declared: readonly Declared[],
+  asked: { deep: boolean; allControls: boolean }
+): readonly Declared[] {
+  if (asked.deep || asked.allControls) return declared;
+  const evidence = evidenceOf(project);
+  return declared.filter((entry) => !isControl(entry.id) || evidence.has(entry.id));
+}
+
+/** How the controls of a gate stand before it runs. */
+export interface ControlsStanding {
+  /** The controls that stand as caught and are not run, by entry ID, as the report shows them. */
   carried: Map<string, GateEntry>;
-  /** By entry ID, as what the run left out. */
-  deferred: Map<string, NotRun>;
+  /** The entry IDs of the controls whose last run did not catch the mutation. */
+  failed: Set<string>;
 }
 
 /**
- * The controls of `declared` that stand as caught for `head`, and with
- * `defer` those owed a run that the change does not affect directly.
+ * How the controls of `declared` stand for `head`.
  *
  * @param project - The project
  * @param head - The gated tree
- * @param declared - The entries this gate would otherwise run: what a full run runs, less what it leaves out
- * @param all - Carry and defer nothing: every declared control runs
- * @param options - `quiet` leaves out the lines that say how many stand and are deferred; `defer`
- *   is set by a gate that leaves the controls its change does not affect directly to the deep run
+ * @param declared - The entries this gate would otherwise run
+ * @param options - `quiet` leaves out the line that says how many stand; `reds` says when a deep
+ *   run was last red on a control, and no proof from before that stands
  */
 export async function carriedControls(
   project: Project,
   head: { tree: string; commit: string },
   declared: readonly Declared[],
-  all: boolean,
-  options: { quiet?: boolean; defer?: boolean } = {}
-): Promise<ControlsLeft> {
-  const carried = new Map<string, GateEntry>();
-  const deferred = new Map<string, NotRun>();
-  const left = { carried, deferred };
-  const controls = new Set(
-    declared.filter((entry) => entry.id.startsWith('control:')).map((entry) => entry.id)
-  );
-  if (all || controls.size === 0) return left;
-  const evidence = new Set(
-    (project.config.gate?.acceptance ?? []).flatMap((entry) => entry.evidence ?? [])
-  );
+  options: { quiet?: boolean; reds?: ReadonlyMap<string, { here?: string }> } = {}
+): Promise<ControlsStanding> {
+  const found: ControlsStanding = { carried: new Map(), failed: new Set() };
+  const controls = new Set(declared.map((entry) => entry.id).filter(isControl));
+  if (controls.size === 0) return found;
+  const evidence = evidenceOf(project);
   let standings;
   try {
     standings = await controlStandings(project, head);
   } catch (error: unknown) {
     // Without the proofs nothing is known to stand, so everything runs.
     verbose(`The control proofs were not read: ${toError(error).message}`);
-    return left;
+    return found;
   }
-  // A deep control in the scope of a gate that defers is there because its own change put it there.
-  const deep = new Set(declared.filter((entry) => entry.deep).map((entry) => entry.id));
   for (const { id, proof, owed } of standings) {
     const entry = `control:${id}`;
-    if (
-      options.defer === true &&
-      owed?.deferred === true &&
-      controls.has(entry) &&
-      !deep.has(entry)
-    ) {
-      deferred.set(entry, { id: entry, state: 'deferred', why: owed.detail });
-      continue;
-    }
-    // Only a control this gate would run is carried: one left out, a deep control on a landing gate, is not its to report.
-    if (proof?.tree === undefined || !controls.has(entry) || evidence.has(entry)) continue;
-    carried.set(entry, {
+    if (!controls.has(entry)) continue;
+    if (owed !== undefined && notCaught(owed)) found.failed.add(entry);
+    if (proof?.tree === undefined || evidence.has(entry)) continue;
+    const red = options.reds?.get(entry)?.here;
+    if (red !== undefined && red >= proof.at) continue;
+    found.carried.set(entry, {
       id: entry,
       status: 'pass',
       detail:
@@ -100,61 +109,34 @@ export async function carriedControls(
       },
     });
   }
-  if (carried.size > 0 && options.quiet !== true) {
+  if (found.carried.size > 0 && options.quiet !== true) {
     info(
-      `${carried.size} of ${controls.size} declared control(s) stand as caught, their inputs unchanged, and are not run again; "fireforge gate --all-controls" runs every one.`
+      `${found.carried.size} of ${controls.size} declared control(s) stand as caught, their inputs unchanged, and are not run again; "fireforge gate --deep --all-controls" runs every one.`
     );
   }
-  if (deferred.size > 0 && options.quiet !== true) {
-    info(
-      `${deferred.size} control(s) are owed a run for a change of something they share, not of their diff, test or patched files, and are left to "fireforge gate --deep".`
-    );
-  }
-  return left;
+  return found;
 }
 
 /**
- * Why the controls of a recorded result do not answer a gate, or undefined
- * when they do. A deep control that a landing result lists as carried is
- * not something that gate could have carried; such a result is not taken as
- * it stands, and the gate runs. Asked for every control (`--all-controls`),
- * the result must hold every control of the gate's scope as one that ran in
- * it: the landing controls, and every declared control when the gate runs
- * the deep entries. A control that was carried, reused, skipped or is not
- * in the result did not.
+ * The controls among `declared` that a gate of `head` still has to run, by
+ * entry ID: those that do not stand as caught. One whose output an
+ * acceptance names stands on no proof, so it counts only when its last run
+ * did not catch the mutation.
  *
- * @param found - The recorded result: its entries, and whether it ran the deep entries
- * @param declared - The declared entries
- * @param asked - What this gate asked for
+ * @param project - The project
+ * @param head - The gated tree
+ * @param declared - The entries the gate looks at
  */
-export function staleControls(
-  found: { entries: readonly GateEntry[]; deep?: boolean | undefined },
-  declared: readonly Declared[],
-  asked: { allControls: boolean; deep: boolean }
-): string | undefined {
-  const controls = declared.filter((entry) => entry.id.startsWith('control:'));
-  const left = new Set(controls.filter((entry) => entry.deep).map((entry) => entry.id));
-  if (found.deep !== true) {
-    const beyond = found.entries
-      .filter((entry) => entry.carried !== undefined && left.has(entry.id))
-      .map((entry) => entry.id);
-    if (beyond.length > 0) {
-      return `it lists ${beyond.join(', ')} as carried, and a landing gate leaves ${beyond.length === 1 ? 'that deep control' : 'those deep controls'} to the deep run`;
-    }
-  }
-  if (!asked.allControls) return undefined;
-  const ran = new Set(
-    found.entries
-      .filter(
-        (entry) =>
-          entry.carried === undefined && entry.reused !== true && entry.status !== 'skipped'
-      )
-      .map((entry) => entry.id)
-  );
-  const scope = controls.filter((entry) => asked.deep || !entry.deep);
-  return scope.some((entry) => !ran.has(entry.id))
-    ? 'not every control ran in it, and --all-controls asks for every one in its scope'
-    : undefined;
+export async function owedToRun(
+  project: Project,
+  head: { tree: string; commit: string },
+  declared: readonly Declared[]
+): Promise<string[]> {
+  const evidence = evidenceOf(project);
+  const { carried, failed } = await carriedControls(project, head, declared, { quiet: true });
+  return declared
+    .map((entry) => entry.id)
+    .filter((id) => isControl(id) && (evidence.has(id) ? failed.has(id) : !carried.has(id)));
 }
 
 /**

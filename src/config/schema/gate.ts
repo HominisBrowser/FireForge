@@ -405,7 +405,7 @@ const controlObject = s.object({
   assertions: s
     .array(text)
     .describe(
-      'Labels of the reds it must produce, every one; further reds are reported and not held against it (required unless expectCrash is true)'
+      'Labels of the reds it must produce, every one; further reds are reported and not held against it'
     )
     .optional(),
   allowed: s
@@ -413,10 +413,6 @@ const controlObject = s.object({
     .describe(
       'Labels of further reds it is known to produce: left out of the unexpected reds, and one that names a timeout accounts for it'
     )
-    .optional(),
-  expectCrash: s
-    .boolean()
-    .describe('The mutation must crash the test process rather than fail named assertions')
     .optional(),
   headed: s
     .boolean()
@@ -427,29 +423,17 @@ const controlObject = s.object({
       'A declared lane whose way of running a test it takes: its dispatch, env, mach arguments, upload directory and window'
     )
     .optional(),
-  deep,
 });
 
 export const controlSchema = controlObject
-  .refine(({ test, gtest, headed, lane, expectCrash, assertions, allowed }) => {
+  .refine(({ test, gtest, headed, lane, assertions }) => {
     if ((test === undefined) === (gtest === undefined)) {
       return 'must set either test or gtest, not both';
     }
     if (gtest !== undefined && (headed || lane !== undefined)) {
       return 'a gtest control cannot set headed or lane';
     }
-    const labels = assertions ?? [];
-    if (expectCrash === true) {
-      if (gtest !== undefined) return 'a gtest control cannot set expectCrash';
-      if (labels.length > 0 || (allowed?.length ?? 0) > 0) {
-        return 'expectCrash cannot be combined with assertions or allowed';
-      }
-      return undefined;
-    }
-    if (labels.length === 0) {
-      return 'must name at least one assertion unless expectCrash is true';
-    }
-    return undefined;
+    return (assertions ?? []).length === 0 ? 'must name at least one assertion' : undefined;
   })
   .refine(({ assertions, allowed }) => {
     const labels = assertions ?? [];
@@ -523,7 +507,9 @@ const byId = <T extends { id: string }>(schema: Schema<T>, noun: string): Schema
 const gateObject = s.object({
   build: s
     .enum(['ui', 'full'])
-    .describe('The build the gate runs; a workspace that needs a full build gets one either way')
+    .describe(
+      '"ui": the smallest build that catches up, none when the build is current; "full": always a full build'
+    )
     .default('ui'),
   documents: s
     .array(text, { min: 1 })
@@ -575,7 +561,7 @@ const gateObject = s.object({
   browsers: s
     .int({ min: 1 })
     .describe(
-      'The most browsers one workspace of a gate has at work at once: lanes and stress runs are spread over that many and run beside each other up to it; a headed entry, a default quiet entry (without explicit browsers > 1), and a native test entry run alone in their workspace'
+      'The most browsers one workspace of a gate has at work at once: lanes and stress runs are spread over that many and run beside each other up to it; a headed entry, a quiet entry that does not name its browsers, and a native test entry run alone in their workspace'
     )
     .default(1),
   controlBrowsers: s
@@ -588,18 +574,6 @@ const gateObject = s.object({
     .enum(['transitive', 'direct'])
     .describe(
       'How component inputs of a control are tracked: "transitive" (default: follows other component names mentioned across component files) or "direct" (only the component directories patched by the diff and their shared fragments)'
-    )
-    .optional(),
-  deepControlsOnChange: s
-    .boolean()
-    .describe(
-      'When true, a landing gate also runs deep controls whose diff, declaration or inputs changed since their last proof (untouched deep controls stay in gate --deep)'
-    )
-    .optional(),
-  flakeRerunOnLoad: s
-    .boolean()
-    .describe(
-      'When true (default), a full gate lane that fails only in untouched test files while host load peaked above 2x CPUs reruns each failing file once in isolation (re-running its validator and scene comparison if declared) and records flaky passes instead of aborting the gate'
     )
     .optional(),
   budgetMinutes: s

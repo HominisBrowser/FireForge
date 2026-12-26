@@ -9,7 +9,7 @@ import {
   controlDiffPaths,
   type ControlPreflight,
   type DiffPlaces,
-  diffTargets,
+  type DiffTarget,
   type EngineFiles,
   enginePathOf,
   mutated,
@@ -39,6 +39,12 @@ const section = (path: string, from: string, to: string, prefixes = ['a/', 'b/']
 
 const bytes = (lines: readonly string[]): Buffer => Buffer.from(`${lines.join('\n')}\n`);
 
+/** The targets of a diff of these bytes. */
+async function targetsOf(diff: Buffer): Promise<DiffTarget[]> {
+  await writeTree(dir(), { 'c.diff': diff });
+  return (await readTargets(join(dir(), 'c.diff'), PLACES)).targets;
+}
+
 describe('enginePathOf', () => {
   it('reads an engine-relative path, one under engine/, and one as the checkout holds it', () => {
     expect(enginePathOf('browser/base/a.js', PLACES)).toBe('browser/base/a.js');
@@ -59,8 +65,8 @@ describe('enginePathOf', () => {
   });
 });
 
-describe('diffTargets', () => {
-  it('groups the sections of one file and applies them one after another', () => {
+describe('readTargets', () => {
+  it('groups the sections of one file and applies them one after another', async () => {
     const diff = bytes([
       ...section('src/f.txt', 'one', 'ONE'),
       '--- a/src/f.txt',
@@ -70,7 +76,7 @@ describe('diffTargets', () => {
       '+THREE',
       ...section('browser/g.txt', 'x', 'y'),
     ]);
-    const targets = diffTargets('c.diff', diff, PLACES);
+    const targets = await targetsOf(diff);
     expect(targets.map((target) => [target.path, target.sections.length])).toEqual([
       ['f.txt', 2],
       ['browser/g.txt', 1],
@@ -92,22 +98,90 @@ describe('diffTargets', () => {
     ]);
   });
 
-  it('says what it read from a diff that names no file', () => {
-    expect(() => diffTargets('c.diff', Buffer.from('just words\n'), PLACES)).toThrow(
+  it('says what it read from a diff that names no file', async () => {
+    await expect(targetsOf(Buffer.from('just words\n'))).rejects.toThrow(
       /names no file to change: it holds no "--- <path>" line/
     );
     const headerOnly = Buffer.from('diff --git a/x.txt b/x.txt\nindex 1..2 100644\n');
-    expect(() => diffTargets('c.diff', headerOnly, PLACES)).toThrow(/holds no hunk/);
+    await expect(targetsOf(headerOnly)).rejects.toThrow(/holds no hunk/);
     expect(controlDiffPaths(Buffer.from('just words\n'), PLACES)).toBeUndefined();
   });
 
-  it('refuses a rename and a binary change', () => {
-    const renamed = bytes(['diff --git a/a.txt b/b.txt', 'rename from a.txt', 'rename to b.txt']);
-    expect(() => diffTargets('c.diff', renamed, PLACES)).toThrow(/rename, copy or binary/);
+  it('refuses a hunk whose header counts fewer lines than it changes', async () => {
+    const hunk = [' one', '-two', '+TWO', ' three', ' four', '-five', '+FIVE'];
+    const diff = (counts: string, ...after: string[]): Buffer =>
+      bytes(['--- a/f.txt', '+++ b/f.txt', `@@ -1,${counts} +1,${counts} @@`, ...hunk, ...after]);
+    const refused = (line: string): RegExp =>
+      new RegExp(
+        `the section for f\\.txt holds a changed line that belongs to no hunk: "${line}"\\. .* the counts in the one above it are too small`
+      );
+    await expect(targetsOf(diff('3'))).rejects.toThrow(refused('-five'));
+    // An empty line is context whose space an editor stripped.
+    await expect(targetsOf(diff('5', '', '-seven'))).rejects.toThrow(refused('-seven'));
+    const text = Buffer.from('one\ntwo\nthree\nfour\nfive\n');
+    // What may follow a complete hunk: surplus context, a signature, mail text, the next section.
+    for (const after of [
+      [' surplus'],
+      ['-- ', '2.40.0'],
+      ['---', ' f.txt | 4 ++--'],
+      ['', 'commit 1f2e', '- a list'],
+      section('browser/g.txt', 'g', 'G'),
+      ['diff --git a/browser/g.txt b/browser/g.txt', ...section('browser/g.txt', 'g', 'G')],
+    ]) {
+      const [target] = await targetsOf(diff('5', ...after));
+      expect(target === undefined ? undefined : mutated(target, text)).toEqual(
+        Buffer.from('one\nTWO\nthree\nfour\nFIVE\n')
+      );
+    }
   });
 
-  it('names the path as written when the hunks do not fit', () => {
-    const [target] = diffTargets('c.diff', bytes(section('src/f.txt', 'one', 'ONE')), PLACES);
+  it.each([
+    { what: 'cut short', header: '@@ -5 +5 @' },
+    { what: 'without its numbers', header: '@@ five @@' },
+    { what: 'of a merge', header: '@@@ -5 -5 +5 @@@' },
+  ])('refuses a hunk header $what instead of leaving its hunk out', async ({ header }) => {
+    const hunk = [header, '-five', '+FIVE'];
+    const refused = `holds a line that starts like a hunk header and heads no hunk of a file: "${header}"`;
+    const f = section('f.txt', 'one', 'ONE');
+    await expect(targetsOf(bytes([...f, ...hunk]))).rejects.toThrow(refused);
+    await expect(targetsOf(bytes([...f, 'some text', ...hunk]))).rejects.toThrow(refused);
+    await expect(targetsOf(bytes(['diff --git a/f.txt b/f.txt', ...hunk]))).rejects.toThrow(
+      refused
+    );
+    expect(controlDiffPaths(bytes([...f, ...hunk]), PLACES)).toBeUndefined();
+  });
+
+  it('refuses a change that belongs to no hunk or to no file', async () => {
+    const f = section('f.txt', 'one', 'ONE');
+    const refused = /holds a changed line that belongs to no hunk: "-five"/;
+    const headless = ['@ -5 +5 @@', '-five', '+FIVE'];
+    await expect(targetsOf(bytes([...f, ...headless]))).rejects.toThrow(refused);
+    // The same above the first hunk that has a header, with and without "---" and "+++" lines.
+    const [old = '', next = '', ...one] = f;
+    for (const header of [
+      [old, next],
+      ['diff --git a/f.txt b/f.txt', 'index 1..2 100644'],
+    ]) {
+      await expect(targetsOf(bytes([...header, ...headless, ...one]))).rejects.toThrow(refused);
+    }
+    // The same after a section git wrote no "---" and "+++" lines for.
+    const [, , ...hunk] = f;
+    const bare = ['diff --git a/f.txt b/f.txt', ...hunk];
+    expect((await targetsOf(bytes(bare))).map((target) => target.path)).toEqual(['f.txt']);
+    await expect(targetsOf(bytes([...bare, '-five', '+FIVE']))).rejects.toThrow(refused);
+    const nameless = ['-- a/g.txt', '+++ b/g.txt', '@@ -1 +1 @@', '-g', '+G'];
+    await expect(targetsOf(bytes([...nameless, ...f]))).rejects.toThrow(
+      /heads no hunk of a file: "@@ -1 \+1 @@"/
+    );
+  });
+
+  it('refuses a rename and a binary change', async () => {
+    const renamed = bytes(['diff --git a/a.txt b/b.txt', 'rename from a.txt', 'rename to b.txt']);
+    await expect(targetsOf(renamed)).rejects.toThrow(/rename, copy or binary/);
+  });
+
+  it('names the path as written when the hunks do not fit', async () => {
+    const [target] = await targetsOf(bytes(section('src/f.txt', 'one', 'ONE')));
     expect(() =>
       target === undefined ? undefined : mutated(target, Buffer.from('else\n'))
     ).toThrow(/does not apply to f\.txt \(written as src\/f\.txt\)/);
@@ -412,6 +486,19 @@ describe('a control diff written against component sources', () => {
       targets.map((target) => [target.path, mutated(target, undefined)?.toString('utf8')])
     );
   };
+
+  it('refuses a mutation that leaves a component script unparseable', async () => {
+    const script = 'components/custom/moz-acme-chip/moz-acme-chip.mjs';
+    const broken = await setup(section(script, 'export {};', 'const a = 1; const a = 2;'));
+    await expect(contents(broken.root, broken.places)).rejects.toMatchObject({
+      code: 'negative-control',
+      message: expect.stringContaining(`leaves ${script} unparseable`) as string,
+    });
+    const valid = await setup(section(script, 'export {};', 'export const a = 1;'));
+    expect(await contents(valid.root, valid.places)).toEqual({
+      'toolkit/content/widgets/moz-acme-chip/moz-acme-chip.mjs': 'export const a = 1;\n',
+    });
+  });
 
   it('drops an include directive: the engine file loses the rules of the fragment', async () => {
     const { root, places } = await setup([

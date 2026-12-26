@@ -1,5 +1,155 @@
 # Changelog
 
+## 0.75.0
+
+A repair release: verdicts that hold, state that survives a killed command, faster looks at the engine, and workspaces that are free sooner. Landing gates run no negative controls any more; the deep run before a release runs them all.
+
+**When upgrading**: move every checkout that shares `~/.fireforge` in one go, since 0.74.0 refuses the component record this version writes. Then remove the keys that no longer exist, each of which is refused by name:
+
+- `fireforge.json`: `gate.deepControlsOnChange`, `gate.flakeRerunOnLoad`, `check.minTokenCoverage`, the value `token-coverage` in `check.skip`, `patchPolicy.ranges`, `filenamePattern`, `requireDescription`, `allowGaps`, `reservedRanges[].from` and `to`, and the `wire` section.
+- Negative controls (`gate.controls` and `gate.controlsDir`): `deep` and `expectCrash`.
+- `furnace.json`: `componentPrefix`, `tokenHostDocuments` and `overrides.<tag>.baseCommit`.
+
+Tag a test file that judges the files before it, such as a memory guard, with `tags = "judges-folder"` in its manifest. Push `refs/fireforge/reds` wherever you push `refs/fireforge/passes`. Let your release script ask for a verified commit with no lane owed, `deep.owed` false and an empty `controls` list ([gate.md](docs/gate.md)). The first `lint` and `typecheck` check everything once more, with TypeScript 7.1, which finds mistakes that version 6 let pass; settle those lines first. A `typescript` or `@typescript/typescript6` that the project installs only for FireForge can go. Since the rules for a pass are stricter, passes and control proofs of 0.74.0 do not count: the first landing gate runs every lane, and the first deep run every negative control.
+
+### Gate
+
+- **Landing gates run no negative controls**, except one that an acceptance names as evidence. `fireforge gate --deep` runs every control that is owed a run. Removed with it: the `deferred` state and its counters, and the `controls` basis of `gate --json`: a commit that changes only controls runs `check` alone.
+- **Red files run again by themselves**: When a lane of a full gate is red only in a few named test files, each of them runs three times alone. Three passes excuse the red, one more red makes it stand. The lane's validator judges each of these runs, where it used to judge only what the red lane had left, and finds the path of the file in `FIREFORGE_RERUN`: one that asks for something only the whole lane writes must allow for that. At most five files of a lane and eight of a gate run again. Excused files are named in the summary, as `flaky=` on the verdict line and in `result.json`, and are recorded in `refs/fireforge/flakes`. A file excused three times within 14 days is not excused again. This also holds for a project in a subdirectory of its repository, where no file used to run again.
+- **A red is remembered**: A lane that was red runs again until it passes, also on a commit that was verified before and in a deep run. An earlier pass of the same or older code, a recorded result or unchanged `paths` do not excuse it, and neither does a pass made under other rules or on another platform. Reds are kept in `refs/fireforge/reds`.
+- **A red deep run makes a deep run owed again**, also at the commit of the last deep pass. `gate status --json` reports a deep run as owed when its record cannot be read, and every control as `not-judged` when their proofs cannot be judged.
+- **A lane also runs when a file its tests load has changed**, such as a shared test head outside its `paths`. The gate used to leave the lane out and still call the commit verified.
+- **Foreign files stop a gate**: A gate refuses an engine with files that neither the checkout nor a component put there, or in which a file of theirs is missing or changed, and lists them (exit 14). `fireforge test` still runs, names them and does not record the pass.
+- **An engine that changed during or after the build is not judged**: In source mode a change during the build blocks the build. A lane, stress run, native test entry or control that ran on a changed engine is blocked, also when it ended with an error (exit 14).
+- **A checkout that is switched or edited during a gate** ends it as `gate-tree-moved`. Nothing further starts, and the message names the files that changed or the commit HEAD is at.
+- **An edit that git was told not to report** (`skip-worktree`, `assume-unchanged`) makes a checkout differ from its commit like any other. The gate used to run a script edited this way and call the commit verified, a control run by hand to count as its proof, and `worktree clear` to delete the edit with its worktree.
+- **A check that cannot run** no longer discards the results of the lanes beside it. It is reported as a blocked entry.
+- **A deep run that gave way to a landing** does not repeat the check it had already passed. `gate accept --verify` finishes a pending deep run, too, and moves `refs/fireforge/deep`.
+- **One gate at a time in a checkout**: A gate of another commit waits for it.
+- **A gate gives its workspace back before its last lanes have ended**: On macOS the headless lanes and stress runs of mochitest browser and xpcshell files run from one test copy of the build. Native tests, headed lanes, smoke starts and lanes whose validator names neither `{artifacts}` nor `{lane}`, or reads `FIREFORGE_ENGINE`, stay in the workspace and run beside them. Once these and `check` have ended, the workspace is free, and the quiet lanes of the copy follow. A gate that runs controls, or with `gate.laneWorkers` above 1, makes no copy, and a feedback run makes one when its lanes should take 45 seconds or more ([gate.md](docs/gate.md#lanes-from-a-copy)).
+- **Quiet lanes that name their browsers share a workspace**: Quiet lanes with `"browsers": 1` run beside each other in one workspace, up to `gate.browsers` of them. Each used to need a workspace of its own, or its turn. A quiet lane without `browsers` still has its workspace to itself.
+- **A gate of another FireForge version is refused**: A landing or deep gate, also that of `gate accept --verify`, ends with `gate-version` (exit 1) when the project's lockfile installs another version than the one that runs, as after a pull without `npm ci`. `gate --lane` warns.
+- **`gate stop` waits until the gate has undone its work**, up to about five minutes, and names a gate it had to kill.
+- **Every detached gate that has yet to start is known**: `gate status` and `gate stop` used to forget the first once a second one was started, and `gate stop --feedback` passed over a feedback run that was still starting. `starting` of `gate status --json` is a list now. `--detach` refuses `--against` without `--lane` before it starts anything.
+- **`--all-lanes` and `--all-controls`** also work on a commit that is verified already.
+- Browser slots above the fifth are left to full gates, and an idle browser of a partly busy workspace helps with the chunks of other lanes.
+- `lint` and `verify` run at a lower priority while a landing gate is at work, and a deep run of the verified commit queues behind landing gates.
+- `gate status` names the workspace of each entry when several run at once.
+- Proof archives of `gate export-proofs` carry reds and red deep runs as well and must be exported again. `redCount` and `redsImported` in the JSON documents count the reds.
+- An acceptance with `paths` is owed again by a commit that does not descend from the verified one, such as one that `--allow-rewrite` lets the ref move to.
+- `gate import-proofs --refs` moves `refs/fireforge/deep` only to a commit that is verified there. It used to move it also where nothing was verified.
+- `reason=gate-check-failed` on the verdict line when only the check is red.
+
+### Tests & Negative Controls
+
+- **A pass needs a complete, green log**: A non-zero exit beside it is excused only when mach reports that its own resource monitor ended the run. A process that leaked more than its threshold makes the run red (`leaks=<n>`), and so does a browser that died of a signal, even when the harness exits 0 and prints nothing of it.
+- **A red beside a server that did not start is red**: A run with a red file ends `test-failures` (exit 5) also when a test server failed to start or another part ran no test. It used to end `server-startup`, exit 14, which reads as "run it again". A control that ran only in part is inconclusive.
+- **Files that need a window are named**: What a headless run leaves out counts in `skipped=`, is listed as `leftOut` in the results document, and shows in the line of the gate lane.
+- **A browser that hangs ends sooner**: It is ended as soon as the harness reports the timeout, and the file that was running is the one reported. The files it never started run once in a new browser (`continued=<n>`).
+- **A harness that ends before any test** is started again through mach, with a warning, and a green of that run is not recorded.
+- **An edit during the build is noticed**: `fireforge test`, also with `--gtest`, no longer reports a result for a build that may lack it, and says that the engine was edited meanwhile. A file nobody accounts for that appears during the build counts in `foreign-files`, also for a control, and neither the pass nor the proof is recorded.
+- **Controls judge the engine their unmutated tests ran on**, native controls too, and are inconclusive when it changed meanwhile. A native control reports the same outcomes and codes as one over test files.
+- **A control diff is refused** when it leaves a component script unparseable, when the header of a hunk is malformed or missing, or when changed lines follow a hunk whose header does not count them. Those changes used to be dropped without a word.
+- `head = "a.js ../shared/b.js"` in a manifest is read as two files, so a change of either reaches its lanes, its controls and `test --affected`. A value in triple quotes counts as one FireForge cannot read, not as an empty one.
+- A test manifest above a test's directory can list the test. A change of a `head` or support file it names reaches the test's lanes, its controls and `test --affected` now.
+- `test --affected` and the proofs of controls know a test manifest with a name of its own, such as `eval.toml`, by the `moz.build` of the project that lists it, as `fireforge test` does. They used to miss what it names.
+- A single xpcshell file logs each of its assertions also when it starts without mach.
+- An xpcshell file that several manifests list is matched to its results, and one red run of it makes it red.
+- `test --browsers` balances the browsers by how long each file took before, and every worktree of a repository shares those times. A run with server ports of its own no longer looks at 8888, 4443 and 9988.
+- **Changed files without a test are named**: `test --affected` lists the changed files under the project's source that lead to no test.
+- A control whose lane has `{lane}` in its `env` writes into its own output directory. The placeholder used to be left empty, so `{lane}/captures` became `/captures`.
+- A control accepts the message a test gave `Assert.throws` or `Assert.rejects` as its label when nothing was thrown.
+- When the `--results` document cannot be written, a red run keeps its verdict and a green one fails with `results-unwritable`.
+- Removed: `test --continue-unstarted`, `--overlay-build` and `--expect-crash`.
+
+### Speed
+
+- **A scanner of its own on macOS**: FireForge finds changed engine files in one to three seconds instead of git's ten to twenty. The scanner is compiled once per host. Without a compiler, or in any doubt, git looks as before, and every full gate compares the two once. `fireforge doctor` says whether it is there.
+- **Fewer looks at the engine**: A test run needs two instead of three, a control over a clone two or three instead of up to eight.
+- **No build when nothing is owed**: `build --ui` and the gate's build start nothing when the build matches its engine, and an edit of a file that is only linked into the browser asks for none. `kind` of `build --json` is `null` when `--ui` started nothing.
+- **Type checks take seconds**: On a fork with some 3,000 owned files the first strict pass takes about 12 seconds instead of close to three minutes, and 26 seconds of CPU time instead of 235. An unchanged tree costs it 2 seconds. Any edit runs the whole pass again, 11 seconds, where an edit of one test took 5. The three jsconfig projects take 5 seconds instead of 28. Lint parses each JavaScript file once.
+- **A busy host holds a command back for one minute** instead of five.
+- Bringing a workspace to the checkout writes its files as one batch, a lock that comes free goes to the next command within about a tenth of a second, and FireForge runs the developer tools' git directly on macOS.
+
+### Builds & Workspaces
+
+- **A long test run gives its workspace back**: On macOS a headless `fireforge test` of mochitest browser and xpcshell files that should take 45 seconds or more runs from a **test copy**, a clone of what the harness needs of the build. Another command can take, edit and build the workspace meanwhile without disturbing the run. The verdict line says `copy=yes`, and the log lies in the checkout's `.fireforge/test-runs/`. `workspace list` names each copy, with `copies` in its JSON, and a gate with `yieldToGate` waits for such a run as for any other. When no copy can be made, the run stays in the workspace. `test.directHarness: "off"` turns copies off ([testing.md](docs/testing.md#runs-from-a-copy)).
+- **A killed deployment no longer blocks a workspace** with `materialize-drift`: its record is written in the same step as the files it describes.
+- **More changes ask for a full build** instead of passing as up to date: shaders, version files, `confvars.sh`, compiled-in certificates, and code under `js/src`, `servo` and similar trees.
+- **Output of a finished command is no longer lost**: While FireForge itself was busy for a second, a command that had ended well could be reported as "exited, but a process it left behind still holds its output", and a check or a gate ended on it.
+- A build that stops at `KeyError: 'ALLDEFINES'` configures the workspace once more and builds again.
+- A Python that ends without an answer reads as `python-unanswered` (exit 14), not as missing. A failed download names what the connection failed of, and the setting Node needs to use a proxy.
+- **A single Ctrl+C under `npx` or `npm run`** no longer skips the rollback, and an interrupted FireForge starts no further child process.
+- **A killed gate frees its turn at once**, even while its harness still runs, and a killed gate or test no longer keeps its workspace for up to two hours through the servers its harness left behind. The next command that works in the workspace, a build as well as a test, ends them first and names them; `orphans-reaped` counts only what the run itself left.
+- Helpers of a harness that FireForge ended itself are no longer reported as leftovers, a control over a clone no longer warns of a process that survived SIGKILL, and Ctrl+C ends a test run without a word about running it again.
+- After a full disk, a lock that several commands share, such as a build slot, can no longer be held shared and exclusive at once. A command that waits for such a lock no longer waits for itself, and one that lets go of it no longer keeps it until the command ends.
+- `furnace status` and `furnace validate` say that a component is outdated while `customElements.js` still lists it after its `register` was turned off. They used to call it current.
+- A command that had too many files open while it took such a lock no longer keeps it until it ends.
+- Removing or correcting a component gives back Firefox's own file, `jar.mn` lines and `customElements.js` entry of the same name.
+- In patch mode `check` deploys components only while no other command uses `engine/`. It used to write them while a `status` or `verify` beside it read the engine.
+- In patch mode `furnace types` waits until no other command uses `engine/`. It used to write there while a `check` read the engine or an `import` changed it. The two undo what a killed one of them left half done, which used to end in `journal-conflict`.
+- In patch mode a command that builds, tests or deploys components undoes a killed `import` first, and `import` a killed deployment. The one used to work in the half-imported engine, the other to refuse FireForge's own files as local edits.
+- In patch mode a `check` ends when another command, such as `build`, begins to wait for `engine/`. The two used to wait for each other, for up to two hours.
+- In patch mode `check` works with `--wait-lock 0` and `FIREFORGE_WAIT_LOCK=0`. Its own steps, which read `engine/` at the same time, used to refuse each other with `lock-timeout`, and two commands that read it could do the same.
+- Two custom components with the same `targetPath` are refused (`furnace-config-invalid`), and so is an override that deploys the same file as another component (`furnace-component-overlap`). Such files used to replace each other at every deployment.
+- A `targetPath`, `basePath` or `ftlBasePath` with a trailing slash means the directory without it. The files deployed there used to count as foreign to the engine.
+- Renaming an owned file only in case no longer loses it, and a file that moves between `components/` and `src/` arrives as the checkout has it.
+- `furnace types` waits as long as `--wait-lock` says for another writer of the owned files, instead of always 30 seconds.
+- `@fireforge-include` works in the stylesheet of an override, and `setup` adds `node_modules/` to `.gitignore`.
+- **`override`, `restore`, `rebase` and `furnace types` undo what a killed one of them left half done before they look at the files.** `override` used to report success with a record and no owned file, `restore` to overlook an uncommitted edit, `rebase` to refuse the checkout or to say it was done, and `furnace types` to write files that the next of them left without a record or stopped at with `journal-conflict`. After a killed `furnace types` the others changed files whose records the next `furnace types` then removed. `override` also refuses a declared file whose owned copy was deleted by hand.
+- A command killed between two writes of the same file, or while it put a directory in the place of a file, no longer leaves the next one with a `journal-conflict` over a file nobody edited.
+- Undoing a killed command stops with `journal-conflict` when somebody put a directory or another link where a symbolic link was. It used to delete that directory with its files.
+- Undoing a command that was killed while it wrote its journal, as by a power cut, leaves alone a file that somebody created since. It used to delete that file.
+- Undoing a `rebase` that was killed while it waited to write `fireforge.json` no longer takes back a setting made since, nor does undoing an `import` take back what was written to `.fireforge/state.json` since.
+- Leftovers of killed workspace creations, removals and source imports are cleaned up by the next one. `workspace repair` refuses a workspace whose record it cannot read.
+- Renewal keeps an old workspace when somebody added a git worktree to its engine, or told git with `skip-worktree` or `assume-unchanged` not to report edits of a file there. It used to delete what was staged in that worktree, and such edits.
+- A build after a move to another Firefox removes the old workspaces only once the new Firefox is there. It used to delete them, with the old Firefox, and then stop with `pristine-missing`.
+- An interrupted extraction no longer deletes a good source archive, and an engine reached through a symbolic link keeps its object directory.
+- `rebase` moves between release candidates and from a candidate to its release, and `setup` can run again after it was cut short.
+- `release.json` names the project's commit, whether the checkout was clean, and the FireForge version.
+
+### Lint & Types
+
+- **Both type checks run on the native TypeScript 7.1 compiler**, which is installed with FireForge. The `typescript` package of the project plays no part any more. npm installs the compiler as an optional dependency; where it is missing, `typecheck` and `lint` with `checkJs` end with `typescript-missing` (exit 7).
+- **TypeScript 7.1 finds more in JavaScript than version 6 did**: a value used as a type, a type that refers to itself, `@returns` on a setter, `this` in a function that only a cast types, and types that version 6 lost and took for `any`. A name that an `@import` tag takes from a module which does not export it is an error as well.
+- **TypeScript 7.1 lets three things pass that version 6 reported**: a value that does not fit its `@enum` tag; without `strict`, any wrong use of an object that `new` makes from a plain function (`function Point() { this.x = 1; }`), which is `any`; and reading a field that may not be set yet, when only a method sets it and `@type` stands on the line above.
+- **A compiler that dies is a finding on the file it died on**, and the other programs are still checked: each jsconfig project is one, all created modules together are one, and each test is one. It used to end the whole command.
+- **No outdated answer from the type caches**: A file, module or type package that is created later is checked at once. The results of the jsconfig projects are not kept any more. The check of owned files no longer follows a `/// <reference path>` to a file outside the engine, whose changes went unnoticed.
+- **`ChromeUtils` is typed as Firefox has it**: `import`, `defineModuleGetter` and `isClassInfo` are errors. Helpers declared in `patchLint.checkJsTestShim` are judged by that declaration alone. A shim's `/// <reference path>` is followed also with a further attribute or a comment behind it.
+- **`raw-color-value` knows `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()` and `color()`**, and accepts a colour made from custom properties alone.
+- **`token lint` and `token coverage` judge the stylesheets of Furnace components in source mode**, too, as they are deployed. They used to leave them out without a word. The step `token-lint` of `check` may turn red for variables that a component uses and nothing declares: declare them, or list the ones a script sets in `runtimeVariables` of `furnace.json` before you upgrade.
+- **A `moz.build` list with a longer name is read**, such as `EXPORTS.mozilla.widget` or `EXTRA_JS_MODULES.foo.bar`. `mozbuild-unsorted-list` and `forward-registration` used to pass over it, and `unregistered-system-module` called a module registered there unregistered. That rule counts only a list that installs the module where the import looks for it, no longer any list that names the file. A new script module in such a list asks for a UI build, as in any other.
+- Files below `tests/` count as tests, and so do those below a `test/` at the top of the engine. Re-exports count as imports. A bare `isDeeply()` and `x?.ok()` of any object are no assertions in a browser test.
+
+### Fixed Messages
+
+- A Python that a loaded host held up is no longer reported as missing. The command ends as inconclusive (`python-unanswered`, exit 14), and the probe may take 60 seconds instead of 10.
+- `doctor` judges Python by the version the project's mach accepts, and its Locks row covers every host lock.
+- In patch mode `doctor --recover` undoes a killed deployment only while no other command uses `engine/`.
+- Every wrong key of all control files is reported at once, with a next step, instead of one file at a time.
+- `gate status` says when it could not judge whether controls are owed, and a lane that is not run again after a red says why.
+- Creating a workspace says that it takes a few minutes, and `workspace repair` that the next full build is a long one.
+- `furnace validate` and `check` report a missing component directory or CSS fragment, and an override that cannot be deployed, together with every other finding. They used to stop there, `furnace validate` without a report, a JSON document or a verdict line.
+- `rebase` prints each conflict once. `pristine-missing` exits 3 in every command.
+- `check` says for each step it could not judge why, and no longer rejects an expected assertion because it cannot find it in the test file.
+- A command that waits for a lock says that landing gates go first. It used to speak of arrival order alone.
+- Errors that stopped without a next step name one, and hints that named commands which do not exist name what works.
+
+### Removed
+
+- `fireforge watch`. Rebuild with `fireforge build --ui`.
+- The token-coverage step of `check`. `fireforge token coverage --min` gives the same judgement.
+- The reader of version-1 `patches.json` and the merge of inline `gate.controls`.
+- Fields of `--json`: `dryRun` and `notes` of `furnace types`, `dropped` and `buildDropped` of `workspace repair`, `removed` of `merge-driver install`, and `history` of `scenes.json`.
+
+### Documentation & Development
+
+- The documents are rewritten to the present behaviour in a little over half the words, `docs/gate.md` in under a third, and a test checks their links, keys and defaults.
+- `schemaVersion` stands for the frame of a `--json` document, not for its fields. The documents used to promise a new number for a field that is removed or changes its type; this file names those.
+- A release waits for the CI run of its commit on `main`, macOS and every Node version included, and starts from `main` only.
+- Pull requests run the suite once. `deadcode:check` also finds exports that only tests use.
+- Removed: the full Firefox integration script, the ruleset script, the proof replay and the project's own ESLint rules.
+
 ## 0.74.0
 
 Ends a negative control as soon as it is decided, and recognises macOS file systems that clone on every Mac.

@@ -2,19 +2,29 @@
 
 # Machine output
 
-FireForge has three things a script reads: the exit code ([exit-codes.md](exit-codes.md)), the `--json` document, and the verdict line. stdout carries results and nothing else; progress, warnings and errors go to stderr.
+A script reads three things from FireForge: the exit code ([exit-codes.md](exit-codes.md)), the `--json` document and the verdict line. stdout carries results only. Progress, warnings and errors go to stderr.
+
+On this page a field written `x?` is absent when it does not apply. Every other field is always there, and is `null` or empty when it has nothing to say. A time is an ISO timestamp and a duration is in milliseconds, unless the table says otherwise.
 
 ## `--json`
 
-With `--json`, stdout is exactly one JSON document on one line. It always carries `schemaVersion` (currently `1`); adding a key keeps the version, removing or retyping one raises it.
+```sh
+fireforge gate status --json
+```
 
-A failure writes this document instead of the command's own, unless the command had already written its result:
+stdout is then one JSON document on one line. Every document carries `schemaVersion`, which is `1`; the tables below leave it out. The number stands for this frame: one document per command, and the document of a failure below. It says nothing about the fields of a document. A release that removes a field or changes its type names it in [CHANGELOG.md](../CHANGELOG.md).
+
+A command that fails before it has a result writes this document instead:
 
 ```json
 { "schemaVersion": 1, "error": "<message>", "code": "<stable-code>", "hint": "<what to do next>" }
 ```
 
-`hint` is absent when the error has none. Without `--json` the same failure is two lines on stderr, `error[<code>]: <message>` and `hint: <hint>`; with `--json` those lines are still written to stderr. `code` is a stable kebab-case tag such as `lock-timeout`, `invalid-argument` or `gate-dirty-tree`. The commands that judge (`lint`, `typecheck`, `check`, `test`, `gate`, `doctor`, `status --check`, `furnace validate`) write their full document and then fail through the exit code, so a red result is the result document, not the failure document.
+`code` is a stable name such as `lock-timeout` or `gate-dirty-tree`. `hint` is absent when the error has none. stderr shows the [same error](exit-codes.md) with and without `--json`.
+
+A red result is not such a failure. These commands write their full document first and then fail through the exit code: `check`, `test`, `gate`, `gate accept --verify`, `lint`, `typecheck`, `verify`, `doctor`, `status --check`, `furnace validate`, `furnace types --check`, `token lint`, `token coverage --min` and `rebase`.
+
+A command that a signal ends may write no document. It exits 130 or 143.
 
 These commands take `--json`:
 
@@ -66,22 +76,11 @@ These commands take `--json`:
 
 <!-- /json-commands -->
 
-`bootstrap`, `watch`, and `merge-driver run` have no JSON form: they hand the terminal to another program or stream until stopped. `--json` written before a subcommand's name (`gate --json status`) reaches a subcommand that takes it.
+`bootstrap` and `merge-driver run` have no `--json`. The option may also stand before a subcommand: `fireforge gate --json status`.
 
 ## The verdict line
 
-A command whose result is a pass/fail judgement ends stdout with one line:
-
-```
-FIREFORGE-VERDICT: PASS [key=value ...]
-FIREFORGE-VERDICT: FAIL reason=<reason> [key=value ...]
-```
-
-Nothing follows it on stdout. Whitespace and `%` inside a value are percent-encoded, so the line splits on spaces into `key=value` pairs; decode a value with `decodeURIComponent`. Under `--json` the line is not written: the document carries the judgement.
-
-The line is written on every way out. A run stopped by a signal writes `FAIL reason=killed signal=SIGINT` (or `SIGTERM`) before it cleans up, so a log tail can tell "killed" from "still running". A run that fails before it could judge writes `FAIL reason=<code>` with the error's `code`, a command line that does not validate included (`FAIL reason=invalid-argument`, for an unknown option as for a refused combination). `--help` writes no verdict line.
-
-The `--json` document of each of these commands carries the same judgement as a boolean `pass`. These commands end with a verdict line:
+These commands judge something, and end stdout with one line that says how it came out:
 
 <!-- verdict-commands -->
 
@@ -92,262 +91,560 @@ The `--json` document of each of these commands carries the same judgement as a 
 
 <!-- /verdict-commands -->
 
+```
+FIREFORGE-VERDICT: PASS [key=value ...]
+FIREFORGE-VERDICT: FAIL [key=value ...]
+```
+
+Nothing follows the line on stdout. A failing line has a `reason=`. White space and `%` inside a value are percent-encoded, so split the line on spaces and decode each value with `decodeURIComponent`.
+
+A command that could not finish writes the line too:
+
+- A signal ended it: `FAIL reason=killed signal=SIGINT`. The line comes before the cleaning up.
+- It failed before it could judge: `FAIL reason=<code>`, with the `code` of the error. A wrong command line is `reason=invalid-argument`.
+
+When a log has no line, the command still runs, or something killed it outright: SIGKILL, or a host out of memory.
+
+Under `--json` there is no verdict line. The field `pass` of the document says the same; a failure document has `error` instead. `--help` and `gate --detach` write no line either.
+
 ### `check`
 
 ```
 FIREFORGE-VERDICT: PASS steps=7 passed=3 skipped=4
-FIREFORGE-VERDICT: FAIL reason=check-failed failed=status,lint steps=7 passed=1 skipped=4
-FIREFORGE-VERDICT: FAIL reason=check-inconclusive inconclusive=eslint steps=8 passed=4 skipped=3
 FIREFORGE-VERDICT: FAIL reason=check-failed failed=status,lint steps=7 passed=1 skipped=4 log=<path> logs=<directory>
+FIREFORGE-VERDICT: FAIL reason=check-inconclusive inconclusive=eslint steps=8 passed=4 skipped=3 log=<path>
 ```
 
-| Key            | Meaning                                                                                                                                                           |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `reason`       | `check-failed` when a step is red; `check-inconclusive` when none is and a step could not be judged; otherwise an error `code` (`lock-timeout`, `engine-missing`) |
-| `failed`       | The red steps, comma-separated                                                                                                                                    |
-| `inconclusive` | The steps that ended on their timeout while the host was overloaded, when no step is red                                                                          |
-| `steps`        | Steps in the report                                                                                                                                               |
-| `passed`       | Steps that passed                                                                                                                                                 |
-| `skipped`      | Steps that did not run                                                                                                                                            |
-| `log`          | A failed (or, with no red step, inconclusive) step's whole output, as the first such step with output names it; the file is `<step>.log`                          |
-| `logs`         | With more than one such step: the directory holding the `<step>.log` of each; absent when one step has a log                                                      |
+| Key            | Meaning                                                                                |
+| -------------- | -------------------------------------------------------------------------------------- |
+| `reason`       | `check-failed`, `check-inconclusive`, or the `code` of the error that stopped it       |
+| `failed`       | The red steps                                                                          |
+| `inconclusive` | The steps that could not judge; only when no step is red                               |
+| `steps`        | How many steps the report has                                                          |
+| `passed`       | How many passed                                                                        |
+| `skipped`      | How many did not run                                                                   |
+| `log`          | The whole output of the first step named in `failed` or `inconclusive` that has one    |
+| `logs`         | The directory of the logs, one `<step>.log` each, when more than one such step has one |
 
-The document is `{ pass, failed, inconclusive, durationMs, steps }`. Each step is `{ name, kind, status, detail, durationMs, skipped, output }`: `kind` is `builtin` or `extra`; `status` is `pass`, `fail`, `inconclusive` (a step that ended on its timeout while the host was overloaded) or `skipped`; `skipped` is `config` (left out by `check.skip` or `--skip`), `unavailable` (the project has nothing for it to run) or `null`; `output` holds what a failed or inconclusive step reported, line by line (the last 30 lines of an extra step's output, all of what a built-in step reports), and `log` is the file holding the step's whole output, or `null` for a step that is not red or reported nothing.
+The document:
 
-The environment of a `check.extraSteps` command is in [quality.md](quality.md#extra-steps).
+| Field          | Meaning                              |
+| -------------- | ------------------------------------ |
+| `pass`         | Whether the check passed             |
+| `failed`       | The names of the red steps           |
+| `inconclusive` | The names of the inconclusive steps  |
+| `durationMs`   | How long the check took              |
+| `steps`        | One record per step, as listed below |
+
+A step:
+
+| Field        | Meaning                                                                                   |
+| ------------ | ----------------------------------------------------------------------------------------- |
+| `name`       | The step                                                                                  |
+| `kind`       | `builtin`, or `extra` for one of `check.extraSteps`                                       |
+| `status`     | `pass`, `fail`, `inconclusive` or `skipped`                                               |
+| `detail`     | One line on how it came out                                                               |
+| `durationMs` | How long it took                                                                          |
+| `skipped`    | `config` (left out by `check.skip` or `--skip`), `unavailable` (nothing to run) or `null` |
+| `output`     | The lines the step reported; of an extra step the last 30                                 |
+| `log`        | The file with the whole output, or `null`                                                 |
+
+A built-in step has `output` and `log` only when it is `fail` or `inconclusive`. An extra step also has them when it passed and printed something. [quality.md](quality.md#check) says when a step is inconclusive.
 
 ### `test`
 
 ```
-FIREFORGE-VERDICT: PASS checks=12 unexpected=0 log=<path> [results=<path>]
+FIREFORGE-VERDICT: PASS checks=12 unexpected=0 log=<path>
 FIREFORGE-VERDICT: FAIL reason=test-failures shards=3/4 log=<path>
 FIREFORGE-VERDICT: FAIL reason=preflight note=build-stale
 ```
 
-| `reason`               | Meaning                                                                                                                                                                 |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `test-failures`        | The suite ran and reported unexpected results, or planned files never started or finished                                                                               |
-| `crash`                | The harness or the browser died, or a clean exit showed no completed suite                                                                                              |
-| `server-startup`       | A test server failed to start (before any test ran or between manifests), or `ssltunnel` refused a connection during a harness-level test timeout; exit code 14         |
-| `no-tests`             | The harness ran nothing, or skipped every planned file                                                                                                                  |
-| `validate`             | The harness was green and the lane's `validate` command exited nonzero                                                                                                  |
-| `inconclusive`         | The engine changed while the harness ran, or a browser could not start for the harness (`note=harness-startup`); exit code 14                                           |
-| `control-missed`       | A negative control's tests stayed green with the mutation applied                                                                                                       |
-| `control-wrong-red`    | A negative control went red, but not at every expected assertion, or its run crashed or hung                                                                            |
-| `control-baseline-red` | A negative control's tests were red without the mutation                                                                                                                |
-| `control-not-held`     | With `--expect-green`: the tests went red with the diff applied                                                                                                         |
-| `preflight`            | Refused before the harness started (exit 1); `note=` is the refusal's `code`, such as `build-stale`, `port-busy` or `affected-limit`, and its text precedes the verdict |
-| `lock-timeout`         | The workspace, the display, a build slot, a port lock another FireForge run holds or the turn to start a harness did not come free; no harness started                  |
-| `killed`               | A signal ended the run; `signal=` names it                                                                                                                              |
+| `reason`               | Meaning                                                                       |
+| ---------------------- | ----------------------------------------------------------------------------- |
+| `test-failures`        | A test reported something unexpected, or a planned file did not start or end  |
+| `crash`                | The harness or the browser died or stopped answering, or left no complete log |
+| `no-tests`             | The harness ran nothing, or skipped every file                                |
+| `validate`             | The tests were green and the lane's `validate` command rejected the run       |
+| `server-startup`       | A test server could not start or answer                                       |
+| `inconclusive`         | The engine changed during the run, or a browser could not start               |
+| `control-missed`       | The tests of a control stayed green with the mutation                         |
+| `control-wrong-red`    | They went red, but not at every expected assertion, or crashed or hung        |
+| `control-baseline-red` | They were red without the mutation                                            |
+| `control-not-held`     | `--expect-green`: the tests went red with the diff                            |
+| `results-unwritable`   | The run was green and its `--results` file could not be written               |
+| `preflight`            | Refused before a harness started; `note=` is the `code` of the refusal        |
+| `lock-timeout`         | A lock or a workspace did not come free, so the tests were not judged         |
+| `killed`               | A signal ended the run; `signal=` names it                                    |
 
-| Key                                                                                                  | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `checks=<n>` `unexpected=<n>`                                                                        | The harness summary of a run with one harness invocation; `files=<n>` stands in place of `checks=<n>` when xpcshell ran several files in parallel and logged one result per file and no assertion                                                                                                                                                                                                                      |
-| `skipped=<n>`                                                                                        | Planned files the harness skipped, when there are any: a condition of their manifest holds for the run, or every test task of them was skipped                                                                                                                                                                                                                                                                         |
-| `skipped-tasks=<n>`                                                                                  | Test tasks the browser harness skipped (`add_task(...).skip(…)`), when there are any                                                                                                                                                                                                                                                                                                                                   |
-| `shards=<passed>/<total>`                                                                            | A run of several invocations                                                                                                                                                                                                                                                                                                                                                                                           |
-| `runs=<passed>/<total>`                                                                              | `--repeat`                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `pref-pinned=<name>[,<name>]`                                                                        | A `--mach-arg --setpref` a selected mochitest's manifest pins to another value, so the harness ignored it ([testing.md](testing.md#how-tests-are-dispatched))                                                                                                                                                                                                                                                          |
-| `started=<n>/<m>` `first-unstarted=<path>` `started-source=`                                         | Where a run that did not start every planned file stopped, and what that was read from                                                                                                                                                                                                                                                                                                                                 |
-| `unfinished=<n>` `app-exit=<signal>`                                                                 | Files that started and never ended; the signal the browser died on                                                                                                                                                                                                                                                                                                                                                     |
-| `note=`                                                                                              | `exit-noise-ignored` or `teardown-noise-ignored` on a pass that overruled harness noise; `harness-startup` on an `inconclusive` run whose browser could not start; `check-only` for `--control --check-only` (preflights the diff against the checkout engine without leasing a workspace or running tests; its JSON document is `{ schemaVersion, verdict: 'pass', pass: true, checkOnly: true, targets, skipped? }`) |
-| `port=<n>`                                                                                           | With `note=harness-startup`: the port the browser could not bind, else the Marionette port the run held                                                                                                                                                                                                                                                                                                                |
-| `control=caught\|missed\|wrong-red\|baseline-red\|inconclusive` `control-restore-build=done\|failed` | A negative control ([testing.md](testing.md#negative-controls)), and the build that restored a compiled mutation                                                                                                                                                                                                                                                                                                       |
-| `control=held\|not-held\|inconclusive`                                                               | With `--expect-green` ([testing.md](testing.md#green-under-a-diff)): whether the tests stayed green with the diff applied; `control-restore-build=` as for a control                                                                                                                                                                                                                                                   |
-| `control-red=<names>`                                                                                | On `control=wrong-red`: the test functions the mutated run went red in (the assertion message where the harness names no function), comma-separated, at most five and then `+<n>`. On `control=not-held`: the first red                                                                                                                                                                                                |
-| `baseline=run\|recorded\|lane:<id>\|stress:<id>`                                                     | With `control=`: where the green of the unmutated tests came from: `run` (the control ran them), `recorded` (the workspace had recorded a green run of exactly these tests on this engine and build), or, for a control a gate ran, the lane or stress run of that gate that passed them ([gate.md](gate.md#the-baseline-of-a-control))                                                                                |
-| `affected=<n>` `note=nothing-affected\|list`                                                         | With `--affected` ([testing.md](testing.md#tests-a-change-affects)): how many test files the change affects, first on the line; `note=nothing-affected` on the pass of a change that affects none (no harness started), `note=list` for `--list`, which runs nothing                                                                                                                                                   |
-| `via=overlay\|engine`                                                                                | With `control=`, for a control that asked for a clone of the application (`--overlay on`, or `gate.controlOverlay`): whether the mutation of the judged run was laid over a clone or applied to the engine ([gate.md](gate.md#controls-over-a-clone-of-the-application))                                                                                                                                               |
-| `browsers=<n>` `chunk=<k>[,<k>]` `chunk-log=<path>`                                                  | A run split over browsers ([testing.md](testing.md#several-browsers-at-once)): how many chunks it was cut into, the chunks that are not a pass, and the output of the first of them alone                                                                                                                                                                                                                              |
-| `shuffle=<seed>` `orphans-reaped=<n>`                                                                | The `--shuffle` seed; harness processes left over and terminated                                                                                                                                                                                                                                                                                                                                                       |
-| `log=<path>` `results=<path>`                                                                        | The run's complete output; the `--results` document                                                                                                                                                                                                                                                                                                                                                                    |
+A control is `inconclusive` also when a test server could not start or the volume is too full. [testing.md](testing.md#a-browser-that-hangs-or-ends-early) tells a test that hangs from a browser that hangs. The exit codes are in [exit-codes.md](exit-codes.md#test).
 
-The document of a run under `--affected` also carries `affected`: `{ since, changed, tests, notes }`, the revision the change is counted from, how many paths differ, the affected files as `{ path, reasons }` (a reason is `{ kind: 'changed' }`, `{ kind: 'loads', path }`, `{ kind: 'control', id }` or `{ kind: 'mapped', glob }`) and what could not be judged. A run that starts no harness (`--list`, or nothing affected) has the document `{ schemaVersion, verdict: 'pass', pass: true, tests: [], note, affected }`.
+Keys of a run:
 
-The document (also written by `--results`) is `{ schemaVersion, verdict, pass, reason?, log, unstartedFile?, tree, tests, chunks?, dispatches, files, summary, built?, engineMoved?, harnessStartup?, marionettePort?, validateExit?, validateFindings? }`: `verdict` is `pass` or `fail`, and `pass` is true exactly when it is `pass`; `unstartedFile` is written when planned test files never started (one path per line, accepted by `fireforge test --unstarted`); `validateFindings` holds the lines in which a rejecting validator said what it found ([gate.md](gate.md#lanes)); `marionettePort` is the Marionette port a run with mochitest files leased; `harnessStartup` is `{ line, port?, attempts }` for a browser that could not start on any attempt, with the output line that says so; `tests` are the planned files with their suite; `chunks`, of a run split over browsers, is one `{ index, pass, reason?, tests, log, validateExit?, validateFindings? }` per chunk: whether its own invocations passed and its own validator accepted, how many files it holds and where its output alone is; `dispatches` are the harness invocations with exit code, the `chunk` of a split run, attempts (every harness launch, the relaunch after an xpcshell install repair included) and verdict; `files` is one record per test file per invocation with its failures (at most 10 per file, each assertion and message clipped to 400 characters, `failuresOmitted` counting the rest) and, for a file that ended unexpectedly, the harness's `message`; `timedOut: true` marks a file whose browser stopped answering, whose process tree FireForge ended when the harness reported the application timed out (its `status` is `TIMEOUT`, it is unfinished, and the dispatch's verdict is `crash`) ([testing.md](testing.md#the-verdict)); `endedAt` is when the file ended, in milliseconds since the epoch, when the harness's log says; a skipped file carries `skipped: true`: one the harness skipped under a condition of its manifest (its `status` is `SKIP`), or a browser test file in which test tasks were skipped, none ran and nothing was unexpected; `skippedTasks` names the test tasks the browser harness skipped (`add_task(...).skip(…)`), in order, and is absent when there are none; a browser test file carries `tasks`, `[{ name, ms }]` in run order: each task function (`add_task`, `add_setup`) under the name the harness logs for it, with the milliseconds from the harness's `Entering` record for the task to its `Leaving` record, or to the file's end for a task the harness never left (one that timed out); a task the harness wrote no such record for cannot be timed and is left out, so an xpcshell file, a plain mochitest and a reftest have no `tasks`; a dispatch's `verdict` carries `failureBlocks`, the failing lines read from the output when no structured log named a failure; `summary` is `{ files, passed, failed, skipped, skippedTasks, unfinished, neverStarted, reaped }`, where a skipped file counts in `skipped` and never in `passed`, and `skippedTasks` counts the skipped tasks of all files. The document of an `--expect-green` run is the run's own with `control`: `held`, `not-held` or `inconclusive`. A negative control's document is `{ schemaVersion, verdict, pass, control, why?, targets, seen?, restoreBuild?, via?, stopped?, overlay?, baselineFrom?, baseline?, mutated? }`, where `baseline` and `mutated` are run documents, `via` (`overlay` or `engine`) says how the mutation of the judged run reached the browser when the control asked for a clone of the application `stopped: true` says that FireForge ended the mutated run once every expected label had gone red, so the rest of the test file did not run ([gate.md](gate.md#controlstop)), and `overlay` why a control that asked was judged in the engine ([gate.md](gate.md#controls-over-a-clone-of-the-application)), `baselineFrom` says where the green of the unmutated tests came from (`run`, `recorded`, or `lane:<id>` or `stress:<id>` for a control of a gate; `baseline` is the document of that run when the control ran it itself) and `seen` lists the reds of the mutated run, those an `--allow` label names included, as `{ test, name, message? }`: the test file, the test function the assertion failed in (empty where the harness names none) and the assertion's message, each clipped to 400 characters and at most 20. `restoreBuild` is `done` or `failed` for the build of the restored engine, and `deferred` for a control of a run of several (`gate --lane 'control:*'`), whose restoring build is left to the next control or to the end of the run.
+| Key                          | Meaning                                                                 |
+| ---------------------------- | ----------------------------------------------------------------------- |
+| `checks`, `unexpected`       | The counts of the harness, for a run that started it once               |
+| `files`                      | Stands for `checks` when the harness counted files and no assertions    |
+| `shards`                     | `<passed>/<total>` harness starts, when there were several              |
+| `runs`                       | `<passed>/<total>` repetitions, with `--repeat`                         |
+| `skipped`                    | Requested files that ran no test: skipped, or in need of a window       |
+| `skipped-tasks`              | Test tasks the browser harness skipped                                  |
+| `started`, `first-unstarted` | `<n>/<m>` planned files that started, and the first that did not        |
+| `continued`                  | Files a second browser ran because the first never started them         |
+| `unfinished`                 | Files that started and never ended                                      |
+| `app-exit`                   | The signal the browser died of                                          |
+| `leaks`                      | Processes that leaked more than they may                                |
+| `note`                       | See the next table                                                      |
+| `port`                       | With `note=harness-startup`: the port in question                       |
+| `copy`                       | `yes`: the tests ran [from a copy](testing.md#runs-from-a-copy)         |
+| `browsers`                   | The chunks of a run that several browsers shared                        |
+| `chunk`, `chunk-log`         | The chunks that did not pass, and the output of the first of them       |
+| `shuffle`                    | The seed of `--shuffle`                                                 |
+| `orphans-reaped`             | Left-over harness processes that were ended                             |
+| `foreign-files`              | Engine files that are not how the checkout and its components left them |
+| `pref-pinned`                | Preferences of `--setpref` that a manifest sets to another value        |
+| `affected`                   | `--affected`: how many test files the change affects                    |
+| `log`, `results`             | The whole output, and the `--results` file                              |
 
-A `--gtest` run ([testing.md](testing.md#native-tests)) uses the same reasons and these keys: `tests=<n>` (the tests that started) and `unexpected=<n>` (those that failed), `skipped=<n>` when tests skipped themselves, `unfinished=<Suite.Name>` for the test a process died or timed out in, `runs=<passed>/<total>` under `--repeat`, and on a `crash` a `note=`: `died-in-test`, `never-ended`, `exit-after-tests`, `never-started` or `timeout`. Its document is `{ schemaVersion, verdict, pass, reason?, suite, filter, log, tree, runs, tests, summary, built?, engineMoved? }`: `suite` is `gtest`; `filter` is the one filter handed to googletest; `runs` is one record per process, `{ run, exitCode, timedOut, source, reason?, note?, unfinished? }`, where `source` says whether the records were read from the process's structured log (`log`) or from its output (`output`); `tests` is one record per test per process, `{ test, run, finished, status?, unexpected, durationMs?, failures, failuresOmitted? }`, with `status` `PASS`, `FAIL` or `SKIP` and each failure `{ message, stack? }` (at most 10 per test, the message clipped to 400 characters); `summary` is `{ tests, passed, failed, skipped, unfinished, reaped }`.
+| `note`               | Meaning                                                        |
+| -------------------- | -------------------------------------------------------------- |
+| `exit-noise-ignored` | A pass whose bad exit status came from mach's resource monitor |
+| `harness-startup`    | The run is inconclusive because a browser could not start      |
+| `check-only`         | `--control --check-only`: the diff was checked and no test ran |
+| `nothing-affected`   | `--affected`: the change affects no test, so nothing ran       |
+| `list`               | `--list`: the tests were listed and none ran                   |
+| a `code`             | With `reason=preflight`: the refusal, such as `build-stale`    |
+
+Keys of a [negative control](testing.md#negative-controls), and of a run [green under a diff](testing.md#green-under-a-diff):
+
+| Key                     | Meaning                                                                                                                       |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `control`               | `caught`, `missed`, `wrong-red`, `baseline-red` or `inconclusive`; with `--expect-green` `held`, `not-held` or `inconclusive` |
+| `baseline`              | Where the green without the mutation came from: `run` or `recorded`                                                           |
+| `via`                   | `overlay` or `engine`, for a control that asked for a clone of the application                                                |
+| `control-red`           | `wrong-red`: up to five test functions that went red, then `+<n>`; `not-held`: the first failing assertion                    |
+| `control-red-msg`       | `wrong-red`: the first failing message, cut at 160 characters                                                                 |
+| `control-restore-build` | `done` or `failed`: the build that brought back the original code                                                             |
+
+#### The document of a test run
+
+`fireforge test --json` prints it. `--results <path>` writes it to a file, without `affected`. A gate keeps one per lane as `results.json`.
+
+| Field               | Meaning                                                                                                              |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `verdict`           | `pass` or `fail`                                                                                                     |
+| `pass`              | The same as true or false                                                                                            |
+| `reason?`           | Why it did not pass: a `reason` of the table above                                                                   |
+| `log`               | The file with the whole output                                                                                       |
+| `tree`              | The git tree of the engine that was tested                                                                           |
+| `tests`             | The planned files: `{ path, suite }`                                                                                 |
+| `leftOut?`          | Requested files a headless run left out, since they need a window                                                    |
+| `dispatches`        | One [record per start of the harness](#a-start-of-the-harness)                                                       |
+| `files`             | One [record per test file](#a-test-file), for each start of the harness                                              |
+| `summary`           | Counts: `files`, `passed`, `skipped`, `skippedTasks`, `failed`, `unfinished`, `neverStarted`, and `reaped` processes |
+| `chunks?`           | One record per chunk of a run that several browsers shared                                                           |
+| `built?`            | `full` or `ui`: the build that ran first                                                                             |
+| `engineMoved?`      | Engine files that changed during the run                                                                             |
+| `harnessStartup?`   | A browser that could not start: `{ line, attempts, port? }`                                                          |
+| `marionettePort?`   | The Marionette port the run used                                                                                     |
+| `validateExit?`     | The exit status of the validator                                                                                     |
+| `validateFindings?` | What a validator that rejected the run said, line by line                                                            |
+| `unstartedFile?`    | A file that lists the tests that never started, for `fireforge test --unstarted`                                     |
+| `affected?`         | `--affected`: which tests the change affects, and why                                                                |
+| `control?`          | `--expect-green`: `held`, `not-held` or `inconclusive`                                                               |
+| `restoreBuild?`     | `--expect-green`: `done` or `failed`, the build that brought back the original code                                  |
+
+A chunk is `{ index, pass, reason?, tests, log, validateExit?, validateFindings? }`. `tests` is how many files it holds.
+
+`affected` is `{ since, changed, tests, notes }`:
+
+- `since` is the revision the change is counted from, and `changed` how many paths differ.
+- `tests` lists `{ path, reasons }`. A reason is `{ kind: "changed" }`, `{ kind: "loads", path }`, `{ kind: "control", id }` or `{ kind: "mapped", glob }`.
+- `notes` says what could not be judged.
+
+A command that starts no harness writes a shorter document:
+
+- With `--list`, or when nothing is affected, it is `{ verdict, pass, tests, note, affected }`. `tests` holds only the files named on the command line, as `{ path }`.
+- With `--check-only` it is `{ verdict, pass, checkOnly, targets, skipped? }`. `targets` are the engine files the diff changes. `skipped` are those that cannot be checked without a workspace.
+
+#### A start of the harness
+
+| Field      | Meaning                                                          |
+| ---------- | ---------------------------------------------------------------- |
+| `run`      | The repetition, from 1                                           |
+| `index`    | Its place within the repetition, from 1                          |
+| `chunk?`   | The chunk it belongs to                                          |
+| `rest?`    | `true` when it ran the files the browser before it never started |
+| `suite`    | `mochitest`, `xpcshell` or `generic`                             |
+| `paths`    | The files it was given                                           |
+| `exitCode` | The exit status of the harness                                   |
+| `attempts` | How often the harness was launched                               |
+| `verdict`  | What it proves, as follows                                       |
+
+| Field of `verdict`       | Meaning                                                                   |
+| ------------------------ | ------------------------------------------------------------------------- |
+| `kind`                   | `pass`, `test-failures`, `crash` or `no-tests`                            |
+| `checks?`, `unexpected?` | The counts of the harness                                                 |
+| `signature?`             | The recognized failure: `{ reason, line, verdictReason?, harnessLines? }` |
+| `failureLine?`           | The first line that says what failed                                      |
+| `failureBlocks?`         | The first unexpected lines of the output, with their context              |
+| `note?`                  | How the verdict was reached, when that needs saying                       |
+| `incomplete?`            | What besides its tests stands against it                                  |
+
+`incomplete` has `started`, `requested` and, where they apply, `skipped`, `firstUnstarted`, `unstarted`, `unfinished`, `shutdownLine`, `crashLine`, `appExit`, `leaks` and `exitEvidence`.
+
+#### A test file
+
+| Field                  | Meaning                                                             |
+| ---------------------- | ------------------------------------------------------------------- |
+| `test`                 | The file                                                            |
+| `run`, `dispatch`      | The repetition, and the start of the harness within it              |
+| `planned`              | `false` for a record of the harness about itself                    |
+| `started`, `finished`  | Whether it started, and whether it ended                            |
+| `status?`, `expected?` | The status the harness logged, and the one it expected              |
+| `unexpected`           | Whether the file is red                                             |
+| `durationMs?`          | How long it took                                                    |
+| `endedAt?`             | When it ended, in milliseconds since 1970                           |
+| `failures`             | Up to 10 of `{ assertion, status, expected, message? }`             |
+| `failuresOmitted?`     | How many more there were                                            |
+| `message?`             | What the harness said about a file that ended badly                 |
+| `skipped?`             | `true` when the file or every one of its tasks was skipped          |
+| `skippedTasks?`        | The names of the skipped tasks                                      |
+| `tasks?`               | Browser tests: `{ name, ms }` per task, in the order they ran       |
+| `timedOut?`            | `true` when the browser stopped answering and was ended             |
+| `stoppedAtReds?`       | `true` when the browser was ended once every expected red had shown |
+
+Texts of the harness are cut at 400 characters. `tasks` leaves out a task the harness logged no start for.
+
+#### The document of a control
+
+| Field             | Meaning                                                                             |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| `verdict`, `pass` | `pass` and true only for a control that was caught                                  |
+| `control`         | The outcome, as on the verdict line                                                 |
+| `why?`            | Why it was not caught                                                               |
+| `targets`         | The engine files the mutation changed                                               |
+| `seen?`           | The first 20 reds of the mutated run: `{ test, name, message? }`                    |
+| `stopped?`        | `true` when the run ended [at the last expected red](testing.md#the-end-of-the-run) |
+| `via?`            | `overlay` or `engine`, for a control that asked for a clone of the application      |
+| `overlay?`        | Why a control that asked for a clone was judged in the engine                       |
+| `baselineFrom?`   | Where the green without the mutation came from                                      |
+| `baseline?`       | The document of the run without the mutation, when the control made one             |
+| `mutated?`        | The document of the run with the mutation                                           |
+| `restoreBuild?`   | `done` or `failed`; in a gate also `deferred`, when a later build does it           |
+
+`baselineFrom` is `run` or `recorded`. For a control of a gate it can also be `lane:<id>` or `stress:<id>` ([gate.md](gate.md#the-baseline-of-a-control)). `name` in `seen` is the test function, and is empty where the harness names none.
+
+#### Native tests
+
+A `--gtest` run ([testing.md](testing.md#native-tests)) uses the reasons above and these keys: `note`, `tests` (how many started), `unexpected` (how many failed), `skipped`, `unfinished` (the test a process died in), `runs`, `orphans-reaped`, `log`, `results` and `foreign-files`. After a crash `note` is `died-in-test`, `never-ended`, `exit-after-tests`, `never-started` or `timeout`.
+
+The document of the run:
+
+| Field                        | Meaning                                                                |
+| ---------------------------- | ---------------------------------------------------------------------- |
+| `verdict`, `pass`, `reason?` | As for any test run                                                    |
+| `suite`                      | `gtest`                                                                |
+| `filter`                     | The filter handed to googletest                                        |
+| `log`, `tree`                | The whole output, and the git tree of the engine                       |
+| `runs`                       | One record per process                                                 |
+| `tests`                      | One record per test and process                                        |
+| `summary`                    | Counts: `tests`, `passed`, `failed`, `skipped`, `unfinished`, `reaped` |
+| `built?`, `engineMoved?`     | As for any test run                                                    |
+
+- A process is `{ run, exitCode, timedOut, source, reason?, note?, unfinished? }`. `source` says what was read: `log` (the structured log) or `output`.
+- A test is `{ test, run, finished, status?, unexpected, durationMs?, failures, failuresOmitted? }`. `status` is `PASS`, `FAIL` or `SKIP`, and a failure is `{ message, stack? }`.
+
+A native control has the keys `reason`, `control`, `targets` (how many engine files the mutation changed), `log`, `results` and `foreign-files`. Its document is that of a control with `suite: "gtest"`. It has no `seen`, `stopped`, `via`, `overlay` or `baselineFrom`, and may have these:
+
+| Field         | Meaning                                              |
+| ------------- | ---------------------------------------------------- |
+| `engine?`     | The git tree of the engine before the mutation       |
+| `diff?`       | The SHA-256 of the diff                              |
+| `red?`        | The names of the tests that went red                 |
+| `unexpected?` | The reds that no `--expect` or `--allow` label names |
 
 ### `gate`
 
 ```
 FIREFORGE-VERDICT: PASS result=verified commit=<sha>
-FIREFORGE-VERDICT: PASS result=pending commit=<sha> accept=visual,wording
-FIREFORGE-VERDICT: PASS result=verified commit=<sha> reused=lane:tiles
-FIREFORGE-VERDICT: PASS result=verified commit=<sha> rerun=lane:tiles
 FIREFORGE-VERDICT: PASS result=pending commit=<sha> accept=visual scenes-changed=12
-FIREFORGE-VERDICT: PASS result=verified commit=<sha> not-owed=lane:tiles,lane:sidebar deep-left=3
-FIREFORGE-VERDICT: PASS result=verified commit=<sha> reused=lane:tiles carried=12 deep=ran
-FIREFORGE-VERDICT: PASS result=verified commit=<sha> stood=lane:tiles@0123456789ab,lane:captures@0123456789ab
-FIREFORGE-VERDICT: PASS result=verified commit=<sha> deep-left=146 controls-owed=focus,order,width,+143
-FIREFORGE-VERDICT: FAIL result=failed reason=gate-host-disturbed failed=lane:tiles blocked=lane:tiles commit=<sha> rerun=lane:tiles
+FIREFORGE-VERDICT: PASS result=verified commit=<sha> not-owed=lane:tiles deep-left=146 controls-owed=focus,order,width,+143
 FIREFORGE-VERDICT: PASS result=feedback
 FIREFORGE-VERDICT: FAIL result=failed reason=gate-failed failed=check,lane:tiles commit=<sha>
 FIREFORGE-VERDICT: FAIL reason=gate-dirty-tree
 ```
 
-| Key                 | Meaning                                                                                                                                                                                                                                                                                                                               |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `result`            | `verified` (the ref is at the commit), `pending` (passed; acceptances outstanding; the ref has not moved), `failed`, or `feedback` (a `--lane` subset)                                                                                                                                                                                |
-| `reason`            | `gate-failed` for a red entry; `lock-timeout`, `gate-inconclusive`, `gate-host-disturbed` or `disk-low` when every failed entry is blocked; otherwise the `code` of what stopped the gate (`gate-dirty-tree`, `gate-not-fast-forward`, `gate-deep-not-fast-forward`, `gate-ref-moved`, `gate-tree-moved`, `disk-low`, `lock-timeout`) |
-| `failed`            | The failed entries, comma-separated: `check`, `build`, `lane:<id>`, `stress:<id>`, `gtest:<id>`, `control:<id>`, `run:<id>`                                                                                                                                                                                                           |
-| `blocked`           | The failed entries that could not judge the commit (a lock did not come free, the engine changed under them, or the host slept, lost its network or had no display awake during both of their runs); a subset of `failed`                                                                                                             |
-| `commit`            | The gated commit; absent for feedback                                                                                                                                                                                                                                                                                                 |
-| `accept`            | The acceptance IDs still to record with `fireforge gate accept <id> --note <text>`                                                                                                                                                                                                                                                    |
-| `ref-moved`         | With `result=failed`: the gate also ended early because this ref (`refs/fireforge/verified` or `refs/fireforge/deep`) left the commit behind, and the entries it did not start are `skipped`; a gate with nothing red that ends so has `reason=gate-ref-moved` and no `result` ([gate.md](gate.md#gates-in-several-worktrees))        |
-| `reused`            | The entries taken from an earlier run of the commit, by `gate --resume` or by a gate continuing a run that was killed or blocked, comma-separated, not run again ([gate.md](gate.md#resuming))                                                                                                                                        |
-| `carried`           | How many of the controls the gate would otherwise run were not, because a proof of each stands ([gate.md](gate.md#controls-owed))                                                                                                                                                                                                     |
-| `stood`             | The lanes and stress runs not run because a pass of each at an ancestor of the commit stands, each as `<id>@<commit>` with the first 12 characters of the commit of that pass, comma-separated ([gate.md](gate.md#earlier-passes))                                                                                                    |
-| `rerun`             | The entries that ran twice because the first run was red while the host slept, lost its network or had no display awake, comma-separated ([gate.md](gate.md#a-host-that-sleeps-or-loses-its-network))                                                                                                                                 |
-| `not-owed`          | The lanes and stress runs left out because no path changed since the verified commit matches their `paths`, comma-separated ([gate.md](gate.md#lanes-owed)); changes no exit code                                                                                                                                                     |
-| `deep`              | `ran`: the deep entries were part of the gate and count in `result` ([gate.md](gate.md#the-deep-run))                                                                                                                                                                                                                                 |
-| `deep-left`         | How many deep entries a landing gate left out; changes no exit code                                                                                                                                                                                                                                                                   |
-| `controls-skipped`  | How many controls a gate did not start because an entry before them was red ([gate.md](gate.md#what-a-gate-run-does))                                                                                                                                                                                                                 |
-| `controls-deferred` | How many owed controls the change does not affect directly, which a landing gate leaves to the deep run ([gate.md](gate.md#controls-a-landing-gate-leaves-to-the-deep-run)); changes no exit code                                                                                                                                     |
-| `controls-owed`     | The other declared controls with no standing proof, comma-separated ([gate.md](gate.md#controls-owed)); informs, changes no exit code                                                                                                                                                                                                 |
-| `scenes-changed`    | How many scenes differ from the baseline (changed, resized, added or removed), over every lane whose scenes were compared ([gate.md](gate.md#scenes)); absent when no lane compared any; changes no exit code                                                                                                                         |
-| `scenes-renamed`    | How many scenes only took another name, their pictures being the same bytes; absent when none; not part of `scenes-changed`                                                                                                                                                                                                           |
-| `scenes-small`      | How many scenes differ in some pixels but by too little to be `changed`, over every lane whose scenes were compared; absent when none; not part of `scenes-changed`                                                                                                                                                                   |
-| `duration-ms`       | How long the run took by the clock, in milliseconds, its waits included; only in a project that declares `gate.budgetMinutes`, and absent when the gate ran nothing; changes no exit code                                                                                                                                             |
+`PASS` means that no entry failed. Only `result=verified` means that the commit is verified.
 
-`reused`, `stood`, `rerun`, `not-owed` and `controls-owed` grow with what a project declares: each names at most three IDs and then, as its last item, `+<n>` for the `<n>` it leaves out (`controls-owed=focus,order,width,+143`). The JSON document lists every one (`resume.reused` and `entries`, `notRun`, `owed`), as `gate status --json` does for the controls and lanes. `failed`, `blocked` and `accept` always name every ID.
+| Key                | Meaning                                                                                                  |
+| ------------------ | -------------------------------------------------------------------------------------------------------- |
+| `result`           | `verified`, `pending`, `failed` or `feedback`; see `outcome` below                                       |
+| `reason`           | Why it failed; see below the table                                                                       |
+| `failed`           | The failed entries, such as `check` or `lane:<id>`                                                       |
+| `blocked`          | Those of them that could not judge the commit                                                            |
+| `commit`           | The commit; absent for a feedback run                                                                    |
+| `reused`           | Entries taken [from an earlier run](gate.md#resuming) of the commit                                      |
+| `stood`            | Entries that [passed at an ancestor](gate.md#earlier-passes), as `<id>@<commit>`                         |
+| `carried`          | How many controls did not run because [a proof stands](gate.md#controls-owed)                            |
+| `rerun`            | Entries that ran twice because [the host was disturbed](gate.md#a-host-that-sleeps-or-loses-its-network) |
+| `flaky`            | Test files whose red was [excused](gate.md#red-files-that-run-again)                                     |
+| `accept`           | The acceptances to record with `fireforge gate accept <id> --note <text>`                                |
+| `ref-moved`        | The ref that [left the commit behind](gate.md#gates-in-several-worktrees) and ended a red gate early     |
+| `controls-skipped` | How many controls did not start because an entry before them was red                                     |
+| `not-owed`         | Lanes and stress runs [the change does not owe](gate.md#lanes-owed)                                      |
+| `deep`             | `ran`: the [deep entries](gate.md#the-deep-run) were part of the gate                                    |
+| `deep-left`        | How many deep entries were left to a deep run                                                            |
+| `scenes-changed`   | How many [scenes](gate.md#scenes) were changed, resized, added or removed                                |
+| `scenes-renamed`   | How many scenes only took another name                                                                   |
+| `scenes-small`     | How many scenes differ by too little to count as changed                                                 |
+| `controls-owed`    | Declared controls without a standing proof                                                               |
+| `duration-ms`      | How long the run took; only with `gate.budgetMinutes`                                                    |
 
-`PASS` means nothing was red; only `result=verified` means the commit is verified. A gate that outlives its session leaves this line in whatever file its output went to (`.fireforge/gate/detached.log` for one started with `--detach`, whose starting command prints no verdict line), and `gate status` says meanwhile whether it is still running.
+`reused`, `stood`, `rerun`, `not-owed` and `controls-owed` name three IDs at most and then `+<n>` for the rest. The JSON document names all of them. A key whose list is empty or whose count is 0 is absent; `scenes-changed` is absent only when no lane compared scenes.
 
-The document is `{ outcome, basis, pass, commit, tree, entries, check, pending, notOwed, recordedAt, durationMs, waited, artifacts, owed, notRun, deep, resume, cleared, runningElsewhere, refMoved }`. `runningElsewhere` is empty unless the gate moved `refs/fireforge/verified` while gates of other worktrees of the repository were running or waiting for the repository's gate turn; then it lists each as in `gate status --json` below, but a deep run of a commit the ref moved past that holds the deep turn alone, with `descends`, whether its commit descends from the commit the ref moved to (`null` for a gate that does not say its commit) ([gate.md](gate.md#gates-in-several-worktrees)). `refMoved` is `null` unless the gate is `failed` with a red entry and also ended early because a ref it would move left the commit behind; then it is `{ ref, commit, why }`, the ref, the commit it is at now (`null` when it was deleted) and the sentence the gate printed, and each entry the gate did not start is `skipped` with its `detail` beginning `not started:` and the same reason. A gate that ended so with nothing red prints no such document: it ends with the error document of `gate-ref-moved` (exit 4). Either way `.fireforge/gate/<commit>/result.json` and `gate status` hold every entry, the ones not started included. `durationMs` is how long the run the entries come from took by the clock, its waits included: this invocation's, or that of the recorded run (`null` when nothing ran, and for a recorded result that does not say). `notRun` lists the declared entries the gate left out, which ran nothing and count for nothing, as `{ id, state, why }`: `state` is `not-owed` for a lane or a stress run whose `paths` no change since the verified commit matches ([gate.md](gate.md#lanes-owed)) `deep` for an entry a landing gate leaves to a deep run, and `deferred` for an owed control it leaves to the deep run ([gate.md](gate.md#controls-a-landing-gate-leaves-to-the-deep-run)); such an entry is not in `entries`. `deep` is `{ ran, commit }`: whether the deep entries were part of what `entries` reports, and the commit `refs/fireforge/deep` is at after the gate (`null` when no deep run has passed) ([gate.md](gate.md#the-deep-run)). `cleared` is `null` unless `worktree.clear` is `after-gate` and the gate ended `verified`; then it is the document of `worktree clear --json` ([`worktree`](#worktree)) for the clearing the gate ran as its last step, or `null` when that clearing could not run. `outcome` is the verdict's `result`. `basis` says where the entries come from: `run` (this invocation ran them), `recorded` (the pass recorded for this commit stands, or this gate waited for another gate of the commit and reports what that one recorded, red included; `recordedAt` is when that run ended and `waited` is true when it ended while this gate waited), `documents` (only `gate.documents` paths changed since the verified commit, so the check alone ran), `controls` (only documents, control diffs and `gate.controls` changed, so the check ran, and the build and the controls that changed when there were any), `already-verified`, or `feedback`. Each entry is `{ id, status, detail, durationMs, waitedMs?, ranAt?, reused?, carried?, stood?, artifacts?, blocked?, hint?, findings?, control?, baseline?, via?, flaky?, load?, rerun?, disturbed?, notExcused?, scenes? }` with `status` `pass`, `fail` or `skipped` (after a red build or a build that could not run, and for a control after a red check or lane). `flaky` lists untouched test files that failed under high host load (`> 2 × CPUs`) and passed when rerun in isolation (`gate.flakeRerunOnLoad`). `blocked` (`lock-timeout`, `inconclusive`, `host` or `disk`) marks a failed entry that could not judge the commit, with the error's `hint`; `findings` lists what the entry's validator found when it rejected the run ([gate.md](gate.md#lanes)); `control` is a negative control's outcome (`caught`, `missed`, `wrong-red`, `baseline-red`, `inconclusive`), and `baseline` on such an entry where the green of its unmutated tests came from: `run`, `recorded`, or `lane:<id>` or `stress:<id>` for an entry of the same gate that passed them ([gate.md](gate.md#the-baseline-of-a-control)). `durationMs` of an entry is the time it ran, and `waitedMs` the time it waited for locks that were not free when it asked (the quiet lock, the display, a build slot, a turn at the harness start, a port lock), which `durationMs` leaves out; `waitedMs` is absent on an entry that waited for none ([gate.md](gate.md#quiet-lanes)). `ranAt` is when the entry ended; `reused` is true on an entry taken from an earlier run of the commit, and `ranAt` is then when it originally ran. `carried` is present on a control that was not run because a proof of it stands ([gate.md](gate.md#controls-owed)): `{ tree, commit?, at, source }`, the tree and commit it was caught on, when, and whether the proof is `shared` (from `refs/fireforge/controls`) or `local` (from this checkout's record); such an entry is a `pass` with `durationMs` 0 and no `artifacts`. `stood` is present on a lane or a stress run that was not run because a pass of it at an ancestor of the commit stands ([gate.md](gate.md#earlier-passes)): `{ commit, tree, at, why }`, the commit and tree of that pass, when it ended (also its `ranAt`), and why nothing the entry is owed by changed since; such an entry is a `pass` with `durationMs` 0, and has `artifacts` (and `scenes`, for a lane that declares them) only when the output of that pass was brought into this run's directory. `rerun` is present on an entry that ran twice: `{ detail, disturbed, artifacts? }`, the first run's detail (with when its failing test files ended, where the run says), what the host did during it, and where its output was kept relative to the run's directory; `status`, `detail` and `artifacts` of the entry are the second run's, and `durationMs` covers both. `disturbed` is present on a `blocked: host` entry: what the host did during the run the entry reports. `notExcused` is present on a red entry that was not run again though the host was disturbed: a sentence that names the first failing test file, when the last one ended and what the host did only after ([gate.md](gate.md#a-host-that-sleeps-or-loses-its-network)). Both list `{ kind, after, seconds? }`, `kind` being `suspended`, `network-lost`, `display-asleep` or `input` (a key or the pointer reached the host during an entry with a window, on macOS), `after` the seconds into the run when it began, and `seconds` how long it lasted (absent for a network or a display still away at the end; for `input`, how long input went on arriving, 0 for one reading). `load` is present on an entry that was red, blocked or interrupted when the host could be sampled: `{ cpus?, start?, end?, peak?, peakAt?, busiest?, others?, idle?, callMs?, limitMs? }` (without a load average, on Windows say, `cpus`, `start`, `end`, `peak`, `peakAt` and `busiest` are absent and the rest stays), the one-minute load average when the entry started and ended, optionally the highest 15-second mid-entry sample (`peak`, and `peakAt` seconds from entry start) when it exceeded both start and end, when any of start, peak or end exceeded `cpus` the busiest process outside the command's own process tree sampled at entry end as `{ pid, name, cpu }`, and in `others` the other FireForge commands that held a pool workspace, the display or a build slot when the entry ended, each `{ pid, command?, checkout?, workspace?, display?, build? }` (at most eight), and in `idle`, for an entry with a window on a host that reports input, the least time in seconds between a reading and the host's last input while it ran ([gate.md](gate.md#a-host-that-sleeps-or-loses-its-network)), and in `callMs` the milliseconds one `git status` took in an empty repository when the entry ended, with `limitMs` the `slowCallMs` it is held against ([gate.md](gate.md#a-slow-host)). It informs and never changes a verdict. `resume` is `null` unless the gate planned what to take from an earlier run: with `--resume`, or when it continued a run that judged nothing red: one that was killed, blocked or ended early. A gate that returns before that (a commit already verified, a recorded pass that stands) has `null`. Otherwise it is `{ reused, why }`, the IDs of the entries taken and, for a `--resume` that could take none (a controls-only run takes none), the reason (`null` otherwise). `pending` lists the acceptances the commit owes and nobody recorded; `notOwed` lists, as `{ id, why }`, the ones nobody recorded and that the change since the verified commit does not owe ([gate.md](gate.md#acceptance)). `owed` lists the declared controls with no standing proof as `{ id, reason, detail, deferred, inputs?, inputCount? }`, `deferred` being whether a landing gate leaves it to the deep run and `reason` `never-run`, `changed`, `tree-changed`, `missed`, `wrong-red` or `not-caught`. `inputs` and `inputCount` are present on a `tree-changed` control whose inputs changed ([gate.md](gate.md#controls-owed)): `inputCount` is how many changed, and `inputs` lists the first 50 of them as `{ path }`, the path relative to the repository. `check` is the check document of this invocation or `null`. `artifacts` is the run's directory, `.fireforge/gate/<commit>/`, which holds `result.json` and one directory per entry (`lane-<id>/output.log`, `lane-<id>/results.json`, `lane-<id>/upload/`, `run-<id>/console.txt`), and `disturbed/<entry>/` for the first run of an entry that ran twice. `scenes` is present on a lane that declares scenes and passed, unless its scenes could not be compared ([gate.md](gate.md#scenes)): `{ baseline?, differing, counts, page? }`, with `baseline` the commit whose stored scenes they were compared with (absent when there was none, and nothing was compared), `differing` the number of changed, resized, added and removed scenes together, `counts` as in [`scenes`](#scenes) below, and `page` the page showing them, relative to the run's directory (the document's `artifacts`); the entry's `detail` then ends `scenes-changed=<differing>`, followed by `scenes-renamed=<n>` when scenes were renamed.
+`reason` is `gate-failed` when an entry is red, and `gate-check-failed` when only the check is. When every failed entry is blocked, or an error stopped the gate, it is the `code` for that. [exit-codes.md](exit-codes.md#gate) lists the codes.
 
-`gate status --json` carries these keys:
+#### The gate document
 
-| Key                | Meaning                                                                                                                                                                                                                                                                                                                                                                                       |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schemaVersion`    | The version of the document's shape, as in every `--json` document                                                                                                                                                                                                                                                                                                                            |
-| `head`             | The commit checked out                                                                                                                                                                                                                                                                                                                                                                        |
-| `clean`            | Whether the working tree equals HEAD                                                                                                                                                                                                                                                                                                                                                          |
-| `verified`         | The verified commit, or `null` when no gate has passed yet                                                                                                                                                                                                                                                                                                                                    |
-| `relation`         | `verified`, `ahead` (HEAD descends from the verified commit), `diverged` or `unverified`                                                                                                                                                                                                                                                                                                      |
-| `ahead`            | How many commits HEAD is ahead of the verified commit; `null` unless `relation` is `ahead`                                                                                                                                                                                                                                                                                                    |
-| `accepted`         | The acceptances recorded for HEAD's tree, by ID, each `{ by, at, note, commit, scenes? }`                                                                                                                                                                                                                                                                                                     |
-| `pending`          | The IDs of the acceptances HEAD owes and nobody recorded                                                                                                                                                                                                                                                                                                                                      |
-| `reopened`         | The recorded acceptances the gate owes again, as `{ id, why }`: the captures or the baseline of a scene comparison differ from what was accepted, or the comparison failed; each one is also in `pending`                                                                                                                                                                                     |
-| `notOwed`          | The acceptances nobody recorded and that the change does not owe, as `notOwed` above                                                                                                                                                                                                                                                                                                          |
-| `controls`         | The declared controls owed a run, as `owed` above. A control with a standing proof is not listed. On a tree with uncommitted changes no proof is judged against the tree, and every declared control that is not owed follows as `{ id, reason, detail }` with `reason` `not-judged`; no other key lists those                                                                                |
-| `scenes`           | The scene comparisons the gate of HEAD made in this checkout, as `{ lane, acceptance, baseline, differing, page }`: `acceptance` is the ID the comparison decides or `null`, `baseline` the commit compared with or `null`, and `page` the absolute path of the page or `null`                                                                                                                |
-| `lanes`            | The declared lanes and stress runs as `{ id, state, why, commit? }`: `state` is `owed` (a gate of HEAD runs it), `stood` (owed, and a pass at an ancestor stands for HEAD, so a gate of HEAD without `--fresh` does not run it; `commit` is the commit of that pass), `not-owed` (its `paths` match no change, the commit needs only part of the gate, or HEAD is verified already) or `deep` |
-| `deep`             | Where the deep run stands (below)                                                                                                                                                                                                                                                                                                                                                             |
-| `running`          | The gates running in this checkout, as `{ pid, since, kind, commit, onHead, entry, entries, reds, checkout }` (below)                                                                                                                                                                                                                                                                         |
-| `runningElsewhere` | The gates running from the other worktrees of the repository, those waiting for a turn of the repository's refs included, as `{ checkout, pid, since, kind, commit, entry, entries }` (below); `--wait` does not wait for them                                                                                                                                                                |
-| `waitedMs`         | The milliseconds `--wait` waited for a running gate of HEAD, for gates in line for its run slot for a detached gate that had yet to start and for running feedback runs; `null` without `--wait`                                                                                                                                                                                              |
-| `starting`         | The gate started with `--detach` in this checkout that is alive and has yet to take its run slot, as `{ pid, output }`, `output` being the file that says what it waits for; `null` when there is none                                                                                                                                                                                        |
-| `feedback`         | The last `--lane` feedback run of each feedback directory, when it is over, as `{ dir, pid, startedAt, endedAt, pass, entries, total }`: `endedAt` is `null` when its process is gone without having ended, `pass` says it ended with all `total` entries passed, and `entries` are those that ended                                                                                          |
-| `died`             | The run of HEAD whose process no longer exists and that wrote no result, as `{ pid, startedAt, entries, ended, total }` (`entries` the IDs it was at work on; `ended` of `total` entries had ended), or `null`                                                                                                                                                                                |
-| `result`           | What the gate recorded for HEAD in this checkout, as `{ pass, finishedAt, durationMs, entries }`, or `null`: `pass` is that gate's `pass`, `durationMs` is the time that run took by the clock (`null` when the result does not say), and each entry is an entry of the gate's document above                                                                                                 |
+| Field              | Meaning                                                                   |
+| ------------------ | ------------------------------------------------------------------------- |
+| `outcome`          | `verified`, `pending`, `failed` or `feedback`                             |
+| `basis`            | Where the entries come from; see below                                    |
+| `pass`             | Whether no entry failed                                                   |
+| `commit`, `tree`   | What was judged; `null` for a feedback run                                |
+| `entries`          | One [record per entry](#a-gate-entry)                                     |
+| `check`            | The document of `check --json`, when this run made one                    |
+| `pending`          | The acceptances that are owed and not recorded                            |
+| `notOwed`          | The acceptances the change does not owe: `{ id, why }`                    |
+| `recordedAt`       | When the run ended whose result was taken over                            |
+| `durationMs`       | How long the run took with its waits, or since it last gave way           |
+| `waited`           | Whether that run ended while this gate waited for it                      |
+| `artifacts`        | The [directory of the run](gate.md#where-results-live)                    |
+| `owed`             | The [controls without a standing proof](#an-owed-control)                 |
+| `notRun`           | Declared entries that were left out: `{ id, state, why }`                 |
+| `deep`             | `{ ran, commit }`: whether the deep entries ran, and the last deep pass   |
+| `resume`           | `{ reused, why }`: what was taken from an earlier run, or why nothing was |
+| `cleared`          | The document of `worktree clear`, when the gate cleared worktrees         |
+| `runningElsewhere` | Gates of other worktrees that the move of the verified ref reached        |
+| `refMoved`         | `{ ref, commit, why }`: the ref that ended a red gate early               |
 
-`running` is read from the locks without taking or changing them: `kind` is `full` or `feedback`, `since` is the ISO time the process asked for its run slot, `commit` is the commit a full gate judges, `onHead` says it is HEAD, `entry` is `{ id, position, total, since }` for the entry it is on, or `null` when it recorded none, and `entries` lists every entry at work, in the order they started, each `{ id, position, total, since, workspace }` with `workspace` the name of the workspace it runs in (`engine` in a patch-mode project, `null` when the record does not say); a gate whose lanes or controls run in several workspaces is on several entries at once, `entry` is then the first of `entries`, and `entries` is empty when `entry` is `null`. `reds` lists the entries of the run that have ended red so far, in the shape of a result's `entries`; a blocked one is not among them. A feedback run lists the entries it is at work on the same way, with `commit` `null`: `position` and `total` count its build and the entries it was asked for. `checkout` is the top directory of the worktree the gate runs from. `runningElsewhere` is read the same way from the other worktrees, as `worktree list` reads them, and its entries have the same keys but `onHead` and `reds`.
+`outcome`:
 
-`gate accept --json` is `{ id, commit, tree, acceptance, pending, failed, gateOutcome?, verified? }`: `acceptance` is the record as stored, `failed` the red entries of the run recorded for the commit, and `gateOutcome` and `verified` how the gate that `--verify` ran ended.
+- `verified`: everything passed, and `refs/fireforge/verified` is at the commit.
+- `pending`: everything passed, and an acceptance is still owed. The ref did not move.
+- `failed`: an entry failed.
+- `feedback`: the entries named with `--lane` ran. When one failed, `outcome` stays `feedback` and `pass` is false.
 
-`gate stop --json` is `{ stopped }`, where `stopped` lists each terminated gate of this checkout as `{ pid, kind, commit }` (`kind` is `full`, `feedback`, or `starting`; `commit` is `null` for `feedback` and `starting`). If `--pid` does not match a running gate of this checkout (`gate-not-running`) or a targeted gate cannot be verified or survives termination (`gate-stop-failed`), the command exits 1 with the standard error document.
+`basis`:
 
-`deep` in `gate status --json` is `{ scheduled, entries, commit, ahead, passedAt, ageDays, owed, reasons, error }` ([gate.md](gate.md#the-deep-run)):
+- `run`: this gate ran the entries.
+- `recorded`: they come from a finished run of the same commit.
+- `documents`: only documents or controls changed, so the check alone ran.
+- `already-verified`: the commit was verified already.
+- `feedback`: it was a `--lane` run.
 
-| Key         | Meaning                                                                                                                                               |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scheduled` | Whether `gate.deep` is declared. Without it `owed` is always false                                                                                    |
-| `entries`   | The IDs of the declared deep entries                                                                                                                  |
-| `commit`    | The commit of the last deep pass (`refs/fireforge/deep`), or `null`                                                                                   |
-| `ahead`     | How many commits HEAD is ahead of it; `null` when there is none or HEAD does not descend from it                                                      |
-| `passedAt`  | When the last deep pass was made (ISO), or the commit's own date when no record of the pass is kept; `null` without one                               |
-| `ageDays`   | Its age in days, or `null`                                                                                                                            |
-| `owed`      | Whether a deep run is owed for HEAD                                                                                                                   |
-| `reasons`   | Why, as `{ reason, detail }`: `reason` is `never-run`, `diverged`, `paths`, `entry`, `commits`, `days`, `pin` or `fireforge`. Empty when none is owed |
-| `error`     | `null`, or why where the deep run stands could not be read (with `gate.deep` declared); every other key is then unknown                               |
+`state` in `notRun` is `not-owed` or `deep`. Deep controls are not in `notRun`; those that need a run are in `owed`.
 
-An acceptance record is `{ by, at, note, commit, scenes? }`. `scenes` is present when a lane names the acceptance in `scenes.acceptance`: one `{ lane, baseline, changed, resized, added, removed, digests }` per such lane, with `baseline` the commit the scenes were compared with (`null` when nothing was compared), the four lists the names of the scenes that differed when the person decided, and `digests` the SHA-256 of the capture file of each changed, resized and added scene, by name. The acceptance stands only for that baseline, those scenes and those files ([gate.md](gate.md#what-a-changed-scene-costs)).
+An entry of `runningElsewhere` is that of [`gate status`](#a-running-gate) with `descends`: whether its commit descends from the verified one. It is `null` when the gate does not say its commit.
+
+A gate that an error stops writes the failure document instead of this one.
+
+#### A gate entry
+
+| Field         | Meaning                                                                              |
+| ------------- | ------------------------------------------------------------------------------------ |
+| `id`          | `check`, `build`, or a kind and an ID such as `lane:tiles` or `control:focus`        |
+| `status`      | `pass`, `fail` or `skipped`                                                          |
+| `detail`      | One line on how it came out                                                          |
+| `durationMs`  | How long it ran, without its waits                                                   |
+| `waitedMs?`   | How long it waited for locks                                                         |
+| `ranAt?`      | When it ended                                                                        |
+| `artifacts?`  | Its directory, relative to that of the run                                           |
+| `blocked?`    | Why a failed entry could not judge: `lock-timeout`, `inconclusive`, `host` or `disk` |
+| `hint?`       | What to do next                                                                      |
+| `findings?`   | What its validator said when it rejected the run                                     |
+| `control?`    | The outcome of a control                                                             |
+| `baseline?`   | Where a control has its green from, as [`baselineFrom`](#the-document-of-a-control)  |
+| `via?`        | `overlay` or `engine`, for a control that asked for a clone of the application       |
+| `reused?`     | `true` for an entry taken from an earlier run of the commit                          |
+| `carried?`    | The proof of a control that did not run: `{ tree, commit?, at, source }`             |
+| `stood?`      | The pass of an entry that did not run: `{ commit, tree, at, why }`                   |
+| `flaky?`      | The test files whose red was excused                                                 |
+| `rerun?`      | The first run of an entry that ran twice: `{ detail, disturbed, artifacts? }`        |
+| `disturbed?`  | What the host did during the run of an entry blocked by it                           |
+| `notExcused?` | Why a red entry did not run again although the host was disturbed                    |
+| `load?`       | How busy the host was, for an entry that did not pass                                |
+| `scenes?`     | How the scenes of a lane compare: `{ baseline?, differing, counts, page? }`          |
+
+- After a build that did not pass, every declared entry is `skipped`. After a red entry that is not blocked, a full gate skips the controls. When a ref ended the gate early, the entries that had not started are `skipped`. `detail` says which it was.
+- An entry that ran twice reports its second run. Its `durationMs` covers both.
+- `source` in `carried` is `shared` (from `refs/fireforge/controls`) or `local` (from this checkout).
+- An entry with `carried` or `stood` is a `pass` with `durationMs` 0.
+- `baseline` in `scenes` is what the scenes were compared with, and is absent when there was nothing. `counts` are those of the [scenes document](#scenes). `page` is relative to the directory of the run.
+
+`disturbed` lists `{ kind, after, seconds? }`, at most 8. `kind` is `suspended`, `network-lost`, `display-asleep` or `input` (somebody used the keyboard or pointer). `after` says how many seconds into the run it began, and `seconds` how long it lasted. A network or display that was still away at the end has no `seconds`.
+
+`load` informs and judges nothing:
+
+| Field of `load`       | Meaning                                                                                                   |
+| --------------------- | --------------------------------------------------------------------------------------------------------- |
+| `cpus?`               | The logical CPUs of the host                                                                              |
+| `start?`, `end?`      | The one-minute load average when the entry started and ended                                              |
+| `peak?`, `peakAt?`    | A higher one in between, and how many seconds into the entry                                              |
+| `busiest?`            | The busiest other process, when the load was above `cpus`: `{ pid, name, cpu }`                           |
+| `others?`             | Other FireForge commands at work: `{ pid, command?, checkout?, workspace?, display?, build? }`, at most 8 |
+| `idle?`               | With a window: the fewest seconds since somebody used the host                                            |
+| `callMs?`, `limitMs?` | How long one `git status` took, and the `slowCallMs` it is held against                                   |
+
+#### An owed control
+
+| Field         | Meaning                                                                       |
+| ------------- | ----------------------------------------------------------------------------- |
+| `id`          | The control                                                                   |
+| `reason`      | `never-run`, `changed`, `tree-changed`, `missed`, `wrong-red` or `not-caught` |
+| `detail`      | The reason in one sentence                                                    |
+| `inputs?`     | `tree-changed`: the first 50 inputs that changed, as `{ path }`               |
+| `inputCount?` | `tree-changed`: how many inputs changed                                       |
+
+[gate.md](gate.md#controls-owed) says when a control is owed.
+
+#### `gate status`
+
+| Field              | Meaning                                                                  |
+| ------------------ | ------------------------------------------------------------------------ |
+| `head`             | The commit checked out                                                   |
+| `clean`            | Whether the working tree equals it                                       |
+| `verified`         | The verified commit                                                      |
+| `relation`         | `verified`, `ahead`, `diverged` or `unverified`: how HEAD stands to it   |
+| `ahead`            | `relation` is `ahead`: by how many commits                               |
+| `result`           | The recorded result of HEAD: `{ pass, finishedAt, durationMs, entries }` |
+| `died`             | The run of HEAD whose process is gone and that left no result            |
+| `running`          | The [gates running](#a-running-gate) in this checkout                    |
+| `runningElsewhere` | The gates running from other worktrees                                   |
+| `starting`         | A list of the detached gates that have yet to start: `{ pid, output }`   |
+| `feedback`         | The last `--lane` run of each feedback directory, once it is over        |
+| `waitedMs`         | `--wait`: how long it waited                                             |
+| `accepted`         | The recorded [acceptances](#an-acceptance), by ID                        |
+| `pending`          | The IDs of the acceptances that are owed                                 |
+| `reopened`         | Recorded acceptances that are owed again: `{ id, why }`                  |
+| `notOwed`          | Acceptances the change does not owe: `{ id, why }`                       |
+| `controls`         | The [owed controls](#an-owed-control)                                    |
+| `lanes`            | The lanes and stress runs: `{ id, state, why, commit? }`                 |
+| `scenes`           | The scene comparisons: `{ lane, acceptance, baseline, differing, page }` |
+| `deep`             | Where the [deep run](#the-state-of-the-deep-run) stands                  |
+
+- HEAD is verified when `relation` is `verified`.
+- `died` is `{ pid, startedAt, entries, ended, total }`. `entries` are the IDs it was at work on. `ended` of `total` entries had ended.
+- `output` in `starting` is the file that says what the gate waits for. All detached gates of a checkout share it.
+- `feedback` lists `{ dir, pid, startedAt, endedAt, pass, entries, total }`. `endedAt` is `null` when the process is gone without having ended its run.
+- `controls` also lists each control whose proof could not be judged, with the reason `not-judged`. While the working tree has changes, no proof can be.
+- `state` in `lanes` is `owed`, `stood`, `not-owed` or `deep`. A gate of HEAD runs those that are `owed`. `commit` is the commit of the pass that stands.
+- `acceptance` in `scenes` is the acceptance the comparison decides. `page` is an absolute path.
+
+#### A running gate
+
+| Field      | Meaning                                                                                       |
+| ---------- | --------------------------------------------------------------------------------------------- |
+| `checkout` | The worktree it runs from                                                                     |
+| `pid`      | Its process                                                                                   |
+| `since`    | When it asked to run                                                                          |
+| `kind`     | `full` or `feedback`                                                                          |
+| `commit`   | The commit it judges; `null` for a feedback run                                               |
+| `entry`    | The entry it is on: `{ id, position, total, since }`                                          |
+| `entries`  | Every entry at work: `{ id, position, total, since, workspace }`                              |
+| `onHead`   | Whether it judges HEAD; only in `running`                                                     |
+| `reds`     | The [entries](#a-gate-entry) that are red so far, without the blocked ones; only in `running` |
+
+A gate in several workspaces is on several entries at once. `entry` is then the first of them. `workspace` is `engine` in a patch-mode project, and `<name> (copy)` for a lane that runs [from a copy](gate.md#lanes-from-a-copy).
+
+#### The state of the deep run
+
+| Field       | Meaning                                                                      |
+| ----------- | ---------------------------------------------------------------------------- |
+| `scheduled` | Whether `gate.deep` is declared; without it no deep run is owed              |
+| `entries`   | The IDs of the deep entries                                                  |
+| `commit`    | The commit of the last deep pass                                             |
+| `ahead`     | How many commits HEAD is ahead of it                                         |
+| `passedAt`  | When that pass was made, or else the date of the commit                      |
+| `ageDays`   | How many days ago that was                                                   |
+| `owed`      | Whether a deep run is owed                                                   |
+| `reasons`   | Why: `{ reason, detail }`                                                    |
+| `error`     | Why the state could not be read; `owed` is then true and the rest is unknown |
+
+`reason` is `failed`, `never-run`, `diverged`, `paths`, `entry`, `commits`, `days`, `pin` or `fireforge` ([gate.md](gate.md#the-deep-run)).
+
+#### An acceptance
+
+| Field     | Meaning                                                           |
+| --------- | ----------------------------------------------------------------- |
+| `by`      | Who decided                                                       |
+| `at`      | When                                                              |
+| `note`    | What was looked at and decided                                    |
+| `commit`  | The commit that was checked out                                   |
+| `scenes?` | What the person saw, per lane whose scenes the acceptance decides |
+
+An element of `scenes` is `{ lane, baseline, changed, resized, added, removed, digests? }`. The four lists hold the names of the scenes that differed. `digests` has the SHA-256 of each changed, resized and added picture, by name. The acceptance [stands only for those pictures](gate.md#what-a-changed-scene-costs).
+
+`gate accept --json` is `{ id, commit, tree, acceptance, pending, failed, deep, gateOutcome?, verified? }`. `failed` are the red entries of the recorded run, and `deep` says whether it was a deep run. `gateOutcome` and `verified` say how the gate of `--verify` ended.
+
+#### `gate stop`
+
+The document is `{ stopped }`, one `{ pid, kind, commit, killed }` per gate that was ended. `kind` is `full`, `feedback`, or `starting` for a detached gate or feedback run that had yet to start. `commit` is `null` for the last two. `killed` is true for a gate that did not end by itself in time.
+
+#### `gate export-proofs`
+
+The document is `{ file, verified, deep, lanes, passCount, redCount, controls, controlProofCount, acceptedTrees }`. `verified` and `deep` are the commits of the two refs, or `null`. `lanes` counts the entries with a pass, `controls` the controls with a proof and `acceptedTrees` the trees with an acceptance.
+
+#### `gate import-proofs`
+
+The document is `{ file, passesImported, redsImported, controlsImported, acceptancesImported, skippedMissingCommits, verifiedMoved, deepMoved }`. `skippedMissingCommits` counts the passes and proofs that were left out because their commit or tree is not here, and the acceptances whose tree is here without their commit. `verifiedMoved` and `deepMoved` are the commit `--refs` moved the ref to, or `null`.
 
 ### `scenes`
 
-`scenes diff --json` prints the document a gate lane writes as `scenes.json` in its output directory:
+`scenes diff --json` prints this document. A gate writes the same one as `scenes.json` into the directory of a lane that declares [scenes](gate.md#scenes).
 
-```json
-{
-  "schemaVersion": 1,
-  "lane": "captures",
-  "commit": "<sha>",
-  "tree": "<sha>",
-  "baseline": "<sha>",
-  "before": "/Users/me/.fireforge/scenes/3f1c…/<sha>/captures",
-  "after": "/work/browser/.fireforge/gate/<sha>/lane-captures/captures",
-  "tolerance": { "channel": 24, "ratio": 0.0005 },
-  "counts": {
-    "before": 716,
-    "after": 720,
-    "same": 680,
-    "changed": 12,
-    "resized": 0,
-    "added": 4,
-    "removed": 0,
-    "renamed": 0,
-    "small": 3,
-    "volatile": 24
-  },
-  "differing": 16,
-  "changed": [
-    {
-      "name": "sidebar-open",
-      "ratio": 0.0131,
-      "pixels": 13414,
-      "box": [0, 96, 320, 480],
-      "size": [1280, 800]
-    }
-  ],
-  "resized": [{ "name": "panel", "before": [1280, 800], "after": [1280, 820] }],
-  "added": ["sidebar-pinned"],
-  "removed": [],
-  "renamed": [],
-  "small": [
-    {
-      "name": "settings-row",
-      "ratio": 0.0003,
-      "pixels": 1715,
-      "box": [40, 220, 300, 24],
-      "size": [2936, 1946]
-    }
-  ],
-  "volatile": [
-    { "name": "memory-report", "kind": "changed", "ratio": 0.21, "box": [0, 0, 1280, 800] }
-  ],
-  "page": "/work/browser/.fireforge/gate/<sha>/lane-captures/scenes.html"
-}
-```
+| Field              | Meaning                                                                             |
+| ------------------ | ----------------------------------------------------------------------------------- |
+| `lane`             | The gate lane; `null` for `scenes diff`                                             |
+| `commit`, `tree`   | What a full gate judged, when the lane passed; else `null`                          |
+| `baseline`         | The commit whose stored scenes were compared with; `null` for a directory or none   |
+| `before`, `after`  | The directories compared; `before` is `null` when there was nothing to compare with |
+| `tolerance`        | `{ channel, ratio }`, as it applied                                                 |
+| `counts`           | `before`, `after` and `same`, and the length of each list below but `findings`      |
+| `differing`        | `changed`, `resized`, `added` and `removed` together                                |
+| `changed`          | `{ name, ratio, pixels, box, size, note?, from? }`, the largest change first        |
+| `small`            | Differs by too little to be `changed`: `{ name, ratio, pixels, box, size, from? }`  |
+| `resized`          | `{ name, before, after, from? }`, with two sizes                                    |
+| `added`, `removed` | Names                                                                               |
+| `renamed`          | The same picture under another name: `{ from, to }`                                 |
+| `volatile`         | Scenes that match `volatile` and differ: `{ name, kind, ratio, box, from? }`        |
+| `findings`         | Why a rename in `renames` did not apply, one line each                              |
+| `page`             | The page that shows the scenes side by side                                         |
+| `error?`           | Why a gate could not make the comparison; `differing` is then 0                     |
 
-| Key                | Meaning                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lane`             | The gate lane, or `null` for `scenes diff`                                                                                                                                                                                                                                                                                                                                                                  |
-| `commit`, `tree`   | What a full gate judged; `null` for a `--lane` feedback run and for `scenes diff`                                                                                                                                                                                                                                                                                                                           |
-| `baseline`         | The commit whose stored scenes were compared with; `null` when there was none (the lists are then empty) and for `scenes diff`                                                                                                                                                                                                                                                                              |
-| `before`, `after`  | The directories compared; `before` is `null` when there was nothing to compare with                                                                                                                                                                                                                                                                                                                         |
-| `tolerance`        | The tolerance that applied                                                                                                                                                                                                                                                                                                                                                                                  |
-| `counts`           | Scenes in each set, scenes that are the same, and the length of each list                                                                                                                                                                                                                                                                                                                                   |
-| `differing`        | `changed`, `resized`, `added` and `removed` together: the gate's `scenes-changed`                                                                                                                                                                                                                                                                                                                           |
-| `changed`          | Largest change first. `from` names the scene under its old name when a declared rename applied to it, as for `resized`, `small` and `volatile`. `ratio` is the share of the scene's pixels that differ, `pixels` their number, `box` the rectangle `[x, y, width, height]` holding them all, `size` the scene's `[width, height]`. For files compared byte for byte the four are `null` and `note` says why |
-| `resized`          | The `[width, height]` before and after                                                                                                                                                                                                                                                                                                                                                                      |
-| `added`, `removed` | Scene names                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `renamed`          | `{ from, to }` for each removed and added scene whose files are the same bytes, and each scene a declared rename took to another name without changing its picture: one scene under the two names. It is in no other list and not in `differing`                                                                                                                                                            |
-| `findings`         | One line for each rename declared in `renames` that did not apply and why; empty when none                                                                                                                                                                                                                                                                                                                  |
-| `small`            | The scenes with differing pixels that are too few or too scattered to be `changed`, largest share first, with the figures of `changed`: they are in no other list and not in `differing`                                                                                                                                                                                                                    |
-| `volatile`         | The scenes matching `volatile` that are not the same: `kind` is `changed`, `resized`, `added` or `removed`; `ratio` and `box` as for `changed`, else `null`                                                                                                                                                                                                                                                 |
-| `page`             | The page that shows the scenes side by side, or `null` when none was written                                                                                                                                                                                                                                                                                                                                |
-| `error`            | Present when a gate could not make the comparison: why. `baseline` is then `null` and the lists are empty                                                                                                                                                                                                                                                                                                   |
+| Field of a scene | Meaning                                                                   |
+| ---------------- | ------------------------------------------------------------------------- |
+| `ratio`          | The share of the pixels that differ, from 0 to 1                          |
+| `pixels`         | How many differ                                                           |
+| `box`            | The rectangle that holds them: `[x, y, width, height]`                    |
+| `size`           | `[width, height]`, like `before` and `after` of a resized scene           |
+| `note`           | Why two files were compared byte for byte; the four above are then `null` |
+| `from`           | The old name of a scene that `renames` lists                              |
+| `kind`           | `changed`, `resized`, `added` or `removed`                                |
+
+`scenes export --json` is `{ commit, lane, to, exported }`. `exported` lists the names of the scenes that were copied to `to`.
 
 ### `status`
 
-`status --json` is `{ mode, owned, groups, pending, clean }`. `owned` lists every owned path as `{ path, group }`, `group` being the ID of its group. `groups` lists the groups in application order as `{ id, kind, paths }`, `paths` being how many owned paths the group holds: `kind` is `patch`, `component` (the upstream changes of a source-mode component), `created` (a source-mode group of created files) or `furnace` (the files a Furnace component deploys, which are not among `owned`). `pending` lists what is unaccounted for as `{ code, subject?, message, hint? }`.
+| Field     | Meaning                                                       |
+| --------- | ------------------------------------------------------------- |
+| `mode`    | `source` or `patches`                                         |
+| `owned`   | The paths the project owns: `{ path, group }`                 |
+| `groups`  | Their groups, in the order they apply: `{ id, kind, paths }`  |
+| `pending` | What is unaccounted for: `{ code, subject?, message, hint? }` |
+| `clean`   | Whether `pending` is empty                                    |
 
-A pre-push hook can compare the tree of `refs/fireforge/verified` with the tree of the commit being pushed:
-
-```sh
-test "$(git rev-parse refs/fireforge/verified^{tree})" = "$(git rev-parse "$pushed"^{tree})"
-```
+`paths` is how many paths a group holds. `kind` is `patch`, `component` (upstream changes of a component in source mode), `created` (created files in source mode) or `furnace` (files a Furnace component deploys). The files of a `furnace` group are not in `owned`.
 
 ### `furnace validate`
 
@@ -356,73 +653,198 @@ FIREFORGE-VERDICT: PASS errors=0 warnings=2
 FIREFORGE-VERDICT: FAIL reason=furnace-validation-failed errors=1 warnings=0
 ```
 
-`reason` is `furnace-validation-failed` when an error, or more warnings than `--max-warnings`, makes it red. The document is `{ pass, judged, errors, warnings, findings, excepted }`.
+`reason` is `furnace-validation-failed` for an error, or for more warnings than `--max-warnings`. The document is `{ pass, judged, errors, warnings, findings, excepted }`. `judged` is how many components were checked. A finding is `{ component, severity, check, message, tags?, files? }`, and one in `excepted` also has the `reason` of its exception.
 
 ### `workspace`
 
-`workspace list --json` is `{ engine, host, workspaces, unreadable, waiters }`. It reads the locks without taking or changing them, so it is safe to poll.
+`workspace list --json` takes no lock and changes nothing, so a script can poll it.
 
-`unreadable` lists the pool workspaces whose record this FireForge cannot read, each `{ name, path, reason }`; they are in no other list, and no command of this version uses them ([workspaces.md](workspaces.md#several-fireforge-versions-on-one-host)). `workspace repair --json` is `{ name, repaired, dropped, buildDropped }`: `dropped` names the keys of the workspace's record that this version does not read and left out (empty for a record it reads), and `buildDropped` says whether a build record it could not read went with them.
+| Field        | Meaning                                                                                                                               |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspaces` | One [record per workspace](#a-workspace)                                                                                              |
+| `unreadable` | Workspaces with a record this FireForge [cannot read](workspaces.md#several-fireforge-versions-on-one-host): `{ name, path, reason }` |
+| `copies`     | The [test copies](testing.md#runs-from-a-copy) of the host: `{ name, path, leased, leases, unidentifiedHolders }`                     |
+| `waiters`    | The commands that [wait for a workspace](#a-waiting-command), in order                                                                |
+| `host`       | The [locks of the host](#a-host-lock): `{ display, build, quiet, browsers }`                                                          |
+| `engine`     | The lock of `engine/` in a patch-mode project                                                                                         |
 
-Each workspace is `{ name, path, pin, commit, built, static, build, clonedFrom, for, lessee, old, holders, leased, leases, unidentifiedHolders }`. `built` says a build has configured its object directory. `static` says the workspace is never built ([workspaces.md](workspaces.md#static-workspaces)). `for` is the label `workspace add --for` recorded, or `null`. `lessee` is `{ checkout, root, at }` for whoever leased it last, or `null`. `old` is `null` unless the command ran in a source-mode project and the workspace is old for it ([workspaces.md](workspaces.md#renewing-after-a-firefox-move)); then it is `{ renewable, standing, reason }`: `renewable` says whether `workspace renew` removes it, `standing` is `renewable`, `leased`, `running` (a process runs from it), `pinned` (a checkout of the repository still builds on its Firefox), `checkout-unread` (a checkout's pin cannot be read), `unknown-owner` (nothing records that it served this repository, or it stopped being this repository's while the command ran), `interrupted` (it holds an unfinished change) or `edited` (its engine holds files FireForge's records do not account for, or work `git status` does not show: a commit made in it, another HEAD, staged changes, a stash, a branch the pristine repository did not give it), and `reason` says the same in words, naming the holder, the process or the checkout. `leased` is true while a command holds it. `leases` lists those commands, `holders` their PIDs, and `unidentifiedHolders` counts holders that left no readable record (they also make `leased` true).
+#### A workspace
 
-`build` is `null` for a workspace that is not built, and otherwise what its last successful build was made from: `{ kind, builtAt, tree, checkout }`. `kind` is `full` or `ui`, `builtAt` the ISO timestamp at which the build was recorded, and `checkout` the project root of the checkout whose source the engine held (`null` when the build did not record it). `tree` identifies the engine's content as that build read it: a commit in the engine's own repository wrapping its working tree. `lessee` says who used the workspace last, for any command; `build.checkout` says whose source its browser was built from.
+| Field                 | Meaning                                                                                                                    |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `name`                | Its name                                                                                                                   |
+| `path`                | Its directory                                                                                                              |
+| `pin`                 | The Firefox it holds                                                                                                       |
+| `commit`              | The commit of that Firefox in the pristine repository                                                                      |
+| `built`               | Whether a build has configured it; that build may have failed                                                              |
+| `static`              | Whether it is [never built](workspaces.md#static-workspaces)                                                               |
+| `build`               | What its last good build was made from: `{ kind, builtAt, tree, checkout }`                                                |
+| `clonedFrom`          | The workspace it was cloned from                                                                                           |
+| `for`                 | The label of `workspace add --for`                                                                                         |
+| `lessee`              | Who used it last: `{ checkout, root, at }`                                                                                 |
+| `old`                 | Whether the project [has left its Firefox](workspaces.md#renewing-after-a-firefox-move): `{ renewable, standing, reason }` |
+| `leased`              | Whether a command holds it                                                                                                 |
+| `leases`              | Those commands: `{ pid, mode, since, checkout, command }`                                                                  |
+| `holders`             | Their process IDs                                                                                                          |
+| `unidentifiedHolders` | How many holders left no readable record                                                                                   |
 
-`workspace renew --json` is `{ pin, dryRun, removed, left, pristineRemoved, pristineOrphans, created, notCreated }`. `pin` is the pin key of the Firefox the project builds on. `removed` lists the old workspaces that were removed as `{ name, pin, built, static }`, and `left` the old ones that stay as `{ name, pin, standing, reason }`, with `standing` and `reason` as in `old` above. `pristineRemoved` names the pristine repositories removed, by directory name, and `pristineOrphans` the ones that serve no workspace and no checkout of the repository and were left because `--prune-pristine` was not given (with it they are in `pristineRemoved`). `created` lists the replacements as `{ name, path, built, buildMs }` (`buildMs` is `null` for one that was not built), and `notCreated` the replacements the host's limits refused as `{ name, reason }`. With `dryRun` true nothing was changed, and `removed`, `pristineRemoved`, `created` and `notCreated` say what a run would do; a planned replacement has `built` false. A run in which nothing is old has every list empty.
+- `kind` in `build` is `full` or `ui`. `tree` is the git tree of the engine it read. `checkout` is the project whose source it was.
+- `checkout` in `lessee` is a key for the checkout, and `root` is the directory of the project.
+- `mode` in `leases` is `exclusive` or `shared`. `checkout` and `command` are `null` when the holder did not say.
+- `old` is `null` for a workspace the project still uses, and outside a source-mode project.
 
-`waiters` lists the commands waiting for a pool workspace, in arrival order within each pin, each `{ pid, pin, checkout, command, since, needs, workspace }`: `since` is the ISO timestamp at which the command began to wait, `needs` is `build` or `source` ([workspaces.md](workspaces.md#leasing)), and `workspace` is the workspace the command named with `--workspace`, or `null` for any. `command` is `null` when the waiter did not say.
+| `standing`        | What keeps an old workspace                              |
+| ----------------- | -------------------------------------------------------- |
+| `renewable`       | Nothing: `workspace renew` may replace it                |
+| `leased`          | A command holds it                                       |
+| `running`         | A process runs from it                                   |
+| `pinned`          | A checkout of the repository still builds on its Firefox |
+| `checkout-unread` | The Firefox of a checkout cannot be read                 |
+| `unknown-owner`   | Nothing says that it served this repository              |
+| `interrupted`     | It holds an unfinished change                            |
+| `edited`          | Its engine holds work that FireForge did not put there   |
 
-A lease is `{ pid, mode, since, checkout, command }`: `mode` is `exclusive` or `shared`, `since` is the ISO timestamp at which the holder asked for the lock, `checkout` is the project root of the command that leased a workspace, and `command` is the command it runs. Either is `null` when the holder did not say.
+Only `workspace renew` looks for the last two. A workspace that the list calls renewable can therefore still stay.
 
-`host` is `{ display, build, quiet, browsers }`, the locks shared by every project on the host. Each carries `leased`, `leases`, `unidentifiedHolders` and `waiting` (the live waiters in the queue). `build` adds `slots`, the limit of `buildSlots` in `host.json`, and `inUse`, the compiles using a slot; a free slot exists while `inUse` is below `slots`. `quiet` is held shared by every compile and exclusively by a quiet gate entry, in one hold for the quiet entries of one gate that run at once, whose lease names the entry that took it ([gate.md](gate.md#quiet-lanes)); a lease's `mode` says which. `browsers` adds `slots`, the limit of `browserSlots` in `host.json` (`null` on a host that counts no browsers, where the lock is never taken), and `inUse`, its holders: each shared lease is one test browser at work, and an exclusive one is the quiet entries of a gate holding every slot.
+#### A waiting command
 
-`engine` is `null` unless the project is in patch mode and has an `engine/`; then it is `{ path, holders, leased, leases, unidentifiedHolders, waiting }` for the engine lock.
+| Field       | Meaning                                                      |
+| ----------- | ------------------------------------------------------------ |
+| `pid`       | Its process                                                  |
+| `pin`       | The Firefox it needs                                         |
+| `checkout`  | The project it runs in                                       |
+| `command`   | The command                                                  |
+| `since`     | When it began to wait                                        |
+| `needs`     | `build` or `source` ([workspaces.md](workspaces.md#leasing)) |
+| `workspace` | The workspace it named with `--workspace`                    |
+
+#### A host lock
+
+Every lock has `leased`, `leases` and `unidentifiedHolders`, as a workspace does, and `waiting`: how many commands wait for it. `engine` has these too, with `path` and `holders`.
+
+`build` and `browsers` also have `slots`, the limit in `host.json`, and `inUse`. A slot is free while `inUse` is below `slots` and no lease is `exclusive`. `slots` of `browsers` is `null` on a host that sets no limit. The browser slots above the fifth are [for gates that can move the verified ref](workspaces.md#host-locks).
+
+Compiles hold `quiet` as `shared`. The [quiet entries](gate.md#quiet-lanes) of a gate hold it, and every slot of `browsers`, as `exclusive`.
+
+#### The other workspace commands
+
+`workspace renew --json`; with `dryRun` it says what would happen:
+
+| Field             | Meaning                                                            |
+| ----------------- | ------------------------------------------------------------------ |
+| `pin`             | The Firefox the project builds on                                  |
+| `dryRun`          | Whether nothing was changed                                        |
+| `removed`         | The old workspaces removed: `{ name, pin, built, static }`         |
+| `left`            | The old workspaces that stay: `{ name, pin, standing, reason }`    |
+| `created`         | Their replacements: `{ name, path, built, buildMs }`               |
+| `notCreated`      | Replacements the limits of the host refused: `{ name, reason }`    |
+| `pristineRemoved` | The pristine repositories removed, by directory name               |
+| `pristineOrphans` | The unused ones that stay because `--prune-pristine` was not given |
+
+- `workspace add` is `{ name, path, pin, built, static, for, buildMs }`.
+- `workspace remove <name>` is `{ name, removed }`. With `--for` it is `{ for, removed, leased }`: the names removed, and those still in use.
+- `workspace repair` is `{ name, repaired }`.
 
 ### `worktree`
 
-`worktree list --json` is `{ verified, worktrees }`. `verified` is the commit `refs/fireforge/verified` names, or `null` when no gate has passed yet. It reads refs, working trees and locks, takes no lock and changes nothing, so it is safe to poll.
+`worktree list --json` is `{ verified, worktrees }`. `verified` is the verified commit. The command takes no lock and changes nothing.
 
-Each worktree is `{ path, branch, head, main, current, prunable, locked, landed, ahead, clean, running }`. `branch` is `null` for a detached HEAD. `main` marks the repository's main working tree and `current` the one the command ran in. `prunable` says the directory is gone, and `locked` that `git worktree lock` holds it. `landed` is true when `head` is the verified commit or an ancestor of it; `ahead` counts the commits on `head` that the verified commit does not hold (`0` when landed, `null` when nothing is verified). `clean` says whether the working tree equals `head` as the gate judges it, or is `null` when it could not be read.
+| Field      | Meaning                                                                        |
+| ---------- | ------------------------------------------------------------------------------ |
+| `path`     | The top directory                                                              |
+| `branch`   | The branch; `null` for a detached HEAD                                         |
+| `head`     | The commit                                                                     |
+| `main`     | Whether it is the main working tree                                            |
+| `current`  | Whether the command ran in it                                                  |
+| `prunable` | Whether its directory is gone                                                  |
+| `locked`   | Whether `git worktree lock` holds it                                           |
+| `landed`   | Whether `head` is the verified commit or an ancestor of it                     |
+| `ahead`    | How many commits `head` has that the verified commit lacks                     |
+| `clean`    | Whether the working tree equals `head`; `null` when it could not be read       |
+| `running`  | FireForge commands: `{ pid, command, since, workspace, display, build, gate }` |
 
-`running` lists the FireForge commands running from the worktree as `{ pid, command, since, workspace, display, build, gate }`: `workspace` is the pool workspace the command leases (`engine` for a patch-mode project's engine, `null` for none; several joined by `, ` for a gate whose lanes or controls run in more than one), `display` and `build` say whether it holds the display lock or a build slot, and `gate` is `null` or `{ kind, commit, entry, entries }` for a running gate (`kind` is `full` or `feedback`; `entry` is `{ id, position, total, since }` or `null`, and `entries` lists every entry at work as `{ id, position, total, since, workspace }`, as in `gate status --json`).
+- `workspace` in `running` is the one the command holds, `engine` in patch mode, `<name> (copy)` for tests or lanes that run [from a copy](testing.md#runs-from-a-copy). Several are joined by `, `.
+- `display` and `build` say whether it holds the display or a build slot.
+- `gate` is `{ kind, commit, entry, entries }` of a [running gate](#a-running-gate).
 
-`worktree clear --json` is `{ dryRun, defaultBranch, idleForMs, worktrees, branches }` ([workspaces.md](workspaces.md#clearing-landed-worktrees)). `defaultBranch` is the local branch landed work is measured against, and `idleForMs` the idle window in milliseconds. `worktrees` and `branches` are each `{ removed, left }`; with `dryRun` true nothing was changed and `removed` says what a run would remove.
+`worktree clear --json` ([workspaces.md](workspaces.md#clearing-landed-worktrees)); with `dryRun` it says what would happen:
 
-A removed worktree is `{ path, branch, head }` and a removed branch `{ name, head }`, `head` being the commit it was at. A worktree that stays is `{ path, branch, reasons, detail }`: `reasons` lists everything that keeps it, from `main`, `current`, `missing` (its directory is gone), `locked`, `detached`, `default-branch` (it has the default branch checked out), `dirty`, `unread` (its working tree could not be read), `operation` (a rebase, bisect, merge, cherry-pick or revert is under way in it), `no-commit`, `ahead` (its HEAD holds commits the default branch lacks), `running` (a FireForge command or another process runs from it), `nested` (another worktree of the repository lies inside its directory), `engine` (it holds a patch-mode `engine/`), `recent` (used within the idle window), `no-record` (nothing says when it was last used), `changed` (its branch or commit moved between the judgement and the removal) and `failed` (git refused the removal); `detail` says the same in words, such as `dirty, 2 ahead of main, used 3h ago`. A branch that stays is `{ name, reason, detail }` with `reason` one of `default`, `checked-out` (a remaining worktree has it checked out), `in-use` (a rebase or a bisect of a worktree works on it), `ahead` (it holds commits the default branch lacks, as the default branch is when it is judged for deletion) or `failed` (git refused the deletion, such as a branch that moved, or a default branch that moved, after the branch was judged merged).
+| Field           | Meaning                                                                               |
+| --------------- | ------------------------------------------------------------------------------------- |
+| `dryRun`        | Whether nothing was changed                                                           |
+| `defaultBranch` | The branch that work has to be part of                                                |
+| `idleForMs`     | How long a worktree must have been unused                                             |
+| `worktrees`     | `{ removed, left }`: `{ path, branch, head }` and `{ path, branch, reasons, detail }` |
+| `branches`      | `{ removed, left }`: `{ name, head }` and `{ name, reason, detail }`                  |
+
+`detail` says in words what keeps an item, such as `dirty, 2 ahead of main, used 3h ago`.
+
+A worktree stays for `main`, `current` (the command ran in it), `locked`, `detached`, `default-branch`, `dirty`, `ahead`, `recent` (used within the idle time), or for one of these:
+
+| Reason      | Meaning                                                     |
+| ----------- | ----------------------------------------------------------- |
+| `missing`   | Its directory is gone                                       |
+| `no-commit` | Its branch has no commit                                    |
+| `unread`    | Its changes could not be read                               |
+| `no-record` | Nothing says when it was last used                          |
+| `running`   | A process runs from it                                      |
+| `operation` | A rebase, bisect, merge, cherry-pick or revert is under way |
+| `nested`    | Another worktree lies inside it                             |
+| `engine`    | It holds a patch-mode `engine/`                             |
+| `changed`   | It changed just before the removal                          |
+| `failed`    | git refused the removal                                     |
+
+A branch stays for `default`, `checked-out`, `in-use` (a rebase or bisect works on it), `ahead` or `failed`.
 
 ### `doctor`
 
-`doctor --json` is `{ healthy, checks }`. Each check is `{ id, title, status, detail, fix }`: `status` is `ok`, `warn` or `fail`, and `fix` is what to run or `null`. Check IDs: `config`, `git`, `pristine`, `engine`, `merge-driver`, `workspaces`, `storage`, `components`, `python`, `journals`, `locks`, `disk`, `speed`, `typing`, and `toolchain:<toolchain>/<tool>` for each tool `externalToolchains` declares. A check that does not apply to the project's mode, or that an earlier failure makes meaningless, is absent.
+`doctor --json` is `{ healthy, checks }`. A check is `{ id, title, status, detail, fix }`. `status` is `ok`, `warn` or `fail`, and `fix` says what to run.
+
+The IDs are `config`, `git`, `pristine`, `engine`, `merge-driver`, `workspaces`, `storage`, `components`, `python`, `journals`, `locks`, `disk`, `speed`, `scanner`, `typing`, and `toolchain:<toolchain>/<tool>` for each tool of `externalToolchains`. A check that does not apply is left out.
 
 ### Other commands
 
-Each of these writes one document; a key shown as `x?` may be absent, and a value that does not apply is `null`.
+| Command                 | Document                                                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------- |
+| `setup`                 | `{ name, vendor, firefoxVersion, appId, binaryName, product, license, mode, files }`        |
+| `config get`            | `{ key, value, default, type, doc }`                                                        |
+| `config set`            | `{ key, value, changed }`                                                                   |
+| `version`               | `{ version, build, node }`                                                                  |
+| `download`              | `{ commit, pristine, engine, replaced, recovery }`                                          |
+| `rebase`                | `{ status, pin, entries, conflicts }`                                                       |
+| `build`                 | `{ workspace, kind, escalated, durationMs, unpackaged }`                                    |
+| `run`                   | `{ exitCode, smoke, screenshot, profile }`                                                  |
+| `package`               | `{ objDir, outputs, outputDir, materialized }`                                              |
+| `lint`                  | `{ pass, errors, warnings, notices, findings, suppressed, waivers }`                        |
+| `typecheck`             | `{ pass, errors, warnings, projects, owned }`                                               |
+| `verify`                | `{ mode, problems, pass }`                                                                  |
+| `export`                | `{ out, patches, digest }`                                                                  |
+| `import`                | `{ patches, written }`                                                                      |
+| `override`              | `{ path, record, driverInstalled }`                                                         |
+| `override --update`     | `{ path, record, previous, updated }`                                                       |
+| `restore`               | `{ path, wasDeletion, removedFile }`                                                        |
+| `upstream`              | `{ path, commit, blob, mode }`                                                              |
+| `upstream --list`       | `{ path, commit, entries }`                                                                 |
+| `merge-driver install`  | `{ driver, changed, labelSupported }`                                                       |
+| `token lint`            | `{ filesScanned, findings }`                                                                |
+| `token coverage`        | `{ files, percent, tokenUsages, allowlisted, unknownVars, rawColors, foreignDeclarations }` |
+| `furnace apply`         | `{ changed, components, written, removed, dryRun }`                                         |
+| `furnace status`        | `{ current, components }`                                                                   |
+| `furnace types`         | `{ paths }`                                                                                 |
+| `furnace types --check` | `{ current, drift }`                                                                        |
 
-| Command                | Document                                                                                                                                                                      |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `setup`                | `{ name, vendor, firefoxVersion, appId, binaryName, product, license, mode, files }`, `files` the project-relative files written                                              |
-| `config get`           | `{ key, value, default, type, doc }`                                                                                                                                          |
-| `config set`           | `{ key, value, changed }`                                                                                                                                                     |
-| `version`              | `{ version, build, node }`                                                                                                                                                    |
-| `download`             | `{ commit, pristine, engine, replaced, recovery }`: the pin's commit, the pristine repository, and in patch mode `engine/`, whether it was replaced and the recovery snapshot |
-| `build`                | `{ workspace, kind, escalated, durationMs, unpackaged }`                                                                                                                      |
-| `run`                  | `{ exitCode, smoke, screenshot, profile }`                                                                                                                                    |
-| `package`              | `{ objDir, outputs, outputDir, materialized }`                                                                                                                                |
-| `lint`                 | `{ pass, errors, warnings, notices, findings, suppressed, waivers }`; a finding is `{ rule, severity, message, path, line, group, measurement?, share? }`                     |
-| `typecheck`            | `{ pass, errors, warnings, projects, owned }`                                                                                                                                 |
-| `verify`               | `{ mode, problems, pass }`, each problem `{ code, subject?, message, hint? }`                                                                                                 |
-| `workspace add`        | `{ name, path, pin, built, static, for, buildMs }`                                                                                                                            |
-| `workspace remove`     | `{ name, removed }`, or with `--for` `{ for, removed, leased }`, the names removed and the names left in use                                                                  |
-| `rebase`               | `{ status, pin, entries, conflicts }`: `status` is `complete`, `conflicts`, or `up-to-date`; `entries` is `{ subject, outcome }` per owned path                               |
-| `export`               | `{ out, patches, digest }`, each patch `{ filename, files }`                                                                                                                  |
-| `import`               | `{ patches, written }`, each patch `{ patch, status, replaced? }`                                                                                                             |
-| `scenes export`        | `{ commit, lane, to, exported }`: the commit hash, scenes lane ID, destination directory, and exported scene names                                                            |
-| `override`             | `{ path, record, driverInstalled }`; with `--update`, `{ path, record, previous, updated }`                                                                                   |
-| `restore`              | `{ path, wasDeletion, removedFile }`                                                                                                                                          |
-| `upstream`             | `{ path, commit, blob, mode }` for a file; with `--list`, `{ path, commit, entries }`, the names in the directory, a directory with a trailing `/`                            |
-| `merge-driver install` | `{ driver, changed, labelSupported, removed }`                                                                                                                                |
-| `token lint`           | `{ filesScanned, findings }`                                                                                                                                                  |
-| `token coverage`       | `{ files, percent, tokenUsages, allowlisted, unknownVars, rawColors, foreignDeclarations }`                                                                                   |
-| `furnace types`        | `{ dryRun, paths, notes }`; `types --check` is `{ current, drift }`                                                                                                           |
-| `furnace apply`        | `{ changed, components, written, removed, dryRun }`                                                                                                                           |
-| `furnace status`       | `{ current, components }`, each component with its `name`, `kind`, `status` and `reasons`                                                                                     |
+What needs more than its name:
+
+- **`build`**: `kind` is `ui` or `full`, and `null` when `--ui` found nothing to build. `escalated` says why `--ui` ran a full build. `unpackaged` lists changed front-end files that nothing packages.
+- **`download`**: `pristine` is the pristine repository. `engine`, `replaced` and `recovery` are for patch mode: the directory `engine/`, whether it was replaced, and the snapshot of its earlier changes.
+- **`run`**: `smoke` is `{ errors, allowedErrors, browserLines, entries, overCap, elapsedMs, timedOut }`.
+- **`package`**: `materialized` lists `{ path, target }` for each link that became a copy of its target.
+- **`rebase`**: `status` is `complete` or `conflicts`. `pin` is `{ version, product }`. `entries` has `{ subject, outcome }` per owned path; `outcome` begins with `kept`, `merged`, `retired` or `conflict`.
+- **`lint`**: a finding is `{ rule, severity, message, path, line, group, measurement?, share? }`. A waiver is `{ group, rule, max, reason, share, files, measurement, state }`, and its `state` is `within`, `exceeded` or `removable`.
+- **`typecheck`**: a project is `{ project, filesChecked, issues }`, and an issue `{ path, line, column, code, severity, message }`. `owned` lists `{ path, line, severity, message, group }`.
+- **`verify`**: a problem is `{ code, subject?, message, hint? }`.
+- **`export`** and **`import`**: a patch is `{ filename, files }` in the one and `{ patch, status, replaced? }` in the other. `written` lists the engine files that changed.
+- **`upstream --list`**: `entries` are names. A directory ends with `/`.
+- **`token lint`**: a finding is `{ check, file, line, token, message }`.
+- **`token coverage`**: a file is `{ file, tokenUsages, allowlisted, unknownVars, rawColors }`.
+- **`furnace`**: a component is `{ name, kind, status, reasons }`, and its `status` is `current`, `outdated` or `removed`. `paths` lists the files `types` changed. `drift` lists `{ file, detail }`.

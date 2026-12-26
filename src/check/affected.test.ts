@@ -128,6 +128,16 @@ describe('affectedTests', () => {
     expect(await affected(f)).toEqual({
       'browser/test/browser_c.js': [`loads ${DIR}/head_c.js`],
     });
+    // A head another directory holds, named in one string with the test's own.
+    const both = `${DIR}/browser.toml`;
+    await f.write({
+      [`${DIR}/head_c.js`]: FILES[`${DIR}/head_c.js`],
+      [both]: FILES[both].replace('"head_c.js"', '"head_c.js ../../toolkit/wide/helper.js"'),
+    });
+    await git(f.root, ['update-ref', VERIFIED_REF, await f.commit('two heads in one string')]);
+    await f.write({ [`${WIDE}/helper.js`]: '// edited\n' });
+    expect(Object.keys(await affected(f))).toContain('browser/test/browser_c.js');
+    await f.write({ [`${WIDE}/helper.js`]: FILES[`${WIDE}/helper.js`] });
     // The head of the directory: every test of it.
     await f.write({
       [`${DIR}/head_c.js`]: FILES[`${DIR}/head_c.js`],
@@ -144,6 +154,68 @@ describe('affectedTests', () => {
       [`${DIR}/head_nobody.js`]: '// edited\n',
     });
     expect(await affected(f)).toEqual({});
+  });
+
+  it('finds what a manifest above its directory loads for a test it lists, and for no other', async () => {
+    const f = await fixture();
+    const above = 'src/browser/above';
+    await f.write({
+      [`${above}/xpcshell.toml`]: [
+        '[DEFAULT]',
+        'head = "head_above.js"',
+        '["deep/nested/test_listed.js"]',
+        'support-files = ["data/file.json"]',
+        '',
+      ].join('\n'),
+      [`${above}/head_above.js`]: 'load("chrome://mochitests/content/browser/x/part.js");\n',
+      [`${above}/data/file.json`]: '{}\n',
+      [`${above}/deep/nested/test_listed.js`]: '// what the manifest above lists\n',
+      [`${above}/deep/nested/xpcshell.toml`]: '["test_own.js"]\n',
+      [`${above}/deep/nested/test_own.js`]: '// what the manifest beside it lists\n',
+    });
+    await git(f.root, ['update-ref', VERIFIED_REF, await f.commit('a manifest above')]);
+    for (const [path, edited] of [
+      [`${above}/head_above.js`, '// edited\n'],
+      [`${above}/data/file.json`, '[]\n'],
+    ] as const) {
+      await f.write({ [path]: edited });
+      expect(await affected(f)).toEqual({
+        'browser/above/deep/nested/test_listed.js': [`loads ${path}`],
+      });
+      await git(f.root, ['checkout', '--', '.']);
+    }
+  });
+
+  it('knows a manifest whose name does not say so by the moz.build above that lists it', async () => {
+    const f = await fixture();
+    const own = 'src/browser/own';
+    const evaluated = 'browser/own/deep/browser_eval.js';
+    const FROM = {
+      // A moz.build beside or below the manifest's directory says nothing about it, as for the planner.
+      'src/browser/moz.build': 'BROWSER_CHROME_MANIFESTS += ["own/eval.toml", "own/run.toml"]\n',
+      'src/browser/other/moz.build': 'BROWSER_CHROME_MANIFESTS += ["../own/notes.toml"]\n',
+      [`${own}/eval.toml`]:
+        '["deep/browser_eval.js"]\nhead = "../shared/head_eval.js"\n["deep/browser_gone.js"]\n',
+      [`${own}/deep/browser_eval.js`]: '// listed from above\n',
+      [`${own}/run.toml`]: '["browser_run.js"]\nhead = "../shared/head_run.js"\n',
+      [`${own}/browser_run.js`]: '// listed from beside it\n',
+      [`${own}/notes.toml`]: '["browser_notes.js"]\nhead = "../shared/head_run.js"\n',
+      [`${own}/browser_notes.js`]: '// in a file that is no test manifest\n',
+      'src/browser/shared/head_eval.js': '// one head\n',
+      'src/browser/shared/head_run.js': '// another head\n',
+    };
+    await f.write(FROM);
+    await git(f.root, ['update-ref', VERIFIED_REF, await f.commit('names of their own')]);
+    for (const [path, edit, test] of [
+      ['src/browser/shared/head_eval.js', '// edited\n', evaluated],
+      ['src/browser/shared/head_run.js', '// edited\n', 'browser/own/browser_run.js'],
+      // A manifest above a test counts whole, also in the table of another test.
+      [`${own}/eval.toml`, 'tags = "x"\n', evaluated],
+    ] as const) {
+      await f.write({ [path]: `${FROM[path]}${edit}` });
+      expect(await affected(f)).toEqual({ [test]: [`loads ${path}`] });
+      await git(f.root, ['checkout', '--', '.']);
+    }
   });
 
   it('keeps the part of a manifest that applies to a test: a table of another test is no reason', async () => {
@@ -318,20 +390,6 @@ describe('affectedTests', () => {
     });
   });
 
-  it('counts the change up to a revision when asked, and not what the working tree holds', async () => {
-    const f = await fixture();
-    await f.write({ [`${DIR}/browser_b.js`]: '// first\n' });
-    const first = await f.commit('first');
-    await f.write({ [`${DIR}/browser_c.js`]: '// second\n' });
-    const second = await f.commit('second');
-    await f.write({ [`${DIR}/browser_a.js`]: '// uncommitted\n' });
-    const found = await affectedTests(await f.load(), { since: first, until: second });
-    expect(found.tests.map((test) => test.path)).toEqual(['browser/test/browser_c.js']);
-    await expect(
-      affectedTests(await f.load(), { since: first, until: 'no-such-revision' })
-    ).rejects.toMatchObject({ code: 'invalid-argument' });
-  });
-
   it('asks for --since when there is no verified commit to start from', async () => {
     const f = await fixture();
     await git(f.root, ['update-ref', '-d', VERIFIED_REF]);
@@ -351,6 +409,21 @@ describe('affectedTests', () => {
     expect(found.tests).toEqual([]);
     expect(found.notes.join('\n')).toContain('control guard: its diff cannot be read');
     expect(found.notes.join('\n')).toContain('selects no test the project holds');
+  });
+
+  it('names the changed files under a root that lead to no test, and no other', async () => {
+    const f = await fixture();
+    await f.write({
+      [`${DIR}/head_nobody.js`]: '// edited\n',
+      'src/browser/modules/Product.sys.mjs': 'export const first = 3;\n',
+      'src/browser/modules/Mapped.sys.mjs': 'export const mapped = 3;\n',
+      'docs/guide.txt': 'other words\n',
+    });
+    const { notes, tests } = await affectedTests(await f.load());
+    expect(tests).not.toEqual([]);
+    expect(notes).toEqual([
+      `1 changed file(s) lead to no test: ${DIR}/head_nobody.js. Name their tests in test.affected, or run them yourself.`,
+    ]);
   });
 
   it('ranks widest fan-out reasons excluding self-changed tests', () => {

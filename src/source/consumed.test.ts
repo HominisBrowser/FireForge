@@ -30,7 +30,7 @@ async function setup(): Promise<{
   return {
     value,
     materializeHere: async () => {
-      await materialize(project, value.pristine, target);
+      await materialize(project, value.pristine, { ...target, deployed: new Map() });
     },
     differs: (commit) => materializedFromCommit(project, target, commit),
   };

@@ -16,50 +16,36 @@ import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { transaction } from '../kernel/journal.js';
 import { acquireLock } from '../kernel/lock.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import {
-  makeEngineProject,
-  makeSourceProject,
-  seedPristine,
-  useMachSandbox,
-} from '../testing/engine.js';
+import { cliJson as json, type CliResult } from '../testing/cli.js';
+import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
 import { type MachScript, readMachLog, SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
+import {
+  entries,
+  type Entry,
+  entry,
+  harness,
+  tests,
+  useGateHost,
+  verdict,
+} from '../testing/gate.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
 import {
   harnessScript,
   scratchMutation,
   TEST_ENGINE_FILES,
   TEST_PATHS,
+  writeScriptMutation,
 } from '../testing/harness.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
-const { browserA: A, browserB: B } = TEST_PATHS;
+const { browserDir: FORK, browserA: A, browserB: B } = TEST_PATHS;
 const LANE_A = { id: 'a', files: [A] };
 const LANE_B = { id: 'b', files: [B] };
 const SCRIPT = '.mach-state/script-mochitest.json';
 const BASELINE = 'export const browserTitle = "baseline";\n';
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
-
-const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
-
-type Entry = Record<string, unknown> & { id: string };
-const entries = (result: CliResult): Entry[] => json(result)['entries'] as Entry[];
-const entry = (result: CliResult, id: string): Entry | undefined =>
-  entries(result).find((candidate) => candidate.id === id);
-
-/** Each test file passes unless `reds` names the assertion it fails at. */
-const harness = (reds: Readonly<Record<string, string>> = {}): MachScript => ({
-  byArg: { [A]: harnessScript([A], reds), [B]: harnessScript([B], reds) },
-});
 
 const guard = (id: string, test: string, assertion: string): Record<string, unknown> => ({
   id,
@@ -69,11 +55,6 @@ const guard = (id: string, test: string, assertion: string): Record<string, unkn
 });
 const ONE = guard('one', A, 'one holds');
 const TWO = guard('two', B, 'two holds');
-
-const tests = async (engine: string): Promise<string[]> =>
-  (await readMachLog(engine)).flatMap((call) =>
-    (call.args[0] === 'mochitest' ? [A, B] : []).filter((file) => call.args.includes(file))
-  );
 
 /**
  * The diffs of the declared controls `one` to `four`, by project path, each
@@ -155,7 +136,7 @@ describe('fireforge gate and the baseline of a control', () => {
       );
       expect((await cli(project, 'download')).exitCode).toBe(ExitCode.SUCCESS);
       await initRepo(project.root);
-      const result = await cli(project, 'gate', '--json');
+      const result = await cli(project, 'gate', '--deep', '--json');
       // The gate's own lines say which entry was red when this is not a pass.
       expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(ExitCode.SUCCESS);
       // The lane ran A and B in one browser; what follows are the control's own runs of A alone.
@@ -181,7 +162,7 @@ describe('fireforge gate and the baseline of a control', () => {
 
   it('takes the green of a lane of the same gate as the baseline, and runs the baseline no lane ran', async () => {
     const project = await patchProject({ lanes: [LANE_A], controls: [ONE, TWO] });
-    const full = await cli(project, 'gate', '--json');
+    const full = await cli(project, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(full)).toMatchObject({ outcome: 'verified' });
     expect(entry(full, 'control:one')).toMatchObject({ control: 'caught', baseline: 'lane:a' });
@@ -193,11 +174,13 @@ describe('fireforge gate and the baseline of a control', () => {
     expect(await tests(project.engine)).toEqual([A, B, A, B]);
 
     const run = join(project.root, '.fireforge', 'gate', String(json(full)['commit']));
-    expect(JSON.parse(await readFile(join(run, 'lane-a', 'green.json'), 'utf8'))).toMatchObject({
-      from: 'lane:a',
-      engineDir: project.engine,
-      dispatches: [{ suite: 'mochitest', paths: [A], restart: false }],
-    });
+    expect(JSON.parse(await readFile(join(run, 'lane-a', 'green.json'), 'utf8'))).toMatchObject([
+      {
+        from: 'lane:a',
+        engineDir: project.engine,
+        dispatches: [{ suite: 'mochitest', paths: [A], restart: false }],
+      },
+    ]);
     const one = JSON.parse(
       await readFile(join(run, 'control-one', 'results.json'), 'utf8')
     ) as Record<string, unknown>;
@@ -215,7 +198,7 @@ describe('fireforge gate and the baseline of a control', () => {
     // For a person, on the entry's line.
     await writeTree(project.root, { 'tools/other.mjs': 'export {};\n' });
     await commitAll(project.root, 'something else');
-    const human = await cli(project, 'gate', '--all-controls');
+    const human = await cli(project, 'gate', '--deep', '--all-controls');
     expect(human.stdout).toMatch(/^control:one +pass .*caught \[baseline=lane:a\]$/m);
     expect(human.stdout).toMatch(/^control:two +pass .*caught \[baseline=run\]$/m);
 
@@ -236,12 +219,64 @@ describe('fireforge gate and the baseline of a control', () => {
     expect(verdict(adHoc)).toMatch(/ baseline=run control=caught( |$)/);
   }, 300_000);
 
+  it('builds the engine an earlier control left restored before a native control runs its test', async () => {
+    const native = (failing: boolean): MachScript => ({
+      rawLog: [
+        { action: 'suite_start', source: 'gtest', name: 'gtest', tests: {} },
+        { action: 'test_start', test: 'Layers.Clip' },
+        ...(failing
+          ? [
+              {
+                action: 'test_status',
+                test: 'Layers.Clip',
+                subtest: '',
+                status: 'FAIL',
+                expected: 'PASS',
+                message: 'Value of: radius',
+              },
+              { action: 'test_end', test: 'Layers.Clip', status: 'FAIL', expected: 'PASS' },
+            ]
+          : [{ action: 'test_end', test: 'Layers.Clip', status: 'PASS' }]),
+        { action: 'suite_end', source: 'gtest' },
+      ],
+      exit: failing ? 1 : 0,
+    });
+    const scratch = join(dir(), 'native');
+    const script = '.mach-state/script-gtest.json';
+    await writeTree(scratch, { [script]: JSON.stringify(native(false)) });
+    await writeScriptMutation(scratch, 'gtest', native(true), join(scratch, 'native.diff'));
+    await seedPristine(host(), {
+      ...TEST_ENGINE_FILES,
+      [SCRIPT]: JSON.stringify(harness()),
+      [script]: JSON.stringify(native(false)),
+    });
+    const clip = { id: 'clip', diff: 'tools/clip.diff', gtest: 'Layers.Clip' };
+    const project = await makeEngineProject(dir(), {
+      config: {
+        test: { mochitestPorts: 'auto' },
+        gate: { lanes: [LANE_A], controls: [ONE, { ...clip, assertions: ['Layers.Clip'] }, TWO] },
+      },
+      files: {
+        '.gitignore': 'engine/\n.fireforge/\n',
+        ...(await diffs()),
+        'tools/clip.diff': await readFile(join(scratch, 'native.diff'), 'utf8'),
+      },
+    });
+    expect((await cli(project, 'download')).exitCode).toBe(ExitCode.SUCCESS);
+    await initRepo(project.root);
+    const result = await cli(project, 'gate', '--deep', '--json');
+    expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(ExitCode.SUCCESS);
+    for (const id of ['one', 'clip', 'two']) {
+      expect(entry(result, `control:${id}`)).toMatchObject({ status: 'pass', control: 'caught' });
+    }
+  });
+
   it('never takes a red in the lane as a green baseline', async () => {
     const project = await patchProject(
       { lanes: [LANE_A, LANE_B], controls: [ONE, TWO] },
       { [A]: 'boom' }
     );
-    const red = await cli(project, 'gate', '--json');
+    const red = await cli(project, 'gate', '--deep', '--json');
     expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
     expect(entry(red, 'lane:a')).toMatchObject({ status: 'fail' });
     expect(entry(red, 'control:one')).toMatchObject({ status: 'skipped' });
@@ -271,7 +306,7 @@ describe('fireforge gate and the baseline of a control', () => {
       ],
       controls: [ONE, TWO],
     });
-    const full = await cli(project, 'gate', '--json');
+    const full = await cli(project, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     expect(entry(full, 'control:one')).toMatchObject({ control: 'caught', baseline: 'run' });
     expect(entry(full, 'control:two')).toMatchObject({ control: 'caught', baseline: 'run' });
@@ -303,7 +338,7 @@ describe('fireforge gate and the baseline of a control', () => {
       controls: [ONE, TWO],
     });
     const project = await patchProject(declared(true));
-    const full = await cli(project, 'gate', '--json');
+    const full = await cli(project, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     expect(entry(full, 'control:one')).toMatchObject({ control: 'caught', baseline: 'lane:a' });
     expect(entry(full, 'control:two')).toMatchObject({ control: 'caught', baseline: 'run' });
@@ -320,7 +355,7 @@ describe('fireforge gate and the baseline of a control', () => {
     config.gate = { ...config.gate, ...declared(false) };
     await writeFile(join(project.root, 'fireforge.json'), `${JSON.stringify(config, null, 2)}\n`);
     await commitAll(project.root, 'no neutral declaration');
-    const plain = await cli(project, 'gate', '--all-controls', '--json');
+    const plain = await cli(project, 'gate', '--deep', '--all-controls', '--json');
     expect(plain.exitCode).toBe(ExitCode.SUCCESS);
     expect(entry(plain, 'control:one')).toMatchObject({ control: 'caught', baseline: 'run' });
     expect(entry(plain, 'control:two')).toMatchObject({ control: 'caught', baseline: 'run' });
@@ -331,7 +366,7 @@ describe('fireforge gate and the baseline of a control', () => {
   it('runs a control that names a lane the way the lane runs its test, and owes it a run when that way changes', async () => {
     const lane = { ...LANE_A, dispatch: 'standalone', env: { SUITE_SETTING: 'on' } };
     const project = await patchProject({ lanes: [lane], controls: [{ ...ONE, lane: 'a' }, TWO] });
-    const full = await cli(project, 'gate', '--json');
+    const full = await cli(project, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     // The lane ran the file as the control runs it, so its recorded green is the control's baseline.
     expect(entry(full, 'control:one')).toMatchObject({ control: 'caught', baseline: 'recorded' });
@@ -358,7 +393,7 @@ describe('fireforge gate and the baseline of a control', () => {
     ]);
   }, 300_000);
 
-  it('takes no baseline from a lane of the run it continues, whose build the resumed gate replaced, and one from a lane it runs again', async () => {
+  it('takes no baseline from a lane of the run it continues, whose build was replaced since, and one from a lane it runs again', async () => {
     const project = await patchProject({
       lanes: [
         LANE_A,
@@ -375,17 +410,18 @@ describe('fireforge gate and the baseline of a control', () => {
     });
     const commit = await commitAll(project.root, 'a judge');
     await writeTree(project.root, { '.fireforge/flaky-b': '' });
-    expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect((await cli(project, 'gate', '--deep')).exitCode).toBe(ExitCode.BUILD_ERROR);
     await rm(join(project.root, '.fireforge', 'flaky-b'));
+    expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
 
     const before = (await tests(project.engine)).length;
-    const resumed = await cli(project, 'gate', '--resume', '--all-controls', '--json');
+    const resumed = await cli(project, 'gate', '--resume', '--deep', '--all-controls', '--json');
     expect(resumed.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(resumed)).toMatchObject({ outcome: 'verified', resume: { reused: ['lane:a'] } });
     expect(json(resumed)['commit']).toBe(commit);
     expect(entry(resumed, 'lane:a')).toMatchObject({ reused: true });
-    // The resumed gate builds again before it runs the rest, and every build is a build of its own: the
-    // kept lane tested the earlier one, so its green says nothing about this one.
+    // Every build is a build of its own: the kept lane tested the earlier one, so its green says nothing
+    // about this one.
     expect(entry(resumed, 'control:one')).toMatchObject({ control: 'caught', baseline: 'run' });
     // Lane b ran in the build the controls mutate.
     expect(entry(resumed, 'control:two')).toMatchObject({ control: 'caught', baseline: 'lane:b' });
@@ -398,35 +434,31 @@ describe('fireforge gate and the baseline of a control', () => {
       lanes: [{ ...LANE_A, headed: true }, LANE_B],
       controls: [ONE, TWO],
     });
-    const full = await cli(project, 'gate', '--json');
+    const full = await cli(project, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     const run = join(project.root, '.fireforge', 'gate', String(json(full)['commit']));
-    expect(JSON.parse(await readFile(join(run, 'lane-a', 'green.json'), 'utf8'))).toMatchObject({
-      headed: true,
-    });
+    expect(JSON.parse(await readFile(join(run, 'lane-a', 'green.json'), 'utf8'))).toMatchObject([
+      { headed: true },
+    ]);
     // The window decides what a test can do: only the lane that ran as the control runs is a baseline.
     expect(entry(full, 'control:one')).toMatchObject({ control: 'caught', baseline: 'run' });
     expect(entry(full, 'control:two')).toMatchObject({ control: 'caught', baseline: 'lane:b' });
   }, 300_000);
 
-  it('judges every declared control before the wait, deep ones included, and names all that cannot run', async () => {
-    const deep = (id: string, test: string): Record<string, unknown> => ({
-      ...guard(id, test, `${id} holds`),
-      deep: true,
-    });
+  it('judges every declared control before the wait, in a landing gate too, and names all that cannot run', async () => {
     const project = await patchProject({
       lanes: [LANE_A],
-      controls: [ONE, deep('three', A), deep('four', B)],
+      controls: [ONE, guard('three', A, 'three holds'), guard('four', B, 'four holds')],
     });
-    // The diffs of the two deep controls are of a script the engine does not hold.
+    // The diffs of two controls are of a script the engine does not hold.
     const moved = await diffs({ [A]: 'moved', [B]: 'moved' });
     await writeTree(project.root, {
       'tools/three.diff': moved['tools/three.diff'] ?? '',
       'tools/four.diff': moved['tools/four.diff'] ?? '',
     });
-    await commitAll(project.root, 'the lines the deep controls patch moved');
+    await commitAll(project.root, 'the lines two controls patch moved');
 
-    // A landing gate runs neither, and refuses for both before it does any work.
+    // A landing gate runs no control, and refuses for both before it does any work.
     const landing = await cli(project, 'gate');
     expect(landing.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(landing.stderr).toContain('2 declared controls cannot run:');
@@ -450,10 +482,14 @@ describe('fireforge gate and controls in several workspaces', () => {
   const engineOf = (name: string): string => join(host().workspaces, name, 'engine');
 
   /** A committed source-mode project with the diffs of its controls, built in `w1` and `w2`. */
-  async function sourceProject(gate: Record<string, unknown>): Promise<{ root: string }> {
-    await seed();
+  async function sourceProject(
+    gate: Record<string, unknown>,
+    script?: MachScript,
+    files?: Record<string, string>
+  ): Promise<{ root: string }> {
+    await seed(script);
     const project = await makeSourceProject(dir(), {
-      files: await diffs(),
+      files: files ?? (await diffs()),
       config: { test: { mochitestPorts: 'auto' }, gate },
     });
     expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
@@ -501,6 +537,62 @@ describe('fireforge gate and controls in several workspaces', () => {
     }
     for (const workspace of await listWorkspaces(host())) expect(workspace.holders).toEqual([]);
   }
+
+  it('takes the chunk of a lane that ran in another workspace as the baseline of the control for its file', async () => {
+    const go = join(dir(), 'go');
+    // The first chunk holds its workspace until the second one is at work in the other.
+    const script = (reds: Readonly<Record<string, string>> = {}): MachScript => ({
+      byArg: { [A]: { ...harnessScript([A]), waitFor: go }, [B]: harnessScript([B], reds) },
+    });
+    const mutation = await scratchMutation(
+      join(dir(), 'scratch'),
+      script(),
+      script({ [B]: 'two holds' }),
+      'two'
+    );
+    const project = await sourceProject(
+      {
+        browsers: 1,
+        laneWorkers: 2,
+        lanes: [{ id: 'both', files: [FORK], browsers: 2 }],
+        controls: [TWO],
+      },
+      script(),
+      { 'tools/two.diff': mutation }
+    );
+    const gate = cli(project, 'gate', '--deep', '--json');
+    try {
+      await waitUntil(
+        async () => (await tests(engineOf('w2'))).includes(B),
+        'the chunk in the other workspace'
+      );
+    } finally {
+      await writeFile(go, '');
+    }
+    const ran = await gate;
+    expect(ran.exitCode, `${ran.stdout}\n${ran.stderr}`).toBe(ExitCode.SUCCESS);
+    const greens = JSON.parse(
+      await readFile(
+        join(
+          project.root,
+          '.fireforge',
+          'gate',
+          String(json(ran)['commit']),
+          'lane-both',
+          'green.json'
+        ),
+        'utf8'
+      )
+    ) as { engineDir: string; build: string; dispatches: { paths: string[] }[] }[];
+    expect(greens).toMatchObject([
+      { engineDir: engineOf('w1'), dispatches: [{ paths: [A] }] },
+      { engineDir: engineOf('w2'), dispatches: [{ paths: [B] }] },
+    ]);
+    // Each names the build of its own workspace.
+    expect(greens[0]?.build).not.toBe(greens[1]?.build);
+    expect(entry(ran, 'control:two')).toMatchObject({ control: 'caught', baseline: 'lane:both' });
+    expect((await tests(engineOf('w1'))).filter((file) => file === B)).toEqual([B]);
+  }, 300_000);
 
   it('gives the records and the verdict of a run in turn, restores every engine and prints each control whole', async () => {
     const project = await sourceProject({ controls: [ONE, TWO, THREE, FOUR] });
@@ -558,7 +650,10 @@ describe('fireforge gate and controls in several workspaces', () => {
     }
     const parallelRecord = await recorded(project);
 
-    // The same controls in one workspace, in turn.
+    // The same controls in one workspace, in turn, on builds that have no green run recorded.
+    for (const name of ['w1', 'w2']) {
+      expect((await cli(project, 'build', '--workspace', name)).exitCode).toBe(ExitCode.SUCCESS);
+    }
     const config = JSON.parse(await readFile(join(project.root, 'fireforge.json'), 'utf8')) as {
       gate: Record<string, unknown>;
     };
@@ -578,7 +673,7 @@ describe('fireforge gate and controls in several workspaces', () => {
 
   it('verifies a commit with its controls spread over two workspaces, proofs and baselines as in one', async () => {
     const project = await sourceProject({ lanes: [LANE_A, LANE_B], controls: [ONE, TWO] });
-    const full = await cli(project, 'gate', '--json');
+    const full = await cli(project, 'gate', '--deep', '--json');
     expect(full.exitCode).toBe(ExitCode.SUCCESS);
     expect(full.stderr).toMatch(
       /Gate: (?:2 controls run in 2 workspaces at once|workspace "w2" joined the controls\.)/
@@ -611,7 +706,7 @@ describe('fireforge gate and controls in several workspaces', () => {
     // Both proofs stand for the next commit, whichever workspace made them.
     await writeTree(project.root, { 'tools/other.mjs': 'export {};\n' });
     await commitAll(project.root, 'something else');
-    const next = await cli(project, 'gate');
+    const next = await cli(project, 'gate', '--deep');
     expect(next.exitCode).toBe(ExitCode.SUCCESS);
     expect(verdict(next)).toMatch(/ carried=2( |$)/);
   }, 400_000);
@@ -747,7 +842,7 @@ describe('fireforge gate and controls in several workspaces', () => {
     expect(runs.runs.at(-1)?.against.commit).toBeUndefined();
   }, 400_000);
 
-  it('runs no control of the gate in a spare workspace that was prepared after the checkout moved', async () => {
+  it('starts no control of the gate in any workspace once a lane moved the checkout', async () => {
     const lane = {
       ...LANE_A,
       validate: { command: ['node', 'tools/move.mjs', '.git/move-to'] },
@@ -763,13 +858,13 @@ describe('fireforge gate and controls in several workspaces', () => {
     await writeFile(join(project.root, '.git', 'move-to'), other);
     const spare = (await tests(engineOf('w2'))).length;
 
-    const ran = await cli(project, 'gate', '--json');
-    // The lane moved the checkout after the gate's own workspace was ready: the gate's result is void.
+    const ran = await cli(project, 'gate', '--deep', '--json');
+    // The checkout is found moved as the lane ends, and the gate's result is void from there on.
     expect(ran.exitCode).toBe(ExitCode.INCONCLUSIVE);
-    expect(ran.stderr).toMatch(
-      /^Gate: workspace "w2" runs no controls of this gate: The working tree or HEAD changed/m
+    expect(ran.stderr).toContain(
+      'Gate: the controls are not started: the checkout left the commit'
     );
-    expect(ran.stderr).not.toContain('at once');
+    expect(ran.stderr).not.toContain('Gate: control:');
     expect((await tests(engineOf('w2'))).length).toBe(spare);
   }, 400_000);
 

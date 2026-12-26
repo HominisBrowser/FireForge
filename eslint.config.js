@@ -5,9 +5,7 @@ import jsdoc from 'eslint-plugin-jsdoc';
 import simpleImportSort from 'eslint-plugin-simple-import-sort';
 import tseslint from 'typescript-eslint';
 
-import fireforge from './eslint-rules/index.js';
-
-const jsToolingFiles = ['eslint.config.js', 'scripts/**/*.mjs', 'eslint-rules/**/*.js'];
+const jsToolingFiles = ['eslint.config.js', 'scripts/**/*.mjs'];
 
 const sharedRules = {
   'no-throw-literal': 'error',
@@ -42,6 +40,70 @@ const sharedRules = {
 
 const testFiles = ['src/**/*.test.ts', 'src/testing/**/*.ts'];
 
+// Patterns that are easy to write by hand and easy to get subtly wrong. Each
+// message names the one helper that has them right.
+const REGEX_ESCAPE =
+  'Use `escapeRegExp` (src/kernel/text.ts): a class closed one bracket early escapes nothing.';
+const EVERYWHERE = [
+  {
+    // `value.replace(/[metacharacters]/g, '\\$&')`; a shorter class serves another end.
+    selector:
+      'CallExpression[callee.property.name="replace"]' +
+      String.raw`[arguments.0.regex.pattern=/^\[[.*+?^$\{}()|\\[\]]{6,}\]$/]` +
+      String.raw`[arguments.1.value="\\$&"]`,
+    message: REGEX_ESCAPE,
+  },
+  {
+    selector: ':function[id.name=/^escapeReg(ex|exp|Exp)$/]',
+    message: REGEX_ESCAPE,
+  },
+  {
+    selector:
+      'VariableDeclarator[id.name=/^escapeReg(ex|exp|Exp)$/][init.type=/FunctionExpression$/]',
+    message: REGEX_ESCAPE,
+  },
+];
+// Tests build and read malformed values on purpose, so these hold elsewhere only.
+const PRODUCTION = [
+  {
+    // `X as unknown as Y` launders any type into any other.
+    selector: 'TSAsExpression > TSAsExpression.expression',
+    message:
+      'No `as unknown as` chains: validate the value at its boundary with a schema ' +
+      '(src/kernel/schema.ts) instead.',
+  },
+  ...[
+    'ConditionalExpression[test.operator="instanceof"][test.right.name="Error"]' +
+      '[consequent.property.name="message"]' +
+      '[alternate.callee.name="String"][alternate.arguments.length=1]',
+    'MemberExpression[property.name="message"][object.typeAnnotation.typeName.name="Error"]',
+  ].map((selector) => ({
+    selector,
+    message:
+      'Use `toError(error).message` (src/kernel/errors.ts): it keeps the `cause` chain and reads ' +
+      'a thrown value that is no Error.',
+  })),
+  {
+    selector:
+      ':matches(TSAsExpression, TSAsExpression > TSUnionType) > ' +
+      'TSTypeReference:matches([typeName.name="ErrnoException"], [typeName.right.name="ErrnoException"])',
+    message:
+      'Use `errnoCode(error)` (src/kernel/errors.ts): the cast does not check that there is a code.',
+  },
+  {
+    // In the signature of an exported function; a generic bound and the body are free.
+    selector:
+      ':matches(ExportNamedDeclaration, ExportDefaultDeclaration,' +
+      ' ExportNamedDeclaration > VariableDeclaration > VariableDeclarator)' +
+      ' > :matches(:function, TSDeclareFunction) > :not(.body, .typeParameters)' +
+      ' TSTypeReference[typeName.name="Record"]' +
+      '[typeArguments.params.0.type="TSStringKeyword"][typeArguments.params.1.type="TSUnknownKeyword"]',
+    message:
+      '`Record<string, unknown>` tells callers nothing about the values: use `JsonObject` ' +
+      '(src/kernel/json.ts), a type inferred from a schema, or a named type.',
+  },
+];
+
 // The layering in contributing/architecture.md. Each module lists the modules
 // it may import; everything else under src/ is refused.
 const BASE = ['kernel', 'cli'];
@@ -65,7 +127,7 @@ const MODULE_IMPORTS = {
   furnace: [...FEATURE, 'engine', 'tokens'],
   tokens: FEATURE,
   scenes: FEATURE,
-  mode: [...FEATURE, 'engine', 'queue', 'source', 'lint', 'furnace'],
+  mode: [...FEATURE, 'engine', 'queue', 'source', 'lint', 'test', 'furnace'],
 };
 const ALL_MODULES = [...Object.keys(MODULE_IMPORTS), 'check', 'doctor', 'commands'];
 MODULE_IMPORTS.check = ALL_MODULES.filter(
@@ -73,7 +135,7 @@ MODULE_IMPORTS.check = ALL_MODULES.filter(
 );
 MODULE_IMPORTS.doctor = ALL_MODULES.filter((name) => !['doctor', 'commands'].includes(name));
 MODULE_IMPORTS.commands = ALL_MODULES.filter((name) => name !== 'commands');
-// The fixtures may use every module, through its index; no production module may use them.
+// The fixtures may use every module; no production module may use them.
 MODULE_IMPORTS.testing = ALL_MODULES;
 
 const NODE_IO = ['node:fs', 'node:fs/promises', 'node:child_process', 'node:crypto'];
@@ -133,7 +195,7 @@ export default tseslint.config(
     files: ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'],
     plugins: {
       'simple-import-sort': simpleImportSort,
-      fireforge,
+      jsdoc,
     },
     languageOptions: {
       parserOptions: {
@@ -143,30 +205,9 @@ export default tseslint.config(
     },
     rules: {
       ...sharedRules,
-      // Local rules (eslint-rules/index.js). Each keeps one kernel helper the
-      // only spelling of a pattern that is easy to hand-roll wrongly.
-      'fireforge/no-open-coded-to-error': 'error',
-      'fireforge/no-errno-cast': 'error',
-      'fireforge/prefer-shared-regex-escape': 'error',
-      'fireforge/no-empty-jsdoc': 'error',
-      // Raw JSON documents are typed JsonObject/JsonValue (src/kernel/json.ts),
-      // never an untyped dictionary on an exported function.
-      'fireforge/no-untyped-json-document': 'error',
-      // `isInteractive()` in src/kernel/tty.ts is the one TTY pair check.
-      'fireforge/no-open-coded-tty-check': 'error',
-      // A parameter type is named, not derived from a local function with
-      // `ReturnType<typeof f>`. Deriving from a package import stays legal.
-      'fireforge/no-return-type-of-import': 'error',
-      // `X as unknown as Y` launders any type into any other.
-      'no-restricted-syntax': [
-        'error',
-        {
-          selector: 'TSAsExpression > TSAsExpression.expression',
-          message:
-            'No `as unknown as` chains: validate the value at its boundary with a schema ' +
-            '(src/kernel/schema.ts) instead.',
-        },
-      ],
+      'no-restricted-syntax': ['error', ...EVERYWHERE, ...PRODUCTION],
+      // An empty block satisfies `jsdoc/require-jsdoc` and documents nothing.
+      'jsdoc/no-blank-blocks': 'error',
       // `${String(n)}` inside a template literal is noise:
       // `restrict-template-expressions` allows numbers.
       '@typescript-eslint/no-unnecessary-type-conversion': 'error',
@@ -241,26 +282,12 @@ export default tseslint.config(
       'jsdoc/require-jsdoc': 'off',
       'max-lines': 'off',
       'max-lines-per-function': 'off',
-      // Test assertions legitimately construct and inspect raw throwables to
-      // pin the shapes production code must survive. Routing those through
-      // `toError` would assert the helper rather than the behaviour.
-      'fireforge/no-open-coded-to-error': 'off',
-      'fireforge/no-errno-cast': 'off',
-      // Tests deliberately forge malformed inputs (`as unknown as X`) and
-      // untyped fixtures to pin the shapes production code must reject.
-      'fireforge/no-untyped-json-document': 'off',
-      // Test doubles are typed off the real function on purpose
-      // (`Awaited<ReturnType<typeof readdir>>` fixtures and the like).
-      'fireforge/no-return-type-of-import': 'off',
-      'no-restricted-syntax': 'off',
+      'no-restricted-syntax': ['error', ...EVERYWHERE],
     },
   },
   {
     files: jsdocSourceFiles,
     ignores: testFiles,
-    plugins: {
-      jsdoc,
-    },
     settings: {
       jsdoc: {
         mode: 'typescript',

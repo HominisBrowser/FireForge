@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { afterEach, beforeEach } from 'vitest';
+import { afterAll, afterEach, beforeEach } from 'vitest';
 
 /** File contents by forward-slash relative path. */
 export type FileTree = Readonly<Record<string, string | Uint8Array>>;
@@ -17,6 +17,20 @@ export type FileTree = Readonly<Record<string, string | Uint8Array>>;
 export async function makeTempDir(prefix = 'fireforge-test-'): Promise<string> {
   return realpath(await mkdtemp(join(tmpdir(), prefix)));
 }
+
+const templates: string[] = [];
+
+/** Creates a directory for a fixture the tests of a file copy from; it is removed after the last of them. */
+export async function makeTemplateDir(): Promise<string> {
+  const directory = await makeTempDir('fireforge-template-');
+  templates.push(directory);
+  return directory;
+}
+
+// Not when the process ends: the test runner ends a worker without its exit handlers.
+afterAll(async () => {
+  await Promise.all(templates.splice(0).map(removeTempDir));
+});
 
 /**
  * Removes a temporary directory, retrying while a just-exited child still holds files in it.

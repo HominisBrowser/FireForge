@@ -91,6 +91,48 @@ export async function packageVersion(): Promise<string> {
   return (await root).version;
 }
 
+const LockFile = s.object(
+  {
+    packages: s
+      .record(
+        s.object(
+          { version: s.string().optional(), link: s.boolean().optional() },
+          { unknownKeys: 'keep' }
+        )
+      )
+      .optional(),
+  },
+  { unknownKeys: 'keep' }
+);
+
+const Dependencies = s.object(
+  {
+    dependencies: s.record(s.string()).optional(),
+    devDependencies: s.record(s.string()).optional(),
+  },
+  { unknownKeys: 'keep' }
+);
+
+/** A version, not a range, a tag or a place. */
+const EXACT = /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
+
+/**
+ * The version of this package a project asks for: what its npm lockfile
+ * installs, else what its `package.json` names exactly. Undefined when
+ * neither names one version, or when the project links a checkout.
+ *
+ * @param projectRoot - The directory with the project's `package.json`
+ */
+export async function pinnedVersion(projectRoot: string): Promise<string | undefined> {
+  const name = await packageName();
+  const lock = await readJsonIfExists(join(projectRoot, 'package-lock.json'), LockFile);
+  const locked = lock?.packages?.[`node_modules/${name}`];
+  if (locked !== undefined) return locked.link === true ? undefined : locked.version;
+  const manifest = await readJsonIfExists(join(projectRoot, 'package.json'), Dependencies);
+  const asked = manifest?.devDependencies?.[name] ?? manifest?.dependencies?.[name];
+  return asked !== undefined && EXACT.test(asked) ? asked : undefined;
+}
+
 /** Where the package asks for bug reports, when it says. */
 export async function issuesUrl(): Promise<string | undefined> {
   root ??= locate();
@@ -137,7 +179,7 @@ async function buildIdentity(packagePath: string): Promise<BuildIdentity | undef
  * execution, verdict classification, or control-proof invalidation semantics
  * change — not on routine FireForge patch/minor releases.
  */
-const PROOF_SEMANTICS_VERSION = '1';
+const PROOF_SEMANTICS_VERSION = '2';
 
 let cachedIdentity: Promise<BuildIdentity | undefined> | undefined;
 
@@ -157,19 +199,6 @@ export async function proofSemanticsVersion(): Promise<string> {
   const identity = await resolvedIdentity();
   if (identity?.dirty !== true) return PROOF_SEMANTICS_VERSION;
   return formatVersion(PROOF_SEMANTICS_VERSION, identity);
-}
-
-/**
- * Whether a recorded proof or standing-pass tool tag matches the current
- * proof semantics version. Clean 0.64.x CLI version tags are accepted under
- * semantics version "1".
- */
-export function isCompatibleProofTool(recorded: string | undefined, current: string): boolean {
-  if (recorded === undefined) return false;
-  return (
-    recorded === current ||
-    (current === PROOF_SEMANTICS_VERSION && /^0\.64\.\d+(?:\+g[0-9a-f]{7,40})?$/.test(recorded))
-  );
 }
 
 /** The string `fireforge --version` prints. Never throws: it degrades to the plain version. */

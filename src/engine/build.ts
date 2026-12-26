@@ -1,54 +1,60 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Building a workspace: write the mozconfig, discard an object directory
- * that was configured at another path, pick the smallest build that is
- * correct, run it under a host build slot, and record the baseline staleness
- * is measured from.
+ * Building a workspace, in full ({@link build}) or as far as it is behind its
+ * engine ({@link ensureBuilt}): write the mozconfig, discard an object
+ * directory that was configured at another path, run mach, a compile under a
+ * host build slot, and record the baseline staleness is measured from.
  */
-import { constants as osConstants } from 'node:os';
+import { release } from 'node:os';
 import { join } from 'node:path';
 
 import { diskReader, GIB } from '../kernel/disk.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { appendText, exists } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
+import { signalName } from '../kernel/signals.js';
 import { formatDuration } from '../kernel/time.js';
 import { unpackagedChanges } from './audit.js';
 import { holdCompileLocks, type HostHold, withCompileLocks } from './hostLocks.js';
 import { machFailure, type MachResult, runMach } from './mach.js';
-import { writeMozconfig } from './mozconfig.js';
-import { discardMovedObjdir } from './objdir.js';
+import { renderMozconfig, writeMozconfig } from './mozconfig.js';
+import { configuredDarwin, discardMovedObjdir } from './objdir.js';
 import {
   type BuildKind,
+  type BuildStaleness,
   buildStaleness,
   markBuilding,
   readBuildBaseline,
   recordBuild,
   snapshotEngine,
+  type StaleBuild,
 } from './staleness.js';
 import type { Workspace } from './workspace.js';
 
 /** A first full build writes about this much. */
 const FULL_BUILD_BYTES = 20 * GIB;
 
-/** How {@link build} builds. */
-export interface BuildOptions {
-  /**
-   * Rebuild the front end only (`mach build faster`), keeping the compiled
-   * browser. A full build runs instead when the workspace needs one.
-   */
-  ui?: boolean | undefined;
+/** How a build runs. */
+interface BuildOptions {
   /** Parallel compile jobs; default `build.jobs`, else mach's choice. */
   jobs?: number | undefined;
   /** How long to wait for each host lock a compile takes, in milliseconds (default: as long as a build takes). */
   waitMs?: number | undefined;
 }
 
-/** What {@link build} did. */
+/** How a workspace is brought to a build that matches its engine. */
+interface EnsureOptions extends BuildOptions {
+  /** Run the smallest build that catches up; a stale build is refused otherwise. */
+  build?: boolean | undefined;
+  /** The engine's tree, when the caller has just captured it. */
+  tree?: string | undefined;
+}
+
+/** What a build did. */
 export interface BuildResult {
   /** The build that ran. */
   kind: BuildKind;
-  /** Why a requested UI build ran as a full build. */
+  /** Why the build that catches up is a full one, when that was asked for. */
   escalated?: string;
   /**
    * The source directory the object directory had been configured for, when
@@ -66,8 +72,7 @@ export interface BuildResult {
  */
 function signalNote(exitCode: number): string {
   if (exitCode <= 128 || exitCode > 192) return '';
-  const signal = Object.entries(osConstants.signals).find(([, value]) => value === exitCode - 128);
-  return ` (killed by ${signal?.[0] ?? `signal ${exitCode - 128}`}: interrupted from outside, not a compile error)`;
+  return ` (killed by ${signalName(exitCode - 128)}: interrupted from outside, not a compile error)`;
 }
 
 function buildFailure(command: string, result: MachResult, durationMs: number): FireForgeError {
@@ -81,36 +86,35 @@ function buildFailure(command: string, result: MachResult, durationMs: number): 
   );
 }
 
+/**
+ * A build step that finds no `ALLDEFINES` in `config.statusd`, which every configure writes. No
+ * build repairs that by itself, so each later command in the workspace fails the same way.
+ */
+const NOT_CONFIGURED = /\bKeyError: "?'ALLDEFINES'/;
+
+/** Runs a mach build, and once more after a configure when it found the configuration incomplete. */
+async function runConfigured(workspace: Workspace, args: readonly string[]): Promise<MachResult> {
+  const result = await runMach(workspace, args);
+  if (result.exitCode === 0 || !NOT_CONFIGURED.test(`${result.stdout}\n${result.stderr}`)) {
+    return result;
+  }
+  warn(
+    `The configuration of workspace "${workspace.name}" is incomplete: configuring it again, then building once more.`
+  );
+  const configured = await runMach(workspace, ['configure']);
+  return configured.exitCode === 0 ? runMach(workspace, args) : result;
+}
+
 /** What changed since the build, with the first few paths. */
 function describeStaleness(staleness: { why: string; paths: readonly string[] }): string {
   const sample = staleness.paths.slice(0, 5).join(', ');
   return `${staleness.why}${sample === '' ? '' : ` (${sample}${staleness.paths.length > 5 ? ', ...' : ''})`}`;
 }
 
-/** A build as chosen: which, why a UI build was escalated, and whether a UI build regenerates the backend first. */
-interface ChosenBuild {
-  kind: BuildKind;
-  escalated?: string;
-  backend?: true;
-}
-
-/** The build that is correct for what was asked: a UI build only when nothing needs more. */
-async function chooseBuild(workspace: Workspace, ui: boolean): Promise<ChosenBuild> {
-  if (!ui) return { kind: 'full' };
-  const staleness = await buildStaleness(workspace);
-  if (staleness.state === 'fresh') return { kind: 'ui' };
-  if (staleness.needs === 'ui') {
-    return { kind: 'ui', ...(staleness.backend === true ? { backend: true } : {}) };
-  }
-  const escalated = describeStaleness(staleness);
-  warn(`Running a full build instead of a UI build: ${escalated}.`);
-  return { kind: 'full', escalated };
-}
-
 /**
- * Builds the workspace's engine. A UI build takes no host lock; a compile
- * holds the quiet lock and a build slot, taken without holding the lease
- * while it waits when the workspace may be given back (see `compileLocks`).
+ * Builds the workspace's engine in full. The compile holds the quiet lock and
+ * a build slot, taken without holding the lease while it waits when the
+ * workspace may be given back (see `compileLocks`).
  *
  * @param workspace - The workspace
  * @param options - See {@link BuildOptions}
@@ -122,27 +126,36 @@ export async function build(
   workspace: Workspace,
   options: BuildOptions = {}
 ): Promise<BuildResult> {
-  let locks: HostHold | undefined;
+  const { locks } = await compileLocks(workspace, options.waitMs);
   try {
-    let discardedObjdirOf: string | undefined;
-    let chosen: ChosenBuild;
-    for (;;) {
-      await writeMozconfig(workspace);
-      discardedObjdirOf = (await discardMovedObjdir(workspace)) ?? discardedObjdirOf;
-      chosen = await chooseBuild(workspace, options.ui === true);
-      if (chosen.kind === 'ui' || locks !== undefined) break;
-      const taken = await compileLocks(workspace, options.waitMs);
-      locks = taken.locks;
-      // Given back and taken again: the engine was brought to the checkout anew, so the build is chosen anew.
-      if (!taken.retaken) break;
-    }
-    if (chosen.kind === 'ui' && locks !== undefined) {
-      await locks.release();
-      locks = undefined;
-    }
-    return await runBuild(workspace, { ...chosen, discardedObjdirOf, jobs: options.jobs });
+    return await runBuild(workspace, undefined, options.jobs);
   } finally {
-    await locks?.release();
+    await locks.release();
+  }
+}
+
+/**
+ * Runs the build a stale workspace needs. A UI build takes no host lock; a
+ * compile takes them as {@link build} does.
+ *
+ * @returns Undefined when the workspace was given back while it waited for
+ *   the locks and another command built it meanwhile
+ */
+async function catchUp(
+  workspace: Workspace,
+  judged: StaleBuild,
+  options: BuildOptions
+): Promise<BuildResult | undefined> {
+  if (judged.needs === 'ui') return runBuild(workspace, judged, options.jobs);
+  const { locks, retaken } = await compileLocks(workspace, options.waitMs);
+  try {
+    // Given back and taken again: the engine was brought to the checkout anew, so the build is chosen anew.
+    const again = retaken ? await buildStaleness(workspace) : judged;
+    if (again.state === 'fresh') return undefined;
+    if (again.needs === 'ui') await locks.release();
+    return await runBuild(workspace, again, options.jobs);
+  } finally {
+    await locks.release();
   }
 }
 
@@ -186,6 +199,8 @@ async function compileLocks(
   workspace: Workspace,
   waitMs: number | undefined
 ): Promise<CompileLocks> {
+  // A configuration that is invalid fails here, not after the wait.
+  await renderMozconfig(workspace);
   const now = await compileLocksNow(workspace);
   if (now !== undefined) return { locks: now, retaken: false };
   const { host } = workspace.project;
@@ -218,25 +233,22 @@ async function compileLocks(
   }
 }
 
-/** Runs the chosen build, the locks it needs already held, and records it. */
-async function runBuild(
-  workspace: Workspace,
-  chosen: ChosenBuild & {
-    discardedObjdirOf: string | undefined;
-    jobs: number | undefined;
-  }
-): Promise<BuildResult> {
-  const { project } = workspace;
-  const { kind, escalated, discardedObjdirOf } = chosen;
+/**
+ * Discards an object directory configured at another path, and says what a
+ * full build will take when that is more than usual.
+ *
+ * @returns The source directory the discarded object directory was configured for
+ */
+async function prepareObjdir(workspace: Workspace, kind: BuildKind): Promise<string | undefined> {
+  const discardedObjdirOf = await discardMovedObjdir(workspace);
   if (discardedObjdirOf !== undefined) {
     warn(
       `The object directory of workspace "${workspace.name}" was configured for ${discardedObjdirOf}, ` +
         `not ${workspace.engineDir}. A build cannot be moved to another path, so it was removed and this is a full build from nothing.`
     );
   }
-  const previous = await readBuildBaseline(workspace);
-
-  if (kind === 'full' && !(await exists(workspace.objDir))) {
+  if (kind === 'ui') return discardedObjdirOf;
+  if (!(await exists(workspace.objDir))) {
     const free = await diskReader.free(workspace.engineDir);
     if (free !== undefined && free < FULL_BUILD_BYTES) {
       warn(
@@ -244,16 +256,43 @@ async function runBuild(
       );
     }
   }
-  const jobs = chosen.jobs ?? project.config.build?.jobs;
+  const darwin = await configuredDarwin(workspace.objDir);
+  if (darwin !== undefined && darwin !== release()) {
+    info(
+      `Workspace "${workspace.name}" was configured on Darwin ${darwin} and this host runs ${release()}: ` +
+        'if this build configures again, it compiles every C++ source anew.'
+    );
+  }
+  return discardedObjdirOf;
+}
+
+/**
+ * Runs the build that `judged` calls for, or a full one, the locks it needs
+ * already held, and records it.
+ */
+async function runBuild(
+  workspace: Workspace,
+  judged: StaleBuild | undefined,
+  requestedJobs: number | undefined
+): Promise<BuildResult> {
+  const { project } = workspace;
+  const kind = judged?.needs ?? 'full';
+  const escalated = judged !== undefined && kind === 'full' ? describeStaleness(judged) : undefined;
+  const backend = kind === 'ui' && judged?.backend === true;
+  await writeMozconfig(workspace);
+  const discardedObjdirOf = await prepareObjdir(workspace, kind);
+  const previous = await readBuildBaseline(workspace);
+  const jobs = requestedJobs ?? project.config.build?.jobs;
   const args =
     kind === 'ui'
       ? ['build', 'faster']
       : ['build', ...(jobs === undefined ? [] : ['-j', String(jobs)])];
   const startedAt = Date.now();
-  const snapshot = await snapshotEngine(workspace);
+  // A compile may have waited for its locks since it was judged, and takes long enough to look again.
+  const snapshot = await snapshotEngine(workspace, kind === 'ui' ? judged?.tree : undefined);
   // Left in place by a build that fails or is killed: the output it replaced is no build any record vouches for.
   await markBuilding(workspace, kind);
-  if (kind === 'ui' && chosen.backend === true) {
+  if (backend) {
     // A moz.build lists other test manifests or script modules: the backend that installs them is regenerated first.
     info(`Running mach build-backend in workspace "${workspace.name}".`);
     const regenerated = await runMach(workspace, ['build-backend']);
@@ -262,7 +301,7 @@ async function runBuild(
     }
   }
   info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
-  const result = await runMach(workspace, args);
+  const result = await runConfigured(workspace, args);
   const durationMs = Date.now() - startedAt;
   if (result.exitCode !== 0) throw buildFailure(`mach ${args.join(' ')}`, result, durationMs);
 
@@ -287,7 +326,7 @@ async function runBuild(
       workspace: workspace.name,
       kind,
       ...(escalated === undefined ? {} : { escalated }),
-      ...(chosen.backend === true ? { backend: true } : {}),
+      ...(backend ? { backend: true } : {}),
       durationMs,
     });
     await appendText(join(project.host.root, 'builds.jsonl'), `${entry}\n`);
@@ -326,32 +365,86 @@ export async function bootstrap(workspace: Workspace): Promise<void> {
 /**
  * Makes sure the workspace's build matches its engine before a command uses
  * it. A stale build is refused with the command that fixes it, unless
- * `build` asks for that build to run now, once, as the smallest one that
- * catches up.
+ * `build` asks for the smallest build that catches up.
  *
  * @param workspace - The workspace
- * @param options - `build` builds instead of refusing; `waitMs` is for the host build slot
+ * @param options - `build` builds instead of refusing; `judged` is the
+ *   answer of {@link buildStaleness} when the caller has just asked for it,
+ *   and `tree` the engine's tree when the caller has just captured that; the
+ *   rest is for the build
  * @returns The build that ran, or undefined when the build was fresh
- * @throws `build-stale` naming what changed and the build that catches up
+ * @throws `build-stale` naming what changed and the build that catches up,
+ *   and what {@link build} throws
  */
 export async function ensureBuilt(
   workspace: Workspace,
-  options: { build?: boolean | undefined; waitMs?: number | undefined } = {}
+  options: EnsureOptions & { judged?: BuildStaleness } = {}
 ): Promise<BuildResult | undefined> {
-  const staleness = await buildStaleness(workspace);
+  const staleness = options.judged ?? (await buildStaleness(workspace, options.tree));
   if (staleness.state === 'fresh') return undefined;
-  const why = describeStaleness(staleness);
-  const ui = staleness.needs === 'ui';
   if (options.build === true) {
-    info(`Building first: ${why}.`);
-    return build(workspace, { ui, waitMs: options.waitMs });
+    const smallest = staleness.needs === 'ui' ? 'A UI build' : 'A full build';
+    info(`${smallest} is needed: ${describeStaleness(staleness)}.`);
+    return catchUp(workspace, staleness, options);
   }
-  throw new FireForgeError(
+  throw staleRefusal(workspace, staleness);
+}
+
+/**
+ * Judges the engine once more after a build. An edit made while the build ran
+ * may be in it, in part or not at all. The build stays owed then, since taking
+ * the edit back would leave a tree that looks built.
+ *
+ * @param workspace - The workspace
+ * @param tree - The engine's tree when the caller has just captured it
+ */
+export async function judgeAfterBuild(
+  workspace: Workspace,
+  tree?: string
+): Promise<BuildStaleness> {
+  const after = await buildStaleness(workspace, tree);
+  if (after.state === 'stale') await markBuilding(workspace, after.needs);
+  return after;
+}
+
+/**
+ * Makes sure the build holds the engine for a command that reads both. An
+ * edit made while the build ran is refused ({@link judgeAfterBuild}).
+ *
+ * @param workspace - The workspace
+ * @param options - As for {@link ensureBuilt}; `idle` is awaited before a build starts
+ * @returns The build that ran, if one did, and the engine's tree as it was judged
+ * @throws What {@link ensureBuilt} throws
+ */
+export async function ensureBuiltTree(
+  workspace: Workspace,
+  options: EnsureOptions & { idle?: () => Promise<void> } = {}
+): Promise<{ built: BuildKind | undefined; tree: string }> {
+  const judged = await buildStaleness(workspace, options.tree);
+  if (judged.state === 'fresh') return { built: undefined, tree: judged.tree };
+  if (options.build === true) await options.idle?.();
+  const built = (await ensureBuilt(workspace, { ...options, judged }))?.kind;
+  const after = await judgeAfterBuild(workspace);
+  if (after.state === 'stale') {
+    throw built === undefined
+      ? staleRefusal(workspace, after)
+      : new FireForgeError(
+          'build-stale',
+          `The engine of workspace "${workspace.name}" was edited while it was built: ${describeStaleness(after)}.`,
+          { hint: 'Run the command again: it builds what is missing.' }
+        );
+  }
+  return { built, tree: after.tree };
+}
+
+/** The refusal of a stale build, naming what changed and the build that catches up. */
+function staleRefusal(workspace: Workspace, staleness: StaleBuild): FireForgeError {
+  return new FireForgeError(
     'build-stale',
-    `The build of workspace "${workspace.name}" is older than its engine: ${why}.`,
+    `The build of workspace "${workspace.name}" is older than its engine: ${describeStaleness(staleness)}.`,
     {
       exitCode: ExitCode.GENERAL_ERROR,
-      hint: `Run "fireforge build${ui ? ' --ui' : ''}" first. "run" and "package" build first with --build; "test" builds first unless --no-build is passed.`,
+      hint: `Run "fireforge build${staleness.needs === 'ui' ? ' --ui' : ''}" first. "run" and "package" build first with --build; "test" builds first unless --no-build is passed.`,
     }
   );
 }

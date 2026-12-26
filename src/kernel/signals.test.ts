@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as log from './log.js';
 import {
@@ -40,7 +40,6 @@ afterEach(() => {
 describe('runShutdown', () => {
   it('announces synchronously, then runs the phases in order, each after the previous finished', async () => {
     const events: string[] = [];
-    register('finish', () => void events.push('finish'));
     register('release', async () => {
       await sleep(5);
       events.push('release');
@@ -59,14 +58,7 @@ describe('runShutdown', () => {
     expect(events).toEqual(['announce SIGTERM']);
     expect(isShuttingDown()).toBe(true);
     await done;
-    expect(events).toEqual([
-      'announce SIGTERM',
-      'stop',
-      'rollback',
-      'restore',
-      'release',
-      'finish',
-    ]);
+    expect(events).toEqual(['announce SIGTERM', 'stop', 'rollback', 'restore', 'release']);
   });
 
   it('runs the handlers of one phase in parallel', async () => {
@@ -98,10 +90,9 @@ describe('runShutdown', () => {
     const events: string[] = [];
     register('rollback', () => new Promise<void>(() => undefined), 20);
     register('release', () => void events.push('release'));
-    register('finish', () => void events.push('finish'));
     await runShutdown('SIGTERM');
     // An undo that may still be writing keeps every lock until the process is gone.
-    expect(events).toEqual(['finish']);
+    expect(events).toEqual([]);
     expect(lines.join('')).toContain('did not finish within 20 ms');
   });
 
@@ -109,10 +100,9 @@ describe('runShutdown', () => {
     const events: string[] = [];
     register('stop', () => new Promise<void>(() => undefined), 20);
     register('rollback', () => void events.push('rollback'));
-    register('finish', () => void events.push('finish'));
     captureLog();
     await runShutdown('SIGINT');
-    expect(events).toEqual(['finish']);
+    expect(events).toEqual([]);
   });
 
   it('joins a pipeline that is already running instead of starting a second', async () => {
@@ -127,7 +117,7 @@ describe('runShutdown', () => {
 
   it('does not run a handler that was removed', async () => {
     let ran = false;
-    const remove = onShutdown('finish', () => {
+    const remove = onShutdown('release', () => {
       ran = true;
     });
     remove();
@@ -186,6 +176,54 @@ describe('installSignalHandlers', () => {
     await stopping;
     finish();
     await runShutdown('SIGTERM');
+  });
+
+  it('takes the first signal arriving again within a second as the same one, and a later one as the second', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      let finish = (): void => undefined;
+      register('stop', () => new Promise<void>((resolve) => (finish = resolve)));
+      const exits: string[] = [];
+      cleanups.push(
+        installSignalHandlers({
+          exit: (code) => void exits.push(`exit ${code}`),
+          forceExit: (code) => void exits.push(`force ${code}`),
+        })
+      );
+      deliver('SIGINT');
+      deliver('SIGINT');
+      vi.advanceTimersByTime(999);
+      deliver('SIGINT');
+      expect(exits).toEqual([]);
+      vi.advanceTimersByTime(1);
+      deliver('SIGINT');
+      expect(exits).toEqual(['force 130']);
+      finish();
+      await runShutdown('SIGINT');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('finishes the pipeline when the first signal arrives twice', async () => {
+    const events: string[] = [];
+    register('release', () => void events.push('release'));
+    const exited = new Promise<string>((resolve) => {
+      cleanups.push(
+        installSignalHandlers({
+          exit: (code) => {
+            resolve(`exit ${code}`);
+          },
+          forceExit: (code) => {
+            resolve(`force ${code}`);
+          },
+        })
+      );
+    });
+    deliver('SIGINT');
+    deliver('SIGINT');
+    expect(await exited).toBe('exit 130');
+    expect(events).toEqual(['release']);
   });
 
   it('stops listening once removed', () => {

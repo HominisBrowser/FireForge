@@ -4,14 +4,16 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { walkFiles } from '../kernel/fs.js';
+import { hash } from '../kernel/hash.js';
 import { configureLog } from '../kernel/log.js';
 import type { SourceProject } from '../project/project.js';
 import { git } from '../testing/git.js';
 import { sourceUrl, startScript } from '../testing/script.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
-import { useTempDir } from '../testing/temp.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
 import { override } from './edit.js';
-import { materialize, type MaterializeResult, recordDeployment } from './materialize.js';
+import { materialize, type MaterializeResult } from './materialize.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';
@@ -23,7 +25,8 @@ interface Setup {
   project: SourceProject;
   engine: string;
   state: string;
-  run: () => Promise<MaterializeResult>;
+  /** `deployed` is what a deployment record names: the content it left by engine path. */
+  run: (deployed?: Record<string, string>) => Promise<MaterializeResult>;
 }
 
 const locked: string[] = [];
@@ -41,7 +44,12 @@ async function setup(): Promise<Setup> {
     project,
     engine,
     state,
-    run: () => materialize(project, value.pristine, { engineDir: engine, stateDir: state }),
+    run: (deployed = {}) =>
+      materialize(project, value.pristine, {
+        engineDir: engine,
+        stateDir: state,
+        deployed: new Map(Object.entries(deployed).map(([path, text]) => [path, hash(text)])),
+      }),
   };
 }
 
@@ -139,27 +147,82 @@ describe('materialize', () => {
     expect(await read(engine, 'browser/base/jar.mn')).toBe('registered by a deployment\n');
   });
 
-  it('counts what a deployment wrote over an owned file as accounted for', async () => {
-    const { value, project, engine, state, run } = await setup();
+  it('counts what a deployment left over an owned file as accounted for, and nothing else', async () => {
+    const { value, project, engine, run } = await setup();
     const JAR = 'browser/base/jar.mn';
+    const registered = (line: string): string => `browser.jar:\n  ${line}\n  component line\n`;
     await override(project, value.pristine, JAR);
     await value.write({ [`src/${JAR}`]: 'browser.jar:\n  owned line\n' });
     await run();
     // A component deployment registers itself in the owned manifest.
-    await writeFile(join(engine, JAR), 'browser.jar:\n  owned line\n  component line\n');
+    await writeFile(join(engine, JAR), registered('owned line'));
     expect(await failureCode(run())).toBe('materialize-drift');
-    await recordDeployment(value.pristine, { engineDir: engine, stateDir: state }, [JAR]);
-    expect(await run()).toEqual(UNCHANGED);
-    expect(await read(engine, JAR)).toBe('browser.jar:\n  owned line\n  component line\n');
+    expect(await failureCode(run({ [JAR]: 'something else' }))).toBe('materialize-drift');
+    const deployed = { [JAR]: registered('owned line') };
+    expect(await run(deployed)).toEqual(UNCHANGED);
+    expect(await run(deployed)).toEqual(UNCHANGED);
+    expect(await read(engine, JAR)).toBe(registered('owned line'));
     // A new owned version replaces the deployed bytes; the deployment registers again after.
     await value.write({ [`src/${JAR}`]: 'browser.jar:\n  second line\n' });
-    expect((await run()).written).toEqual([JAR]);
+    expect((await run(deployed)).written).toEqual([JAR]);
     expect(await read(engine, JAR)).toBe('browser.jar:\n  second line\n');
     // Given back, the deployed bytes are restored to upstream like the owned ones.
-    await writeFile(join(engine, JAR), 'browser.jar:\n  second line\n  component line\n');
-    await recordDeployment(value.pristine, { engineDir: engine, stateDir: state }, [JAR]);
+    await writeFile(join(engine, JAR), registered('second line'));
     await value.remove(`src/${JAR}`, `.fireforge-sources/overrides/${JAR}.json`);
-    expect((await run()).restored).toEqual([JAR]);
+    expect((await run({ [JAR]: registered('second line') })).restored).toEqual([JAR]);
+  });
+
+  it('takes the owned bytes back once no deployment record names what lies over them', async () => {
+    const { value, engine, run } = await setup();
+    const path = 'browser/new.js';
+    await value.write({ [`src/${path}`]: 'owned\n' });
+    await run();
+    await writeFile(join(engine, path), 'deployed\n');
+    expect(await run({ [path]: 'deployed\n' })).toEqual(UNCHANGED);
+    expect((await run()).written).toEqual([path]);
+    expect(await read(engine, path)).toBe('owned\n');
+  });
+
+  it('takes over a path a deployment wrote when the checkout starts to own it', async () => {
+    const { value, project, engine, run } = await setup();
+    await run();
+    // A file a component created, one it wrote over upstream, and an owned deletion it wrote over.
+    const [CREATED, OVER] = ['browser/chip.mjs', MANIFEST];
+    const deployed = { [CREATED]: 'chip\n', [OVER]: 'over\n', [SERVICE]: 'service\n' };
+    for (const [path, text] of Object.entries(deployed)) await writeFile(join(engine, path), text);
+    await value.write({ [`src/${CREATED}`]: 'owned chip\n' });
+    await override(project, value.pristine, OVER);
+    await override(project, value.pristine, SERVICE, { delete: true });
+    expect(await run(deployed)).toEqual({ written: [CREATED], restored: [], removed: [SERVICE] });
+    expect(await read(engine, CREATED)).toBe('owned chip\n');
+    // Still upstream's bytes underneath: what the component wrote over them stays.
+    expect(await read(engine, OVER)).toBe('over\n');
+    await writeTree(engine, { [SERVICE]: 'service\n' });
+    expect(await run(deployed)).toEqual(UNCHANGED);
+    expect(await read(engine, SERVICE)).toBe('service\n');
+  });
+
+  it.each([
+    { what: 'a file', from: 'browser/Panel.js', to: 'browser/panel.js', content: 'panel\n' },
+    { what: 'an edited file', from: 'browser/Panel.js', to: 'browser/panel.js', content: 'new\n' },
+    {
+      what: 'a directory',
+      from: 'browser/Views/a.js',
+      to: 'browser/views/a.js',
+      content: 'panel\n',
+    },
+  ])('follows a rename of $what that changes only its case', async ({ from, to, content }) => {
+    const { value, engine, run } = await setup();
+    await value.write({ [`src/${from}`]: 'panel\n' });
+    await value.commit('before');
+    await run();
+    await git(value.root, ['rm', '-q', '-r', `src/${from}`]);
+    await value.write({ [`src/${to}`]: content });
+    await git(value.root, ['add', `src/${to}`]);
+    expect(await run()).toEqual({ written: [to], restored: [], removed: [from] });
+    expect(await read(engine, to)).toBe(content);
+    expect(await walkFiles(join(engine, 'browser'))).toContain(to.slice('browser/'.length));
+    expect(await run()).toEqual(UNCHANGED);
   });
 
   it('reads a file whose size and mtime match but which changed', async () => {

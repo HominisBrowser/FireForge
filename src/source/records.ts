@@ -12,6 +12,7 @@ import { posix } from 'node:path';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { foldCase } from '../kernel/text.js';
 
 /** The modes an owned file may have: regular or executable. */
 export type RegularMode = '100644' | '100755';
@@ -96,15 +97,6 @@ export function unownableReason(path: string): string | undefined {
     return `is named ${name}, which under the source root would configure git for the owned files instead of supplying an engine file`;
   }
   return RESERVED_ENGINE_PATHS.has(path) ? 'is written by FireForge' : undefined;
-}
-
-/**
- * A path folded as a case-insensitive file system compares it.
- *
- * @param path - Any path
- */
-export function foldCase(path: string): string {
-  return path.normalize('NFC').toLocaleLowerCase('en-US');
 }
 
 /**

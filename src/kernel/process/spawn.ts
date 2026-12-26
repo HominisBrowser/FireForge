@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * Running other programs. Every child goes through {@link run} (or
- * {@link runBytes}), so each one is known to the interrupt pipeline: a signal
- * is forwarded where the child would not get it by itself, and the process
- * does not exit while a child's teardown is still running.
+ * {@link runBytes} and {@link converse}), so each one is known to the
+ * interrupt pipeline: a signal is forwarded where the child would not get it
+ * by itself, and the process does not exit while a child's teardown is still
+ * running. Once a signal has arrived no child starts any more: nothing would
+ * stop it or wait for it.
  *
  * Arguments are an argv array, never a shell string.
  */
@@ -16,7 +18,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 import { errnoCode, ExitCode, FireForgeError, toError } from '../errors.js';
 import { verbose, warn } from '../log.js';
-import { onForceExit, onShutdown } from '../signals.js';
+import { interruptedError, isShuttingDown, onForceExit, onShutdown } from '../signals.js';
 import { lineSplitter, tailLines } from '../text.js';
 import { settlesWithin } from '../time.js';
 import { listProcesses } from './identity.js';
@@ -29,13 +31,17 @@ import {
 
 /**
  * Cap on each captured stream. Past it the capture is cut and marked, so a
- * runaway build cannot exhaust memory. Mirrors and callbacks still see everything.
+ * runaway build cannot exhaust memory. Callbacks still see everything.
  */
 const MAX_CAPTURE = 50 * 1024 * 1024;
 /** Default grace between SIGTERM and SIGKILL. */
 const DEFAULT_GRACE_MS = 1_500;
-/** How long after exit the output pipes get to close before they are abandoned. */
-const PIPE_DRAIN_MS = 1_000;
+/**
+ * How long after exit the output pipes get to close before they are abandoned: this many looks at
+ * them, this far apart. Work on the main thread can hold up for seconds what a pipe holds already,
+ * and a single timer would then run out before the pipe is read once.
+ */
+const PIPE_DRAIN = { looks: 20, everyMs: 50 };
 /** Upper bound on a caller's `afterExit`. */
 const AFTER_EXIT_LIMIT_MS = 5_000;
 
@@ -49,13 +55,9 @@ export interface RunOptions {
   /**
    * Where the child's output goes:
    *  - `capture` (default): collected into the result, shown nowhere.
-   *  - `tee`: collected, and written live to this process's stdout and stderr
-   *    (or to `mirror`). stdin is inherited.
    *  - `inherit`: the child owns the terminal; nothing is collected.
    */
-  output?: 'capture' | 'tee' | 'inherit';
-  /** Streams that receive the output as it arrives, replacing the `tee` defaults. */
-  mirror?: { stdout?: NodeJS.WritableStream; stderr?: NodeJS.WritableStream };
+  output?: 'capture' | 'inherit';
   /** Receives each complete output line (`\n`, `\r\n` or a lone `\r` ends one). */
   onLine?: (line: string, stream: 'stdout' | 'stderr') => void;
   /**
@@ -71,8 +73,19 @@ export interface RunOptions {
    * Run the child as the leader of its own process group, signal the whole
    * group, and after the leader exits terminate what remains of its tree.
    * For programs that fork helpers (mach, the browser). No effect on Windows.
+   *
+   * An interrupt reaches such a child as SIGTERM, since a detached leader does
+   * not get the terminal's Ctrl+C; so it does a child that owns the terminal.
+   * A captured child is only waited for.
    */
   processGroup?: boolean;
+  /**
+   * Whether what is left of the group once its leader has ended keeps the
+   * locks of this process, when this process was killed (default true). False
+   * for a program whose helpers never end by themselves and are ended by the
+   * next holder, such as a test harness.
+   */
+  helpersKeepLocks?: boolean;
   /** Called right after a process-group spawn with the authority over that tree. */
   onProcessGroup?: (owner: ProcessOwnership) => void;
   /**
@@ -80,12 +93,6 @@ export interface RunOptions {
    * and before `run` settles, so an interrupt waits for it too.
    */
   afterExit?: () => Promise<void>;
-  /**
-   * Forward SIGINT and SIGTERM to the child as SIGTERM. Default: yes for a
-   * process group (a detached leader does not get the terminal's Ctrl+C) and
-   * for `tee` and `inherit`, no for `capture`.
-   */
-  forwardSignals?: boolean;
 }
 
 /** How a child ended. A non-zero exit is a result, not an exception. */
@@ -101,7 +108,7 @@ export interface RunResult {
   truncated: boolean;
   /** True when the deadline passed and the child was terminated for it. */
   timedOut: boolean;
-  /** How many processes of its tree outlived the program and were terminated. */
+  /** How many processes of its tree outlived a program that ended by itself, and were terminated. */
   outlived: number;
 }
 
@@ -127,11 +134,7 @@ interface Capture {
   truncated: () => boolean;
 }
 
-function capture(
-  stream: 'stdout' | 'stderr',
-  mirror: NodeJS.WritableStream | undefined,
-  onLine: RunOptions['onLine']
-): Capture {
+function capture(stream: 'stdout' | 'stderr', onLine: RunOptions['onLine']): Capture {
   // One decoder per stream keeps a multibyte character split across chunks intact.
   const decoder = new StringDecoder('utf8');
   const lines =
@@ -145,7 +148,6 @@ function capture(
   let cut = false;
   const accept = (text: string): void => {
     if (text.length === 0) return;
-    mirror?.write(text);
     lines?.push(text);
     if (cut) return;
     const room = MAX_CAPTURE - length;
@@ -217,8 +219,11 @@ function track(child: Omit<TrackedChild, 'closed'>): () => void {
 
 /** Told about the lifetime of every process group this process starts. */
 export interface ProcessGroupListener {
-  /** The group has just been created. Called synchronously; must not throw. */
-  started(pgid: number): void;
+  /**
+   * The group has just been created. `helpersKeepLocks` is the option it was
+   * started with. Called synchronously; must not throw.
+   */
+  started(pgid: number, helpersKeepLocks: boolean): void;
   /** The group's teardown established that it is gone. Called synchronously; must not throw. */
   ended(pgid: number): void;
 }
@@ -239,7 +244,8 @@ export function onProcessGroup(listener: ProcessGroupListener): void {
 function reportTeardown(teardown: ProcessTeardown | undefined): void {
   if (teardown === undefined) return;
   if (teardown.signalled.length > 0) {
-    warn(
+    const say = teardown.ended ? verbose : warn;
+    say(
       `${teardown.signalled.length} process(es) outlived their command and were terminated: ` +
         `PID ${teardown.signalled.map((entry) => entry.pid).join(', ')}.`
     );
@@ -265,7 +271,7 @@ interface Outcome {
   signal: NodeJS.Signals | null;
   /** The output pipes were given up on: a background process still held them. */
   abandoned: boolean;
-  /** Processes of the tree that outlived the child and were terminated. */
+  /** See {@link RunResult}. */
   outlived: number;
 }
 
@@ -320,7 +326,10 @@ async function follow(
   if (owner !== undefined && teardown?.uncertain === undefined && !teardown?.stillAlive.length) {
     for (const listener of groupListeners) listener.ended(owner.pid);
   }
-  const abandoned = !(await settlesWithin(closed, PIPE_DRAIN_MS));
+  let abandoned = true;
+  for (let look = 0; abandoned && look < PIPE_DRAIN.looks; look += 1) {
+    abandoned = !(await settlesWithin(closed, PIPE_DRAIN.everyMs));
+  }
   if (abandoned) {
     child.stdout?.destroy();
     child.stderr?.destroy();
@@ -342,8 +351,11 @@ async function follow(
   }
   reportTeardown(teardown);
   if (failure !== undefined) throw failure;
-  const outlived = (teardown?.signalled.length ?? 0) - (teardown?.stillAlive.length ?? 0);
-  return { ...exit, abandoned, outlived: Math.max(0, outlived) };
+  const outlived =
+    teardown === undefined || teardown.ended
+      ? 0
+      : Math.max(0, teardown.signalled.length - teardown.stillAlive.length);
+  return { ...exit, abandoned, outlived };
 }
 
 function spawnFailure(command: string, error: unknown): Error {
@@ -378,6 +390,13 @@ function timeoutError(
   );
 }
 
+/** Refuses to start a child once an interrupt is being handled. */
+function refuseDuringShutdown(command: string): void {
+  if (isShuttingDown()) {
+    throw interruptedError(`${command} was not started: the command was interrupted.`);
+  }
+}
+
 interface Started {
   child: ChildProcess;
   owner: ProcessOwnership | undefined;
@@ -390,6 +409,7 @@ interface Started {
 
 /** Spawns the child and wires it up, before any of its events can fire. */
 function start(command: string, args: readonly string[], options: RunOptions): Started {
+  refuseDuringShutdown(command);
   const output = options.output ?? 'capture';
   const useGroup = options.processGroup === true && process.platform !== 'win32';
   const graceMs = options.graceMs ?? DEFAULT_GRACE_MS;
@@ -408,13 +428,12 @@ function start(command: string, args: readonly string[], options: RunOptions): S
     else signalChild(child, value);
   };
   const untrack = track({
-    forward: options.forwardSignals ?? (useGroup || output !== 'capture'),
+    forward: useGroup || output === 'inherit',
     graceMs,
     signal,
   });
-  const live = output === 'tee' ? { stdout: process.stdout, stderr: process.stderr } : undefined;
-  const out = capture('stdout', options.mirror?.stdout ?? live?.stdout, options.onLine);
-  const err = capture('stderr', options.mirror?.stderr ?? live?.stderr, options.onLine);
+  const out = capture('stdout', options.onLine);
+  const err = capture('stderr', options.onLine);
   child.stdout?.on('data', out.write);
   child.stderr?.on('data', err.write);
   if (options.input !== undefined) {
@@ -424,7 +443,9 @@ function start(command: string, args: readonly string[], options: RunOptions): S
     child.stdin?.end(options.input);
   }
   if (owner !== undefined) {
-    for (const listener of groupListeners) listener.started(owner.pid);
+    for (const listener of groupListeners) {
+      listener.started(owner.pid, options.helpersKeepLocks !== false);
+    }
     options.onProcessGroup?.(owner);
   }
   return { child, owner, signal, graceMs, out, err, untrack };
@@ -462,8 +483,8 @@ function armDeadline(
  * @param command - The executable (looked up on PATH)
  * @param args - Its arguments
  * @param options - See {@link RunOptions}
- * @returns How it ended. A non-zero exit resolves; only a failed spawn or an
- *   expired deadline rejects
+ * @returns How it ended. A non-zero exit resolves; only a failed spawn, an
+ *   expired deadline or an interrupt that came before the start rejects
  */
 export async function run(
   command: string,
@@ -521,6 +542,7 @@ export async function runBytes(
   args: readonly string[],
   options: Pick<RunOptions, 'cwd' | 'env' | 'input'> = {}
 ): Promise<{ exitCode: number; stdout: Buffer; stderr: string }> {
+  refuseDuringShutdown(command);
   const child = spawn(command, [...args], {
     cwd: options.cwd,
     env: childEnv(options.env),
@@ -579,6 +601,58 @@ export async function runBytes(
   } finally {
     untrack();
   }
+}
+
+/** A child that is talked to over its pipes until it is killed. */
+export interface Conversation {
+  /** Writes to the child's stdin. A child that has ended reads nothing more, and says so by {@link ended}. */
+  send(data: string): void;
+  /** How the child ended, with what it wrote to stderr. Never rejects: a failed start is exit code 127. */
+  readonly ended: Promise<{ exitCode: number; stderr: string }>;
+  /** Kills the child and waits until it is gone: for a program that has nothing to put away. */
+  kill(): Promise<void>;
+}
+
+/**
+ * Starts a program that answers requests over its pipes. The caller kills it
+ * in the end; an interrupt ends it as well.
+ *
+ * @param command - The executable
+ * @param args - Its arguments
+ * @param onOutput - Receives stdout as it arrives
+ */
+export function converse(
+  command: string,
+  args: readonly string[],
+  onOutput: (chunk: Buffer) => void
+): Conversation {
+  refuseDuringShutdown(command);
+  const child = spawn(command, [...args], { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+  const signal = (value: NodeJS.Signals): boolean => signalChild(child, value);
+  const untrack = track({ forward: true, graceMs: DEFAULT_GRACE_MS, signal });
+  const err = capture('stderr', undefined);
+  child.stdout.on('data', onOutput);
+  child.stderr.on('data', err.write);
+  child.stdin.on('error', () => undefined);
+  const ended = follow(child, undefined, { graceMs: DEFAULT_GRACE_MS, afterExit: undefined })
+    .then(
+      (exit) => {
+        err.end();
+        return { exitCode: exitCodeOf(exit.code, exit.signal), stderr: err.text() };
+      },
+      (error: unknown) => ({ exitCode: 127, stderr: spawnFailure(command, error).message })
+    )
+    .finally(untrack);
+  return {
+    send: (data) => {
+      child.stdin.write(data);
+    },
+    ended,
+    kill: async () => {
+      signal('SIGKILL');
+      await ended;
+    },
+  };
 }
 
 /**

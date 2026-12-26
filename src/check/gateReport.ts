@@ -15,6 +15,7 @@ import type { EntryState } from './gateLanes.js';
 import { renderReached } from './gateTurn.js';
 import { renderDisturbed } from './hostWatch.js';
 import { renderLoad } from './load.js';
+import { notCaught } from './proofs.js';
 import { DEEP_REF, type GateEntry, VERIFIED_REF } from './record.js';
 
 /**
@@ -82,42 +83,23 @@ export function redFailure(red: readonly string[]): FireForgeError {
   );
 }
 
-/** Why a control is owed a run when its last run did not catch the mutation. */
-const FAILED: ReadonlySet<OwedControl['reason']> = new Set(['missed', 'wrong-red', 'not-caught']);
-
 /**
- * The lines that say which declared controls are owed a run and why.
+ * The lines that say how many declared controls are owed a run, and which of
+ * them their last run did not catch.
  *
  * @param owed - From the report or the status
  */
 export function renderOwed(owed: readonly OwedControl[]): string[] {
-  // Those the deep run runs are many and share their reasons: one line counts them, and --json lists them.
-  const named = owed.filter((entry) => entry.deferred !== true);
-  const deferred = owed.length - named.length;
-  // One that failed is a defect to look at, not only a run to catch up on.
-  const failed = owed.filter((entry) => entry.deferred === true && FAILED.has(entry.reason));
-  const allDeep = named.every((entry) => entry.deep === true);
-  const runHint = allDeep
-    ? 'Run them with: fireforge gate --deep (or fireforge gate --lane control:owed --deep for feedback)'
-    : 'Run them with: fireforge gate --lane control:owed';
+  if (owed.length === 0) return [];
+  // They are many and share their reasons: one line counts them, and --json lists each.
+  const failed = owed.filter(notCaught);
   return [
-    ...(named.length === 0
+    `${owed.length} negative control(s) are owed a run: "fireforge gate --deep" runs them, "fireforge gate --lane control:owed" as feedback, and "fireforge gate status --json" lists each.`,
+    ...(failed.length === 0
       ? []
       : [
-          `Controls owed a run (${named.length}):`,
-          ...named.map((entry) => `  control:${entry.id}  ${entry.reason}: ${entry.detail}`),
-          runHint,
-        ]),
-    ...(deferred === 0
-      ? []
-      : [
-          `${deferred} more control(s) are owed a run for a change that does not affect them directly; a landing gate leaves them to the deep run: fireforge gate --deep`,
-          ...(failed.length === 0
-            ? []
-            : [
-                `Of these, the last run of ${failed.length} did not catch the mutation:`,
-                ...failed.map((entry) => `  control:${entry.id}  ${entry.reason}: ${entry.detail}`),
-              ]),
+          `The last run of ${failed.length} of them did not catch the mutation:`,
+          ...failed.map((entry) => `  control:${entry.id}  ${entry.reason}: ${entry.detail}`),
         ]),
   ];
 }
@@ -128,11 +110,10 @@ export function renderOwed(owed: readonly OwedControl[]): string[] {
  * @param owed - From the report or the status
  */
 export function owedJson(owed: readonly OwedControl[]): JsonObject[] {
-  return owed.map(({ id, reason, detail, inputCount, inputs, deferred }) => ({
+  return owed.map(({ id, reason, detail, inputCount, inputs }) => ({
     id,
     reason,
     detail,
-    deferred: deferred === true,
     ...(inputCount === undefined ? {} : { inputCount }),
     ...(inputs === undefined ? {} : { inputs: inputs.map((input) => ({ ...input })) }),
   }));
@@ -184,15 +165,10 @@ const skippedControls = (entries: readonly GateEntry[]): GateEntry[] =>
 
 /** The declared entries a gate left out: they ran nothing and count for nothing, so they follow what ran. */
 function renderLeftOut(report: GateReport, width: number): string[] {
-  const shown = report.notRun.filter((entry) => entry.state !== 'deferred');
-  const deferred = report.notRun.length - shown.length;
-  const wide = Math.max(width, ...shown.map((entry) => entry.id.length));
-  return [
-    ...shown.map((entry) => `${entry.id.padEnd(wide)}  ${entry.state.padEnd(8)}  ${entry.why}`),
-    ...(deferred === 0
-      ? []
-      : [`${deferred} control(s) deferred: the change does not affect them directly`]),
-  ];
+  const wide = Math.max(width, ...report.notRun.map((entry) => entry.id.length));
+  return report.notRun.map(
+    (entry) => `${entry.id.padEnd(wide)}  ${entry.state.padEnd(8)}  ${entry.why}`
+  );
 }
 
 /** What a gate that ran the deep entries says about them, and about the deep ref once it is verified. */
@@ -346,10 +322,12 @@ export function renderGate(report: GateReport, budgetMinutes?: number): string[]
     lines.push(`Gate passed for ${short}. It is verified once a person has recorded:`);
     for (const id of report.pending)
       lines.push(`  fireforge gate accept ${id} --note "<what you saw>"`);
-    lines.push('Then run "fireforge gate" again; the recorded pass stands and nothing is re-run.');
+    lines.push(
+      `Then run "fireforge gate${report.deep.ran ? ' --deep' : ''}" again; the recorded pass stands and nothing is re-run.`
+    );
   } else if (report.outcome === 'feedback') {
     lines.push(
-      `${report.pass ? 'Passed' : 'Failed'}. A subset ran on the working tree; nothing was recorded.`
+      `${report.pass ? 'Passed' : 'Failed'}. A subset ran on the working tree, which verifies no commit.`
     );
   } else if (
     report.entries.every((entry) => entry.status !== 'fail' || entry.blocked !== undefined)
@@ -396,16 +374,13 @@ export function gateVerdict(
 ): Record<string, string | number | undefined> {
   const red = report.entries.filter((entry) => entry.status === 'fail');
   const blocked = red.filter((entry) => entry.blocked !== undefined);
-  // A report that only could not run says why it stopped; a red entry is the gate failing.
-  const reason =
-    failure !== undefined && blocked.length === red.length ? failure.code : 'gate-failed';
   const carried = report.entries.filter((entry) => entry.carried !== undefined).length;
   return {
     result: report.outcome,
     ...(report.pass
       ? {}
       : {
-          reason,
+          reason: failure?.code,
           failed: red.map((entry) => entry.id).join(','),
           blocked: blocked.length === 0 ? undefined : blocked.map((entry) => entry.id).join(','),
         }),
@@ -418,15 +393,13 @@ export function gateVerdict(
     ),
     carried: carried === 0 ? undefined : carried,
     rerun: named(picked(report, (entry) => entry.rerun !== undefined)),
+    flaky: report.entries.flatMap((entry) => entry.flaky ?? []).join(',') || undefined,
     accept: report.pending.length === 0 ? undefined : report.pending.join(','),
     'ref-moved': report.refMoved?.ref,
     'controls-skipped': skippedControls(report.entries).length || undefined,
     ...leftOutFields(report),
     ...scenesChanged(report),
-    'controls-owed': named(
-      report.owed.filter((entry) => entry.deferred !== true).map((entry) => entry.id)
-    ),
-    'controls-deferred': report.owed.filter((entry) => entry.deferred === true).length || undefined,
+    'controls-owed': named(report.owed.map((entry) => entry.id)),
     'duration-ms': budgetMinutes === undefined ? undefined : report.durationMs,
   };
 }
@@ -449,11 +422,11 @@ function leftOutFields(report: GateReport): Record<string, string | number | und
  * The lines that say which lanes a gate of HEAD would run.
  *
  * @param lanes - From the status
- * @param relation - How HEAD relates to the verified commit: a verified HEAD has no gate to run
+ * @param relation - How HEAD relates to the verified commit: a gate of a verified HEAD runs only what was red since
  */
 export function renderLanes(lanes: readonly EntryState[], relation: string): string[] {
-  if (lanes.length === 0 || relation === 'verified') return [];
   const owed = lanes.filter((entry) => entry.state === 'owed');
+  if (lanes.length === 0 || (relation === 'verified' && owed.length === 0)) return [];
   const stood = lanes.filter((entry) => entry.state === 'stood').length;
   return [
     `A gate of HEAD runs ${owed.length} of ${lanes.length} lane(s)${owed.length === 0 ? '' : `: ${owed.map((entry) => entry.id).join(', ')}`}` +
@@ -474,7 +447,7 @@ export function renderLanes(lanes: readonly EntryState[], relation: string): str
  */
 export function renderDeep(deep: DeepStatus): string[] {
   if (deep.error !== undefined) {
-    return [`Where the deep run stands could not be read: ${deep.error}`];
+    return [`Where the deep run stands could not be read, so one is owed: ${deep.error}`];
   }
   if (!deep.scheduled && deep.commit === null && deep.entries.length === 0) return [];
   const short = (deep.commit ?? '').slice(0, 12);

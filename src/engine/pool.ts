@@ -1,39 +1,35 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * The host workspace pool: `workspaces/<name>/` holds `engine/` (a checkout
- * of a pin's pristine commit, with its object directory inside),
- * `workspace.json`, and whatever else modules record about that engine's
- * content (what was materialized and deployed into it, their journals, test
- * runs). A command leases one workspace for its duration; the lease is a
- * lock under the host's `locks/`, so a command that dies gives its workspace
- * back by dying.
+ * The host's workspace pool. `workspaces/<name>/` holds `engine/`, `workspace.json` and what other
+ * modules record about that engine. How a command comes by a workspace is `poolLease.ts`.
  *
- * Everything in a workspace directory describes its engine. A repair keeps
- * only the engine (reset), the release build and the identity and build
- * sections of `workspace.json` ({@link resetWorkspaceState}). A clone copies
- * all of it but what is built: an object directory belongs to the path it
- * was configured at (`objdir.ts`), so the clone starts unbuilt.
+ * A lease is a lock under the host's `locks/`, so a command that dies gives its workspace back by
+ * dying. A clone takes everything but the builds, because an object directory belongs to its path
+ * (`objdir.ts`), and it is refused while the source holds an unfinished change. A static workspace
+ * is never built.
  *
- * A static workspace is one that is never built: commands that only read the
- * source work in it, so they leave the built ones to the commands that need
- * a build. How a command comes by a workspace is `poolLease.ts`.
- *
- * Every checkout on the host reads the pool, each with the FireForge it
- * pins. A workspace whose record this FireForge cannot read (a later version
- * wrote a key this one does not know, or the file is damaged) is left out of
- * every listing a command chooses from: it is never leased, cloned or
- * counted, and is reported beside the others ({@link readPool}).
- * One such record never fails a command that did not name it.
+ * Checkouts with different FireForge versions share the pool. A workspace whose record cannot be
+ * read is never leased, cloned or counted. It is reported beside the others ({@link readPool}) and
+ * fails no command that did not name it.
  */
 import { dirname, join, sep } from 'node:path';
 
+import { CAPTURE_DIRECTORY } from '../git/capture.js';
 import { gitResult } from '../git/run.js';
-import { cleanPaths, reset } from '../git/status.js';
+import { cleanWorktree, reset } from '../git/status.js';
 import { diskReader, GIB, gib } from '../kernel/disk.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { cloneTree, exists, listDir, move, remove, tempPathFor } from '../kernel/fs.js';
+import {
+  cloneTree,
+  exists,
+  listDir,
+  move,
+  remove,
+  removeAbandoned,
+  tempPathFor,
+} from '../kernel/fs.js';
 import { recoverJournal } from '../kernel/journal.js';
-import { isRecord, readJsonIfExists, writeJson } from '../kernel/json.js';
+import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import {
   type HeldLock,
   type LockHolder,
@@ -361,7 +357,7 @@ export function unreadableError(unreadable: readonly UnreadableWorkspace[]): Fir
       ? `This FireForge cannot read the record of workspace ${names}: ${first?.reason ?? ''}`
       : `This FireForge cannot read the records of the workspaces ${names}: ${first?.reason ?? ''}`,
     'Another FireForge version probably wrote it: every checkout on this host should use the same FireForge version. ' +
-      '"fireforge workspace remove <name>" deletes such a workspace with its build; "fireforge workspace repair <name>" keeps the build and drops what this version cannot read.'
+      '"fireforge workspace remove <name>" deletes such a workspace with its build.'
   );
 }
 
@@ -576,6 +572,8 @@ export async function createWorkspace(
   const at = place(host, name);
   const key = pinKey(options.pin);
   if (await exists(at.dir)) throw poolError('workspace-exists', `Workspace "${name}" exists`);
+  // First, since what a killed command left behind can be a whole build.
+  await removeAbandoned(host.workspaces);
   if (options.static !== true) await requireCapacity(host, key, options);
   const kind = {
     ...(options.static === true ? { static: true } : {}),
@@ -587,10 +585,13 @@ export async function createWorkspace(
     if (options.from === undefined) {
       const pristine = await findPristine(host, options.pin);
       if (pristine === undefined) {
-        throw poolError(
+        throw new FireForgeError(
           'pristine-missing',
           `This host has no pristine source for ${key}`,
-          'Run "fireforge download" in the project first.'
+          {
+            exitCode: ExitCode.DOWNLOAD_ERROR,
+            hint: 'Run "fireforge download" in the project first.',
+          }
         );
       }
       await checkoutPristine(pristine, join(staging, 'engine'));
@@ -623,17 +624,13 @@ async function cloneEntries(source: string, target: string, except: string): Pro
   }
 }
 
-/** Rewrites a workspace's state document with only the sections `keep` accepts, and `replaced` in place of what it held for them. */
-async function keepSections(
-  statePath: string,
-  keep: (section: string) => boolean,
-  replaced: Readonly<Record<string, unknown>> = {}
-): Promise<void> {
+/** Rewrites a workspace's state document with only the sections `keep` accepts. */
+async function keepSections(statePath: string, keep: (section: string) => boolean): Promise<void> {
   const document = (await readJsonIfExists(statePath, s.record(s.unknown()))) ?? {};
-  await writeJson(statePath, {
-    ...Object.fromEntries(Object.entries(document).filter(([key]) => keep(key))),
-    ...replaced,
-  });
+  await writeJson(
+    statePath,
+    Object.fromEntries(Object.entries(document).filter(([key]) => keep(key)))
+  );
 }
 
 /**
@@ -685,6 +682,8 @@ async function cloneWorkspace(
       (section) => !BUILD_SECTIONS.includes(section)
     );
     await remove(join(engineDir, '.git', 'index.lock'));
+    // What captures keep goes by inodes, and is hundreds of megabytes.
+    await remove(join(engineDir, '.git', CAPTURE_DIRECTORY));
     // Every file is a new inode, so git would re-read each one on every
     // status until the index knows them. Exit 1 only reports real changes.
     await gitResult(['update-index', '-q', '--refresh'], { cwd: engineDir });
@@ -753,6 +752,7 @@ export async function removeWorkspace(
     const doomed = tempPathFor(workspace.dir);
     await move(workspace.dir, doomed);
     await remove(doomed);
+    await removeAbandoned(host.workspaces);
   } finally {
     await lease.release();
   }
@@ -791,94 +791,26 @@ export async function removeWorkspacesFor(
   return { removed, busy };
 }
 
-/** The keys of a workspace record a workspace can be without. */
-const OPTIONAL_KEYS = ['clonedFrom', 'static', 'for', 'lessee'] as const;
-
-/**
- * What this FireForge keeps of a workspace record it cannot read as a whole:
- * the Firefox and the pristine commit, without which nothing can be done
- * with the engine, and every other key it knows whose value it accepts.
- *
- * @returns The record, and the keys left out; undefined when the file or the
- *   two keys cannot be read
- */
-async function salvageRecord(
-  at: Place
-): Promise<{ record: WorkspaceRecord; dropped: string[] } | undefined> {
-  let document: Record<string, unknown> | undefined;
-  try {
-    document = await readJsonIfExists(at.paths.state, s.record(s.unknown()));
-  } catch {
-    return undefined;
-  }
-  const raw = document?.[workspaceRecord.key];
-  if (!isRecord(raw)) return undefined;
-  const core = workspaceRecord.schema.validate({
-    pin: raw['pin'],
-    commit: raw['commit'],
-    createdAt: typeof raw['createdAt'] === 'string' ? raw['createdAt'] : new Date().toISOString(),
-  });
-  if (!core.ok) return undefined;
-  let record = core.value;
-  for (const key of OPTIONAL_KEYS) {
-    if (raw[key] === undefined) continue;
-    const next = workspaceRecord.schema.validate({ ...record, [key]: raw[key] });
-    if (next.ok) record = next.value;
-  }
-  const kept: Record<string, unknown> = record;
-  return { record, dropped: Object.keys(raw).filter((key) => !Object.hasOwn(kept, key)) };
-}
-
 /**
  * Puts a workspace's engine back to the pristine commit: every tracked file
  * restored, every untracked source file removed. The object directory and
  * the build record stay; what other modules recorded about the engine's
  * content is dropped, so the next lease materializes the source afresh.
  *
- * A workspace whose record this FireForge cannot read is repaired into one
- * it can: the record keeps the Firefox, the pristine commit and the keys this
- * version knows, and loses the rest, and a build record this version cannot
- * read goes too, so the next build of the workspace is a full one. Whatever
- * a later FireForge meant by a key that was dropped no longer holds for the
- * workspace.
- *
  * @param host - The host locations
  * @param name - The workspace
- * @returns The keys of the workspace's record that were dropped, and whether its build record was
  * @throws `invalid-argument` for a bad name; `workspace-not-found`; `workspace-busy` while a command leases it;
- *   `workspace-unreadable` when the record does not even say which Firefox
- *   commit the engine holds
+ *   `workspace-unreadable` when this FireForge cannot read its record
  */
-export async function repairWorkspace(
-  host: HostPaths,
-  name: string
-): Promise<{ dropped: string[]; buildDropped: boolean }> {
+export async function repairWorkspace(host: HostPaths, name: string): Promise<void> {
   const at = place(host, name);
   const lease = await holdFree(host, name, 'workspace repair');
   try {
-    const found = await inspectWorkspace(host, name);
-    if (found === undefined) throw notFound(name, await listWorkspaces(host));
-    const salvaged = isUnreadable(found) ? await salvageRecord(at) : undefined;
-    if (isUnreadable(found) && salvaged === undefined) {
-      throw poolError(
-        'workspace-unreadable',
-        `The record of workspace "${name}" does not say which Firefox commit its engine holds, so it cannot be repaired: ${found.reason}`,
-        `Remove it with "fireforge workspace remove ${name}".`
-      );
-    }
-    const commit = isUnreadable(found) ? (salvaged?.record.commit ?? '') : found.commit;
+    const { commit } = await requireWorkspace(host, name);
     await remove(join(at.engineDir, '.git', 'index.lock'));
-    await reset(at.engineDir, commit, 'hard');
-    await cleanPaths(at.engineDir);
-    let buildUnreadable = false;
-    await readBuildBaseline(at, () => {
-      buildUnreadable = true;
-    });
-    await resetWorkspaceState(at, {
-      ...(salvaged === undefined ? {} : { record: salvaged.record }),
-      dropBuild: buildUnreadable,
-    });
-    return { dropped: salvaged?.dropped ?? [], buildDropped: buildUnreadable };
+    await reset(at.engineDir, commit);
+    await cleanWorktree(at.engineDir);
+    await resetWorkspaceState(at);
   } finally {
     await lease.release();
   }
@@ -889,21 +821,11 @@ export async function repairWorkspace(
  * engine just put back to pristine: every entry of the workspace directory
  * but the engine and the release build goes (ledgers, deployment records,
  * their journals, test runs), and `workspace.json` keeps only the
- * workspace's identity and its build baseline. A `record` replaces the
- * identity the document holds, and `dropBuild` leaves the baseline out.
+ * workspace's identity and its build baseline.
  */
-async function resetWorkspaceState(
-  at: Place,
-  change: { record?: WorkspaceRecord; dropBuild?: boolean } = {}
-): Promise<void> {
+async function resetWorkspaceState(at: Place): Promise<void> {
   for (const entry of await listDir(at.dir)) {
     if (!KEPT_ENTRIES.has(entry.name)) await remove(join(at.dir, entry.name));
   }
-  await keepSections(
-    at.paths.state,
-    (section) =>
-      KEPT_ON_REPAIR.includes(section) &&
-      !(change.dropBuild === true && BUILD_SECTIONS.includes(section)),
-    change.record === undefined ? {} : { [workspaceRecord.key]: change.record }
-  );
+  await keepSections(at.paths.state, (section) => KEPT_ON_REPAIR.includes(section));
 }

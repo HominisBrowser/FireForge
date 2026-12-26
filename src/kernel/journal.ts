@@ -1,53 +1,35 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Transactions over files: change several paths and end up, whatever happens,
- * with either all of the old state or all of the new.
+ * Transactions over files: change several paths and end with all of the old state or all of the
+ * new.
  *
- * A transaction keeps an undo journal: one append-only file holding, for
- * every path about to change, what was there before, and beside it a
- * directory (`<journal>.d`) holding the before-images of files as copies
- * (copy-on-write clones where the filesystem has them), so a large file costs
- * neither memory nor a second copy of its bytes. A record and its copies
- * reach stable storage before the path is touched. Then:
+ * The journal records what was at each path, with copies of the files in `<journal>.d`, and reaches
+ * stable storage before the path is touched. Deleting the journal is the commit. An error or a
+ * signal puts the old state back; after a crash the next transaction on the same journal path, or
+ * {@link recoverJournal}, does.
  *
- *  - the body returns: every path it changed is flushed to stable storage,
- *    then the journal is deleted. That deletion is the commit.
- *  - the body throws: the before-images are put back, and the error rethrown.
- *  - SIGINT or SIGTERM: no further change starts, and the interrupt pipeline
- *    rolls back the same way, after children have stopped.
- *  - the process dies outright: the journal stays on disk, and the next
- *    transaction on the same journal path (or {@link recoverJournal}, which
- *    `fireforge doctor --recover` runs) puts the before-images back first.
- *
- * Recovery refuses to overwrite a file somebody edited after the crash. That
- * needs the content the file was left with. `write` and `remove` know it
- * before they act, and record it first. `change` runs code that decides the
- * result, so it records the content each listed file ends with once `mutate`
- * has returned; a listed directory is not hashed (the files under it carry
- * their before-images, and an edit to one of them is not noticed). Between
- * the start of a `change` and that record the result of the path is unknown:
- * the journal marks the path unsettled, and a crash in that window is
- * recovered by restoring the before-image, because there is no content to
- * compare against and refusing would block recovery for good. An edit made to
- * such a path between the crash and the recovery is overwritten.
- *
- * One journal path serves one transaction at a time; the caller holds
- * whatever lock makes that true. Paths are absolute.
+ * Recovery refuses to overwrite a file edited after the crash. The one exception is a crash inside
+ * a `change`, whose result is not known yet: its before-image is restored whatever the file holds.
+ * Paths are absolute. One journal path serves one transaction at a time, and the caller holds the
+ * lock that makes that true.
  */
+import { constants as fsConstants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
-import { chmod, mkdir, open, readlink, rm, rmdir } from 'node:fs/promises';
+import { chmod, copyFile as copyFileRaw, mkdir, open, readlink, rm, rmdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 
 import { errnoCode, FireForgeError, invariant, toError } from './errors.js';
 import {
   copyFile,
+  type FileWrite,
   listDir,
   pathInfo,
   readTextIfExists,
   remove,
   syncToDisk,
+  tempTargetOf,
   walkFiles,
-  writeFile,
+  writeFiles,
   writeLink,
 } from './fs.js';
 import { hash, hashFile } from './hash.js';
@@ -55,7 +37,7 @@ import { parseJson } from './json.js';
 import { verbose, warn } from './log.js';
 import { ownIdentity, processHasExited } from './process/identity.js';
 import { type Infer, s } from './schema.js';
-import { isShuttingDown, onShutdown } from './signals.js';
+import { interruptedError, isShuttingDown, onShutdown } from './signals.js';
 
 /** What a transaction body may do. Every method takes absolute paths. */
 export interface Transaction {
@@ -67,6 +49,13 @@ export interface Transaction {
    * @param options - `mode` sets the permission bits; default keeps the replaced file's
    */
   write(path: string, content: string | Uint8Array, options?: { mode?: number }): Promise<void>;
+  /**
+   * As {@link write} for several files, recorded together: every before-image
+   * and every expected content reach stable storage in one go, before the
+   * first file is touched, so the files share the flushes that each of them
+   * written alone has to itself.
+   */
+  writeFiles(files: readonly FileWrite[]): Promise<void>;
   /** Removes a file, symlink or whole directory tree. Absence is not an error. */
   remove(path: string): Promise<void>;
   /**
@@ -76,6 +65,11 @@ export interface Transaction {
    * the paths that change, not a large tree around them. A file `mutate`
    * adds inside a listed directory is not removed by a rollback unless it is
    * listed too.
+   *
+   * What a path holds afterwards is recorded only once `mutate` has returned.
+   * A crash before that is recovered by restoring the before-images, so an
+   * edit made to such a path between the crash and the recovery is lost. A
+   * listed directory is never compared at all.
    */
   change(paths: readonly string[], mutate: () => Promise<void>): Promise<void>;
 }
@@ -90,13 +84,14 @@ const Image = s.union(
   s.object({ kind: s.literal('symlink'), target: s.string() }),
   s.object({ kind: s.literal('directory'), mode: s.int() })
 );
+type Image = Infer<typeof Image>;
 
 /**
- * One journal line. `save` is a before-image. `mkdir` is a directory the
+ * One note of the journal. `save` is a before-image. `mkdir` is a directory the
  * transaction created on the way to a path, removed on undo if empty.
- * `expect` is the content hash a path has once its change is complete (null
- * for removed), which lets recovery notice a later edit. `unsettled` voids
- * the `expect` of a path while an external mutation is changing it.
+ * `expect` is what stands at a path once its change is complete (see
+ * {@link identityOf}), which lets recovery notice a later edit. `unsettled`
+ * voids the `expect` of a path while an external mutation is changing it.
  */
 const Entry = s.union(
   s.object({ op: s.literal('save'), path: s.string(), before: Image }),
@@ -109,6 +104,12 @@ const Entry = s.union(
   s.object({ op: s.literal('unsettled'), path: s.string() })
 );
 type Entry = Infer<typeof Entry>;
+
+/**
+ * One journal line: all notes of one step, so that a line the crash cut off
+ * leaves none of them. A step whose notes have a line each is read as well.
+ */
+const Line = s.union(s.array(Entry), Entry);
 
 /** The first journal line: who is making the change. */
 const Header = s.object({
@@ -152,6 +153,22 @@ class Touched {
   flush(): Promise<void> {
     return syncToDisk(this.files, this.directories);
   }
+}
+
+/**
+ * What tells one image from another: a file's hash, a link's target, null
+ * for nothing. A directory is told by its kind alone.
+ */
+function identityOfImage(image: Image): string | null {
+  if (image?.kind === 'file') return image.hash;
+  return image?.kind === 'symlink' ? `symlink:${image.target}` : (image?.kind ?? null);
+}
+
+/** What stands at a path now, as {@link identityOfImage} tells it of an image. */
+async function identityOf(path: string): Promise<string | null> {
+  const kind = (await pathInfo(path))?.kind;
+  if (kind === 'file') return hashFile(path);
+  return kind === 'symlink' ? `symlink:${await readlink(path)}` : (kind ?? null);
 }
 
 /** The before-image of a path, and of everything under it when it is a directory. */
@@ -294,21 +311,27 @@ class Journal implements Transaction {
     content: string | Uint8Array,
     options: { mode?: number } = {}
   ): Promise<void> {
-    return this.step([path], hash(content), async () => {
-      await writeFile(path, content, { ...options, durable: false });
-      this.touched.add(path);
+    return this.writeFiles([{ path, content, ...options }]);
+  }
+
+  writeFiles(files: readonly FileWrite[]): Promise<void> {
+    const results = files.map((file) => ({ path: file.path, result: hash(file.content) }));
+    return this.step(results, async () => {
+      await writeFiles(files);
+      for (const { path } of files) this.touched.directories.add(dirname(path));
     });
   }
 
   remove(path: string): Promise<void> {
-    return this.step([path], null, async () => {
+    return this.step([{ path, result: null }], async () => {
       await remove(path);
       this.touched.directories.add(dirname(path));
     });
   }
 
   change(paths: readonly string[], mutate: () => Promise<void>): Promise<void> {
-    return this.step(paths, undefined, async () => {
+    const unknown = paths.map((path) => ({ path, result: undefined }));
+    return this.step(unknown, async () => {
       await mutate();
       for (const path of paths) await this.touched.addTree(path);
       const outcomes = await this.outcomes(paths);
@@ -371,7 +394,7 @@ class Journal implements Transaction {
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.tail.then(() => {
       if (this.state !== 'open' || isShuttingDown()) {
-        throw new FireForgeError('interrupted', `${this.label} was interrupted and rolled back.`);
+        throw interruptedError(`${this.label} was interrupted and rolled back.`);
       }
       return operation();
     });
@@ -387,19 +410,25 @@ class Journal implements Transaction {
       await syncToDisk([], [dirname(directory)]);
     }
     const name = String(this.copies++);
-    await copyFile(path, join(directory, name));
-    return { copy: name, hash: await hashFile(join(directory, name)) };
+    const copy = join(directory, name);
+    // Written in place: nothing reads a copy before the journal names it, and a renamed file is dearer to flush.
+    await copyFileRaw(path, copy, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE);
+    return { copy: name, hash: await hashFile(copy) };
   }
 
+  /**
+   * Records what `changes` are about to change, then runs `mutate`. `result`
+   * is the content hash a path will have, null when it will be gone, and
+   * undefined when only `mutate` decides it.
+   */
   private step(
-    paths: readonly string[],
-    result: string | null | undefined,
+    changes: readonly { path: string; result: string | null | undefined }[],
     mutate: () => Promise<void>
   ): Promise<void> {
     return this.enqueue(async () => {
       const fresh: Entry[] = [];
       const reclaimed: string[] = [];
-      for (const path of paths) {
+      for (const { path, result } of changes) {
         invariant(isAbsolute(path), () => `journaled path is absolute (got "${path}")`);
         if (this.created.has(path)) {
           reclaimed.push(path);
@@ -424,7 +453,7 @@ class Journal implements Transaction {
       entry.op === 'save' && entry.before?.kind === 'file' ? [join(copies, entry.before.copy)] : []
     );
     await syncToDisk(named, named.length > 0 ? [copies] : []);
-    await this.handle.appendFile(fresh.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+    await this.handle.appendFile(`${JSON.stringify(fresh)}\n`);
     await this.handle.sync();
     for (const entry of fresh) {
       if (entry.op === 'mkdir') this.created.add(entry.path);
@@ -435,27 +464,33 @@ class Journal implements Transaction {
     this.entries.push(...fresh);
   }
 
-  /** What each listed file holds (null for an absent path) after an external mutation; links and directories are left out. */
+  /** What stands at each listed path after an external mutation; directories are left out. */
   private async outcomes(paths: readonly string[]): Promise<Entry[]> {
     const found: Entry[] = [];
     for (const path of new Set(paths)) {
-      const kind = (await pathInfo(path))?.kind;
-      if (kind === undefined) found.push({ op: 'expect', path, hash: null });
-      else if (kind === 'file') found.push({ op: 'expect', path, hash: await hashFile(path) });
+      const held = await identityOf(path);
+      if (held !== 'directory') found.push({ op: 'expect', path, hash: held });
     }
     return found;
   }
 
-  /** Records the directories that do not exist yet above `path`, outermost first. */
+  /**
+   * Records the directories that do not exist yet above `path`, outermost
+   * first. One that comes where the transaction removed something is expected there.
+   */
   private async missingParents(path: string, into: Entry[]): Promise<void> {
     const missing: string[] = [];
     const known = (parent: string): boolean =>
       this.saved.has(parent) ||
       this.created.has(parent) ||
       into.some((entry) => entry.path === parent);
-    for (let parent = dirname(path); !known(parent); parent = dirname(parent)) {
+    let parent = dirname(path);
+    for (; !known(parent); parent = dirname(parent)) {
       if ((await pathInfo(parent)) !== undefined || parent === dirname(parent)) break;
       missing.unshift(parent);
+    }
+    if (this.saved.has(parent) && (await pathInfo(parent)) === undefined) {
+      into.push({ op: 'expect', path: parent, hash: 'directory' });
     }
     for (const directory of missing) into.push({ op: 'mkdir', path: directory });
   }
@@ -503,9 +538,9 @@ async function parse(journalPath: string): Promise<Parsed | undefined> {
       if (!checked.ok) throw damaged(index);
       header = checked.value;
     } else {
-      const checked = Entry.validate(record);
+      const checked = Line.validate(record);
       if (!checked.ok) throw damaged(index);
-      entries.push(checked.value);
+      entries.push(...[checked.value].flat());
     }
   }
   // No header means the crash came before anything was recorded, so nothing changed.
@@ -540,30 +575,50 @@ export async function inspectJournal(journalPath: string): Promise<PendingJourna
   };
 }
 
-async function currentHash(path: string): Promise<string | null> {
-  const kind = (await pathInfo(path))?.kind;
-  if (kind === undefined) return null;
-  return kind === 'file' ? hashFile(path) : 'not-a-file';
+/**
+ * Removes the temp files a killed process left beside the paths it was
+ * writing. The journal does not name them, and one of them would keep a
+ * directory the transaction had created from going again.
+ */
+async function removeStaged(entries: readonly Entry[]): Promise<void> {
+  const saved = new Set(entries.flatMap((entry) => (entry.op === 'save' ? [entry.path] : [])));
+  for (const directory of new Set([...saved].map((path) => dirname(path)))) {
+    for (const { name } of await listDir(directory)) {
+      const target = tempTargetOf(name);
+      if (target !== undefined && saved.has(join(directory, target))) {
+        await remove(join(directory, name));
+      }
+    }
+  }
 }
 
-/** Paths whose content is neither what the transaction found nor what it wrote. */
+/**
+ * Paths whose content is neither what the transaction found nor anything it
+ * wrote. A write is recorded before it is made, so after a crash a path that
+ * was written twice may still hold the first of the two. Files that somebody
+ * added to a directory it put in the place of something else count too.
+ */
 async function driftedPaths(entries: readonly Entry[]): Promise<string[]> {
   const before = new Map<string, string | null>();
-  const after = new Map<string, string | null>();
+  const written = new Map<string, (string | null)[]>();
   for (const entry of entries) {
-    if (entry.op === 'expect') after.set(entry.path, entry.hash);
-    else if (entry.op === 'unsettled') after.delete(entry.path);
+    if (entry.op === 'expect') {
+      written.set(entry.path, [...(written.get(entry.path) ?? []), entry.hash]);
+    } else if (entry.op === 'unsettled') written.delete(entry.path);
     else if (entry.op === 'save' && !before.has(entry.path)) {
-      before.set(
-        entry.path,
-        entry.before?.kind === 'file' ? entry.before.hash : entry.before && 'not-a-file'
-      );
+      before.set(entry.path, identityOfImage(entry.before));
     }
   }
   const drifted: string[] = [];
-  for (const [path, expected] of after) {
-    const current = await currentHash(path);
-    if (current !== expected && current !== before.get(path)) drifted.push(path);
+  for (const [path, contents] of written) {
+    const current = await identityOf(path);
+    if (current === before.get(path)) continue;
+    if (!contents.includes(current)) drifted.push(path);
+    else if (current === 'directory') {
+      // The undo deletes this directory with all that is in it.
+      const added = await walkFiles(path, (file) => before.has(join(path, file)));
+      drifted.push(...added.map((file) => join(path, file)));
+    }
   }
   return drifted;
 }
@@ -599,6 +654,7 @@ export async function recoverJournal(journalPath: string): Promise<boolean> {
       { hint: 'Wait for that command to finish and retry.' }
     );
   }
+  await removeStaged(entries);
   const drifted = await driftedPaths(entries);
   if (drifted.length > 0) {
     throw new FireForgeError(

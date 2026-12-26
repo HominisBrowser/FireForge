@@ -7,22 +7,26 @@ import { describe, expect, it } from 'vitest';
 import { exists } from '../kernel/fs.js';
 import { sleep } from '../kernel/time.js';
 import { makeEngineProject } from '../testing/engine.js';
+import { damageObject, initRepo } from '../testing/git.js';
 import { useTempDir } from '../testing/temp.js';
 import {
+  type Acceptance,
+  ACCEPTED_REF_PREFIX,
   declarationHash,
-  detachedPidFile,
   forgetDetached,
   gateDir,
   type GateEntry,
   openFeedbackRecord,
   openRunRecord,
   prepareGateDir,
+  readAcceptances,
   readEndedRun,
   readFeedbackEnds,
   readResult,
   readResumable,
   readRunningGates,
   readRunPositions,
+  recordAcceptance,
   recordedDurations,
   withFeedbackDir,
   withGateRun,
@@ -34,28 +38,25 @@ const dir = useTempDir();
 const commit = (prefix: string): string => prefix.padEnd(40, '0');
 
 describe('what a running gate keeps', () => {
-  it('makes a second gate on the commit wait instead of erasing the logs of the first', async () => {
+  it('makes a second gate of the checkout wait instead of erasing the logs of the first', async () => {
     const project = await makeEngineProject(dir());
     const sha = commit('ab');
     await withGateRun(project, sha, 0, async () => {
       const mine = await prepareGateDir(project, sha);
       await mkdir(mine, { recursive: true });
       await writeFile(join(mine, 'output.log'), 'still running\n');
-      // Another commit sharing the slot waits as well.
-      await expect(
-        withGateRun(project, commit('ab1'), 0, () => Promise.resolve('ran'))
-      ).rejects.toMatchObject({ code: 'lock-timeout' });
-      await expect(
-        withGateRun(project, sha, 0, () => Promise.resolve('ran'))
-      ).rejects.toMatchObject({
-        code: 'lock-timeout',
-      });
+      // The checkout is at one commit at a time, so a gate of another one waits as well.
+      for (const second of [sha, commit('cd')]) {
+        await expect(
+          withGateRun(project, second, 0, () => Promise.resolve('ran'))
+        ).rejects.toMatchObject({ code: 'lock-timeout' });
+      }
       expect(await exists(join(mine, 'output.log'))).toBe(true);
     });
     expect(await withGateRun(project, sha, 0, () => Promise.resolve('ran'))).toBe('ran');
   });
 
-  it('never drops the run another gate still holds when it prunes older ones', async () => {
+  it('drops the oldest runs past the number a checkout keeps', async () => {
     const project = await makeEngineProject(dir());
     const root = join(project.paths.stateDir, 'gate');
     const names = ['01', '02', '03', '04', '05', '06'].map(commit);
@@ -68,20 +69,12 @@ describe('what a running gate keeps', () => {
     const kept = async (): Promise<string[]> =>
       (await readdir(root)).filter((name) => /^[0-9a-f]{40}$/.test(name)).sort();
     const fresh = commit('ff');
-    const oldest = names[0] ?? '';
-    await withGateRun(project, oldest, 0, async () => {
-      await withGateRun(project, fresh, 0, async () => {
-        await prepareGateDir(project, fresh);
-      });
-    });
-    // The newest four others stay, and so does the oldest, which another gate held.
-    expect(await kept()).toEqual([oldest, ...names.slice(2)]);
-    expect(await exists(gateDir(project, fresh))).toBe(false);
-
     await withGateRun(project, fresh, 0, async () => {
       await prepareGateDir(project, fresh);
     });
+    // The newest four others stay beside the one about to start.
     expect(await kept()).toEqual(names.slice(2));
+    expect(await exists(gateDir(project, fresh))).toBe(false);
   });
 
   it('keeps every run of the last day beyond the count, and the count of older ones', async () => {
@@ -130,9 +123,9 @@ describe('what a running gate keeps', () => {
 });
 
 describe('the name of a detached gate', () => {
-  it('goes once that gate holds its run slot, and one started after it stays named', async () => {
+  it('goes once that gate holds its run slot, and another one stays named', async () => {
     const project = await makeEngineProject(dir());
-    const file = detachedPidFile(project);
+    const file = join(project.paths.stateDir, 'gate', 'detached.pid');
     const name = async (text: string): Promise<void> => {
       await mkdir(join(project.paths.stateDir, 'gate'), { recursive: true });
       await writeFile(file, text);
@@ -145,10 +138,10 @@ describe('the name of a detached gate', () => {
     await withFeedbackDir(project, 0, async () => {
       expect(await exists(file)).toBe(false);
     });
-    await name('123456 another\n');
+    await name(`${process.pid} full some start\n123456 feedback another start\n`);
     await withGateRun(project, commit('aa'), 0, () => Promise.resolve());
     await forgetDetached(project, process.pid);
-    expect(await exists(file)).toBe(true);
+    expect(await readFile(file, 'utf8')).toBe('123456 feedback another start\n');
   });
 });
 
@@ -506,5 +499,28 @@ describe('what a result keeps of an entry that could not judge', () => {
     expect(await readResumable(project, other, tree, 'd')).toEqual({
       why: 'the recorded run is of another commit',
     });
+  });
+});
+
+describe('the acceptances of a tree', () => {
+  it('survive a decision made while git cannot read them', async () => {
+    await initRepo(dir());
+    const tree = commit('ac');
+    const decision = (note: string): Acceptance => ({
+      by: 'A Person',
+      at: '2026-01-01T00:00:00.000Z',
+      note,
+      commit: commit('ab'),
+    });
+    await recordAcceptance(dir(), tree, 'look', decision('looks right'));
+    const repair = await damageObject(dir(), `${ACCEPTED_REF_PREFIX}${tree}`);
+    const refused = { code: 'git-object-unreadable' };
+    await expect(readAcceptances(dir(), tree)).rejects.toMatchObject(refused);
+    await expect(
+      recordAcceptance(dir(), tree, 'sound', decision('sounds right'))
+    ).rejects.toMatchObject(refused);
+    await repair();
+    await recordAcceptance(dir(), tree, 'sound', decision('sounds right'));
+    expect(Object.keys(await readAcceptances(dir(), tree)).sort()).toEqual(['look', 'sound']);
   });
 });

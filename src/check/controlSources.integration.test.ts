@@ -59,7 +59,6 @@ async function project(): Promise<Project> {
     files: {
       'furnace.json': JSON.stringify({
         version: 1,
-        componentPrefix: 'moz-',
         custom: {
           'moz-acme-chip': widget('A chip', 'moz-acme-chip'),
           'moz-acme-row': widget('A row', 'moz-acme-row'),
@@ -159,5 +158,5 @@ describe('a control on component sources', () => {
     expect(result).toMatchObject({ outcome: 'missed', targets: [CHIP_ENGINE] });
     for (let waited = 0; waited < 50 && !(await exists(seen)); waited += 1) await sleep(100);
     expect(await readFile(seen, 'utf8')).toBe(':host { color: red; }\n.chip { gap: 0; }\n');
-  }, 120_000);
+  });
 });

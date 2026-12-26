@@ -3,12 +3,13 @@
  * A control that ends its mutated run at the last expected red: what is
  * caught there, what still runs to its end, and what is left behind.
  */
-import { appendFile, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
 import type { Workspace } from '../engine/workspace.js';
+import { isProcessAlive } from '../kernel/process/identity.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
 import {
@@ -17,7 +18,8 @@ import {
   TEST_PATHS,
   writeScriptMutation,
 } from '../testing/harness.js';
-import { useTempDir } from '../testing/temp.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { type ControlRequest, type ControlResult, runControl } from './control.js';
 import { planTests } from './plan.js';
 import { redsShown } from './stopAtReds.js';
@@ -52,7 +54,7 @@ const cutOff = (records: readonly unknown[], sleep: number): MachScript => ({
 async function control(
   ws: Workspace,
   mutated: MachScript,
-  request: Pick<ControlRequest, 'expect' | 'expectCrash'>,
+  request: Pick<ControlRequest, 'expect'>,
   paths: readonly string[] = [A]
 ): Promise<ControlResult> {
   await scriptMach(ws.engineDir, 'mochitest', harnessScript(paths));
@@ -88,6 +90,39 @@ describe('a control that stops at its expected reds', () => {
     const runs = (await readMachLog(ws.engineDir)).filter((call) => call.args[0] === 'mochitest');
     expect(runs).toHaveLength(2);
   });
+
+  // Sessions, and finding the processes a run left behind, are POSIX.
+  it.skipIf(process.platform === 'win32')(
+    'ends the helpers of the harness it stopped, and counts none as left over',
+    async () => {
+      const ws = await makeTestWorkspace(dir());
+      const pidFile = join(dir(), 'helper.pid');
+      const helper = '_tests/xpcshell/moz-http2/moz-http2.js';
+      await writeTree(ws.objDir, {
+        [helper]:
+          'require("node:fs").writeFileSync(process.argv[2], String(process.pid));\n' +
+          'setInterval(() => {}, 1000);\n',
+      });
+      const mutated = {
+        ...cutOff([red('test_first', 'the row is kept')], HANGS_S),
+        // Its parent is gone at once, so only the run's marker tells whose it is.
+        detach: [
+          'sh',
+          '-c',
+          '"$@" >/dev/null 2>&1 &',
+          'sh',
+          process.execPath,
+          join(ws.objDir, helper),
+          pidFile,
+        ],
+        waitFor: pidFile,
+      };
+      const result = await control(ws, mutated, { expect: ['the row is kept'] });
+      expect(result).toMatchObject({ outcome: 'caught', stopped: true, mutated: { reaped: 0 } });
+      const pid = Number(await readFile(pidFile, 'utf8'));
+      await waitUntil(() => !isProcessAlive(pid), 'the helper to end');
+    }
+  );
 
   it('runs on while a label is still green, and is not caught by the others', async () => {
     const ws = await makeTestWorkspace(dir());
@@ -135,15 +170,6 @@ describe('a control that stops at its expected reds', () => {
       expect: ['the row is kept', 'the row is drawn'],
     });
     expect(result.outcome).toBe('wrong-red');
-    expect(result.stopped).toBeUndefined();
-  });
-
-  it('ends no run whose mutation is expected to crash the browser', async () => {
-    const ws = await makeTestWorkspace(dir());
-    const result = await control(ws, cutOff([red('test_first', 'the row is kept')], 1), {
-      expect: [],
-      expectCrash: true,
-    });
     expect(result.stopped).toBeUndefined();
   });
 

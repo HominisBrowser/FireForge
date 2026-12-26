@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
-/** Build, run, package, and watch commands. */
+/** Build, run, and package commands. */
 import { arg, defineCommand, lockWaitMs, opt } from '../cli/command.js';
 import { build as buildWorkspace, ensureBuilt } from '../engine/build.js';
 import { packageBrowser } from '../engine/package.js';
 import { runBrowser } from '../engine/run.js';
 import { formatDuration } from '../kernel/time.js';
-import { watch as watchWorkspace } from '../mode/watch.js';
 import { deployComponents, withWorkspace } from '../mode/workspace.js';
 import { loadProject } from '../project/project.js';
 import { workspaceOptions } from './workspace.js';
@@ -14,8 +13,9 @@ export const build = defineCommand({
   name: 'build',
   summary: 'Build the browser in the workspace',
   description:
-    'Deploys the components, then runs mach build. --ui rebuilds the front end only and becomes ' +
-    'a full build when a compiled source or build definition changed since the last one.',
+    'Deploys the components, then runs mach build. --ui rebuilds the front end only: it runs ' +
+    'nothing when the build matches the engine, and a full build when a compiled source or ' +
+    'build definition changed since the last one.',
   group: 'Daily',
   options: {
     ui: opt.flag('Rebuild the front end only (mach build faster)'),
@@ -31,19 +31,23 @@ export const build = defineCommand({
       { command: 'build', workspace: opts.workspace, waitMs, giveBack: true },
       async (leased) => {
         await deployComponents(leased, { waitMs });
-        const built = await buildWorkspace(leased, { ui: opts.ui, jobs: opts.jobs, waitMs });
+        const built = opts.ui
+          ? await ensureBuilt(leased, { build: true, jobs: opts.jobs, waitMs })
+          : await buildWorkspace(leased, { jobs: opts.jobs, waitMs });
         return { workspace: leased.name, result: built };
       }
     );
     ctx.out.line(
-      `${result.kind === 'ui' ? 'UI build' : 'Full build'} of workspace "${workspace}" finished in ${formatDuration(result.durationMs)}.`
+      result === undefined
+        ? `The build of workspace "${workspace}" matches its engine; there is nothing to build.`
+        : `${result.kind === 'ui' ? 'UI build' : 'Full build'} of workspace "${workspace}" finished in ${formatDuration(result.durationMs)}.`
     );
     ctx.out.json({
       workspace,
-      kind: result.kind,
-      escalated: result.escalated ?? null,
-      durationMs: result.durationMs,
-      unpackaged: result.unpackaged,
+      kind: result?.kind ?? null,
+      escalated: result?.escalated ?? null,
+      durationMs: result?.durationMs ?? 0,
+      unpackaged: result?.unpackaged ?? [],
     });
   },
 });
@@ -165,28 +169,5 @@ export const packageCommand = defineCommand({
       outputDir: result.outputDir ?? null,
       materialized: (result.materialized ?? []).map(({ path, target }) => ({ path, target })),
     });
-  },
-});
-
-export const watch = defineCommand({
-  name: 'watch',
-  summary: 'Rebuild front-end files as the project changes (mach watch)',
-  description:
-    'Needs watchman and a completed build. Edits of the engine are rebuilt by mach; edits of a ' +
-    "source-mode project's owned files and of the components are brought into the workspace's " +
-    'engine first. The workspace stays held until the watch is stopped.',
-  group: 'Daily',
-  options: { ...workspaceOptions },
-  run: async (ctx, _args, opts) => {
-    const project = await loadProject(ctx.cwd, ctx.env);
-    const waitMs = lockWaitMs(opts.waitLock);
-    await withWorkspace(
-      project,
-      { command: 'watch', workspace: opts.workspace, waitMs },
-      async (workspace) => {
-        await deployComponents(workspace, { waitMs });
-        await watchWorkspace(workspace, { env: ctx.env });
-      }
-    );
   },
 });

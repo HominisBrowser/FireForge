@@ -12,15 +12,10 @@
  * The Firefox version a patch was last verified against is stored once for
  * the queue (the stamp most patches share) and on a row only where that row
  * differs, so restamping the whole queue after a rebase changes one line.
- *
- * Manifests of the earlier format (`"version": 1`, with `filename`,
- * `category`, `filesAffected` and per-row source fields) are read by
- * {@link parseManifest} and converted in memory; the next write of the queue
- * stores the current format.
  */
-import { FIREFOX_PRODUCTS, type FirefoxProduct } from '../config/schema/sections.js';
+import { FIREFOX_PRODUCTS } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { isRecord, stringifyJson } from '../kernel/json.js';
+import { stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
 
 /** The manifest's file name inside the queue directory. */
@@ -108,7 +103,7 @@ export type LintIgnoreEntry = Infer<typeof lintIgnoreEntry>;
  */
 export type StagedDependency = Infer<typeof stagedDependency>;
 
-/** An order number a retired patch held, kept occupied for the gap check. */
+/** An order number a retired patch held, which no other patch may take. */
 export type RetiredSlot = Infer<typeof retiredSlot>;
 
 /** Where a generated queue came from. */
@@ -156,11 +151,13 @@ function isPatchName(name: string): boolean {
   return NAME_PATTERN.test(name);
 }
 
+const REFUSAL = {
+  exitCode: ExitCode.PATCH_ERROR,
+  hint: 'Generate the queue again with "fireforge export" in the source-mode project, or repair the manifest by hand; "git diff patches/patches.json" shows what changed.',
+};
+
 function invalid(source: string, message: string): FireForgeError {
-  return new FireForgeError('queue-manifest-invalid', `${source}: ${message}`, {
-    exitCode: ExitCode.PATCH_ERROR,
-    hint: 'Repair the manifest by hand; "git diff patches/patches.json" shows what changed.',
-  });
+  return new FireForgeError('queue-manifest-invalid', `${source}: ${message}`, REFUSAL);
 }
 
 function sameStamp(a: FirefoxStamp | undefined, b: FirefoxStamp | undefined): boolean {
@@ -203,12 +200,16 @@ function finish(manifest: Manifest, source: string): Manifest {
   return manifest;
 }
 
-function fromCurrent(raw: unknown, source: string): Manifest {
-  const document = manifestSchema.parse(raw, {
-    source,
-    code: 'queue-manifest-invalid',
-    exitCode: ExitCode.PATCH_ERROR,
-  });
+/**
+ * Validates a manifest document.
+ *
+ * @param raw - The parsed JSON
+ * @param source - The file, for messages
+ * @throws `queue-manifest-invalid` (exit code 6)
+ */
+export function parseManifest(raw: unknown, source: string): Manifest {
+  const code = 'queue-manifest-invalid';
+  const document = manifestSchema.parse(raw, { source, code, ...REFUSAL });
   const patches = document.patches.map((row): PatchEntry => {
     const firefox = row.firefox ?? document.firefox;
     if (firefox === undefined) {
@@ -234,149 +235,6 @@ function fromCurrent(raw: unknown, source: string): Manifest {
     },
     source
   );
-}
-
-const rowV1 = s.object(
-  {
-    filename: s.string({ pattern: /^\d+-.+\.patch$/, format: 'a patch filename' }),
-    order: s.int({ min: 1 }),
-    category: s.string({ min: 1 }),
-    name: s.string({ min: 1 }),
-    description: s.string().optional(),
-    sourceProduct: s.enum(FIREFOX_PRODUCTS).optional(),
-    sourceVersion: s.string({ min: 1 }).optional(),
-    sourceEsrVersion: s.string({ min: 1 }).optional(),
-    tier: s.literal('branding').optional(),
-    lintIgnore: s.array(lintIgnoreEntry).optional(),
-    stagedDependencies: s.unknown().optional(),
-  },
-  { unknownKeys: 'keep' }
-);
-
-const manifestV1 = s.object(
-  {
-    version: s.literal(1),
-    source: queueSource.optional(),
-    patches: s.array(rowV1),
-    retired: s
-      .array(
-        s.object(
-          {
-            order: s.int({ min: 1 }),
-            filename: s.string({ min: 1 }),
-            reason: s.string().optional(),
-          },
-          { unknownKeys: 'keep' }
-        )
-      )
-      .optional(),
-  },
-  { unknownKeys: 'keep' }
-);
-
-/** The name a version-1 filename encodes: the filename without its order prefix and extension. */
-function stemOf(filename: string): string {
-  return filename.replace(/^\d+-/, '').replace(/\.patch$/, '');
-}
-
-function productOf(version: string): FirefoxProduct {
-  if (/esr$/i.test(version)) return 'firefox-esr';
-  return /b\d+$/.test(version) ? 'firefox-beta' : 'firefox';
-}
-
-/**
- * Flattens version-1 `forwardImports` and `registrations` declarations into
- * `{ file, creates, reason }`, the pair lint matches; the import specifier,
- * the registration line and the owner are not kept.
- */
-function dependenciesV1(raw: unknown, source: string): StagedDependency[] | undefined {
-  if (raw === undefined) return undefined;
-  if (!isRecord(raw)) throw invalid(source, 'stagedDependencies must be an object');
-  const declared: StagedDependency[] = [];
-  for (const list of [raw['forwardImports'], raw['registrations']]) {
-    if (list === undefined) continue;
-    if (!Array.isArray(list)) throw invalid(source, 'stagedDependencies lists must be arrays');
-    for (const item of list as unknown[]) {
-      const entry = isRecord(item) ? item : {};
-      const parsed = stagedDependency.parse(
-        {
-          file: entry['file'],
-          creates: entry['creates'],
-          ...(typeof entry['reason'] === 'string' ? { reason: entry['reason'] } : {}),
-        },
-        { source, code: 'queue-manifest-invalid', exitCode: ExitCode.PATCH_ERROR }
-      );
-      if (!declared.some((d) => d.file === parsed.file && d.creates === parsed.creates)) {
-        declared.push(parsed);
-      }
-    }
-  }
-  return declared.length === 0 ? undefined : declared;
-}
-
-function fromV1(raw: unknown, source: string): { manifest: Manifest; files: string[] } {
-  const document = manifestV1.parse(raw, {
-    source,
-    code: 'queue-manifest-invalid',
-    exitCode: ExitCode.PATCH_ERROR,
-  });
-  const rows = [...document.patches].sort((a, b) => a.order - b.order);
-  const patches = rows.map((row): PatchEntry => {
-    const name = stemOf(row.filename);
-    if (categoryOf(name) !== row.category) {
-      throw invalid(
-        source,
-        `${row.filename} has category "${row.category}", which its name "${name}" does not begin with; ` +
-          'a category is the first word of the name'
-      );
-    }
-    const version = row.sourceVersion ?? row.sourceEsrVersion;
-    if (version === undefined) throw invalid(source, `${row.filename} records no source version`);
-    const dependencies = dependenciesV1(row.stagedDependencies, source);
-    return {
-      order: row.order,
-      name,
-      description: row.description ?? '',
-      firefox: { product: row.sourceProduct ?? productOf(version), version },
-      ...(row.tier === undefined ? {} : { tier: row.tier }),
-      ...(row.lintIgnore === undefined ? {} : { lintIgnore: row.lintIgnore }),
-      ...(dependencies === undefined ? {} : { stagedDependencies: dependencies }),
-    };
-  });
-  const retired = (document.retired ?? []).map((slot) => ({
-    order: slot.order,
-    name: stemOf(slot.filename),
-    ...(slot.reason === undefined ? {} : { reason: slot.reason }),
-  }));
-  const manifest = finish(
-    {
-      ...(document.source === undefined ? {} : { source: document.source }),
-      patches,
-      retired,
-    },
-    source
-  );
-  return { manifest, files: rows.map((row) => row.filename) };
-}
-
-/** A parsed manifest, and where its patch bodies are stored now. */
-export interface ParsedManifest {
-  manifest: Manifest;
-  /** The file holding each row's body, in row order: the derived filename, except for a version-1 manifest. */
-  files: string[];
-}
-
-/**
- * Validates a manifest document of either format.
- *
- * @param raw - The parsed JSON
- * @param source - The file, for messages
- * @throws `queue-manifest-invalid` (exit code 6)
- */
-export function parseManifest(raw: unknown, source: string): ParsedManifest {
-  if (isRecord(raw) && raw['version'] === 1) return fromV1(raw, source);
-  const manifest = fromCurrent(raw, source);
-  return { manifest, files: manifest.patches.map(patchFilename) };
 }
 
 /** The stamp most patches share, earliest order winning a tie. */

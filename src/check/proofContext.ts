@@ -9,7 +9,7 @@ import { isUtf8 } from 'node:buffer';
 
 import { readBlobs } from '../git/objects.js';
 import type { Project } from '../project/project.js';
-import { type Mapping, posix, type Root } from './proofMapping.js';
+import { type heldFiles, type Mapping, repositoryPath, type Root } from './proofMapping.js';
 import type { Load, Script } from './testLoads.js';
 
 export type { Mapping, Root } from './proofMapping.js';
@@ -33,36 +33,14 @@ export interface ScriptReading {
 }
 
 /**
- * Which of a control's inputs a changed path is: its test, its diff, a file
- * the diff patches, the part of a manifest that applies to the test (its own
- * table, or the keys every test of the manifest shares), a script the test
- * loads, a file it names, what its manifest installs for it, the `moz.build`
- * of its directory or one above, a manifest above, `furnace.json`, a
- * component the diff reaches, every component, the patch queue, the
- * directory a `test` that is no one file selects, or, where what the test
- * takes could not be read, the directory-wide reach and why it was taken.
+ * What a changed input is to a control, as far as it decides whether the
+ * change matters (`proofMatters.ts`): a file the diff patches, a `moz.build`
+ * of the test's directory or one above, `furnace.json`, every component, or
+ * any other input, which matters whatever it holds.
  */
-export type InputCause =
-  | 'test'
-  | 'diff'
-  | 'patched'
-  | 'manifest-own'
-  | 'manifest-shared'
-  | 'loaded'
-  | 'named'
-  | 'support'
-  | 'moz.build'
-  | 'moz.build-above'
-  | 'manifest-above'
-  | 'furnace.json'
-  | 'component'
-  | 'components-all'
-  | 'patch-queue'
-  | 'test-directory'
-  | 'directory'
-  | `fallback:${string}`;
+export type InputCause = 'patched' | 'moz.build' | 'furnace.json' | 'components-all' | 'other';
 
-/** A changed input with which of the inputs it is. */
+/** A changed input with what it is to the control. */
 export interface CausedChange extends InputChange {
   cause: InputCause;
 }
@@ -89,9 +67,9 @@ export interface TestPlace {
  * test lives in, where the content decides what else counts.
  */
 export interface Inputs {
-  /** Single files, each with which input it is. */
+  /** Single files, each with what it is to the control. */
   files: Map<string, InputCause>;
-  /** Directories that count whole, each with which input it is. */
+  /** Directories that count whole, each with what it is to the control. */
   directories: Map<string, InputCause>;
   /** Directories whose test manifests count whole: those above a test's directory. */
   manifestDirectories: string[];
@@ -142,33 +120,24 @@ export interface Context {
   mappings: Map<string, Promise<Mapping | undefined>>;
   /** A place on a proof's tree and on the head's, by proof tree, directory and test; undefined when git could not read it. */
   places: Map<string, Promise<[Side, Side] | undefined>>;
-  /** What a regular test reaches, by proof tree, directory and test, or why it cannot be bounded. */
-  reaches: Map<string, Promise<Narrow | Unbounded>>;
+  /** What a regular test reaches, by proof tree, directory and test; undefined when it cannot be bounded. */
+  reaches: Map<string, Promise<Narrow | undefined>>;
   /** Blobs read by `tree:path`; undefined for a path the tree does not hold. */
   blobs: Map<string, Promise<Buffer | undefined>>;
   /** Each script text read, by the text; undefined for one that does not parse. */
   scripts: Map<string, ScriptReading | undefined>;
   /** The files and test manifests below a directory, by tree and directory. */
   listings: Map<string, Promise<Listing>>;
+  /** The files and test manifests a tree holds below the roots of a control, by tree and roots. */
+  held: Map<string, ReturnType<typeof heldFiles>>;
   /** What patched components reach, by proof tree and components; undefined when it cannot be read. */
   componentReaches: Map<string, Promise<string[] | undefined>>;
   /** What changed in one file between a proof's tree and the head's, by both trees, the kind of reading and the path. */
   changes: Map<string, Promise<unknown>>;
-  /** The rule that bounds what a regular test and a patched component reach. */
-  rule: ReachRule;
 }
 
-/**
- * What bounds the reach of a regular test and of a patched component:
- * `loads`, what the test loads and what the component includes or names;
- * `directory`, every file beside the test and every component. The gate
- * judges by `loads`; `directory` is kept for the replay that compares the
- * two over a repository's history.
- */
-export type ReachRule = 'loads' | 'directory';
-
 export const inRepository = (context: Pick<Context, 'prefix'>, path: string): string =>
-  context.prefix === '' ? posix(path) : `${context.prefix}/${posix(path)}`;
+  repositoryPath(context.prefix, path);
 
 /** A blob as text; null for one that is not. */
 export const asText = (bytes: Buffer): string | null =>
@@ -178,7 +147,7 @@ export const asText = (bytes: Buffer): string | null =>
 export interface Side {
   /** Every file below the directory, by repository path. */
   files: string[];
-  /** Each test manifest below the directory, by repository path; null for one that is not text. */
+  /** Each test manifest below the directory, and each above it that lists the test, by repository path; null for one that is not text. */
   manifests: Map<string, string | null>;
   /** The text of the one test; null when it is not text, undefined when the tree does not hold it or the place has none. */
   test: string | null | undefined;
@@ -187,16 +156,11 @@ export interface Side {
 /** What a regular test reaches, judged on both trees, when that can be bounded. */
 export interface Narrow {
   /** Files that count: what it loads and what it or what it loads names. */
-  files: Map<string, 'loaded' | 'named'>;
+  files: Set<string>;
   /** Repository paths that count with everything beneath them: what the manifests install for it. */
   prefixes: string[];
-  /** Manifests whose part that applies to the test differs between the trees, by which part differs. */
-  manifests: Map<string, 'manifest-own' | 'manifest-shared'>;
-}
-
-/** Why what a regular test reaches could not be bounded, so the directory counts. */
-export interface Unbounded {
-  fallback: string;
+  /** Manifests whose part that applies to the test differs between the trees. */
+  manifests: Set<string>;
 }
 
 /** Blobs of a tree by repository path, each read once per judgement; undefined for a path the tree does not hold. */

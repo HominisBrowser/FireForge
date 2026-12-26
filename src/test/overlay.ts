@@ -1,31 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * A negative control's mutation laid over a copy-on-write clone of the built
- * application, instead of applied to the engine.
+ * A negative control's mutation laid over a copy-on-write clone of the built application. A
+ * development build installs most front-end files as links into the engine source. A clone in which
+ * the links of the mutated files are replaced by mutated copies is a browser with the mutation,
+ * while the engine and the build stay as they are.
  *
- * A development build installs most front-end files as symlinks into the
- * engine source, so the application reads them straight from the source
- * tree. A clone of the application bundle in which the links of the mutated
- * files are replaced by mutated copies is then a browser with the mutation
- * and nothing else changed: the engine is not touched, nothing is built and
- * nothing has to be put back. A harness is pointed at the clone
- * ({@link appArguments}), and any number of clones of one workspace run at
- * once.
+ * Whether a mutation can travel this way is read from the build's install manifests, never guessed
+ * from a file name ({@link planOverlay}). docs/gate.md lists what cannot.
  *
- * Whether a mutation can travel this way is read from what the build
- * installed, never guessed from a file's name: every place the install
- * manifests name for the file must be a symlink inside the application, and
- * the bundle must hold each of those places as a symlink to that file. A
- * file the build copies or preprocesses, one it also installs for the tests,
- * one no manifest names (a compiled source, a test file), a mutation that
- * adds or removes a file, a harness the clone cannot be handed to, and a
- * file system that makes no copy-on-write clones all take the engine.
- *
- * The limit: a clone holds a mutated file only where the manifests say the
- * build puts it. A file that reaches the browser another way (through the
- * source tree by path, or included into a preprocessed file) is not mutated
- * there, so the control's caller believes a clone only when it reads
- * `caught`.
+ * A file can also reach the browser in a way no manifest names, and there the clone holds it
+ * unmutated. So a caller believes a clone only when it reads `caught`.
  */
 import { basename, join, relative } from 'node:path';
 
@@ -303,7 +287,8 @@ export interface OverlayPool {
 export function createOverlayPool(workspace: Workspace): OverlayPool {
   const idle = new Map<string, { dir: string; appDir: string }[]>();
   const all = new Set<string>();
-  let checkedParent: { parent: string; built: string; ok: boolean; reason?: string } | undefined;
+  /** Why the application of a build cannot be cloned here, once it was looked at. */
+  let checked: { built: string; refused: string | undefined } | undefined;
   const poolKey = (built: string, build: string): string => `${built}\0${build}`;
 
   const removeSlot = async (dir: string): Promise<void> => {
@@ -321,14 +306,13 @@ export function createOverlayPool(workspace: Workspace): OverlayPool {
       if (reused !== undefined) return reused;
       const parent = overlaysDir(workspace);
       const none = 'the file system makes no copy-on-write clone of the application';
-      if (checkedParent?.parent !== parent || checkedParent.built !== built) {
+      if (checked?.built !== built) {
         await ensureDir(parent);
+        // A clone shares blocks with its source: across volumes the copy tool would copy every byte instead.
         const ok = (await supportsClone(parent)) && (await sameVolume(parent, built));
-        checkedParent = ok
-          ? { parent, built, ok: true }
-          : { parent, built, ok: false, reason: `${none} at ${parent}` };
+        checked = { built, refused: ok ? undefined : `${none} at ${parent}` };
       }
-      if (!checkedParent.ok) return { refused: checkedParent.reason ?? none };
+      if (checked.refused !== undefined) return { refused: checked.refused };
       const dir = await makeTempDir('app-', parent);
       live.add(dir);
       all.add(dir);
@@ -392,65 +376,35 @@ async function applyOverlayFiles(
 
 /**
  * Runs `body` with a clone of the built application that holds the mutated
- * files. When `pool` is given, clones are reused across controls by restoring
- * only the mutated symlinks between runs instead of cloning and deleting the
- * whole bundle every time.
+ * files. With a `pool` the clone goes back to it with its links restored, for
+ * the next control to use; without one it is removed.
  */
 export async function withOverlay<T>(
   workspace: Workspace,
   overlay: OverlayPlan,
   files: readonly OverlayFile[],
   body: (app: RunApp) => Promise<T>,
-  options: Cloner | { clone?: Cloner | undefined; pool?: OverlayPool | undefined } = cloneBundle
+  options: { clone?: Cloner | undefined; pool?: OverlayPool | undefined } = {}
 ): Promise<T | OverlayRefusal> {
-  const clone = typeof options === 'function' ? options : (options.clone ?? cloneBundle);
-  const pool = typeof options === 'function' ? undefined : options.pool;
+  const pool = options.pool ?? createOverlayPool(workspace);
   const { built } = overlay.app;
-  if (pool !== undefined) {
-    const slot = await pool.acquire(built, overlay.build, clone);
-    if ('refused' in slot) return slot;
-    let originals: { target: string; link: string }[] = [];
-    let healthy = false;
-    try {
-      originals = await applyOverlayFiles(workspace, slot.appDir, overlay, files);
-      const result = await body({ ...overlay.app, dir: slot.appDir });
-      healthy = true;
-      return result;
-    } finally {
-      let restored = healthy;
-      for (const { target, link } of originals) {
-        try {
-          await writeLink(target, link);
-        } catch {
-          restored = false;
-        }
-      }
-      await pool.release(slot, built, overlay.build, restored);
-    }
-  }
-  const parent = overlaysDir(workspace);
-  await ensureDir(parent);
-  const none = 'the file system makes no copy-on-write clone of the application';
-  // A clone shares blocks with its source: across volumes the copy tool would copy every byte instead.
-  if (!(await supportsClone(parent)) || !(await sameVolume(parent, built))) {
-    return { refused: `${none} at ${parent}` };
-  }
-  const dir = await makeTempDir('app-', parent);
-  live.add(dir);
+  const slot = await pool.acquire(built, overlay.build, options.clone ?? cloneBundle);
+  if ('refused' in slot) return slot;
+  let originals: { target: string; link: string }[] = [];
+  let healthy = false;
   try {
-    const app: RunApp = { ...overlay.app, dir: join(dir, basename(built)) };
-    try {
-      await clone(built, app.dir);
-    } catch (error: unknown) {
-      if (!(error instanceof FireForgeError) || error.code !== 'clone-unsupported') throw error;
-      return { refused: `${none} (${error.message})` };
-    }
-    await applyOverlayFiles(workspace, app.dir, overlay, files);
-    return await body(app);
+    originals = await applyOverlayFiles(workspace, slot.appDir, overlay, files);
+    const result = await body({ ...overlay.app, dir: slot.appDir });
+    healthy = true;
+    return result;
   } finally {
-    live.delete(dir);
-    await remove(dir).catch((error: unknown) => {
-      warn(`The clone of the application was not removed (${dir}): ${toError(error).message}`);
-    });
+    for (const { target, link } of originals) {
+      try {
+        await writeLink(target, link);
+      } catch {
+        healthy = false;
+      }
+    }
+    await pool.release(slot, built, overlay.build, healthy && options.pool !== undefined);
   }
 }

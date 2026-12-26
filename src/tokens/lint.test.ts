@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { memoryFiles } from '../testing/files.js';
 import { lintTokens, measureCoverage, siblingSheets } from './lint.js';
 import { type OwnedFiles, type TokenSettings, tokenSettings } from './model.js';
 
@@ -33,8 +32,7 @@ const TOKENS = `:root {
 `;
 
 function owned(files: Record<string, string>): OwnedFiles {
-  const memory = memoryFiles(files);
-  return { paths: Object.keys(files).sort(), read: (path) => memory.read(path) };
+  return { paths: Object.keys(files).sort(), read: (path) => Promise.resolve(files[path]) };
 }
 
 describe('lintTokens lockstep', () => {

@@ -5,7 +5,7 @@
  * workspace a source-mode check takes only when a step needs it.
  */
 import { writeFileSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,20 +13,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runProgram } from '../cli/program.js';
 import { program } from '../commands/index.js';
 import { DEFAULT_LICENSE } from '../config/schema/sections.js';
+import { engineLockPath } from '../engine/workspace.js';
 import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
+import { acquireLock, readLockStatus } from '../kernel/lock.js';
 import { licenseHeader } from '../project/license.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
+import { loadProject } from '../project/project.js';
 import { type CliResult, runCli } from '../testing/cli.js';
-import {
-  makeEngineProject,
-  makeSourceProject,
-  seedPristine,
-  useMachSandbox,
-} from '../testing/engine.js';
+import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
 import { makeFurnaceFixture } from '../testing/furnace.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { useGateHost, verdict } from '../testing/gate.js';
+import { writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 
 /** The load a timed-out step reads, on 4 CPUs: quiet unless a test raises it. */
 const hostState = vi.hoisted(() => ({ load: 1 }));
@@ -36,20 +35,16 @@ vi.mock('../check/hostLoad.js', () => ({
   busiestOutsider: () => Promise.resolve(undefined),
 }));
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 afterEach(() => {
   hostState.load = 1;
 });
 
 const HEADER = `${licenseHeader(DEFAULT_LICENSE, 'js')}\n`;
 const PANEL = 'browser/base/content/panel.mjs';
+const BROWSER_JS = 'browser/base/content/browser.js';
+const TEST = 'browser/base/content/test/browser_panel.js';
 const NODE = process.execPath;
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
 
 interface Step {
   name: string;
@@ -63,8 +58,6 @@ const steps = (result: CliResult): Record<string, Step> => {
   const document = JSON.parse(result.stdout) as { steps: Step[] };
   return Object.fromEntries(document.steps.map((step) => [step.name, step]));
 };
-
-const verdict = (result: CliResult): string => result.stdout.trimEnd().split('\n').at(-1) ?? '';
 
 /** A patch-mode project whose engine is the downloaded pin. */
 async function patchProject(config: Record<string, unknown> = {}): Promise<{ root: string }> {
@@ -81,7 +74,7 @@ describe('fireforge check in patch mode', () => {
     expect(human.exitCode).toBe(ExitCode.SUCCESS);
     expect(human.stdout).toMatch(/^status +pass/m);
     expect(human.stdout).toMatch(/^typecheck +skipped +no "typecheck" block in fireforge\.json$/m);
-    expect(verdict(human)).toBe('FIREFORGE-VERDICT: PASS steps=8 passed=3 skipped=5');
+    expect(verdict(human)).toBe('FIREFORGE-VERDICT: PASS steps=7 passed=3 skipped=4');
 
     const document = await cli(project, 'check', '--json');
     expect(JSON.parse(document.stdout)).toMatchObject({ schemaVersion: 1, pass: true, failed: [] });
@@ -91,10 +84,9 @@ describe('fireforge check in patch mode', () => {
       lint: { status: 'pass' },
       typecheck: { status: 'skipped', skipped: 'unavailable' },
       'furnace-validate': { status: 'skipped', detail: 'no furnace.json' },
-      'token-coverage': { status: 'skipped' },
       'token-lint': { status: 'skipped' },
     });
-  }, 60_000);
+  });
 
   it('goes red on an unaccounted edit, and selects steps with --only and --skip', async () => {
     const project = await patchProject();
@@ -105,7 +97,7 @@ describe('fireforge check in patch mode', () => {
     expect(red.stdout).toMatch(/^status +fail .*1 unmanaged$/m);
     expect(red.stdout).toContain(`    unmanaged  ${PANEL}: changed, and no patch holds it`);
     expect(verdict(red)).toMatch(
-      /^FIREFORGE-VERDICT: FAIL reason=check-failed failed=status steps=8 passed=2 skipped=5 log=\S+status\.log$/
+      /^FIREFORGE-VERDICT: FAIL reason=check-failed failed=status steps=7 passed=2 skipped=4 log=\S+status\.log$/
     );
 
     const status = await cli(project, 'check', '--only', 'status', '--json');
@@ -120,7 +112,7 @@ describe('fireforge check in patch mode', () => {
     const unknown = await cli(project, 'check', '--only', 'nope');
     expect(unknown.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(unknown.stderr).toContain('"nope" is not a check step');
-  }, 60_000);
+  });
 
   it('applies check.status, check.skip and check.failOnSkipped', async () => {
     const project = await patchProject({
@@ -135,9 +127,9 @@ describe('fireforge check in patch mode', () => {
     });
     // A step the project left out is a decision; one with nothing to run is a gap.
     expect(JSON.parse(result.stdout)).toMatchObject({
-      failed: ['typecheck', 'furnace-validate', 'token-coverage', 'token-lint', 'controls'],
+      failed: ['typecheck', 'furnace-validate', 'token-lint', 'controls'],
     });
-  }, 60_000);
+  });
 
   it('fails verify on a queue that does not hold together', async () => {
     const project = await patchProject();
@@ -145,7 +137,7 @@ describe('fireforge check in patch mode', () => {
     const result = await cli(project, 'check', '--only', 'verify', '--json');
     expect(result.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(steps(result)['verify']).toMatchObject({ status: 'fail' });
-  }, 60_000);
+  });
 
   it("writes a step's row to stdout when the step ends, not when the check does", async () => {
     const seen = join(dir(), 'first-row-seen');
@@ -173,14 +165,13 @@ describe('fireforge check in patch mode', () => {
         if (/^first +pass/m.test(stdout)) writeFileSync(seen, '');
       },
       stderr: () => undefined,
-      interactive: false,
     });
     expect(stdout).toMatch(/^second +pass/m);
     expect(exitCode).toBe(ExitCode.SUCCESS);
     expect(stdout.indexOf('first')).toBeLessThan(stdout.indexOf('second'));
     expect(stdout).toMatch(/^Check passed: 2 passed/m);
     expect(stdout.trimEnd().split('\n').at(-1)).toMatch(/^FIREFORGE-VERDICT: PASS/);
-  }, 60_000);
+  });
 
   it('runs project steps after the steps they name, with the documented environment', async () => {
     const seen = join(dir(), 'seen.json');
@@ -216,7 +207,7 @@ describe('fireforge check in patch mode', () => {
     });
     const only = await cli(project, 'check', '--only', 'record', '--json');
     expect(Object.keys(steps(only))).toEqual(['record']);
-  }, 60_000);
+  });
 
   it('keeps the whole output of a failed step in a log the report and the verdict line name', async () => {
     // Longer than the lines the report keeps, so only the log still holds the first of them.
@@ -291,7 +282,7 @@ describe('fireforge check in patch mode', () => {
     };
     expect(typeof quietStep.log).toBe('string');
     expect(await text(quietStep.log)).toContain('quiet-finding-0');
-  }, 60_000);
+  });
 
   it('keeps the logs of the newest runs only, by the settings that keep test runs', async () => {
     const project = await patchProject({
@@ -314,7 +305,7 @@ describe('fireforge check in patch mode', () => {
     // A check that passes makes no directory and drops none.
     expect((await cli(project, 'check', '--only', 'verify')).exitCode).toBe(ExitCode.SUCCESS);
     expect(await readdir(runs)).toHaveLength(2);
-  }, 60_000);
+  });
 
   it('reads a step that timed out on an overloaded host as inconclusive, beside a real red too', async () => {
     const project = await patchProject({
@@ -322,6 +313,7 @@ describe('fireforge check in patch mode', () => {
         extraSteps: [
           { name: 'broken', command: [NODE, '-e', 'process.exit(3)'] },
           { name: 'slow', command: [NODE, '-e', 'setTimeout(() => {}, 60000)'], timeout: 1 },
+          { name: 'unsure', command: [NODE, '-e', 'process.exit(14)'] },
         ],
       },
     });
@@ -340,6 +332,11 @@ describe('fireforge check in patch mode', () => {
     expect(starved.stderr).toContain('"fireforge check --only slow"');
 
     hostState.load = 1;
+    // A step that says itself that it could not judge ran into no timeout.
+    const unsure = await cli(project, 'check', '--only', 'unsure');
+    expect(unsure.exitCode).toBe(ExitCode.INCONCLUSIVE);
+    expect(unsure.stderr).toContain('could not judge unsure (exit 14 (inconclusive);');
+    expect(unsure.stderr).not.toMatch(/overloaded|load is lower/);
     speedReader.callMs = () => Promise.resolve(200);
     const red = await cli(project, 'check', '--only', 'slow', '--only', 'broken', '--json');
     expect(red.exitCode).toBe(ExitCode.GENERAL_ERROR);
@@ -351,13 +348,12 @@ describe('fireforge check in patch mode', () => {
         detail: expect.stringContaining('host slow: a git call takes 200 ms (limit 75)') as unknown,
       },
     });
-  }, 60_000);
+  });
 
   it('fails furnace-validate on a component that breaks the rules', async () => {
     const f = await makeFurnaceFixture(dir(), {
       furnace: {
         version: 1,
-        componentPrefix: 'moz-',
         custom: {
           'moz-acme-x': { description: '', targetPath: 'x', register: true, localized: false },
         },
@@ -368,7 +364,191 @@ describe('fireforge check in patch mode', () => {
     expect(result.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(steps(result)['furnace-validate']).toMatchObject({ status: 'fail' });
     expect(steps(result)['furnace-validate']?.output.length).toBeGreaterThan(0);
-  }, 60_000);
+  });
+
+  it('deploys the components only once nothing else reads the engine, and then runs every step', async () => {
+    const widget = 'toolkit/content/widgets/moz-acme-x';
+    const project = await patchProject({
+      check: {
+        status: { allow: ['unmanaged'] },
+        extraSteps: [{ name: 'reader', command: [NODE, '-e', '0'], engine: true }],
+      },
+      gate: {
+        controls: [
+          { id: 'panel', diff: 'controls/panel.diff', test: TEST, assertions: ['the panel opens'] },
+        ],
+      },
+    });
+    await writeTree(project.root, {
+      'furnace.json': JSON.stringify({
+        version: 1,
+        custom: {
+          'moz-acme-x': { description: '', targetPath: widget, register: false, localized: false },
+        },
+      }),
+      'components/custom/moz-acme-x/moz-acme-x.mjs': `${HEADER}customElements.define("moz-acme-x", class extends HTMLElement {});\n`,
+      [`engine/${TEST}`]:
+        'add_task(async function opens() {\n  ok(true, "the panel opens");\n});\n',
+      'controls/panel.diff': [
+        `--- a/${BROWSER_JS}`,
+        `+++ b/${BROWSER_JS}`,
+        '@@ -1 +1 @@',
+        '-export const browserTitle = "baseline";',
+        '+export const browserTitle = "mutated";',
+        '',
+      ].join('\n'),
+    });
+    const deployed = join(project.root, 'engine', widget, 'moz-acme-x.mjs');
+    const reader = await acquireLock(engineLockPath(await loadProject(project.root)), {
+      mode: 'shared',
+    });
+    const refused = await cli(project, 'check', '--only', 'furnace-validate', '--wait-lock', '0');
+    expect(await exists(deployed)).toBe(false);
+    expect(refused.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+    await reader.release();
+
+    const all = await cli(project, 'check', '--json');
+    expect(JSON.parse(all.stdout)).toMatchObject({ pass: true });
+    expect(await exists(deployed)).toBe(true);
+    // The lease that deploys is over before the controls look at the engine.
+    expect(steps(all)).toMatchObject({
+      status: { status: 'pass' },
+      'furnace-validate': { status: 'pass' },
+      controls: { status: 'pass', detail: '1 control, 0 findings' },
+      reader: { status: 'pass' },
+    });
+
+    // With the components as they are, it needs the engine for itself no more.
+    const beside = await acquireLock(engineLockPath(await loadProject(project.root)), {
+      mode: 'shared',
+    });
+    const again = await cli(project, 'check', '--only', 'furnace-validate', '--wait-lock', '0');
+    await beside.release();
+    expect(again.exitCode).toBe(ExitCode.SUCCESS);
+  });
+
+  it('ends while another command waits to change the engine', async () => {
+    const widget = 'toolkit/content/widgets/moz-acme-x';
+    const paused = join(dir(), 'paused');
+    const go = join(dir(), 'go');
+    // Its input is there once the components are: the run after that is the one of the shared lease.
+    const pause = `
+      const { existsSync, writeFileSync } = require('node:fs');
+      if (existsSync('${widget}/moz-acme-x.mjs')) {
+        writeFileSync(${JSON.stringify(paused)}, '');
+        const poll = setInterval(() => existsSync(${JSON.stringify(go)}) && clearInterval(poll), 10);
+      }`;
+    const project = await patchProject({
+      workspace: {
+        setup: [
+          { name: 'pause', command: [NODE, '-e', pause], inputs: [`${widget}/moz-acme-x.mjs`] },
+        ],
+      },
+      check: {
+        extraSteps: [{ name: 'late', command: [NODE, '-e', '0'], after: ['furnace-validate'] }],
+      },
+    });
+    await writeTree(project.root, {
+      'furnace.json': JSON.stringify({
+        version: 1,
+        custom: {
+          'moz-acme-x': { description: '', targetPath: widget, register: false, localized: false },
+        },
+      }),
+      'components/custom/moz-acme-x/moz-acme-x.mjs': `${HEADER}customElements.define("moz-acme-x", class extends HTMLElement {});\n`,
+    });
+    const lock = engineLockPath(await loadProject(project.root));
+    const only = ['--only', 'furnace-validate', '--only', 'late'];
+    const checked = cli(project, 'check', ...only, '--wait-lock', '5');
+    await waitUntil(() => exists(paused), 'the check to hold the engine');
+    const writer = acquireLock(lock, { waitMs: 20_000 });
+    await waitUntil(
+      async () => (await readLockStatus(lock)).holders.some(({ mode }) => mode === 'exclusive'),
+      'the writer to stand in line'
+    );
+    await writeTree(dir(), { go: '' });
+    const result = await checked;
+    await (await writer).release();
+    expect(verdict(result)).toBe('FIREFORGE-VERDICT: PASS steps=2 passed=2 skipped=0');
+  });
+});
+
+describe('the engine of a patch-mode check', () => {
+  const widget = 'toolkit/content/widgets/moz-acme-x';
+  const furnace = {
+    'furnace.json': JSON.stringify({
+      version: 1,
+      custom: {
+        'moz-acme-x': { description: '', targetPath: widget, register: false, localized: false },
+      },
+    }),
+    'components/custom/moz-acme-x/moz-acme-x.mjs': `${HEADER}customElements.define("moz-acme-x", class extends HTMLElement {});\n`,
+  };
+  const deployed = (project: { root: string }): Promise<boolean> =>
+    exists(join(project.root, 'engine', widget, 'moz-acme-x.mjs'));
+
+  it.each([
+    ['with a step that works in it', {}],
+    ['with components to deploy', furnace],
+  ])('is waited for once, before the first step, %s', async (_what, files) => {
+    const project = await patchProject({
+      check: { extraSteps: [{ name: 'reader', command: [NODE, '-e', '0'], engine: true }] },
+    });
+    await writeTree(project.root, files);
+    const lock = engineLockPath(await loadProject(project.root));
+    const writer = await acquireLock(lock);
+    const places = new Set<string>();
+    const watch = setInterval(() => {
+      void readdir(join(lock, 'waiters')).then(
+        (names) => {
+          names.forEach((name) => places.add(name));
+        },
+        () => undefined
+      );
+    }, 10);
+    const refused = await cli(project, 'check', '--wait-lock', '1');
+    clearInterval(watch);
+    await writer.release();
+    expect(refused.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+    expect(places.size).toBe(1);
+    expect((await cli(project, 'check', '--only', 'reader')).exitCode).toBe(ExitCode.SUCCESS);
+  });
+
+  it('is free for steps that read it side by side and may not wait', async () => {
+    const project = await patchProject();
+    const result = await cli(project, 'check', '--wait-lock', '0');
+    expect(verdict(result)).toBe('FIREFORGE-VERDICT: PASS steps=7 passed=3 skipped=4');
+  });
+
+  it('is left alone by the steps that have nothing to do in it', async () => {
+    const project = await patchProject();
+    const only = ['check', '--only', 'typecheck', '--only', 'furnace-validate'];
+    const writer = await acquireLock(engineLockPath(await loadProject(project.root)));
+    const idle = await cli(project, ...only, '--wait-lock', '0');
+    await writer.release();
+    expect(verdict(idle)).toBe('FIREFORGE-VERDICT: PASS steps=2 passed=0 skipped=2');
+
+    await writeTree(project.root, furnace);
+    const unavailable = await cli(project, 'check', '--only', 'typecheck');
+    expect(verdict(unavailable)).toBe('FIREFORGE-VERDICT: PASS steps=1 passed=0 skipped=1');
+    expect(await deployed(project)).toBe(false);
+
+    // Components the project no longer has are still taken out of it.
+    expect((await cli(project, ...only)).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await deployed(project)).toBe(true);
+    await rm(join(project.root, 'furnace.json'));
+    expect((await cli(project, ...only)).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await deployed(project)).toBe(false);
+  });
+
+  it('ends the check before its first step when the components cannot be read', async () => {
+    const project = await patchProject();
+    await writeTree(project.root, { 'furnace.json': '{ "version": 1, "custom": [] }' });
+    const result = await cli(project, 'check');
+    expect(result.exitCode).toBe(ExitCode.CONFIG_ERROR);
+    expect(result.stderr).toContain('furnace-config-invalid');
+    expect(result.stdout).not.toMatch(/^status/m);
+  });
 });
 
 describe('fireforge check in source mode', () => {
@@ -394,7 +574,7 @@ describe('fireforge check in source mode', () => {
     const reads = await cli(project, 'check', '--skip', 'engine-reader');
     expect(reads.stderr).toBe('');
     expect(reads.exitCode).toBe(ExitCode.SUCCESS);
-    expect(verdict(reads)).toBe('FIREFORGE-VERDICT: PASS steps=9 passed=3 skipped=6');
+    expect(verdict(reads)).toBe('FIREFORGE-VERDICT: PASS steps=8 passed=3 skipped=5');
     expect(await exists(host().workspaces)).toBe(false);
 
     const all = await cli(project, 'check', '--json');
@@ -410,7 +590,32 @@ describe('fireforge check in source mode', () => {
     expect(red.exitCode).toBe(ExitCode.GENERAL_ERROR);
     expect(JSON.parse(red.stdout)).toMatchObject({ failed: ['status', 'verify', 'lint'] });
     expect(steps(red)['lint']?.output.join('\n')).toContain('missing-license-header');
-  }, 60_000);
+  });
+
+  it.each(['source', 'patches'])(
+    'reports every finding of furnace-validate in %s mode while a component cannot be deployed',
+    async (mode) => {
+      const component = { description: '', targetPath: 'x', register: true, localized: false };
+      const files = {
+        'furnace.json': JSON.stringify({
+          version: 1,
+          custom: {
+            'moz-acme-x': component,
+            'moz-acme-gone': { ...component, targetPath: 'toolkit/content/widgets/moz-gone' },
+          },
+        }),
+        'components/custom/moz-acme-x/moz-acme-x.css': ':host { color: #fff; }\n',
+      };
+      const project =
+        mode === 'source' ? await makeSourceProject(dir(), { files }) : await patchProject();
+      await writeTree(project.root, files);
+      const result = await cli(project, 'check', '--only', 'furnace-validate', '--json');
+      expect(result.exitCode).toBe(ExitCode.GENERAL_ERROR);
+      expect(
+        steps(result)['furnace-validate']?.output.map((line) => /\[([\w-]+)\]/.exec(line)?.[1])
+      ).toEqual(['missing-mjs', 'raw-color-value', 'missing-component-dir']);
+    }
+  );
 
   it('ends inconclusive, not red, when the workspace holds what the lease cannot put back', async () => {
     const project = await makeSourceProject(dir(), {
@@ -428,7 +633,7 @@ describe('fireforge check in source mode', () => {
     expect(refused.exitCode).toBe(ExitCode.INCONCLUSIVE);
     expect(refused.stderr).toContain('materialize-drift');
     expect(verdict(refused)).toContain('reason=materialize-drift');
-  }, 60_000);
+  });
 
   it('type-checks the configured projects in the leased workspace', async () => {
     const at = 'browser/base/content/typed';
@@ -455,7 +660,7 @@ describe('fireforge check in source mode', () => {
     const green = await cli(project, 'check', '--only', 'typecheck', '--json');
     expect(green.exitCode).toBe(ExitCode.SUCCESS);
     expect(steps(green)['typecheck']).toMatchObject({ detail: '0 errors, 0 warnings' });
-  }, 120_000);
+  });
 
   it('judges the declared controls without a workspace, and names each that cannot run', async () => {
     const test = 'browser/base/content/test/browser_panel.js';
@@ -471,15 +676,8 @@ describe('fireforge check in source mode', () => {
     const project = await makeSourceProject(dir(), {
       files: {
         [`src/${PANEL}`]: 'export const panel = 1;\n',
-        [`src/${test}`]: [
-          'add_task(async function panelOpens() {',
-          '  ok(true, "the panel opens");',
-          '  for (const name of ["a"]) is(1, 1, `${name} counts once`);',
-          '  ok(true, "tile " + 3 + " moves");',
-          '});',
-          '',
-        ].join('\n'),
-        'src/browser/base/content/test/head.js': 'ok(true, "the head is ready");\n',
+        [`src/${test}`]:
+          'add_task(async function panelOpens() {\n  ok(true, "the panel opens");\n});\n',
         'controls/fits.diff': diffOf(
           `src/${PANEL}`,
           'export const panel = 1;',
@@ -504,14 +702,8 @@ describe('fireforge check in source mode', () => {
             control('stale', ['the panel opens']),
             control('elsewhere', ['the panel opens']),
             control('unread', ['the panel opens'], { diff: 'controls/missing.diff' }),
-            // A function, a message of the head, a template and a chain: each names something; a misspelt one does not.
-            control('labels', [
-              'panelOpens',
-              'the head is ready',
-              'b counts once',
-              'tile 4 moves',
-              'the panel open',
-            ]),
+            // What a harness or a module the test imports reports is in no script of the test, and is a label all the same.
+            control('labels', ['Test timed out', 'Missing expected exception. the panel opens']),
           ],
         },
       },
@@ -519,20 +711,16 @@ describe('fireforge check in source mode', () => {
     const red = await cli(project, 'check', '--only', 'controls', '--json');
     expect(red.exitCode).toBe(ExitCode.GENERAL_ERROR);
     const step = steps(red)['controls'];
-    expect(step).toMatchObject({ status: 'fail', detail: '5 controls, 4 findings' });
+    expect(step).toMatchObject({ status: 'fail', detail: '5 controls, 3 findings' });
     const output = step?.output ?? [];
     expect(output.map((line) => line.slice(0, line.indexOf(':')))).toEqual([
       'stale',
       'elsewhere',
       'unread',
-      'labels',
     ]);
     expect(output[0]).toMatch(/does not apply/);
     expect(output[1]).toMatch(/does not hold/);
     expect(output[2]).toMatch(/Cannot read the control diff/);
-    expect(output[3]).toBe(
-      `labels: The label "the panel open" is neither a function ${test} declares nor a message it or a script it loads writes, so no red can match it.`
-    );
     // No workspace was leased for it.
     expect(await exists(host().workspaces)).toBe(false);
 
@@ -554,39 +742,28 @@ describe('fireforge check in source mode', () => {
         'export const panel = 6;'
       ),
     });
-    const config = JSON.parse(await readFile(join(project.root, 'fireforge.json'), 'utf8')) as {
-      gate: { controls: { id: string; assertions: string[] }[] };
-    };
-    const labels = config.gate.controls.find((entry) => entry.id === 'labels');
-    if (labels !== undefined) labels.assertions = labels.assertions.slice(0, 4);
-    await writeTree(project.root, { 'fireforge.json': JSON.stringify(config) });
     const green = await cli(project, 'check', '--only', 'controls');
     expect(green.exitCode).toBe(ExitCode.SUCCESS);
     expect(green.stdout).toMatch(/^controls +pass .*5 controls, 0 findings$/m);
-  }, 60_000);
+  });
 
   it('judges the design tokens once the project has a token file', async () => {
     const themes = 'browser/themes/shared';
     const project = await makeSourceProject(dir(), {
       files: {
         [`src/${themes}/testbrowser-tokens.css`]: `${HEADER}:root {\n  --testbrowser-accent: #123456;\n}\n`,
-        [`src/${themes}/panel.css`]: `${HEADER}.panel {\n  color: #ffffff;\n}\n`,
+        [`src/${themes}/panel.css`]: `${HEADER}.panel {\n  color: var(--testbrowser-lost);\n}\n`,
       },
-      config: { check: { minTokenCoverage: 50 } },
     });
-    const red = await cli(project, 'check', '--only', 'token-coverage', '--json');
+    const red = await cli(project, 'check', '--only', 'token-lint', '--json');
     expect(red.exitCode).toBe(ExitCode.GENERAL_ERROR);
-    expect(steps(red)['token-coverage']).toMatchObject({
-      status: 'fail',
-      detail: 'coverage 0%, below 50%',
-    });
+    expect(steps(red)['token-lint']).toMatchObject({ status: 'fail' });
 
     await writeTree(project.root, {
       [`src/${themes}/panel.css`]: `${HEADER}.panel {\n  color: var(--testbrowser-accent);\n}\n`,
     });
-    const green = await cli(project, 'check', '--only', 'token-coverage', '--only', 'token-lint');
+    const green = await cli(project, 'check', '--only', 'token-lint');
     expect(green.exitCode).toBe(ExitCode.SUCCESS);
-    expect(green.stdout).toMatch(/^token-coverage +pass .*coverage 100%$/m);
     expect(green.stdout).toMatch(/^token-lint +pass .*0 findings in \d+ stylesheets?$/m);
-  }, 60_000);
+  });
 });

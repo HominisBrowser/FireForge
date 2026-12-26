@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { cp, lstat, readFile, readlink, symlink, writeFile } from 'node:fs/promises';
+import { release } from 'node:os';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -8,8 +9,8 @@ import { ExitCode } from '../kernel/errors.js';
 import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog, scriptMach, SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
 import { type FileTree, useTempDir, writeTree } from '../testing/temp.js';
-import { build } from './build.js';
-import { withBuildSlot } from './hostLocks.js';
+import { build, ensureBuilt } from './build.js';
+import { withCompileLocks } from './hostLocks.js';
 import { discardMovedObjdir, requireBuilt } from './objdir.js';
 import { buildStaleness, readBuildBaseline } from './staleness.js';
 import { type Workspace, workspaceAt } from './workspace.js';
@@ -50,28 +51,44 @@ describe('build', () => {
     expect((await machCalls(workspace)).at(-1)).toBe('build -j 2');
   });
 
-  it('runs a UI build when asked and nothing needs more', async () => {
+  it('catches up with a UI build when nothing needs more, and runs nothing when the build is fresh', async () => {
+    const workspace = await workspaceWith();
+    await build(workspace);
+    expect(await ensureBuilt(workspace, { build: true })).toBeUndefined();
+    expect(await machCalls(workspace)).toEqual(['build']);
+    await writeTree(workspace.engineDir, { [PATHS.browserScript]: '// edited\n' });
+    const result = await ensureBuilt(workspace, { build: true });
+    expect(result?.kind).toBe('ui');
+    expect(result?.escalated).toBeUndefined();
+    expect(await machCalls(workspace)).toEqual(['build', 'build faster']);
+    expect(await ensureBuilt(workspace, { build: true })).toBeUndefined();
+  });
+
+  it('records a UI build with the engine as it was judged, so an edit made since then stays stale', async () => {
     const workspace = await workspaceWith();
     await build(workspace);
     await writeTree(workspace.engineDir, { [PATHS.browserScript]: '// edited\n' });
-    const result = await build(workspace, { ui: true });
-    expect(result.kind).toBe('ui');
-    expect(result.escalated).toBeUndefined();
-    expect(await machCalls(workspace)).toEqual(['build', 'build faster']);
+    const judged = await buildStaleness(workspace);
+    await writeTree(workspace.engineDir, { [PATHS.serviceModule]: '// edited since\n' });
+    await ensureBuilt(workspace, { build: true, judged });
+    expect(await buildStaleness(workspace)).toMatchObject({
+      needs: 'ui',
+      paths: [PATHS.serviceModule],
+    });
   });
 
-  it('runs a full build instead of a UI build when the workspace needs one, and says why', async () => {
+  it('catches up with a full build when the workspace needs one, and says why', async () => {
     const workspace = await workspaceWith();
-    const first = await build(workspace, { ui: true });
+    const first = await ensureBuilt(workspace, { build: true });
     expect(first).toMatchObject({
       kind: 'full',
       escalated: 'no build of this workspace is recorded',
     });
     await writeTree(workspace.engineDir, { 'dom/base/Thing.cpp': 'int thing;\n' });
-    const second = await build(workspace, { ui: true });
-    expect(second.kind).toBe('full');
-    expect(second.escalated).toContain('dom/base/Thing.cpp');
-    expect(logged()).toContain('Running a full build instead of a UI build');
+    const second = await ensureBuilt(workspace, { build: true });
+    expect(second?.kind).toBe('full');
+    expect(second?.escalated).toContain('dom/base/Thing.cpp');
+    expect(logged()).toContain('A full build is needed: 1 compiled source');
     expect(await machCalls(workspace)).toEqual(['build', 'build']);
   });
 
@@ -81,11 +98,11 @@ describe('build', () => {
     await writeTree(workspace.engineDir, {
       [PATHS.mozbuild]: 'DIRS += ["newtab"]\n\nEXTRA_JS_MODULES += ["Thing.sys.mjs"]\n',
     });
-    expect((await build(workspace, { ui: true })).kind).toBe('ui');
+    expect((await ensureBuilt(workspace, { build: true }))?.kind).toBe('ui');
     expect(await machCalls(workspace)).toEqual(['build', 'build-backend', 'build faster']);
     // Installed now: the next UI build has no backend to regenerate.
     await writeTree(workspace.engineDir, { [PATHS.browserScript]: '// edited\n' });
-    await build(workspace, { ui: true });
+    await ensureBuilt(workspace, { build: true });
     expect((await machCalls(workspace)).slice(3)).toEqual(['build faster']);
   });
 
@@ -96,12 +113,27 @@ describe('build', () => {
       [PATHS.mozbuild]: 'DIRS += ["newtab"]\nEXTRA_JS_MODULES += ["Thing.sys.mjs"]\n',
     });
     await scriptMach(workspace.engineDir, 'build-backend', { exit: 1 });
-    await expect(build(workspace, { ui: true })).rejects.toMatchObject({
+    await expect(ensureBuilt(workspace, { build: true })).rejects.toMatchObject({
       code: 'build-failed',
       message: expect.stringMatching(/^mach build-backend exited 1/) as string,
     });
     expect(await machCalls(workspace)).toEqual(['build', 'build-backend']);
     expect(await buildStaleness(workspace)).toMatchObject({ state: 'stale', needs: 'ui' });
+  });
+
+  it('configures once more when the configuration lacks what every configure writes', async () => {
+    const workspace = await workspaceWith();
+    const incomplete = { stderr: [`KeyError: "'ALLDEFINES'"`], exit: 2 };
+    await scriptMach(workspace.engineDir, 'build', {
+      ...incomplete,
+      writes: { [join(workspace.engineDir, '.mach-state/script-build.json')]: '{}' },
+    });
+    await expect(build(workspace)).resolves.toMatchObject({ kind: 'full' });
+    expect(await machCalls(workspace)).toEqual(['build', 'configure', 'build']);
+    // Once: what a configure does not repair is the build's failure.
+    await scriptMach(workspace.engineDir, 'build', incomplete);
+    await expect(build(workspace)).rejects.toMatchObject({ code: 'build-failed' });
+    expect((await machCalls(workspace)).slice(3)).toEqual(['build', 'configure', 'build']);
   });
 
   it('fails with the build exit code and records nothing when mach fails', async () => {
@@ -134,9 +166,25 @@ describe('build', () => {
     });
   });
 
+  it('says before a full build that the system was updated since the last configure', async () => {
+    const workspace = await workspaceWith();
+    const configuredOn = (darwin: string): Promise<void> =>
+      writeTree(workspace.objDir, {
+        'config/autoconf.mk': `ACDEFINES =\nHOST_ALIAS = aarch64-apple-darwin${darwin}\n`,
+      });
+    await configuredOn(release());
+    await build(workspace);
+    expect(logged()).not.toContain('was configured on Darwin');
+    await configuredOn('1.2.0');
+    await build(workspace);
+    expect(logged()).toContain(`was configured on Darwin 1.2.0 and this host runs ${release()}`);
+  });
+
   it('waits for a host build slot', async () => {
     const workspace = await workspaceWith();
-    const attempt = withBuildSlot(workspace.project.host, 0, () => build(workspace, { waitMs: 0 }));
+    const attempt = withCompileLocks(workspace.project.host, { waitMs: 0 }, () =>
+      build(workspace, { waitMs: 0 })
+    );
     await expect(attempt).rejects.toMatchObject({
       code: 'lock-timeout',
       exitCode: ExitCode.LOCK_TIMEOUT,
@@ -237,7 +285,7 @@ describe('an object directory that came from another path', () => {
   it('is discarded whole by the next build, which starts from nothing', async () => {
     const { from, to } = await moved();
     expect(await buildStaleness(to)).toMatchObject({ needs: 'full' });
-    const result = await build(to, { ui: true });
+    const result = await ensureBuilt(to, { build: true });
     expect(result).toMatchObject({ kind: 'full', discardedObjdirOf: from.engineDir });
     expect(logged()).toContain(`was configured for ${from.engineDir}`);
     expect(logged()).toContain('full build from nothing');
@@ -251,7 +299,7 @@ describe('an object directory that came from another path', () => {
     await expect(lstat(join(to.objDir, 'dist/bin/browser.js'))).rejects.toThrow();
     const mozinfo = JSON.parse(await readFile(join(to.objDir, 'mozinfo.json'), 'utf8')) as object;
     expect(mozinfo).toMatchObject({ topsrcdir: to.engineDir, topobjdir: to.objDir });
-    expect(await buildStaleness(to)).toEqual({ state: 'fresh' });
+    expect(await buildStaleness(to)).toMatchObject({ state: 'fresh' });
     expect((await build(to)).discardedObjdirOf).toBeUndefined();
   });
 
@@ -293,6 +341,17 @@ describe('an object directory that came from another path', () => {
       needs: 'full',
       why: 'the object directory holds no launchable browser',
     });
+  });
+
+  it('is kept when the engine is reached through a link', async () => {
+    const workspace = await workspaceWith();
+    await build(workspace);
+    const link = join(dir(), 'link');
+    await symlink(workspace.engineDir, link);
+    // As configure leaves it: the paths it was run at, with every link resolved.
+    const linked = { engineDir: link, objDir: join(link, 'obj-fireforge') };
+    expect(await discardMovedObjdir(linked)).toBeUndefined();
+    expect((await lstat(join(workspace.objDir, 'mozinfo.json'))).isFile()).toBe(true);
   });
 
   it('is kept when it was never configured', async () => {

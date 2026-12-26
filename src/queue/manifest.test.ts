@@ -80,11 +80,7 @@ describe('formatManifest', () => {
       ],
       retired: [],
     };
-    const parsed = parseManifest(JSON.parse(formatManifest(manifest)), 'patches.json');
-    expect(parsed).toEqual({
-      manifest,
-      files: ['001-ui-a.patch', '005-ui-b.patch'],
-    });
+    expect(parseManifest(JSON.parse(formatManifest(manifest)), 'patches.json')).toEqual(manifest);
   });
 });
 
@@ -144,94 +140,15 @@ describe('parseManifest', () => {
     expect(() => parseManifest(document, 'patches.json')).toThrow(message);
   });
 
-  it('converts a version-1 manifest: names from filenames, flat staged dependencies, stamps, retired slots', () => {
-    const v1 = {
-      version: 1,
-      patches: [
-        {
-          filename: '002-ui-sidebar.patch',
-          order: 2,
-          category: 'ui',
-          name: 'sidebar',
-          description: 'Sidebar',
-          createdAt: '2026-01-01T00:00:00.000Z',
-          sourceEsrVersion: '140.9.0esr',
-          sourceProduct: 'firefox-esr',
-          sourceVersion: '140.9.0esr',
-          filesAffected: ['browser/sidebar.js'],
-          stagedDependencies: {
-            forwardImports: [
-              { file: 'a.js', specifier: './b.js', creates: 'b.js', owner: '003-ui-helper.patch' },
-            ],
-            registrations: [
-              { file: 'jar.mn', line: 'content/b.js', creates: 'b.js', reason: 'staged' },
-              { file: 'a.js', line: 'duplicate', creates: 'b.js' },
-            ],
-          },
-        },
-        {
-          filename: '001-branding-identity.patch',
-          order: 1,
-          category: 'branding',
-          name: 'identity',
-          description: 'Identity',
-          createdAt: '2026-01-01T00:00:00.000Z',
-          sourceEsrVersion: '139.0esr',
-          filesAffected: [],
-          tier: 'branding',
-        },
-      ],
-      retired: [
-        {
-          order: 7,
-          category: 'ui',
-          filename: '007-ui-old.patch',
-          retiredAt: 'x',
-          reason: 'merged',
-        },
-      ],
-      reserved: [{ order: 8, category: 'ui', owner: 'someone', reservedAt: 'x' }],
-    };
-    const parsed = parseManifest(v1, 'patches.json');
-    expect(parsed.files).toEqual(['001-branding-identity.patch', '002-ui-sidebar.patch']);
-    expect(parsed.manifest).toEqual({
-      patches: [
-        {
-          order: 1,
-          name: 'branding-identity',
-          description: 'Identity',
-          firefox: { product: 'firefox-esr', version: '139.0esr' },
-          tier: 'branding',
-        },
-        {
-          order: 2,
-          name: 'ui-sidebar',
-          description: 'Sidebar',
-          firefox: ESR,
-          stagedDependencies: [
-            { file: 'a.js', creates: 'b.js' },
-            { file: 'jar.mn', creates: 'b.js', reason: 'staged' },
-          ],
-        },
-      ],
-      retired: [{ order: 7, name: 'ui-old', reason: 'merged' }],
-    });
-  });
-
-  it('refuses a version-1 row whose category is not the first word of its name', () => {
-    const v1 = {
-      version: 1,
-      patches: [
-        {
-          filename: '001-ui-core-a.patch',
-          order: 1,
-          category: 'ui-core',
-          name: 'a',
-          sourceEsrVersion: '140.9.0esr',
-        },
-      ],
-    };
-    expect(() => parseManifest(v1, 'patches.json')).toThrow('first word');
+  it('refuses the version-1 format and says how to get a readable queue', () => {
+    const document = { version: 1, patches: [{ filename: '001-ui-a.patch', order: 1 }] };
+    expect(() => parseManifest(document, 'patches.json')).toThrow(
+      expect.objectContaining({
+        code: 'queue-manifest-invalid',
+        message: expect.stringContaining('"version"') as unknown,
+        hint: expect.stringContaining('fireforge export') as unknown,
+      }) as Error
+    );
   });
 });
 

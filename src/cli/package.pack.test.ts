@@ -52,7 +52,7 @@ afterAll(async () => {
 });
 
 describe('the packed package', () => {
-  it('holds the compiled tree, the templates and the documentation, and nothing else', () => {
+  it('holds the compiled tree, the templates, the documentation and the scanner, and nothing else', () => {
     const files = packed.files.map((file) => file.path);
     expect(files).toEqual(
       expect.arrayContaining([
@@ -72,10 +72,11 @@ describe('the packed package', () => {
         'docs/README.md',
         'docs/exit-codes.md',
         'docs/machine-output.md',
+        'src/git/scan.c',
       ])
     );
     const allowed =
-      /^(?:dist|templates|skills|docs)\/|^(?:package\.json|README\.md|CHANGELOG\.md|LICENSE\.md)$/;
+      /^(?:dist|templates|skills|docs)\/|^(?:package\.json|README\.md|CHANGELOG\.md|LICENSE\.md|src\/git\/scan\.c)$/;
     expect(files.filter((path) => !allowed.test(path))).toEqual([]);
     const unwanted = /\.test\.|^dist\/src\/testing\/|\.d\.ts$|\.map$|\.ts$|(?:^|\/)legacy\//;
     expect(files.filter((path) => unwanted.test(path))).toEqual([]);

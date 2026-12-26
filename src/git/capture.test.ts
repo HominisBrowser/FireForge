@@ -16,10 +16,13 @@ const dir = useTempDir();
 /** The mode git records for a file made executable: Windows files carry no executable bit to read. */
 const EXECUTABLE_MODE = process.platform === 'win32' ? '100644' : '100755';
 
-/** The files of a repository's capture directory. */
-async function kept(repo: string): Promise<string[]> {
-  const directory = join(repo, '.git', 'fireforge');
-  return (await readdir(directory).catch(() => [])).sort();
+/** What the scanner keeps beside a capture index. */
+const SCAN_FILES = ['scan.json', 'scan.snapshot'];
+
+/** The files of a capture directory but for the scanner's: a capture index, and what a capture left behind. */
+async function kept(repo: string, directory = join(repo, '.git', 'fireforge')): Promise<string[]> {
+  const names = await readdir(directory).catch(() => []);
+  return names.filter((name) => !SCAN_FILES.includes(name)).sort();
 }
 
 /** The default capture, which must be the tree {@link captureFresh} writes. */
@@ -279,7 +282,7 @@ describe('the default capture, kept index', () => {
     await put(linked, { 'a.txt': 'a\n' });
     expect(await paths(linked, await same(linked))).toEqual(['100644 a.txt', '100644 u.txt']);
     const gitDirectory = (await testGit(linked, ['rev-parse', '--absolute-git-dir'])).trim();
-    expect((await readdir(join(gitDirectory, 'fireforge'))).length).toBe(1);
+    expect(await kept(linked, join(gitDirectory, 'fireforge'))).toHaveLength(1);
     expect(await readdir(join(main, '.git')).then((names) => names.includes('fireforge'))).toBe(
       false
     );
@@ -388,7 +391,7 @@ describe('the kept index under failure and concurrency', () => {
       if (process.platform !== 'win32' && process.getuid?.() !== 0) {
         await expect(captureWorktree(repo)).rejects.toMatchObject({ code: 'git-failed' });
         expect((await readFile(file)).equals(before)).toBe(true);
-        expect((await readdir(dirname(file))).length).toBe(1);
+        expect(await kept(repo)).toHaveLength(1);
       }
     } finally {
       await chmod(join(repo, 'locked.txt'), 0o644);
@@ -465,6 +468,6 @@ describe('the kept index over random sequences of changes', () => {
         await same(repo);
         expect(await kept(repo)).toHaveLength(1);
       }
-    }, 60_000);
+    });
   }
 });

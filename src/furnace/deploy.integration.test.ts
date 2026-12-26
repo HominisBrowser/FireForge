@@ -15,7 +15,8 @@ import { transaction } from '../kernel/journal.js';
 import * as log from '../kernel/log.js';
 import { type FurnaceFixture, makeFurnaceFixture } from '../testing/furnace.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { applyComponents, deploymentStatus } from './deploy.js';
+import { applyComponents, deploymentStatus, unaccountedByDeployment } from './deploy.js';
+import { validateComponents } from './validate.js';
 
 const dir = useTempDir();
 
@@ -26,7 +27,6 @@ customElements.define("moz-acme-chip", MozAcmeChip);
 
 const FURNACE = {
   version: 1,
-  componentPrefix: 'moz-',
   custom: {
     'moz-acme-chip': {
       description: 'A chip',
@@ -96,6 +96,30 @@ describe('applyComponents', () => {
     expect((await deploymentStatus(f.project, f.workspace)).current).toBe(true);
   });
 
+  it('deploys into a directory named with a trailing slash as into the one without', async () => {
+    const slashed = { ...FURNACE.custom['moz-acme-chip'], targetPath: `${CHIP}/` };
+    const f = await fixture({
+      ...FURNACE,
+      ftlBasePath: 'browser/locales/',
+      custom: { 'moz-acme-chip': slashed },
+    });
+    const files = [
+      'browser/locales/moz-acme-chip.ftl',
+      `${CHIP}/moz-acme-chip.css`,
+      `${CHIP}/moz-acme-chip.mjs`,
+    ];
+    const { written } = await applyComponents(f.project, f.workspace);
+    expect(written).toEqual(expect.arrayContaining(files));
+    expect(await unaccountedByDeployment(f.workspace, files)).toEqual([]);
+
+    // A record of the same files under the spelling `<dir>//<file>` is a record of them.
+    const at = join(f.workspace.stateDir, 'furnace-deployment.json');
+    const record = await readFile(at, 'utf8');
+    await writeFile(at, record.replaceAll(/\/(moz-acme-chip\.\w+")/g, '//$1'));
+    expect((await applyComponents(f.project, f.workspace)).changed).toBe(false);
+    expect(await unaccountedByDeployment(f.workspace, files)).toEqual([]);
+  });
+
   it('redeploys what changed in the project, a fragment edit included, and what the engine lost', async () => {
     const f = await fixture();
     await applyComponents(f.project, f.workspace);
@@ -130,13 +154,37 @@ describe('applyComponents', () => {
     expect(await engine(f, 'toolkit/content/customElements.js')).not.toContain('moz-acme-chip');
   });
 
+  it('calls a component outdated while customElements.js lists it and it no longer registers', async () => {
+    const f = await fixture();
+    await applyComponents(f.project, f.workspace);
+    const custom = { 'moz-acme-chip': { ...FURNACE.custom['moz-acme-chip'], register: false } };
+    await writeFile(f.project.paths.furnace, JSON.stringify({ ...FURNACE, custom }));
+    const outdated = {
+      name: 'moz-acme-chip',
+      kind: 'custom',
+      status: 'outdated',
+      reasons: ['toolkit/content/customElements.js still lists it as a module element'],
+    };
+    expect(await deploymentStatus(f.project, f.workspace)).toEqual({
+      current: false,
+      components: [outdated],
+    });
+    const { findings } = await validateComponents(f.project, f.tracked, { workspace: f.workspace });
+    expect(findings.map((finding) => finding.check)).toContain('deployment-stale');
+    const result = await applyComponents(f.project, f.workspace);
+    expect(result).toMatchObject({
+      components: [outdated],
+      written: ['toolkit/content/customElements.js'],
+    });
+    expect((await deploymentStatus(f.project, f.workspace)).components).toEqual([
+      { ...outdated, status: 'current', reasons: [] },
+    ]);
+  });
+
   it('undeploys a component no longer configured', async () => {
     const f = await fixture();
     await applyComponents(f.project, f.workspace);
-    await writeFile(
-      f.project.paths.furnace,
-      JSON.stringify({ version: 1, componentPrefix: 'moz-' })
-    );
+    await writeFile(f.project.paths.furnace, JSON.stringify({ version: 1 }));
     const result = await applyComponents(f.project, f.workspace);
     expect(result.components).toEqual([
       {
@@ -158,7 +206,6 @@ describe('applyComponents', () => {
   it('deploys an override over the stock files and puts upstream back when it goes', async () => {
     const override = {
       version: 1,
-      componentPrefix: 'moz-',
       overrides: {
         'moz-card': {
           type: 'css-only',
@@ -170,7 +217,8 @@ describe('applyComponents', () => {
     };
     const f = await fixture(override, {
       'components/overrides/moz-card/moz-card.css': ':host { border-radius: 0; }\n',
-      'components/overrides/moz-card/moz-card-extra.css': ':host { gap: 0; }\n',
+      'components/overrides/moz-card/moz-card-extra.css': '/* @fireforge-include base.css */\n',
+      'components/shared/base.css': ':host { gap: 0; }\n',
       'components/overrides/moz-card/moz-card.mjs': '// not deployed by a css-only override\n',
     });
     const stock = await engine(f, 'toolkit/content/widgets/moz-card/moz-card.css');
@@ -179,16 +227,96 @@ describe('applyComponents', () => {
       'toolkit/content/widgets/moz-card/moz-card-extra.css',
       'toolkit/content/widgets/moz-card/moz-card.css',
     ]);
-    expect(await engine(f, 'toolkit/content/widgets/moz-card/moz-card.mjs')).toContain('MozCard');
-    await writeFile(
-      f.project.paths.furnace,
-      JSON.stringify({ version: 1, componentPrefix: 'moz-' })
+    expect(await engine(f, 'toolkit/content/widgets/moz-card/moz-card-extra.css')).toContain(
+      ':host { gap: 0; }'
     );
+    expect(await engine(f, 'toolkit/content/widgets/moz-card/moz-card.mjs')).toContain('MozCard');
+    await writeFile(f.project.paths.furnace, JSON.stringify({ version: 1 }));
     await applyComponents(f.project, f.workspace);
     expect(await engine(f, 'toolkit/content/widgets/moz-card/moz-card.css')).toBe(stock);
     expect(
       await exists(join(f.engineDir, 'toolkit/content/widgets/moz-card/moz-card-extra.css'))
     ).toBe(false);
+  });
+
+  it('refuses an override whose file another component deploys too', async () => {
+    const widgets = 'toolkit/content/widgets';
+    const override = { type: 'css-only', description: '', baseVersion: '153.7.0esr' };
+    const chip = { description: '', register: false, localized: false };
+    const f = await fixture(
+      {
+        version: 1,
+        overrides: { 'moz-card': { ...override, basePath: `${widgets}/moz-card` } },
+        custom: { 'moz-acme-chip': { ...chip, targetPath: `${widgets}/moz-card/` } },
+      },
+      {
+        'components/overrides/moz-card/moz-card.css': '.override {}\n',
+        'components/custom/moz-acme-chip/moz-acme-chip.css': '.chip {}\n',
+      }
+    );
+    const apply = (): Promise<unknown> => applyComponents(f.project, f.workspace);
+    await expect(apply()).resolves.toMatchObject({ changed: true });
+    // Also where only the case differs; the message has the path as written.
+    for (const file of ['Moz-Card.css', 'moz-card.css']) {
+      const source = join(f.root, 'components/custom/moz-acme-chip', file);
+      await writeFile(source, '.chip {}\n');
+      await expect(apply()).rejects.toMatchObject({
+        code: 'furnace-component-overlap',
+        message: expect.stringContaining(` both deploy ${widgets}/moz-card/${file},`) as unknown,
+      });
+      await rm(source);
+    }
+  });
+
+  it("takes away no file, jar line or element entry that is upstream's", async () => {
+    const entry = (targetPath: string): object => ({
+      description: 'a widget',
+      targetPath,
+      register: true,
+      localized: false,
+    });
+    const widgets = 'toolkit/content/widgets';
+    // One component lies in upstream's shared widget directory, one over a widget upstream has,
+    // and one takes the place of an element upstream loads as a subscript.
+    const f = await fixture(
+      {
+        version: 1,
+        custom: {
+          'moz-acme-chip': entry(widgets),
+          'moz-card': entry(`${widgets}/moz-card`),
+          'named-deck': entry(`${widgets}/named-deck`),
+        },
+      },
+      {
+        'components/custom/moz-acme-chip/moz-acme-chip.mjs': CHIP_MJS,
+        'components/custom/moz-card/moz-card.mjs': '// replaced\n',
+        'components/custom/named-deck/named-deck.mjs': '// replaced\n',
+      }
+    );
+    const stock = {
+      jar: await engine(f, 'toolkit/content/jar.mn'),
+      elements: await engine(f, 'toolkit/content/customElements.js'),
+      card: await engine(f, `${widgets}/moz-card/moz-card.mjs`),
+    };
+    await applyComponents(f.project, f.workspace);
+    expect(await engine(f, 'toolkit/content/customElements.js')).not.toContain('named-deck.js"');
+    const jar = await engine(f, 'toolkit/content/jar.mn');
+    for (const line of [...stock.jar.trim().split('\n'), '(widgets/moz-acme-chip.mjs)']) {
+      expect(jar).toContain(line);
+    }
+    expect(await engine(f, `${widgets}/moz-card/moz-card.mjs`)).toBe('// replaced\n');
+    await writeFile(f.project.paths.furnace, JSON.stringify({ version: 1 }));
+    const { removed } = await applyComponents(f.project, f.workspace);
+    expect(removed).toEqual([
+      `${widgets}/moz-acme-chip.mjs`,
+      `${widgets}/moz-card/moz-card.mjs`,
+      `${widgets}/named-deck/named-deck.mjs`,
+    ]);
+    expect({
+      jar: await engine(f, 'toolkit/content/jar.mn'),
+      elements: await engine(f, 'toolkit/content/customElements.js'),
+      card: await engine(f, `${widgets}/moz-card/moz-card.mjs`),
+    }).toEqual(stock);
   });
 
   it('keeps a path another component now wants with the same bytes when its old owner goes', async () => {
@@ -199,7 +327,7 @@ describe('applyComponents', () => {
       localized: false,
     });
     const f = await fixture(
-      { version: 1, componentPrefix: 'moz-', custom: { 'moz-first': entry('first') } },
+      { version: 1, custom: { 'moz-first': entry('first') } },
       {
         'components/custom/moz-first/moz-first.mjs': 'export const shared = 1;\n',
         'components/custom/moz-second/moz-second.mjs': 'export const shared = 2;\n',
@@ -216,7 +344,6 @@ describe('applyComponents', () => {
       f.project.paths.furnace,
       JSON.stringify({
         version: 1,
-        componentPrefix: 'moz-',
         custom: { 'moz-second': entry('second') },
       })
     );

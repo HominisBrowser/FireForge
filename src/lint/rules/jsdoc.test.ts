@@ -110,6 +110,36 @@ describe('moduleJsDocProblems', () => {
     ).toEqual([]);
   });
 
+  it('finds the JSDoc block above other comments, but not past code', () => {
+    const source = [
+      '/** Documented. */',
+      '// eslint-disable-next-line complexity',
+      '/* and why */',
+      'export function a() {}',
+      '/** Documented. */',
+      'export class C {',
+      '  /** Documented. */',
+      '  // eslint-disable-next-line complexity',
+      '  go() {}',
+      '}',
+      '/** Of the next line only. */',
+      'const x = 1;',
+      '// Another comment.',
+      'export function b() {}',
+    ].join('\n');
+    expect(messages(moduleJsDocProblems(source))).toEqual([
+      'Function "b" at line 14 has no JSDoc comment.',
+    ]);
+  });
+
+  it('judges of a declaration only the constants an export list names, once each', () => {
+    const source = 'const a = 1, b = 2, c = 3;\nexport { a, c as d };';
+    expect(messages(moduleJsDocProblems(source))).toEqual([
+      'Constant "a" at line 1 has no JSDoc comment.',
+      'Constant "c" at line 1 has no JSDoc comment.',
+    ]);
+  });
+
   it('reports source that does not parse as one problem', () => {
     expect(messages(moduleJsDocProblems('export function ('))[0]).toMatch(
       /^The module did not parse, so its JSDoc was not checked: /

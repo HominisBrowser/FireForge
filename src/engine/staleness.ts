@@ -1,36 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Whether a workspace's build still matches its engine. The one answer
- * `test`, `run` and `package` all ask for.
+ * Whether a workspace's build still matches its engine: the one answer `test`, `run` and `package`
+ * ask for. docs/testing.md says what each kind of path means to the build.
  *
- * A build marks the workspace as building in its state before mach starts,
- * and a successful build clears the mark when it records its baseline. While
- * the mark stands, an earlier build's baseline vouches for nothing: the build
- * that failed or was killed may have replaced part of the output. The
- * workspace is stale, needing at least that build.
+ * A successful build records the engine's working tree as a git tree, and a second one for the last
+ * full build. Staleness is the diff from those two to the working tree. A path no rule knows is
+ * taken to reach the browser.
  *
- * A successful build records a baseline in the workspace's state: a snapshot
- * of the engine's working tree as a git tree (kept alive by a ref in the
- * engine's repository), a second one for the last full build, and the digest
- * of the mozconfig. Staleness is the diff from those snapshots to the working
- * tree now, read through what each changed path means to the build:
- *
- *  - compiled sources and build definitions reach the browser only through a
- *    full build, so they are compared with the last full build;
- *  - a `moz.build` that differs from the last full build's only in the test
- *    manifests and script modules it lists is installed by a UI build once
- *    the build backend is regenerated: it is compared with the last build of
- *    any kind, and makes a UI build run `mach build-backend` first;
- *  - packaged front-end files are compared with the last build of any kind,
- *    and do not count while the object directory serves them by symlink;
- *  - a `jar.mn` needs a full build only when the build backend has never
- *    seen it, or when it installs outside the default chrome root; an entry
- *    added to a known manifest is installed by a UI build;
- *  - tests, documentation and repository housekeeping never make a build
- *    stale;
- *  - any other path is assumed to reach the browser: through a full build
- *    under a branding directory, whose icons and installer scripts the
- *    compile and packaging steps read, and through a UI build elsewhere.
+ * A build is marked in the workspace's state before mach starts, and only a successful one clears
+ * the mark. While the mark stands no baseline counts, because the build that failed may have
+ * replaced part of the output.
  */
 import { join } from 'node:path';
 
@@ -44,7 +23,7 @@ import { hash } from '../kernel/hash.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { mozBuildChangesInstallsOnly } from '../mozbuild/mozbuild.js';
 import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
-import { deliveryOf, readInstallIndex } from './installManifests.js';
+import { deliveryOf, generatorInputs, readInstallIndex } from './installManifests.js';
 import { renderMozconfig } from './mozconfig.js';
 import { findBrowserBinary, movedFrom } from './objdir.js';
 import type { Workspace } from './workspace.js';
@@ -75,7 +54,7 @@ export type BuildBaseline = Infer<typeof baselineSection.schema>;
 const buildingSection = defineStateSection(
   'building',
   s.object({
-    /** The build that started and has not been recorded as successful. */
+    /** The build whose output no baseline vouches for: one that has not ended successfully or one the engine was edited under. */
     kind: s.enum(['full', 'ui']),
     startedAt: s.string(),
   }),
@@ -84,7 +63,11 @@ const buildingSection = defineStateSection(
 
 /** The answer of {@link buildStaleness}. */
 export type BuildStaleness =
-  | { state: 'fresh' }
+  | {
+      state: 'fresh';
+      /** The engine's working tree the answer was judged from (`captureWorktree`). */
+      tree: string;
+    }
   | {
       state: 'stale';
       /** Engine-relative paths that changed since the build that would have consumed them. */
@@ -98,17 +81,53 @@ export type BuildStaleness =
       backend?: true;
       /** One sentence saying why, for a message. */
       why: string;
+      /** The engine's working tree as judged, unless the answer took no look at it. */
+      tree?: string;
     };
 
 const COMPILED_EXTENSIONS = new Set(
-  'c cc cpp cxx h hh hpp m mm rs idl webidl ipdl ipdlh yaml yml s S asm inc tbl def py'.split(' ')
+  (
+    'c cc cpp cxx h hh hpp hxx m mm rs idl webidl ipdl ipdlh yaml yml s S asm inc tbl def py ' +
+    'glsl wgsl sksl msg symbols jinja2 pem crt der pub dat conf'
+  ).split(' ')
 );
-const COMPILED_NAMES = new Set(['Bindings.conf', 'Cargo.toml', 'Cargo.lock', 'components.conf']);
+/** Files compiled in, or read by configure, whose extension says nothing about it. */
+const COMPILED_NAMES = new Set([
+  'application.ini.in',
+  'ascii_pac_utils.js',
+  'bundled_intermediates.txt',
+  'Cargo.lock',
+  'Cargo.toml',
+  'cbindgen.toml',
+  'CLOBBER',
+  'confvars.sh',
+  'Histograms.json',
+  'milestone.txt',
+  'ServoBindings.toml',
+  'version.txt',
+  'version_display.txt',
+]);
+/** Trees that reach the browser only as compiled code, scripts and data in them included. */
+const COMPILED_TREES = [
+  'gfx/wr/',
+  'js/src/',
+  'security/nss/',
+  'servo/',
+  'third_party/application-services/',
+  'third_party/rust/',
+];
 /** Files the build backend is generated from. */
 const BACKEND_NAMES = new Set(['moz.build', 'moz.configure', 'Makefile.in', 'mozbuild.in']);
 const BACKEND_EXTENSIONS = new Set(['mozbuild', 'configure']);
 /** Directories whose compiled sources never reach the browser binary. */
-const NON_RUNTIME_SEGMENTS = new Set(['test', 'tests', 'gtest', 'testing', 'taskcluster']);
+const NON_RUNTIME_SEGMENTS = new Set([
+  'test',
+  'tests',
+  'jit-test',
+  'gtest',
+  'testing',
+  'taskcluster',
+]);
 const PACKAGED_EXTENSIONS = new Set('js mjs jsm css ftl xhtml xul html properties'.split(' '));
 const PACKAGED_FRAGMENTS = ['/app/profile/', '/chrome/', '/locales/'];
 /** Directories no build reads; so is every dot file and dot directory. */
@@ -143,6 +162,17 @@ export function isTestPath(path: string): boolean {
   return /^(?:browser|test)_.+\.(?:js|toml|ini)$/.test(path.slice(path.lastIndexOf('/') + 1));
 }
 
+/** Whether a path is an input of the compiler, of a generator of compiled code, or of configure. */
+function isCompileInput(path: string, name: string, extension: string): boolean {
+  // `Thing.h.in` is the template of a header; `package-manifest.in` of nothing compiled.
+  const template = /\.([^.]+)\.in$/.exec(name)?.[1];
+  return (
+    COMPILED_EXTENSIONS.has(template ?? extension) ||
+    COMPILED_NAMES.has(name) ||
+    (COMPILED_TREES.some((tree) => path.startsWith(tree)) && !UNBUILT_EXTENSIONS.has(extension))
+  );
+}
+
 /**
  * How a changed engine path bears on the build, by its name alone.
  *
@@ -157,7 +187,7 @@ export function buildInputClass(path: string): BuildInputClass | undefined {
   if (segments.some((segment) => segment.startsWith('.'))) return undefined;
   if (name === 'jar.mn') return 'jar';
   if (BACKEND_NAMES.has(name) || BACKEND_EXTENSIONS.has(extension)) return 'full';
-  if (COMPILED_EXTENSIONS.has(extension) || COMPILED_NAMES.has(name)) {
+  if (isCompileInput(path, name, extension)) {
     return segments.some((segment) => NON_RUNTIME_SEGMENTS.has(segment)) ? undefined : 'full';
   }
   if (
@@ -183,7 +213,7 @@ const REDIRECTED_JAR = /^\[[^\]]*\]\s*[^\s[\]]+\.jar:\s*$/m;
 
 const digest = (text: string): string => hash(text);
 
-/** The engine's working tree and mozconfig as a build is about to read them. */
+/** The engine's working tree and mozconfig as a build reads them. */
 export interface EngineSnapshot {
   /** Commit wrapping the working tree. */
   readonly tree: string;
@@ -197,11 +227,16 @@ export interface EngineSnapshot {
  * built.
  *
  * @param workspace - The workspace
+ * @param captured - The working tree when it was captured a moment ago; an
+ *   edit made since then counts as made while the build ran
  */
-export async function snapshotEngine(workspace: Workspace): Promise<EngineSnapshot> {
+export async function snapshotEngine(
+  workspace: Workspace,
+  captured?: string
+): Promise<EngineSnapshot> {
   const { engineDir } = workspace;
   const head = await resolveRevision(engineDir, 'HEAD', 'commit');
-  const tree = await commitTree(engineDir, await captureWorktree(engineDir), {
+  const tree = await commitTree(engineDir, captured ?? (await captureWorktree(engineDir)), {
     message: 'fireforge build input',
     parents: head === undefined ? [] : [head],
   });
@@ -210,12 +245,11 @@ export async function snapshotEngine(workspace: Workspace): Promise<EngineSnapsh
 }
 
 /**
- * Marks the workspace's build as in progress, before mach starts: a build
- * that fails or is killed leaves the mark, and only {@link recordBuild}
- * clears it.
+ * Marks the workspace as owing a build, before mach starts one: a build that
+ * fails or is killed leaves the mark, and only {@link recordBuild} clears it.
  *
  * @param workspace - The workspace
- * @param kind - The build about to run
+ * @param kind - The build about to run, or the one that catches up
  */
 export async function markBuilding(workspace: Workspace, kind: BuildKind): Promise<void> {
   await updateState(
@@ -227,9 +261,8 @@ export async function markBuilding(workspace: Workspace, kind: BuildKind): Promi
 }
 
 /**
- * The build a workspace was left owing: the one that started and was never
- * recorded as successful. A mark this FireForge cannot read counts as a full
- * build.
+ * The build a workspace was left owing ({@link markBuilding}). A mark this
+ * FireForge cannot read counts as a full build.
  *
  * @param workspace - The workspace
  * @returns Undefined when no build is marked
@@ -302,7 +335,7 @@ export function readBuildBaseline(
 }
 
 /** A stale answer of {@link buildStaleness}. */
-type StaleBuild = Extract<BuildStaleness, { state: 'stale' }>;
+export type StaleBuild = Extract<BuildStaleness, { state: 'stale' }>;
 
 function stale(needs: BuildKind, why: string, paths: string[] = []): StaleBuild {
   return { state: 'stale', paths: [...paths].sort(), needs, why };
@@ -336,6 +369,7 @@ async function unserved(workspace: Workspace, paths: readonly string[]): Promise
   const { engineDir, objDir } = workspace;
   const index = await readInstallIndex(engineDir, objDir);
   const remaining: string[] = [];
+  const live: string[] = [];
   for (const path of paths) {
     if (!(await exists(join(engineDir, path)))) {
       // A deleted file is served by nothing; whether it was ever packaged is all that matters.
@@ -343,27 +377,34 @@ async function unserved(workspace: Workspace, paths: readonly string[]): Promise
       continue;
     }
     const delivery = index === undefined ? 'unlisted' : await deliveryOf(index, engineDir, path);
-    if (delivery === 'live' || delivery === 'at-test') continue;
+    if (delivery === 'at-test') continue;
+    if (delivery === 'live') {
+      live.push(path);
+      continue;
+    }
     if (delivery === 'unlisted' && isTestPath(path)) continue;
     remaining.push(path);
   }
-  return remaining;
+  return [...remaining, ...(await generatorInputs(engineDir, objDir, live))];
 }
 
 /**
  * Whether the workspace's development build matches its engine. A build that
- * started and was never recorded as successful makes it stale whatever the
- * tree says, needing at least that build.
+ * is owed ({@link interruptedBuild}) makes it stale whatever the tree says,
+ * needing at least that build.
  *
  * @param workspace - The workspace
+ * @param now - The engine's tree, when the caller captured it and nothing
+ *   that can write into the engine has run since; captured here otherwise
  * @returns `fresh`, or what changed and the smallest build that catches up
  */
-export async function buildStaleness(workspace: Workspace): Promise<BuildStaleness> {
+export async function buildStaleness(workspace: Workspace, now?: string): Promise<BuildStaleness> {
   const owed = await interruptedBuild(workspace);
-  const staleness = await treeStaleness(workspace);
+  const staleness = await treeStaleness(workspace, now);
   if (owed === undefined) return staleness;
-  const why = `a ${owed} build of this workspace started and did not end successfully, so its output may be partly replaced`;
-  if (staleness.state === 'fresh') return stale(owed, why);
+  const what = owed === 'full' ? 'a full build' : 'a UI build';
+  const why = `${what} left output in this workspace that no record vouches for: it did not end successfully, or the engine was edited while it ran`;
+  if (staleness.state === 'fresh') return { ...stale(owed, why), tree: staleness.tree };
   return {
     ...staleness,
     needs: owed === 'full' ? 'full' : staleness.needs,
@@ -372,7 +413,7 @@ export async function buildStaleness(workspace: Workspace): Promise<BuildStalene
 }
 
 /** Whether the engine's tree matches what the last recorded build read. */
-async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
+async function treeStaleness(workspace: Workspace, known?: string): Promise<BuildStaleness> {
   const { engineDir, objDir, project } = workspace;
   let unreadable: string | undefined;
   const baseline = await readBuildBaseline(workspace, (reason) => {
@@ -404,7 +445,7 @@ async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
       return stale('full', "the engine's repository does not hold the recorded build");
     }
   }
-  const now = await captureWorktree(engineDir);
+  const now = known ?? (await captureWorktree(engineDir));
   const sinceFull = await changedPaths(engineDir, baseline.fullTree, now);
   const sinceLast =
     baseline.tree === baseline.fullTree
@@ -429,10 +470,8 @@ async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
       ...(compiled.length > 0 ? [`${compiled.length} compiled source or build definition`] : []),
       ...(jars.length > 0 ? [`${jars.length} jar.mn the build backend must regenerate for`] : []),
     ];
-    return stale('full', `${what.join(' and ')} changed since the last full build`, [
-      ...compiled,
-      ...jars,
-    ]);
+    const why = `${what.join(' and ')} changed since the last full build`;
+    return { ...stale('full', why, [...compiled, ...jars]), tree: now };
   }
   // Once full-build escalation is ruled out, any moz.build changed since the last build
   // (including an install-only addition reverted back to fullTree) needs backend regeneration.
@@ -448,13 +487,13 @@ async function treeStaleness(workspace: Workspace): Promise<BuildStaleness> {
       })
     )),
   ];
-  if (frontEnd.length === 0) return { state: 'fresh' };
+  if (frontEnd.length === 0) return { state: 'fresh', tree: now };
   const ui = stale(
     'ui',
     `${frontEnd.length} file(s) a UI build installs changed since the last build${backend.length === 0 ? '' : `, ${backend.length} of them moz.build listing only test manifests or script modules anew, for which the build backend is regenerated first`}`,
     frontEnd
   );
-  return backend.length === 0 ? ui : { ...ui, backend: true };
+  return { ...ui, tree: now, ...(backend.length === 0 ? {} : { backend: true }) };
 }
 
 /**

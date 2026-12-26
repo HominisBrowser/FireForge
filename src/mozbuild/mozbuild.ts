@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * `moz.build`: the list assignments (`EXTRA_JS_MODULES += [...]`,
- * `EXTRA_JS_MODULES.ns += [...]`, `FOO["x"] = [...]`) and the edits that keep
- * them valid. moz.build is Python; this reads only list literals of strings
- * at statement level and tells whether each sits inside a block.
+ * `EXPORTS.mozilla.widget += [...]`, `FOO["x"] = [...]`) and what they name.
+ * moz.build is Python; this reads only list literals of strings at statement
+ * level and tells whether each sits inside a block.
  */
+import { posix } from 'node:path';
+
 import {
   type ManifestReference,
+  type PathMatcher,
   resolveManifestPath,
   TEST_MANIFEST_VARIABLES,
   type TestFlavor,
@@ -23,7 +26,7 @@ import {
 export interface MozBuildList {
   /** The assignment target as written: `EXTRA_JS_MODULES.ns`, `FOO["x"]`. */
   variable: string;
-  /** The variable without attribute or subscript. */
+  /** The variable without attributes or subscripts. */
   name: string;
   operator: '+=' | '=';
   /** The line of the opening bracket. */
@@ -40,8 +43,7 @@ export interface MozBuildList {
   /**
    * The first element that is not a plain quoted string (a variable, a call,
    * a concatenation, a nested list); undefined when the whole list is
-   * understood. An edit that rewrites or reorders the list refuses one that
-   * has this, since it could not keep that element.
+   * understood.
    */
   unrecognised?: { line: number; text: string };
 }
@@ -52,7 +54,7 @@ export interface MozBuildFile {
   lists: MozBuildList[];
 }
 
-const LIST_START = /^(\s*)([A-Z_][A-Z_0-9]*)((?:\.[A-Za-z_]\w*)|(?:\[[^\]]+\]))?\s*(\+=|=)\s*\[/;
+const LIST_START = /^(\s*)([A-Z_][A-Z_0-9]*)((?:\.[A-Za-z_]\w*|\[[^\]]+\])*)\s*(\+=|=)\s*\[/;
 const BLOCK_KEYWORD = /^\s*(?:if|elif|else|for|with|while|try|except|finally|def|class)\b/;
 
 /** A line without its trailing `#` comment; strings are not modelled, which moz.build headers do not need. */
@@ -83,8 +85,7 @@ function headerEnd(lines: readonly SourceLine[], index: number): number | undefi
  * Parses a moz.build. Never throws: statements it does not recognise are
  * skipped, so partial text (the added lines of a diff) parses as well. A
  * list is conditional whenever it is indented: an indented statement belongs
- * to some block, and an edit must not treat a list a block may skip as the
- * file's own.
+ * to some block, which a build may skip.
  *
  * @param text - moz.build text
  */
@@ -121,36 +122,6 @@ export function parseMozBuild(text: string): MozBuildFile {
   return { lines, lists };
 }
 
-/** Which of several lists of one variable an operation uses. */
-export interface MozBuildListSelector {
-  /** Also consider lists inside `if` blocks (default: unconditional lists only). */
-  conditional?: boolean;
-  /** Use the list whose opening bracket is on this line. */
-  line?: number;
-}
-
-/**
- * The lists assigned to `variable` (exactly as written, so
- * `EXTRA_JS_MODULES.ns` is not `EXTRA_JS_MODULES`).
- *
- * @param text - moz.build text
- * @param variable - Assignment target
- * @param selector - Which lists count
- */
-export function findMozBuildLists(
-  text: string,
-  variable: string,
-  selector: MozBuildListSelector = {}
-): MozBuildList[] {
-  return parseMozBuild(text).lists.filter(
-    (list) =>
-      list.variable === variable &&
-      (selector.line === undefined
-        ? selector.conditional === true || !list.conditional
-        : list.startLine === selector.line)
-  );
-}
-
 /**
  * The paths a moz.build lists, resolved against its directory. Only list
  * items count; strings elsewhere (conditions, `with Files("...")`) are not
@@ -177,6 +148,45 @@ export function mozBuildReferences(manifestPath: string, text: string): Manifest
     }
   }
   return references;
+}
+
+/** The lists that install files into the application, by the directory of it that each begins at. */
+const APPLICATION_LISTS: Readonly<Record<string, string>> = {
+  EXTRA_JS_MODULES: 'modules',
+  EXTRA_PP_JS_MODULES: 'modules',
+  FINAL_TARGET_FILES: '.',
+  FINAL_TARGET_PP_FILES: '.',
+};
+
+/** Files a moz.build installs into the application, and the directory they get there. */
+export interface InstalledFiles {
+  readonly directory: string;
+  readonly files: PathMatcher;
+}
+
+/**
+ * What a moz.build installs into the application: `EXTRA_JS_MODULES.mine`
+ * into `modules/mine`, which `resource:///modules/mine/` or
+ * `resource://gre/modules/mine/` names. Which of the two depends on the
+ * `DIST_SUBDIR` of a directory above, so the text does not tell. Headers
+ * (`EXPORTS`), test modules (`TESTING_JS_MODULES`, `resource://testing-common/`)
+ * and `MOZ_SRC_FILES` (`moz-src:///`) are installed elsewhere.
+ *
+ * @param manifestPath - Engine-relative path of the moz.build
+ * @param text - moz.build text
+ */
+export function mozBuildInstalls(manifestPath: string, text: string): InstalledFiles[] {
+  return parseMozBuild(text).lists.flatMap(({ name, variable, items }) => {
+    const base = APPLICATION_LISTS[name];
+    if (base === undefined) return [];
+    // `["services-sync"].engines` is the directory `services-sync/engines`.
+    const parts = variable.slice(name.length).matchAll(/\.(\w+)|\[\s*["']?(.*?)["']?\s*\]/g);
+    const directory = posix.join(base, ...[...parts].map(([, word, key]) => word ?? key ?? ''));
+    return items.flatMap(({ value }) => {
+      const files = resolveManifestPath(manifestPath, value);
+      return files === undefined ? [] : [{ directory, files }];
+    });
+  });
 }
 
 /** A test manifest a moz.build lists. */

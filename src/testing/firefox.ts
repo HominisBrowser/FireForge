@@ -67,6 +67,8 @@ export interface MachScript {
   rawLog?: readonly unknown[];
   /** An argument vector started in a session of its own before the output, and left running. */
   detach?: readonly string[];
+  /** As `detach`, in the command's own process group. */
+  helper?: readonly string[];
   /**
    * A file the command waits for after its output and before it exits, for
    * a test that holds a command at work until a state is reached: an
@@ -101,11 +103,19 @@ export interface MachScript {
    * elsewhere. Each entry names a file under the bundle's
    * `Contents/Resources` or under `dist/bin`; unless that file holds the
    * text, the entry's test file fails at the entry's assertion.
+   *
+   * With `browser` it leaves a process running that names that app and has a
+   * session of its own, as a browser has that outlived its harness, and
+   * appends its pid to `.mach-state/browsers`. Like a browser it starts
+   * another content process, which names the engine as well, whenever one
+   * ends. The harness goes on for a second, so that whoever samples its
+   * processes has seen them.
    */
   harness?: {
     reds?: Readonly<Record<string, string>>;
     together?: number;
     reads?: readonly { file: string; holds: string; test: string; red: string }[];
+    browser?: boolean;
   };
 }
 
@@ -258,6 +268,14 @@ def install_files(engine: Path, state: Path, objdir: Path) -> None:
     (objdir / "faster" / "Makefile").write_text("INSTALL_MANIFESTS = dist/bin\\n", encoding="utf-8")
 
 
+BROWSER = """
+import os, subprocess, sys
+content = [sys.executable, "-c", "import time; time.sleep(300)", sys.argv[1], os.environ["FIREFORGE_TEST_ENGINE"]]
+while True:
+    subprocess.call(content)
+"""
+
+
 def app_resources(engine: Path, args: list) -> Path:
     for arg in args:
         if arg.startswith("--appname=") or arg.startswith("--xpcshell="):
@@ -309,6 +327,17 @@ def play_harness(engine: Path, state: Path, args: list, raw_log, script: dict) -
     print(f" 0:00.24 SUITE_START: stand-in - running {len(tests)} tests", flush=True)
     for test in tests[:1]:
         print(f" 0:01.00 TEST_START: {test}", flush=True)
+    if play.get("browser"):
+        browser = subprocess.Popen(
+            [sys.executable, "-c", BROWSER, str(app_resources(engine, args))],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with (state / "browsers").open("a", encoding="utf-8", newline="\\n") as pids:
+            pids.write(f"{browser.pid}\\n")
+        time.sleep(1)
     waited = time.time()
     while len(list(ready.iterdir())) < play.get("together", 0):
         if time.time() - waited > 120:
@@ -405,14 +434,15 @@ def run():
     if raw_log is not None and "rawLog" in script:
         with open(raw_log, "w", encoding="utf-8", newline="\\n") as raw:
             raw.write("".join(json.dumps(record) + "\\n" for record in script["rawLog"]))
-    if script.get("detach"):
-        subprocess.Popen(
-            script["detach"],
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+    for key, own_session in (("detach", True), ("helper", False)):
+        if script.get(key):
+            subprocess.Popen(
+                script[key],
+                start_new_session=own_session,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
     for line in script.get("stdout", []):
         print(line, flush=True)
     for line in script.get("stderr", []):
@@ -469,6 +499,7 @@ export const SYNTHETIC_FIREFOX_FILES: FileTree = {
     for (let [tag, script] of [
       ["findbar", "chrome://global/content/elements/findbar.js"],
       ["menulist", "chrome://global/content/elements/menulist.js"],
+      ["named-deck", "chrome://global/content/elements/named-deck.js"],
     ]) {
       customElements.setElementCreationCallback(tag, () => {
         Services.scriptloader.loadSubScript(script, window);

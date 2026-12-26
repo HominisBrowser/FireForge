@@ -2,28 +2,21 @@
 
 # Upgrading FireForge
 
-What each FireForge release changed and any manual steps it requires are listed under its "Upgrading from" heading in [`../CHANGELOG.md`](../CHANGELOG.md).
-
-> The pre-0.64 automatic `fireforge migrate` upgrader (including `migrate --to-source`) was removed in 0.65.0. To upgrade a repository still on a pre-0.64 layout, upgrade to `0.64.0` first, run `fireforge migrate` there, and then update to `0.65.0`+.
-
-## Upgrading a project
-
-1. Finish any running commands across checkouts of the repository and commit pending changes.
-2. Install the new FireForge version in every checkout on the host at once:
+1. Commit your changes, and let running commands end.
+2. Install the new version in every checkout on the host. They share state, so [they should all use one version](workspaces.md#several-fireforge-versions-on-one-host).
 
    ```sh
    npm install --save-dev @hominis/fireforge@<version>
    ```
 
-3. Apply any manual configuration updates noted under "Upgrading from" in [`../CHANGELOG.md`](../CHANGELOG.md).
-4. Verify the project before committing:
+3. Read [`../CHANGELOG.md`](../CHANGELOG.md) from your old version to the new one. Do the steps marked "When upgrading" or "Upgrading from".
+4. Check the project, then commit:
 
    ```sh
-   npx fireforge verify
-   npx fireforge status
-   npx fireforge lint
+   npx fireforge doctor
+   npx fireforge check
    npx fireforge build
    git add -A && git commit -m "Upgrade FireForge"
    ```
 
-`fireforge gate` on the committed upgrade runs the project's whole judgement ([gate.md](gate.md)).
+If the project uses `fireforge gate`, run it on the commit.

@@ -5,20 +5,112 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { engineLockPath } from '../engine/workspace.js';
+import { ExitCode } from '../kernel/errors.js';
+import { exists } from '../kernel/fs.js';
+import { acquireLock } from '../kernel/lock.js';
+import { hostPaths, JOURNALS, LOCKS, type SourceProject } from '../project/project.js';
 import { runCli } from '../testing/cli.js';
-import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
+import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { makeFurnaceFixture } from '../testing/furnace.js';
+import { createPatchProject } from '../testing/patch-project.js';
+import { sourceUrl, startScript } from '../testing/script.js';
+import { leaveHalfDone } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 
 const dir = useTempDir();
 useMachSandbox();
+
+const JSCONFIG = 'browser/base/content/jsconfig.json';
+const UPSTREAM_JSCONFIG = '{ "compilerOptions": {} }\n';
+
+/** A source-mode project whose typing file is an upstream jsconfig, and its commands. */
+async function jsconfigProject(): Promise<{
+  project: SourceProject;
+  env: { FIREFORGE_HOME: string };
+  /** Runs a command that must succeed and gives its output. */
+  run: (...args: string[]) => Promise<string>;
+  /** Runs `furnace types` and gives the paths it changed. */
+  types: () => Promise<string[]>;
+  record: string;
+  owned: string;
+}> {
+  const env = { FIREFORGE_HOME: join(dir(), 'home') };
+  await seedPristine(hostPaths(env), {
+    [JSCONFIG]: UPSTREAM_JSCONFIG,
+    'browser/first.txt': 'text\n',
+    'browser/second.txt': 'text\n',
+  });
+  const project = await makeSourceProject(dir(), {
+    files: {
+      'furnace.json': JSON.stringify({
+        version: 1,
+        typecheckJsconfig: `engine/${JSCONFIG}`,
+        custom: {
+          'moz-test-chip': {
+            description: 'A chip',
+            targetPath: 'toolkit/content/widgets/moz-test-chip',
+            register: true,
+            localized: false,
+          },
+        },
+      }),
+      'components/custom/moz-test-chip/moz-test-chip.mjs': 'export {};\n',
+    },
+  });
+  const run = async (...args: string[]): Promise<string> => {
+    const result = await runCli(args, { cwd: project.root, env });
+    expect(result.exitCode, `${args.join(' ')}: ${result.stdout}${result.stderr}`).toBe(0);
+    return result.stdout;
+  };
+  return {
+    project,
+    env,
+    run,
+    types: async () =>
+      (JSON.parse(await run('furnace', 'types', '--json')) as { paths: string[] }).paths,
+    record: `upstream/overrides/${JSCONFIG}.json`,
+    owned: `src/${JSCONFIG}`,
+  };
+}
+
+/** Runs the update of the typing files in a process that dies just before or after it writes the owned jsconfig. */
+async function killTypes(
+  project: SourceProject,
+  env: { FIREFORGE_HOME: string },
+  when: 'before' | 'after'
+): Promise<void> {
+  const script = `import { updateTypingFiles } from '${sourceUrl('furnace/typing.ts')}';
+import { trackedFiles } from '${sourceUrl('mode/tracked.ts')}';
+import { loadProject } from '${sourceUrl('project/project.ts')}';
+const project = await loadProject(process.cwd());
+const tracked = await trackedFiles(project);
+const dying = (tx) => ({
+  ...tx,
+  async write(path, ...rest) {
+    const last = path === ${JSON.stringify(join(project.paths.source, JSCONFIG))};
+    if (!last || ${String(when === 'after')}) await tx.write(path, ...rest);
+    if (last) await new Promise(() => process.kill(process.pid, 'SIGKILL'));
+  },
+});
+await updateTypingFiles(project, {
+  ...tracked,
+  write: (tx, ...file) => tracked.write(dying(tx), ...file),
+});
+`;
+  await writeTree(project.paths.stateDir, { 'killed.mts': script });
+  const { result } = startScript(join(project.paths.stateDir, 'killed.mts'), [], {
+    cwd: project.root,
+    env,
+  });
+  expect((await result).exitCode).toBe(128);
+}
 
 describe('fireforge furnace', () => {
   it('applies, validates and keeps the typing files current', async () => {
     const f = await makeFurnaceFixture(dir(), {
       furnace: {
         version: 1,
-        componentPrefix: 'moz-',
         typecheckTagMap: 'types/widgets.d.ts',
         custom: {
           'moz-acme-chip': {
@@ -69,7 +161,6 @@ describe('fireforge furnace', () => {
     const f = await makeFurnaceFixture(dir(), {
       furnace: {
         version: 1,
-        componentPrefix: 'moz-',
         custom: {
           'moz-acme-x': { description: '', targetPath: 'x', register: true, localized: false },
         },
@@ -93,11 +184,133 @@ describe('fireforge furnace', () => {
 
   it('reports a stale typing file under --check', async () => {
     const f = await makeFurnaceFixture(dir(), {
-      furnace: { version: 1, componentPrefix: 'moz-', typecheckTagMap: 'types/widgets.d.ts' },
+      furnace: { version: 1, typecheckTagMap: 'types/widgets.d.ts' },
     });
     const result = await runCli(['furnace', 'types', '--check'], { cwd: f.root });
     expect(result.exitCode).toBe(9);
     expect(result.stdout).toBe('types/widgets.d.ts: the file does not exist\n');
+  });
+
+  it('takes engine/ of a patch-mode project for writing, and under --check beside others that read it', async () => {
+    const file = 'engine/types/widgets.d.ts';
+    const f = await makeFurnaceFixture(dir(), { furnace: { version: 1, typecheckTagMap: file } });
+    const text = (): Promise<string> => readFile(join(f.root, file), 'utf8');
+    const types = (...args: string[]): ReturnType<typeof runCli> =>
+      runCli(['furnace', 'types', '--wait-lock', '0', ...args], { cwd: f.root });
+    await leaveHalfDone(f.project, { [file]: 'half done' }, JOURNALS.engine);
+
+    const reader = await acquireLock(engineLockPath(f.project), { mode: 'shared' });
+    try {
+      const late = await types();
+      expect(late.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+      expect(late.stderr).toContain('Could not take the engine lock');
+      expect(await text()).toBe('half done');
+      expect((await types('--check')).exitCode).toBe(ExitCode.FURNACE_ERROR);
+    } finally {
+      await reader.release();
+    }
+    const writer = await acquireLock(engineLockPath(f.project));
+    try {
+      expect((await types('--check')).exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+    } finally {
+      await writer.release();
+    }
+    expect((await types()).stdout).toBe(`changed ${file}\n`);
+    expect(await text()).toContain('interface HTMLElementTagNameMap');
+    expect((await types('--check')).exitCode).toBe(0);
+  });
+
+  it('undoes a killed import of a patch-mode project before it writes', async () => {
+    const file = 'engine/types/widgets.d.ts';
+    const f = await createPatchProject(dir());
+    await writeTree(f.root, {
+      'furnace.json': JSON.stringify({ version: 1, typecheckTagMap: file }),
+    });
+    const text = '// exported\n';
+    await f.addPatch('types', { 'types/widgets.d.ts': text });
+    await f.resetEngine();
+    await leaveHalfDone(await f.project(), { [file]: text }, JOURNALS.engine);
+    for (const args of [
+      ['furnace', 'types'],
+      ['import', '--force'],
+    ]) {
+      const result = await runCli(args, { cwd: f.root });
+      expect(result.exitCode, result.stderr).toBe(0);
+    }
+    expect(await f.read('types/widgets.d.ts')).toBe(text);
+  });
+
+  it('declares the first touch of an upstream jsconfig and names every file it changed', async () => {
+    const { project, env, types, record, owned } = await jsconfigProject();
+    expect(await types()).toEqual([record, owned]);
+    expect(await readFile(join(project.root, owned), 'utf8')).toContain(
+      'chrome://global/content/elements/moz-test-chip.mjs'
+    );
+    expect(await types()).toEqual([]);
+
+    // Another writer of the owned files is waited for no longer than --wait-lock says.
+    await writeFile(join(project.root, owned), UPSTREAM_JSCONFIG);
+    const other = await acquireLock(join(project.paths.stateDir, LOCKS.sourceEdit));
+    try {
+      const late = await runCli(['furnace', 'types', '--wait-lock', '0'], {
+        cwd: project.root,
+        env,
+      });
+      expect(late.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+      expect(late.stderr).toContain('Could not take the source lock');
+    } finally {
+      await other.release();
+    }
+  });
+
+  it('undoes a change of owned files that a killed command left half done before it reads them', async () => {
+    const { project, run, types, record, owned } = await jsconfigProject();
+
+    // An override that had written the record, but not yet the owned file.
+    await run('override', JSCONFIG);
+    const declared = await readFile(join(project.root, record), 'utf8');
+    await run('restore', JSCONFIG);
+    await leaveHalfDone(project, { [record]: declared });
+    expect(await types()).toEqual([record, owned]);
+    await run('override', 'browser/first.txt');
+    await run('verify');
+
+    // A restore that had removed the owned file, but not yet the record.
+    const current = await readFile(join(project.root, owned), 'utf8');
+    await leaveHalfDone(project, { [owned]: null });
+    expect(await types()).toEqual([]);
+    expect(await readFile(join(project.root, owned), 'utf8')).toBe(current);
+    await run('override', 'browser/second.txt');
+    await run('verify');
+  });
+
+  it('is undone by the next restore or override when it was killed', async () => {
+    const { project, env, run, types, record, owned } = await jsconfigProject();
+    const present = async (): Promise<boolean[]> => [
+      await exists(join(project.root, record)),
+      await exists(join(project.root, owned)),
+    ];
+
+    // Killed after the record of the first touch, before the owned file.
+    await killTypes(project, env, 'before');
+    expect(await present()).toEqual([true, false]);
+    const refused = await runCli(['restore', JSCONFIG], { cwd: project.root, env });
+    expect(refused.stderr).toContain('has no override record');
+    expect(await present()).toEqual([false, false]);
+    await killTypes(project, env, 'before');
+    await run('override', JSCONFIG);
+    expect(await present()).toEqual([true, true]);
+    expect(await types()).toEqual([owned]);
+    await run('verify');
+
+    // Killed after the owned file, which had been declared before.
+    await writeFile(join(project.root, owned), UPSTREAM_JSCONFIG);
+    await killTypes(project, env, 'after');
+    expect(await readFile(join(project.root, owned), 'utf8')).toContain('moz-test-chip');
+    await run('restore', JSCONFIG);
+    await run('override', JSCONFIG);
+    expect(await types()).toEqual([owned]);
+    await run('verify');
   });
 
   it('leaves a source-mode workspace undeployed under --dry-run and status, and reports what is pending', async () => {
@@ -105,7 +318,6 @@ describe('fireforge furnace', () => {
       files: {
         'furnace.json': JSON.stringify({
           version: 1,
-          componentPrefix: 'moz-',
           custom: {
             'moz-test-chip': {
               description: 'A chip',
@@ -144,6 +356,48 @@ describe('fireforge furnace', () => {
     expect(await held()).toBe(true);
     expect((await run(['status'])).stdout).toBe('moz-test-chip (custom) current\n');
   });
+
+  it('ends with the whole report in source mode while a component cannot be deployed', async () => {
+    const component = {
+      description: '',
+      targetPath: 'toolkit/content/widgets/moz-test',
+      register: true,
+      localized: false,
+    };
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': JSON.stringify({
+          version: 1,
+          custom: {
+            'moz-test-chip': component,
+            'moz-test-gone': { ...component, targetPath: 'toolkit/content/widgets/moz-gone' },
+          },
+        }),
+        'components/custom/moz-test-chip/moz-test-chip.css':
+          '/* @fireforge-include gone.css */\n:host { color: #fff; }\n',
+      },
+    });
+    const env = { FIREFORGE_HOME: project.host.root };
+    const validate = (...args: string[]): ReturnType<typeof runCli> =>
+      runCli(['furnace', 'validate', ...args], { cwd: project.root, env });
+    const json = await validate('--json');
+    expect(json.exitCode).toBe(9);
+    const report = JSON.parse(json.stdout) as {
+      pass: boolean;
+      findings: { component: string; check: string }[];
+    };
+    expect(report.pass).toBe(false);
+    expect(report.findings.map(({ component: at, check }) => [at, check])).toEqual([
+      ['moz-test-chip', 'missing-mjs'],
+      ['moz-test-chip', 'missing-fragment'],
+      ['moz-test-chip', 'raw-color-value'],
+      ['moz-test-gone', 'missing-component-dir'],
+    ]);
+    expect((await validate()).stdout).toMatch(
+      /\nFIREFORGE-VERDICT: FAIL reason=furnace-validation-failed errors=4 warnings=0\n$/
+    );
+  });
+
   it('registers a file added to a component in the workspace of a source-mode project that owns jar.mn', async () => {
     const element = (imports: string): string =>
       'import { html } from "chrome://global/content/vendor/lit.all.mjs";\n' +
@@ -156,7 +410,6 @@ describe('fireforge furnace', () => {
       files: {
         'furnace.json': JSON.stringify({
           version: 1,
-          componentPrefix: 'moz-',
           custom: {
             'moz-test-chip': {
               description: 'A chip',
@@ -221,5 +474,5 @@ describe('fireforge furnace', () => {
     expect(report.findings[0]?.message).toContain(`moz-test-chip.mjs names ${partUrl}`);
     expect(await deployed()).not.toContain(part('mjs'));
     expect(await deployed()).toContain(part('css'));
-  }, 120_000);
+  });
 });

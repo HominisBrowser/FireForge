@@ -5,13 +5,15 @@
  * directory holds the installed mochitest or xpcshell runner directly.
  *
  * Returns undefined whenever any prerequisite is absent (or `test.directHarness`
- * is `"off"`), so callers fall back seamlessly to `./mach`.
+ * is `"off"`), so callers fall back seamlessly to `./mach`. A test copy has no
+ * `./mach`: there it throws instead.
  */
 import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 
 import { installTestSymlinks } from '../engine/installManifests.js';
 import type { Workspace } from '../engine/workspace.js';
+import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, listDir, realPath } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import type { ServerPorts } from './host.js';
@@ -30,7 +32,7 @@ export interface DirectLaunch {
  * state directory (`$MOZBUILD_STATE_PATH/srcdirs/<name>-<sha256[:12]>/_virtualenvs/common`)
  * and `<objDir>/_virtualenvs/common` (legacy / synthetic layouts).
  */
-async function venvPython(engineDir: string, objDir: string): Promise<string | undefined> {
+export async function venvPython(engineDir: string, objDir: string): Promise<string | undefined> {
   const candidates: string[] = [];
   const stateBase = process.env['MOZBUILD_STATE_PATH'] ?? join(homedir(), '.mozbuild');
   const resolvedEngine = await realPath(engineDir).catch(() => engineDir);
@@ -55,7 +57,7 @@ async function venvPython(engineDir: string, objDir: string): Promise<string | u
 }
 
 /** Finds the built Firefox executable when no overlay `app` was supplied. */
-async function builtBinary(
+export async function builtBinary(
   workspace: Workspace,
   app: RunApp | undefined
 ): Promise<string | undefined> {
@@ -117,6 +119,44 @@ interface DirectContext {
   xpcshellAppArgs?: readonly string[] | undefined;
 }
 
+/** The first of these paths that leads nowhere: a missing file, or a link whose target is gone. */
+async function firstMissing(paths: readonly string[]): Promise<string | undefined> {
+  for (const path of paths) {
+    const there = await realPath(path).then(
+      () => true,
+      () => false
+    );
+    if (!there) return path;
+  }
+  return undefined;
+}
+
+/**
+ * What a harness that does not come to its first test by itself comes to: in
+ * a workspace nothing, since `./mach` starts it there. A test copy has no
+ * `./mach`, so the run judges nothing.
+ *
+ * @param workspace - Where the tests were to run
+ * @param why - The reason, as the end of a sentence
+ * @throws `test-copy-broken` (exit code of an inconclusive run) in a copy
+ */
+export function refuseInCopy({ copy }: Workspace, why: string): void {
+  if (copy === undefined) return;
+  throw new FireForgeError(
+    'test-copy-broken',
+    `The tests cannot run from the copy of workspace "${copy.workspace.name}": ${why}.`,
+    {
+      exitCode: ExitCode.INCONCLUSIVE,
+      hint: 'Nothing was judged. Run the tests again. If that does not help, set "directHarness" to "off" under "test" in fireforge.json: no test runs from a copy then.',
+    }
+  );
+}
+
+function lacks(workspace: Workspace, what: string): DirectLaunch | undefined {
+  refuseInCopy(workspace, `it lacks ${what}`);
+  return undefined;
+}
+
 /**
  * Inline Python bootstrap that injects FireForge-leased server ports into
  * `mozprofile.DEFAULT_PORTS` and `mochitest_options` before executing
@@ -147,30 +187,17 @@ async function resolveMochitest(
   const utilityPath = join(workspace.objDir, 'dist', 'bin');
   const certPath = join(workspace.engineDir, 'build', 'pgo', 'certs');
   const binary = await builtBinary(workspace, context.app);
-  if (
-    binary === undefined ||
-    !(await exists(runner)) ||
-    !(await exists(utilityPath)) ||
-    !(await exists(certPath))
-  ) {
-    return undefined;
-  }
+  if (binary === undefined) return lacks(workspace, 'the built application');
+  const absent = await firstMissing([runner, utilityPath, certPath]);
+  if (absent !== undefined) return lacks(workspace, absent);
   if (
     !(await installTestSymlinks(workspace.engineDir, workspace.objDir, dispatch.paths, 'mochitest'))
   ) {
-    return undefined;
+    return lacks(workspace, 'a file the tests install');
   }
   const browserRoot = join(workspace.objDir, '_tests', 'testing', 'mochitest', 'browser');
-  for (const path of dispatch.paths) {
-    const installed = join(browserRoot, path);
-    if (!(await exists(installed))) return undefined;
-    // Reject dangling symlinks that lstat-based `exists` accepts.
-    try {
-      await realPath(installed);
-    } catch {
-      return undefined;
-    }
-  }
+  const test = await firstMissing(dispatch.paths.map((path) => join(browserRoot, path)));
+  if (test !== undefined) return lacks(workspace, test);
   const testingModulesDir = join(workspace.objDir, '_tests', 'modules');
   const hasTestingModules = await exists(testingModulesDir);
   const pythonPath = await harnessPythonPath(workspace.engineDir, workspace.objDir);
@@ -231,25 +258,17 @@ async function resolveXpcshell(
     context.app === undefined
       ? join(workspace.objDir, 'dist', 'bin', 'xpcshell')
       : join(context.app.dir, 'Contents', 'MacOS', 'xpcshell');
-  if (runner === undefined || !(await exists(manifest)) || !(await exists(xpcshellBin))) {
-    return undefined;
-  }
+  if (runner === undefined) return lacks(workspace, engineRunner);
+  const absent = await firstMissing([manifest, xpcshellBin]);
+  if (absent !== undefined) return lacks(workspace, absent);
   if (
     !(await installTestSymlinks(workspace.engineDir, workspace.objDir, dispatch.paths, 'xpcshell'))
   ) {
-    return undefined;
+    return lacks(workspace, 'a file the tests install');
   }
   const xpcshellRoot = join(workspace.objDir, '_tests', 'xpcshell');
-  for (const path of dispatch.paths) {
-    const installed = join(xpcshellRoot, path);
-    if (!(await exists(installed))) return undefined;
-    // Reject dangling symlinks that lstat-based `exists` accepts.
-    try {
-      await realPath(installed);
-    } catch {
-      return undefined;
-    }
-  }
+  const test = await firstMissing(dispatch.paths.map((path) => join(xpcshellRoot, path)));
+  if (test !== undefined) return lacks(workspace, test);
   const mozinfo = join(workspace.objDir, 'mozinfo.json');
   const testingModulesDir = join(workspace.objDir, '_tests', 'modules');
   const utilityPath = join(workspace.objDir, 'dist', 'bin');
@@ -267,6 +286,9 @@ async function resolveXpcshell(
       ...((await exists(testingModulesDir)) ? [`--testing-modules-dir=${testingModulesDir}`] : []),
       ...((await exists(utilityPath)) ? [`--utility-path=${utilityPath}`] : []),
       '--no-logfiles',
+      // Like mach: a file run by itself logs each assertion as it is made. A
+      // green one would otherwise leave one result and no output at all.
+      ...(dispatch.paths.length === 1 ? ['--verbose'] : []),
       `--log-raw=${context.rawLog}`,
       '--log-mach=-',
       ...(plan.machArgs ?? []),
@@ -282,6 +304,8 @@ async function resolveXpcshell(
 /**
  * Resolves a direct Python invocation for a browser-chrome mochitest or
  * xpcshell dispatch, or undefined when `./mach` should handle it.
+ *
+ * @throws `test-copy-broken` when it cannot be resolved from a test copy
  */
 export async function resolveDirectHarness(
   workspace: Workspace,
@@ -289,10 +313,15 @@ export async function resolveDirectHarness(
   dispatch: PlannedDispatch,
   context: DirectContext
 ): Promise<DirectLaunch | undefined> {
-  if (workspace.project.config.test.directHarness === 'off') return undefined;
-  if (plan.coverageDir !== undefined || dispatch.suite === 'generic') return undefined;
+  if (
+    workspace.project.config.test.directHarness === 'off' ||
+    plan.coverageDir !== undefined ||
+    dispatch.suite === 'generic'
+  ) {
+    return lacks(workspace, './mach');
+  }
   const python = await venvPython(workspace.engineDir, workspace.objDir);
-  if (python === undefined) return undefined;
+  if (python === undefined) return lacks(workspace, "the harness's Python environment");
   return dispatch.suite === 'mochitest'
     ? resolveMochitest(workspace, plan, dispatch, context, python)
     : resolveXpcshell(workspace, plan, dispatch, context, python);

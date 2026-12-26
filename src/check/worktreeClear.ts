@@ -1,48 +1,13 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Clearing the worktrees and branches whose work has landed. Parallel
- * sessions leave a worktree and a branch each behind; once the branch is
- * part of the default branch, neither holds anything the repository does not
- * have elsewhere.
+ * Removing the worktrees whose work has landed, and the branches merged into the default branch.
+ * docs/workspaces.md lists what keeps a worktree or a branch.
  *
- * A worktree is removed only when every one of these holds: it is neither
- * the main checkout nor the one the command runs in; it has a branch checked
- * out, and not the default branch; its working tree is clean; its HEAD is
- * the tip of the default branch or an ancestor of it; no FireForge command
- * runs from it or leases a workspace for it, and no process names a path
- * inside it on its command line; it holds no patch-mode `engine/`, whose
- * edits git does not see from the project; and nothing used it within the
- * idle window; and it has no rebase, bisect, merge, cherry-pick or revert
- * under way. Immediately before each removal the worktree is judged again
- * from what it is by then (its branch, HEAD, working tree, the default
- * branch as it is then, FireForge's commands and the processes), and it is
- * removed only when it is still eligible at the same HEAD. No lock covers the
- * moments between that judgement and git's removal, because the commands
- * take their locks per workspace, gate slot and engine, not per checkout.
- * Git does the removal without force, so a worktree that became dirty
- * meanwhile, or that is locked, is refused by git itself. What git ignores
- * in a worktree goes with it.
- *
- * When a worktree was last used is the newest of three records: the
- * modification times in its `.fireforge/` (the directory, its entries and
- * theirs: state, gate results, caches, locks), the time a pool workspace
- * records for its last lease by that checkout, and the modification times of
- * the worktree's own files in the git directory (`HEAD`, `index`,
- * `ORIG_HEAD`, `logs/HEAD`), which change with a commit, a checkout, a
- * staging or a status refresh. A worktree for which none can be read stays.
- *
- * A branch is deleted only when its tip is the tip of the default branch or an
- * ancestor of it (whatever its upstream says): the branch of a worktree just
- * removed, and any other local branch no worktree has checked out or works
- * on (a rebase or a bisect of a worktree names the branch it works on, though
- * the worktree then shows a detached HEAD). The default branch is read again
- * (its name and its tip) right before each deletion, and the deletion is one
- * ref transaction that checks the default branch's tip and the branch's tip
- * together, so a default branch reset since it was read, or a branch that
- * moved, keeps the branch. The default branch and remote branches are never
- * touched.
- * Everything that stays is reported with what keeps it, and one failure does
- * not stop the rest.
+ * Each worktree is judged again right before its removal. No lock covers the moment between that
+ * judgement and the removal, because commands lock a workspace, a gate slot or an engine and not a
+ * checkout. So git removes it without force, and refuses one that became dirty or locked. A branch
+ * is deleted in one ref transaction that also checks the tip of the default branch. Everything that
+ * stays is reported with what keeps it, and one failure does not stop the rest.
  */
 import { join, relative } from 'node:path';
 
@@ -59,6 +24,7 @@ import {
   removeWorktree,
   resolveRevision,
 } from '../git/repo.js';
+import { git } from '../git/run.js';
 import { userExcludesFile } from '../git/status.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { exists, isInside, listDir, pathInfo, realPath } from '../kernel/fs.js';
@@ -68,7 +34,12 @@ import { listProcesses } from '../kernel/process/identity.js';
 import { commandNamesRoot } from '../kernel/process/listing.js';
 import type { Project } from '../project/project.js';
 import { readCheckout } from '../project/project.js';
-import { listProjectWorktrees, type WorktreeRow } from './worktrees.js';
+import {
+  type ListedWorktree,
+  listProjectWorktrees,
+  rereadWorktree,
+  type WorktreeRow,
+} from './worktrees.js';
 
 /** How long a worktree must have been unused before it is removed, unless the command says. */
 const IDLE_FOR_MS = 24 * 60 * 60 * 1000;
@@ -176,8 +147,9 @@ async function stateRecords(projectDir: string): Promise<string[]> {
 
 /**
  * When a worktree was last used, in epoch milliseconds: the newest of its
- * `.fireforge/` records, the pool's last lease by it, and git's own files
- * for it (see the module comment). Undefined when no record can be read.
+ * `.fireforge/` records, the pool's last lease by it, and the files git keeps
+ * for it, which change with a commit, a checkout, a staging or a `git status`
+ * there. Undefined when no record can be read.
  */
 async function lastUsed(
   worktree: string,
@@ -287,7 +259,7 @@ async function keepers(
 /** What is known about a worktree besides its row, from the records and processes as they are now. */
 async function usageOf(
   row: WorktreeRow,
-  rows: readonly WorktreeRow[],
+  rows: readonly ListedWorktree[],
   offset: string,
   leases: readonly { root: string; at: string }[],
   processes: readonly { pid: number; command: string }[]
@@ -338,18 +310,17 @@ async function keepersNow(
   if (current === undefined) {
     return [{ reason: 'changed', detail: `the default branch ${judged.base} is gone` }];
   }
-  const { worktrees } = await listProjectWorktrees(project, env);
-  const fresh = worktrees.find((entry) => entry.path === row.path);
+  const { row: fresh, listed } = await rereadWorktree(project, row.path, env);
   if (fresh === undefined) {
     return [{ reason: 'changed', detail: 'it is no longer a worktree of the repository' }];
   }
   const leases = await poolLeases(
     project,
-    worktrees.map((entry) => entry.path)
+    listed.map((entry) => entry.path)
   );
   const usage = await usageOf(
     fresh,
-    worktrees,
+    listed,
     offset,
     leases,
     await listProcesses(['pid', 'command'])
@@ -437,10 +408,16 @@ async function measure(project: Project, idleForMs: number): Promise<Judged> {
   return { repository, base: found.base, baseTip: found.tip, idleForMs, now: Date.now() };
 }
 
+/** The refs of the local branches a commit does not hold, asked in one call: a repository may keep dozens. */
+async function branchesAhead(repository: string, tip: string): Promise<Set<string>> {
+  const args = ['for-each-ref', '--format=%(refname)', `--no-merged=${tip}`, '--', 'refs/heads/'];
+  return new Set((await git(args, { cwd: repository })).split('\n'));
+}
+
 /**
- * Offers every local branch the worktrees did not settle for deletion: the
- * default branch and a branch a remaining worktree has checked out stay, and
- * `drop` judges the rest against the default branch as it is by then.
+ * Settles every local branch the worktrees did not: the default branch, a
+ * branch a remaining worktree has checked out and one the default branch does
+ * not hold stay, and `drop` judges the rest once more before it deletes one.
  */
 async function clearBranches(
   judged: Judged,
@@ -448,7 +425,13 @@ async function clearBranches(
   checkedOut: ReadonlyMap<string, string>,
   drop: (name: string, head: string) => Promise<void>
 ): Promise<void> {
-  const { repository, base } = judged;
+  const { repository } = judged;
+  const { base, tip } = (await readDefault(repository)) ?? {
+    base: judged.base,
+    tip: judged.baseTip,
+  };
+  // Without the answer, `drop` judges each branch by itself.
+  const ahead = await branchesAhead(repository, tip).catch(() => new Set<string>());
   const { left, removed } = clearing.branches;
   const settled = new Set([...removed, ...left].map((branch) => branch.name));
   for (const { ref, oid } of await listRefs(repository, 'refs/heads/')) {
@@ -459,6 +442,9 @@ async function clearBranches(
       left.push({ name, reason: 'default', detail: 'the default branch' });
     } else if (holder !== undefined) {
       left.push({ name, reason: 'checked-out', detail: `checked out in ${holder}` });
+    } else if (ahead.has(ref)) {
+      const count = await countAhead(repository, tip, oid);
+      left.push({ name, reason: 'ahead', detail: `${count} ahead of ${base}` });
     } else {
       await drop(name, oid);
     }
@@ -468,7 +454,7 @@ async function clearBranches(
 /**
  * Removes the worktrees of the project's repository whose work has landed
  * and that nothing uses, and the local branches that are merged into the
- * default branch (see the module comment).
+ * default branch.
  *
  * @param project - The project the command runs in
  * @param options - See {@link ClearOptions}
@@ -500,6 +486,8 @@ export async function clearWorktrees(
   const offset = relative(repository, project.root);
   const excludesFile = await userExcludesFile(repository, env);
 
+  /** Read once: deleting a branch asks again. */
+  let inOperation: Promise<Map<string, string>> | undefined;
   /**
    * Deletes a merged branch, or says what would be. The default branch is
    * read again here and the branch is judged against its tip as it is now; a
@@ -522,7 +510,8 @@ export async function clearWorktrees(
         left.push({ name, reason: 'ahead', detail: `${ahead} ahead of ${current.base}` });
         return;
       }
-      const using = (await branchesInOperation(repository)).get(name);
+      inOperation ??= branchesInOperation(repository);
+      const using = (await inOperation).get(name);
       if (using !== undefined) {
         left.push({ name, reason: 'in-use', detail: using });
         return;

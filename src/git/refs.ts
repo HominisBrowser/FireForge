@@ -134,48 +134,38 @@ export async function listRefs(
 /** Where recovery snapshots live. */
 export const RECOVERY_REF_PREFIX = 'refs/fireforge/recovery/';
 
-/** What {@link saveRecoverySnapshot} saves and keeps. */
-export interface RecoveryOptions {
-  /** What is about to happen, recorded in the ref name and commit message (`reset`). */
-  label: string;
-  /** Only these paths; default the whole working tree. */
-  paths?: readonly string[];
-  /** How many snapshots to keep, newest first. Default 20. */
-  keep?: number;
-}
+/** How many recovery snapshots a repository keeps, newest first. */
+const RECOVERY_SNAPSHOTS = 20;
 
 /**
  * Saves the working tree's current state (tracked changes and untracked
  * files, not ignored ones) as a commit on HEAD under
  * `refs/fireforge/recovery/<time>-<label>`, before an operation that would
  * destroy it. Built in a private index, so the repository's index, HEAD and
- * branches do not move. Older snapshots beyond `keep` are deleted.
+ * branches do not move. Only the twenty newest snapshots are kept.
  *
  * @param cwd - The repository
- * @param options - See {@link RecoveryOptions}
- * @returns The snapshot, or undefined when the paths equal HEAD and there is nothing to lose
+ * @param operation - What is about to happen, recorded in the ref name and commit message (`reset`)
+ * @returns The snapshot, or undefined when the working tree equals HEAD and there is nothing to lose
  */
 export async function saveRecoverySnapshot(
   cwd: string,
-  options: RecoveryOptions
+  operation: string
 ): Promise<{ ref: string; commit: string } | undefined> {
   const head = await resolveRevision(cwd, 'HEAD', 'commit');
   const headTree = head === undefined ? undefined : await resolveRevision(cwd, head, 'tree');
-  const tree = await captureWorktree(cwd, {
-    base: headTree ?? null,
-    ...(options.paths !== undefined && { paths: options.paths }),
-  });
+  const tree = await captureWorktree(cwd, { base: headTree ?? null });
   if (tree === headTree) return undefined;
   const commit = await commitTree(cwd, tree, {
-    message: `fireforge recovery snapshot before ${options.label}`,
+    message: `fireforge recovery snapshot before ${operation}`,
     parents: head === undefined ? [] : [head],
   });
   const stamp = new Date().toISOString().replace(/[-:.]/g, '').toLowerCase();
-  const label = options.label.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+  const label = operation.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
   const ref = `${RECOVERY_REF_PREFIX}${stamp}-${label}-${randomId().slice(0, 8)}`;
   await updateRef(cwd, ref, commit, { expect: null });
   const snapshots = await listRefs(cwd, RECOVERY_REF_PREFIX);
-  for (const stale of snapshots.slice(0, Math.max(0, snapshots.length - (options.keep ?? 20)))) {
+  for (const stale of snapshots.slice(0, Math.max(0, snapshots.length - RECOVERY_SNAPSHOTS))) {
     await updateRef(cwd, stale.ref, null);
   }
   return { ref, commit };

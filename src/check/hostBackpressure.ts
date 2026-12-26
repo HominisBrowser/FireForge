@@ -23,6 +23,7 @@ import { info, verbose, warn } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import type { HostPaths, Project } from '../project/project.js';
+import { listTestCopies } from '../test/testCopy.js';
 import { describeGate, hasActiveFullGate, landingGates } from './gateTurn.js';
 import { type LoadSample, sampleLoad } from './hostLoad.js';
 import { type OtherRun, renderOther } from './load.js';
@@ -30,8 +31,12 @@ import { VERIFIED_REF } from './record.js';
 
 /** Default polling interval while waiting on host backpressure. */
 const DEFAULT_POLL_MS = 3_000;
-/** Cap on waiting solely for ambient host load to drop so non-FireForge load never deadlocks runs. */
-const MAX_LOAD_WAIT_MS = 5 * 60_000;
+/**
+ * Cap on waiting solely for the load to drop, so a host that is always busy
+ * holds no run up for long: a one-minute average needs most of a minute to
+ * show that the load has fallen.
+ */
+const MAX_LOAD_WAIT_MS = 60_000;
 /** Cap on a gate's wait for test runs already at work: one left open does not hold a landing. */
 const MAX_TESTS_WAIT_MS = 15 * 60_000;
 
@@ -42,20 +47,12 @@ export interface HostBackpressureOptions {
   label: string;
   /** Poll interval override for tests. */
   pollMs?: number | undefined;
-  /** Maximum load wait override for tests. */
-  maxLoadWaitMs?: number | undefined;
   /** Load sampler override for tests. */
   load?: () => LoadSample | undefined;
   /** Active-gate check override for tests. */
   activeGate?: () => Promise<boolean>;
   /** How often a wait for a gate says again where that gate is, for tests. */
   repeatMs?: number | undefined;
-}
-
-export interface HostBackpressureResult {
-  waitedMs: number;
-  yieldedToGate: boolean;
-  waitedForLoad: boolean;
 }
 
 /** Gates as the end of a line; empty when none can be named. */
@@ -97,18 +94,15 @@ const waitedOut = (what: string, label: string): FireForgeError =>
 export async function waitForHostCapacity(
   project: Project,
   options: HostBackpressureOptions
-): Promise<HostBackpressureResult> {
+): Promise<void> {
   const { yieldToGate, maxLoadFactor } = await readHostConfig(project.host);
-  if (!yieldToGate && maxLoadFactor === undefined) {
-    return { waitedMs: 0, yieldedToGate: false, waitedForLoad: false };
-  }
+  if (!yieldToGate && maxLoadFactor === undefined) return;
   const waitMs = options.waitMs ?? COMMAND_WAIT_MS;
   const pollMs = Math.max(10, options.pollMs ?? DEFAULT_POLL_MS);
   const sample = options.load ?? sampleLoad;
   const checkGate = options.activeGate ?? (() => hasActiveFullGate(project, [VERIFIED_REF]));
   const started = Date.now();
   const gateDeadline = started + waitMs;
-  const loadCap = Math.min(waitMs, options.maxLoadWaitMs ?? MAX_LOAD_WAIT_MS);
   let loadWaitStarted: number | undefined;
   let loggedGate = false;
   let loggedLoad = false;
@@ -136,7 +130,7 @@ export async function waitForHostCapacity(
       current.load > maxLoadFactor * current.cpus;
     if (overloaded) {
       loadWaitStarted ??= Date.now();
-      const loadDeadline = Math.min(loadWaitStarted + loadCap, gateDeadline);
+      const loadDeadline = Math.min(loadWaitStarted + MAX_LOAD_WAIT_MS, gateDeadline);
       const loadRemaining = loadDeadline - Date.now();
       if (!loggedLoad) {
         loggedLoad = true;
@@ -162,13 +156,12 @@ export async function waitForHostCapacity(
     );
   }
 
-  const waitedMs = Date.now() - started;
   if (loggedGate || loggedLoad) {
+    const waitedMs = Date.now() - started;
     const note = `Host backpressure cleared after ${Math.max(1, Math.round(waitedMs / 1000))}s; starting ${options.label}.`;
     if (waitedMs >= 1000) info(note);
     else verbose(note);
   }
-  return { waitedMs, yieldedToGate: loggedGate, waitedForLoad: loggedLoad };
 }
 
 /** The landing gates of other processes running their quiet lanes: they hold the host's quiet lock alone. */
@@ -216,7 +209,7 @@ export async function waitForQuietLanes(
 }
 
 /**
- * The `fireforge test` runs that hold a pool workspace, of any project on the host.
+ * The `fireforge test` runs that hold a pool workspace or a test copy of one, of any project on the host.
  *
  * @param host - The host locations
  * @param own - The process to leave out, this one unless a test says otherwise
@@ -226,7 +219,7 @@ export async function runningTests(
   own: number = process.pid
 ): Promise<OtherRun[]> {
   const found = new Map<number, OtherRun>();
-  for (const workspace of await listWorkspaces(host)) {
+  for (const workspace of [...(await listWorkspaces(host)), ...(await listTestCopies(host))]) {
     for (const { pid, info: lease } of workspace.holders) {
       if (pid === own || lease['command'] !== 'test' || found.has(pid)) continue;
       const checkout = lease['checkout'];
@@ -256,18 +249,18 @@ export interface RunningTestsOptions {
  * leases a workspace. Call it holding the gate's turn, which keeps further
  * test runs of the repository from starting; without `yieldToGate` in
  * `host.json` they would start all the same, so there is nothing to wait
- * for. Feedback runs of `gate --lane` are not waited for.
+ * for. Feedback runs of `gate --lane` are not waited for. When the wait runs
+ * out the gate goes ahead, with a warning.
  *
  * @param project - The project
  * @param options - See {@link RunningTestsOptions}
- * @returns How long it waited, in milliseconds; when the wait runs out the gate goes ahead, with a warning
  * @throws `cancelled` when an interrupt arrives while it waits
  */
 export async function waitForRunningTests(
   project: Project,
   options: RunningTestsOptions = {}
-): Promise<number> {
-  if (!(await readHostConfig(project.host)).yieldToGate) return 0;
+): Promise<void> {
+  if (!(await readHostConfig(project.host)).yieldToGate) return;
   // A pool that cannot be read holds nothing up: the lease that follows reports it.
   const running = (): Promise<OtherRun[]> =>
     (options.tests ?? (() => runningTests(project.host)))().catch(() => []);
@@ -283,14 +276,14 @@ export async function waitForRunningTests(
     }
     if (tests.length === 0) {
       if (announced) info(`The tests at work have finished after ${formatDuration(waited)}.`);
-      return waited;
+      return;
     }
     const named = tests.map(renderOther).join(', ');
     if (waited >= cap) {
       warn(
         `Gate: going ahead beside tests still at work after ${formatDuration(waited)}: ${named}.`
       );
-      return waited;
+      return;
     }
     if (!announced) {
       announced = true;

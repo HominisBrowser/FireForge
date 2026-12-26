@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { inTurns } from './turns.js';
+import { inSlots, inTurns } from './turns.js';
 
 /** A promise a test settles by hand. */
 function held(): { until: Promise<void>; end: () => void } {
@@ -40,5 +40,34 @@ describe('inTurns', () => {
     const next = turn(() => Promise.resolve('went on'));
     await expect(failed).rejects.toThrow('boom');
     await expect(next).resolves.toBe('went on');
+  });
+});
+
+describe('inSlots', () => {
+  it('gives the slots at once while some are free, and then in the order they were asked for', async () => {
+    const slots = inSlots(2);
+    const [a, b] = [await slots(), await slots()];
+    expect([a.waited, b.waited]).toEqual([false, false]);
+    const events: string[] = [];
+    const later = ['c', 'd'].map(async (name) => {
+      const slot = await slots();
+      events.push(name);
+      return slot;
+    });
+    // A turn of the event loop settles everything that waits for nobody.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(events).toEqual([]);
+    a.release();
+    const c = await later[0];
+    // Let go twice, a slot is given away once.
+    a.release();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(events).toEqual(['c']);
+    b.release();
+    const d = await later[1];
+    expect([c?.waited, d?.waited]).toEqual([true, true]);
+    c?.release();
+    d?.release();
+    expect((await slots()).waited).toBe(false);
   });
 });

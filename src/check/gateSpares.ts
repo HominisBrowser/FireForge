@@ -144,7 +144,11 @@ async function unready(
       onSlow?.();
       try {
         info(`Gate: workspace "${workspace.name}" gets a UI build before it runs ${what}.`);
-        await ensureBuilt(workspace, { build: true, waitMs: options.waitMs });
+        await ensureBuilt(workspace, {
+          build: true,
+          judged: staleness,
+          waitMs: options.waitMs,
+        });
       } catch (error: unknown) {
         if (isInterrupt(error)) throw error;
         if (isDone()) return undefined;

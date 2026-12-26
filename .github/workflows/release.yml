@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   # The release gate is the CI run of the push that brought this commit to
-  # main, with every job of it: macOS and each Node version included.
+  # main, with every job of it, each Node version included.
   verify:
     name: verify
     runs-on: ubuntu-latest

@@ -80,24 +80,20 @@ jobs:
       - run: npm run test:coverage
       - run: npm run pack:verify
 
-  # Where else the suite has to pass, for the commits of main only: macOS, the
-  # lowest Node `engines.node` admits (`floor`) and the next LTS line.
+  # Where else the suite has to pass, for the commits of main only: the lowest
+  # Node `engines.node` admits (`floor`) and the next LTS line. macOS is
+  # tested on a Mac with `npm run release:check`, since GitHub often has no free
+  # macOS runner.
   platforms:
-    name: ${{ matrix.os }}, Node ${{ matrix.node }}
+    name: ubuntu-latest, Node ${{ matrix.node }}
     needs: static
     if: ${{ github.event_name != 'pull_request' }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            node: pinned
-          - os: ubuntu-latest
-            node: floor
-          - os: ubuntu-latest
-            node: '24'
+        node: ['floor', '24']
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -108,7 +104,6 @@ jobs:
           REQUESTED: ${{ matrix.node }}
         run: |
           case "$REQUESTED" in
-            pinned) VERSION="$(cat .nvmrc)" ;;
             floor) VERSION="$(node -p "require('./package.json').engines.node.replace(/^>=\s*/, '')")" ;;
             *) VERSION="$REQUESTED" ;;
           esac
@@ -125,6 +120,3 @@ jobs:
           npx --yes "npm@${NPM_VERSION}" install -g "npm@${NPM_VERSION}"
       - run: npm ci
       - run: npm test
-      # The `tests` job verifies the package on Ubuntu.
-      - run: npm run pack:verify
-        if: ${{ matrix.os == 'macos-latest' }}

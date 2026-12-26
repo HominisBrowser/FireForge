@@ -146,7 +146,7 @@ Tag a test file that judges the files before it, such as a memory guard, with `t
 
 - The documents are rewritten to the present behaviour in a little over half the words, `docs/gate.md` in under a third, and a test checks their links, keys and defaults.
 - `schemaVersion` stands for the frame of a `--json` document, not for its fields. The documents used to promise a new number for a field that is removed or changes its type; this file names those.
-- A release waits for the CI run of its commit on `main`, macOS and every Node version included, and starts from `main` only.
+- A release waits for the CI run of its commit on `main`, every Node version included, and starts from `main` only. CI has no macOS job, since GitHub often has no free runner for it; `npm run release:check` on a Mac takes its place.
 - Pull requests run the suite once. `deadcode:check` also finds exports that only tests use.
 - Removed: the full Firefox integration script, the ruleset script, the proof replay and the project's own ESLint rules.
 

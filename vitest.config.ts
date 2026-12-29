@@ -2,7 +2,7 @@
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { coverageConfigDefaults, defineConfig } from 'vitest/config';
+import { defineConfig } from 'vitest/config';
 
 /** Catches a hang only: a loaded host makes a sound test slow, never red. */
 const TIMEOUT_MS = 120_000;
@@ -25,12 +25,7 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'lcov', 'json-summary'],
       include: ['src/**'],
-      exclude: [
-        ...coverageConfigDefaults.exclude,
-        '**/*.test.ts',
-        'src/testing/**',
-        'src/**/__fixtures__/**',
-      ],
+      exclude: ['**/*.test.ts', 'src/testing/**', 'src/**/__fixtures__/**'],
       thresholds: { lines: 85, statements: 85, functions: 85, branches: 75 },
     },
   },

@@ -24,7 +24,14 @@
  * cannot be written back to the input's bytes; it is for applying.
  */
 import { unquoteC } from '../kernel/text.js';
-import { type FileDiff, parseGitHeader, parsePatch } from './model.js';
+import {
+  type FileDiff,
+  HUNK_HEADER,
+  parseGitHeader,
+  parsePatch,
+  patchLines,
+  readHunk,
+} from './model.js';
 
 /** One file section of a diff read loosely. */
 export interface LooseFile extends FileDiff {
@@ -46,7 +53,6 @@ export interface LoosePatch {
   readonly stray?: string;
 }
 
-const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 const GIT_PREFIX = /^[abciow]\//;
 const NULL_SIDE = '/dev/null';
 
@@ -69,29 +75,6 @@ function sidePath(raw: string): string {
       ? unquoteC(written, 'latin1')
       : Buffer.from(written, 'latin1');
   return bytes.toString('utf8');
-}
-
-/** The lines of one hunk, read by its header's counts. */
-function takeHunk(lines: readonly string[], start: number): string[] {
-  const counts = HUNK_HEADER.exec(lines[start] ?? '');
-  let oldLeft = counts?.[1] === undefined ? 1 : Number(counts[1]);
-  let newLeft = counts?.[2] === undefined ? 1 : Number(counts[2]);
-  const taken = [lines[start] ?? ''];
-  for (let index = start + 1; index < lines.length; index += 1) {
-    const line = lines[index] ?? '';
-    const marker = line.charAt(0);
-    if (marker === '\\') {
-      if (taken.length === 1) break;
-    } else if (oldLeft <= 0 && newLeft <= 0) break;
-    else if (marker === ' ' || line === '') {
-      oldLeft -= 1;
-      newLeft -= 1;
-    } else if (marker === '-') oldLeft -= 1;
-    else if (marker === '+') newLeft -= 1;
-    else break;
-    taken.push(line);
-  }
-  return taken;
 }
 
 /** Whether a file header without a `diff --git` line starts here. */
@@ -135,9 +118,9 @@ function readSections(lines: readonly string[]): { sections: RawSection[]; stray
       current.sides = { old: line.slice(4), next: next.slice(4) };
       index += 2;
     } else if (current !== undefined && HUNK_HEADER.test(line)) {
-      const hunk = takeHunk(lines, index);
-      current.body.push(...hunk);
-      index += hunk.length;
+      const hunk = readHunk(lines, index).lines;
+      current.body.push(line, ...hunk);
+      index += 1 + hunk.length;
     } else {
       if (line.startsWith('@@')) stray ??= line;
       // Before the file header these are git's extended headers or a binary payload; elsewhere, commentary.
@@ -207,22 +190,14 @@ function canonical(section: RawSection, old: string | undefined, next: string | 
 /**
  * Reads a unified diff in whatever form it was written. Never throws: text
  * that is no diff yields no file.
- *
- * @param input - The diff's bytes, or text
  */
 export function parseLoosePatch(input: string | Uint8Array): LoosePatch {
   const text = Buffer.from(typeof input === 'string' ? Buffer.from(input, 'utf8') : input).toString(
     'latin1'
   );
-  let lines = text === '' ? [] : text.split('\n');
-  const finalNewline = lines.at(-1) === '';
-  if (finalNewline) lines.pop();
-  if (finalNewline && lines.length > 0 && lines.every((line) => line.endsWith('\r'))) {
-    lines = lines.map((line) => line.slice(0, -1));
-  }
   const files: LooseFile[] = [];
   const named: string[] = [];
-  const { sections, stray } = readSections(lines);
+  const { sections, stray } = readSections(patchLines(text).lines);
   for (const section of sections) {
     const { old, next, written, samePrefix } = sectionPaths(section);
     for (const path of written) if (!named.includes(path)) named.push(path);

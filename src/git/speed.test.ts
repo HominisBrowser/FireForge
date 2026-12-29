@@ -15,22 +15,23 @@ function fakeGit(
   durations: number[],
   fail: 'never' | 'init' | 'status' = 'never'
 ): {
-  clock: { at: number };
   git: GitCall;
   now: () => number;
   asked: { args: string[]; cwd: string; timeoutMs: number }[];
 } {
-  const clock = { at: 0 };
+  let at = 0;
   const asked: { args: string[]; cwd: string; timeoutMs: number }[] = [];
   const git: GitCall = (args, cwd, timeoutMs) => {
     asked.push({ args, cwd, timeoutMs });
     const wanted = durations.shift() ?? 0;
-    const took = Math.min(wanted, timeoutMs);
-    clock.at += took;
-    const ok = wanted <= timeoutMs && (fail === 'never' || fail !== args[0]);
-    return Promise.resolve(ok);
+    if (fail === args[0]) {
+      at += wanted;
+      return Promise.resolve('failed');
+    }
+    at += Math.min(wanted, timeoutMs);
+    return Promise.resolve(wanted <= timeoutMs ? 'done' : 'late');
   };
-  return { clock, asked, git, now: () => clock.at };
+  return { asked, git, now: () => at };
 }
 
 describe('measureCallMs', () => {
@@ -48,7 +49,7 @@ describe('measureCallMs', () => {
   });
 
   it('reads the time per finished call when the bound runs out, and the bound when none finished', async () => {
-    // Init takes 100 ms and two calls 400 each; the third is cut off at the bound: 800 ms over two calls.
+    // Init takes 100 ms and two calls 400 each; the third is cut off at the bound: 900 ms over two finished calls.
     const some = fakeGit([100, 400, 400, 400]);
     expect(await measureCallMs(dir(), { ...some, boundMs: 1_000 })).toBe(450);
     const none = fakeGit([100, 5_000]);
@@ -61,6 +62,9 @@ describe('measureCallMs', () => {
   it('gives no reading when git cannot be run or the directory cannot be made', async () => {
     expect(await measureCallMs(dir(), fakeGit([1], 'init'))).toBeUndefined();
     expect(await measureCallMs(dir(), fakeGit([1, 1], 'status'))).toBeUndefined();
+    // A failure is none of its speed, however long it took.
+    const slow = fakeGit([100, 5_000], 'status');
+    expect(await measureCallMs(dir(), { ...slow, boundMs: 1_000 })).toBeUndefined();
     expect(await measureCallMs(join(dir(), 'missing'), fakeGit([1]))).toBeUndefined();
     expect(await readdir(dir())).toEqual([]);
   });
@@ -127,7 +131,7 @@ describe('measureCallMs', () => {
           await writeFile(join(cwd, 'held', 'file'), 'x');
           await chmod(join(cwd, 'held'), 0o500);
         }
-        return true;
+        return 'done';
       };
       try {
         await measureCallMs(dir(), { git });

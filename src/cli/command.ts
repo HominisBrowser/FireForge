@@ -24,7 +24,20 @@ import { resolve } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { COMMAND_WAIT_MS } from '../kernel/lock.js';
-import type { CommandContext } from './context.js';
+import type { Out } from './output.js';
+
+/**
+ * What every command's `run` receives. It describes the invocation and knows
+ * nothing about projects: a command that needs one loads it from `cwd`.
+ */
+export interface CommandContext {
+  /** Absolute directory the command was run from. */
+  readonly cwd: string;
+  /** The environment of the invocation. */
+  readonly env: Readonly<Record<string, string | undefined>>;
+  /** Where the command writes its result. */
+  readonly out: Out;
+}
 
 /**
  * A refusal of the command line itself: exit code 8, code `invalid-argument`.
@@ -53,7 +66,6 @@ export interface OptionSpec<T> {
   readonly negatable: boolean;
   /** Environment variable that supplies the value when the flag is absent. */
   readonly env?: string | undefined;
-  readonly hidden: boolean;
   /** Suffix for help, such as the default or the accepted values. */
   readonly note?: string | undefined;
   /** Turns the raw command-line value into the typed one, or throws a usage error. */
@@ -73,8 +85,6 @@ interface Common {
   short?: string;
   /** Environment variable that supplies the value when the flag is absent. */
   env?: string;
-  /** Leave the option out of help. */
-  hidden?: boolean;
 }
 
 interface ValueConfig<T> extends Common {
@@ -110,7 +120,6 @@ function valueOption<T, C extends ValueConfig<T>>(
     valueName: config?.valueName ?? defaults.valueName,
     negatable: false,
     env: config?.env,
-    hidden: config?.hidden ?? false,
     note: notes.filter((note) => note !== undefined).join('; ') || undefined,
     convert(raw, flag, cwd) {
       const text = single(raw);
@@ -185,7 +194,6 @@ export const opt = {
       valueName: '',
       negatable: config.negatable ?? false,
       env: config.env,
-      hidden: config.hidden ?? false,
       note: config.default === true ? 'on by default' : undefined,
       convert: (raw) => (typeof raw === 'boolean' ? raw : (config.default ?? false)),
     };
@@ -199,7 +207,6 @@ export const opt = {
       valueName: '',
       negatable: true,
       env: config.env,
-      hidden: config.hidden ?? false,
       note: undefined,
       convert: (raw) => (typeof raw === 'boolean' ? raw : undefined),
     };
@@ -248,7 +255,6 @@ export const opt = {
       valueName: 'duration',
       negatable: false,
       env: config?.env,
-      hidden: config?.hidden ?? false,
       note: config?.default === undefined ? undefined : `default ${config.default}`,
       convert(raw, flag) {
         const text = single(raw) ?? config?.default;
@@ -275,7 +281,6 @@ export const opt = {
       valueName: config.valueName ?? 'value',
       negatable: false,
       env: config.env,
-      hidden: config.hidden ?? false,
       convert: (raw) =>
         Array.isArray(raw) ? [...(raw as string[])] : typeof raw === 'string' ? [raw] : [],
     };
@@ -306,23 +311,15 @@ export const arg = {
   string<const C extends { optional?: boolean }>(description: string, config?: C) {
     return positional<string, C>(description, config, (text) => text);
   },
-  /** One of a fixed set of words. */
-  enum<const V extends readonly [string, ...string[]], const C extends { optional?: boolean }>(
-    values: V,
-    description: string,
-    config?: C
-  ) {
-    return positional<V[number], C>(description, config, parseChoice(values));
-  },
   /** A filesystem path, resolved against the working directory to an absolute path. */
   path<const C extends { optional?: boolean }>(description: string, config?: C) {
     return positional<string, C>(description, config, (text, _name, cwd) => resolve(cwd, text));
   },
   /** Every remaining argument, including whatever follows `--`. Must be declared last. */
-  list(description: string, config: { required?: boolean } = {}): ArgSpec<string[]> {
+  list(description: string): ArgSpec<string[]> {
     return {
       description,
-      required: config.required ?? false,
+      required: false,
       variadic: true,
       convert: (raw) => (Array.isArray(raw) ? [...(raw as string[])] : []),
     };

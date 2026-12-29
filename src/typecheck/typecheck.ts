@@ -9,10 +9,9 @@
  * the workspace's engine, so the same configuration serves a project whose
  * engine is its own `engine/` and one whose engine is a leased workspace.
  */
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 
 import type { FireForgeConfig } from '../config/schema/index.js';
-import type { TypecheckConfig } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import {
   ensureDir,
@@ -36,7 +35,7 @@ import {
   type Shim,
 } from '../lint/typescript.js';
 import type { ChangeSet } from '../project/changes.js';
-import { configuredPath, projectPaths } from '../project/project.js';
+import { projectPaths } from '../project/project.js';
 
 /** What a typecheck run reads. */
 export interface TypecheckRequest {
@@ -91,8 +90,6 @@ export interface TypecheckReport {
  * A patch-mode project is that layout. For a workspace elsewhere, it is a
  * directory of links under the project's state directory: `engine` to the
  * workspace's engine, and one link per entry of the project directory.
- *
- * @param request - The project directory and the engine
  */
 async function projectLayout(
   request: Pick<TypecheckRequest, 'projectRoot' | 'engineDir'>
@@ -119,25 +116,8 @@ async function projectLayout(
 }
 
 /**
- * The absolute path of a configured project path inside a layout:
- * `engine/…` names the engine, anything else a project file.
- *
- * @param layout - From {@link projectLayout}
- * @param path - A path as configured or typed
- */
-function resolveProjectPath(layout: string, path: string): string {
-  if (isAbsolute(path)) return path;
-  const named = configuredPath(path);
-  return named.tree === 'engine' ? join(layout, 'engine', named.path) : join(layout, named.path);
-}
-
-/**
  * A file as reports name it: project-relative, `engine/…` for a file in
  * the engine, or absolute outside both.
- *
- * @param request - The project directory and the engine
- * @param layout - From {@link projectLayout}
- * @param file - An absolute path
  */
 function displayPath(
   request: Pick<TypecheckRequest, 'projectRoot' | 'engineDir'>,
@@ -152,21 +132,28 @@ function displayPath(
   return file;
 }
 
+/** Where the layout has a project file or directory, however its path is written. */
+function inLayout(
+  { projectRoot }: Pick<TypecheckRequest, 'projectRoot'>,
+  layout: string,
+  path: string
+): string {
+  const file = resolve(projectRoot, path);
+  return isInside(projectRoot, file) ? join(layout, relative(projectRoot, file)) : file;
+}
+
 /**
  * The project shim a project uses: its `projectOverrides` entry (a path, or
  * null for none) when it has one, else `extraShim`.
- *
- * @param settings - The `typecheck` block
- * @param project - The project as configured or given
  */
 function projectShim(
-  settings: Omit<TypecheckConfig, 'projects'> | undefined,
-  project: string
+  request: TypecheckRequest,
+  layout: string,
+  configFile: string
 ): string | undefined {
+  const settings = request.config.typecheck;
   const overrides = settings?.projectOverrides ?? {};
-  const key = Object.keys(overrides).find(
-    (candidate) => candidate.replace(/^\.\//, '') === project.replace(/^\.\//, '')
-  );
+  const key = Object.keys(overrides).find((path) => inLayout(request, layout, path) === configFile);
   if (key !== undefined) return overrides[key] ?? undefined;
   return settings?.extraShim;
 }
@@ -182,10 +169,6 @@ function fileIssue(
 /**
  * Checks one project with its own compiler. A project without its file or its
  * shim is a result of its own, with that as its issue.
- *
- * @param request - The run
- * @param layout - From {@link projectLayout}
- * @param project - The project as configured
  */
 async function checkProject(
   request: TypecheckRequest,
@@ -193,14 +176,14 @@ async function checkProject(
   project: string
 ): Promise<ProjectResult> {
   const settings = request.config.typecheck;
-  const configFile = resolveProjectPath(layout, project);
+  const configFile = inLayout(request, layout, project);
   if (!(await exists(configFile))) {
     const issue = fileIssue(project, `The project file ${project} does not exist.`);
     return { project, filesChecked: 0, issues: [issue] };
   }
   let shim: Shim;
   try {
-    shim = await composeShim(request.projectRoot, projectShim(settings, project), {
+    shim = await composeShim(request.projectRoot, projectShim(request, layout, configFile), {
       litTypes: settings?.litTypes ?? false,
     });
   } catch (error) {
@@ -248,7 +231,8 @@ async function checkProject(
       issues.push(fileIssue(project, message, 'warning'));
       return { project, filesChecked: 0, issues };
     }
-    const { allowJs = true, checkJs = true } = options;
+    // The compiler refuses `checkJs` without `allowJs`, which a project of TypeScript files turns off.
+    const { allowJs = true, checkJs = allowJs } = options;
     const program = {
       roots: [...files, shimPath],
       options: { ...options, noEmit: true, allowJs, checkJs },
@@ -267,7 +251,6 @@ async function checkProject(
 /**
  * Runs the configured projects and the strict pass over the owned files.
  *
- * @param request - See {@link TypecheckRequest}
  * @throws FireForgeError `typecheck-unconfigured` when there is nothing to
  *   check, `typescript-missing` when the compiler is not installed
  */
@@ -313,10 +296,8 @@ export function typecheckVerdict(report: TypecheckReport): {
 }
 
 /**
- * Human lines: `[<project>] <path>:<line>:<column> TS<code> <message>`, as
- * `tsc --pretty false` writes them, then the strict pass, then a summary.
- *
- * @param report - The report
+ * Human lines: `[<project>] <path>:<line>:<column> TS<code> <severity> <message>`,
+ * without the code for FireForge's own findings, then the strict pass, then a summary.
  */
 export function renderTypecheckReport(report: TypecheckReport): string[] {
   const lines: string[] = [];
@@ -343,8 +324,6 @@ export function renderTypecheckReport(report: TypecheckReport): string[] {
 
 /**
  * The `--json` document of a run.
- *
- * @param report - The report
  */
 export function typecheckReportJson(report: TypecheckReport): JsonObject {
   const verdict = typecheckVerdict(report);

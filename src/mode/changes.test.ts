@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
 import { engineLockPath } from '../engine/workspace.js';
 import { acquireLock } from '../kernel/lock.js';
-import { hostPaths } from '../project/project.js';
+import { hostPaths, JOURNALS } from '../project/project.js';
 import {
   makeEngineProject,
   makeSourceProject,
@@ -157,10 +158,44 @@ describe('checkoutEngine in patch mode', () => {
     // A mutation a killed command left applied.
     await writeTree(project.root, { '.fireforge/journals/negative-control': '{}' });
     expect(await checkoutEngine(project)).toBeUndefined();
+    await rm(join(project.root, '.fireforge/journals'), { recursive: true });
+    expect(await text()).toBe('one\n');
+
+    // An import or a component deployment that was killed.
+    for (const journal of [JOURNALS.engine, JOURNALS.furnaceDeploy]) {
+      await writeTree(project.root, { [`.fireforge/${journal}`]: '{}' });
+      expect(await checkoutEngine(project)).toBeUndefined();
+      await rm(join(project.root, '.fireforge', journal));
+    }
   });
 });
 
 describe('checkoutEngine in source mode', () => {
+  it("reads an override's file as deployed, over upstream and the source root", async () => {
+    const css = 'toolkit/content/widgets/moz-card/moz-card.css';
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': JSON.stringify({ ...(JSON.parse(FURNACE) as object), custom: {} }),
+        'components/overrides/moz-card/moz-card.css': '.deployed {}\n',
+      },
+    });
+    const read = async (): Promise<string> =>
+      Buffer.from((await (await checkoutEngine(project))?.read(css)) ?? '').toString('utf8');
+    expect(await read()).toBe('.deployed {}\n');
+    await writeTree(project.root, { [`src/${css}`]: '.owned {}\n' });
+    expect(await read()).toBe('.deployed {}\n');
+  });
+
+  it('is undefined on a host without the pristine source, and reports components that cannot be read', async () => {
+    const project = await makeSourceProject(dir(), { files: { 'furnace.json': FURNACE } });
+    const missing = { code: 'furnace-component-missing' };
+    await expect(checkoutEngine(project)).rejects.toMatchObject(missing);
+    await expect(checkoutLacks(project, ['browser/none.js'])).rejects.toMatchObject(missing);
+    await rm(project.host.pristine, { recursive: true });
+    expect(await checkoutEngine(project)).toBeUndefined();
+    expect(await checkoutLacks(project, ['browser/none.js'])).toEqual([]);
+  });
+
   it('answers requests made at once each for itself, also beside one it cannot read', async () => {
     const project = await makeSourceProject(dir(), {
       files: {

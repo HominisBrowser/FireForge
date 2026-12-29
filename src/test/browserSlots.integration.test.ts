@@ -15,10 +15,8 @@ import type { Workspace } from '../engine/workspace.js';
 import { tallyingWaits } from '../kernel/lock.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { readMachLog, scriptMach } from '../testing/firefox.js';
-import { makeTestWorkspace, TEST_PATHS } from '../testing/harness.js';
+import { makeTestWorkspace, runRequest, TEST_PATHS } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { planTests, type TestRequest } from './plan.js';
-import { type RunOptions, runTests, type TestRunResult } from './run.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -39,14 +37,6 @@ async function twoWorkspaces(browserSlots?: number): Promise<[Workspace, Workspa
     await writeTree(one.project.host.root, { 'host.json': JSON.stringify({ browserSlots }) });
   }
   return [one, two];
-}
-
-async function runRequest(
-  ws: Workspace,
-  request: TestRequest,
-  options: RunOptions = {}
-): Promise<TestRunResult> {
-  return runTests(ws, await planTests(ws.engineDir, request), options);
 }
 
 const harnesses = async (ws: Workspace): Promise<number> =>
@@ -133,7 +123,7 @@ describe('the browser slots of a host under test runs', () => {
     expect(await harnesses(two)).toBe(0);
   });
 
-  it('count as waited by a run of several browsers only the time none of them had a slot', async () => {
+  it('count as waited what a run of several browsers stood in line for them', async () => {
     const [one] = await twoWorkspaces(2);
     await scriptMach(one.engineDir, 'mochitest', { harness: { together: 2 } });
     const taken = [
@@ -148,14 +138,11 @@ describe('the browser slots of a host under test runs', () => {
       },
       { timeout: 30_000 }
     );
-    const inLine = Date.now() - started;
     for (const slot of taken) await slot.release();
     const { value, waitedMs } = await run;
     expect(value.pass).toBe(true);
-    // Both chunks stood in line together: that is one wait of the run, not two.
     expect(waitedMs).toBeGreaterThan(0);
     expect(waitedMs).toBeLessThanOrEqual(Date.now() - started);
-    expect(inLine).toBeGreaterThanOrEqual(0);
   });
 
   it('are asked for before the display: a headed run that waits for a slot leaves the display to others', async () => {

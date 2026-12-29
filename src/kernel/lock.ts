@@ -59,8 +59,6 @@ export interface LockOptions {
    * puts FireForge processes in order, such as a gate's turn to move a ref.
    */
   groups?: boolean;
-  /** Queue priority (`high` waits ahead of `normal`; inherits from {@link withLockPriority} when omitted). */
-  priority?: LockPriority;
 }
 
 /** A process holding a lock. */
@@ -87,7 +85,6 @@ export interface LockStatus {
 
 /** A lock this process holds. */
 export interface HeldLock {
-  readonly path: string;
   /** Releases the lock. Safe to call more than once. */
   release(): Promise<void>;
 }
@@ -125,8 +122,18 @@ const PASSING_GRACE_MS = 1_000;
 /** A probe that may cost a `ps` runs this often; polls in between use the cheap check. */
 const THOROUGH_PROBE_MS = 5_000;
 /** A waiter's first progress line comes after this long, later ones at {@link PROGRESS_EVERY_MS}. */
-export const PROGRESS_FIRST_MS = 5_000;
+const PROGRESS_FIRST_MS = 5_000;
 export const PROGRESS_EVERY_MS = 60_000;
+
+/** Says, each time it is asked, whether a wait that began at `startedAt` is due a progress line. */
+export function progressDue(startedAt: number): () => boolean {
+  let next = startedAt + PROGRESS_FIRST_MS;
+  return () => {
+    if (Date.now() < next) return false;
+    next = Date.now() + PROGRESS_EVERY_MS;
+    return true;
+  };
+}
 /**
  * How long a command waits by default for something another command holds
  * (the engine, a workspace, the display, a build slot): long enough for the
@@ -563,11 +570,12 @@ export function countWait(since: number): void {
  * this async context can both credit its parked duration (`record`) and run
  * its body inside the caller's {@link tallyingWaits} bucket (`enter`).
  */
-export function captureWait(since: number = Date.now()): {
+export function captureWait(): {
   record: () => void;
   enter: <T>(body: () => Promise<T>) => Promise<T>;
 } {
   const tally = waits.getStore();
+  const since = Date.now();
   return {
     record: () => {
       if (tally !== undefined) tally.ms += Date.now() - since;
@@ -580,9 +588,6 @@ export function captureWait(since: number = Date.now()): {
 /**
  * Runs `body` and tells how long it waited for locks that were not free when
  * it asked: the time it stood in their lines, which is none of its work.
- *
- * @param body - The work
- * @returns What `body` returned, and the milliseconds it waited
  */
 export async function tallyingWaits<T>(
   body: () => Promise<T>
@@ -615,15 +620,15 @@ async function waitUntilHeld(
   let queued: { ticket: HeldTicket | undefined } | undefined;
   let pollMs = POLL_MIN_MS;
   let lastThorough = Number.NEGATIVE_INFINITY;
-  let lastProgress = startedAt;
+  const dueProgress = progressDue(startedAt);
   try {
-    // A newcomer that finds others queued lines up behind them instead of
-    // racing them for the next free moment.
-    if ((await readQueue(dir)).depth > 0) queued = await lineUp();
     for (;;) {
       const thorough = Date.now() - lastThorough >= THOROUGH_PROBE_MS;
       if (thorough) lastThorough = Date.now();
-      const queue = await readQueue(dir, queued?.ticket && { name: queued.ticket.name, priority });
+      // A newcomer without a ticket is judged by the place one would give it: it
+      // does not race those already queued for the next free moment.
+      const name = queued === undefined ? `${startedAt}-${process.pid}-` : queued.ticket?.name;
+      const queue = await readQueue(dir, name === undefined ? undefined : { name, priority });
       // Only the head of the queue contends. Whoever already holds the gate
       // (an exclusive taker waiting out the shared holders) keeps going.
       const blocked =
@@ -644,11 +649,7 @@ async function waitUntilHeld(
       // A taker that does not wait is none of the line: others like it would give up behind it.
       if (waitMs > 0) queued ??= await lineUp();
       await queued?.ticket?.heartbeat();
-      if (
-        Date.now() - lastProgress >=
-        (lastProgress === startedAt ? PROGRESS_FIRST_MS : PROGRESS_EVERY_MS)
-      ) {
-        lastProgress = Date.now();
+      if (dueProgress()) {
         info(
           `Waiting for the ${label} lock${describeHolders(await inTheWay())}: ` +
             `${formatDuration(Date.now() - startedAt)} of up to ${formatDuration(waitMs)}.` +
@@ -671,7 +672,6 @@ async function waitUntilHeld(
  * Takes a lock, waiting behind the waiters of a higher priority and the earlier ones of its own.
  *
  * @param path - The lock directory, created if absent
- * @param options - See {@link LockOptions}
  * @returns The held lock. The caller must release it
  * @throws A `lock-timeout` error (exit code 15) naming the holders when the wait expires
  */
@@ -693,6 +693,17 @@ export async function acquireLock(path: string, options: LockOptions = {}): Prom
     limit: options.limit,
     gate: undefined,
   };
+  /** Lets go of all that was taken, each part whatever becomes of the others. */
+  const letGo = async (): Promise<void> => {
+    const parts = await Promise.allSettled([
+      remove(holderPath(path, token)),
+      // A shared holder has the gate too when it could not give it back.
+      releaseGate(attempt),
+      removeGroupMarkers(path, token),
+    ]);
+    const failed = parts.find((part) => part.status === 'rejected');
+    if (failed !== undefined) throw toError(failed.reason);
+  };
   await writeProposal(attempt);
   hookProcess();
   let acquired = false;
@@ -701,29 +712,29 @@ export async function acquireLock(path: string, options: LockOptions = {}): Prom
       startedAt: Date.now(),
       waitMs: options.waitMs ?? 30_000,
       label: options.label ?? path,
-      priority: options.priority ?? currentLockPriority(),
+      priority: currentLockPriority(),
     });
     acquired = true;
     await waiter?.leave();
   } finally {
     await remove(attempt.proposal).catch(() => undefined);
-    // Nobody gets a handle to let go of what was taken, so both go here, each whatever becomes of the other.
-    if (!acquired) {
-      await Promise.allSettled([remove(holderPath(path, token)), releaseGate(attempt)]);
-    }
+    // Nobody gets a handle to let go of what was taken.
+    if (!acquired) await letGo().catch(() => undefined);
   }
 
   let released: Promise<void> | undefined;
   const lock: HeldLock = {
-    path,
     release() {
-      released ??= (async (): Promise<void> => {
-        if (attempt.record.mode === 'shared') await remove(holderPath(path, token));
-        // An exclusive holder has the gate, and a shared one that could not give it back has it too.
-        await releaseGate(attempt);
-        await removeGroupMarkers(path, token);
-        // Not before: an interrupt waits for the releases of what is held.
-      })().finally(() => held.delete(token));
+      released ??= letGo().then(
+        () => {
+          // Not before: an interrupt waits for the releases of what is held.
+          held.delete(token);
+        },
+        (error: unknown) => {
+          released = undefined; // The next call, or an interrupt, tries again.
+          throw error;
+        }
+      );
       return released;
     },
   };
@@ -754,13 +765,7 @@ export async function tryAcquireLock(
   }
 }
 
-/**
- * Runs `body` while holding a lock, and releases it however `body` ends.
- *
- * @param path - The lock directory
- * @param options - See {@link LockOptions}
- * @param body - The work to do under the lock
- */
+/** Runs `body` while holding a lock, and releases it however `body` ends. */
 export async function withLock<T>(
   path: string,
   options: LockOptions,

@@ -14,14 +14,26 @@ import { redStore } from '../check/gatePasses.js';
 import { packageName, packageVersion, proofSemanticsVersion } from '../cli/version.js';
 import { ExitCode } from '../kernel/errors.js';
 import { cliJson as json, type CliResult } from '../testing/cli.js';
-import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
-import type { MachScript } from '../testing/firefox.js';
-import { harness, refAt, tests, useGateHost, verdict } from '../testing/gate.js';
-import { commitAll, git, gitBytes, initRepo } from '../testing/git.js';
-import { TEST_ENGINE_FILES, TEST_PATHS, writeScriptMutation } from '../testing/harness.js';
+import {
+  commit,
+  entry,
+  type GateProject,
+  harness,
+  ranBy,
+  refAt,
+  useGateHost,
+  verdict,
+} from '../testing/gate.js';
+import { commitAll, git, gitBytes } from '../testing/git.js';
+import {
+  nativeScript,
+  TEST_ENGINE_FILES,
+  TEST_PATHS,
+  writeScriptMutation,
+} from '../testing/harness.js';
 import { writeTree } from '../testing/temp.js';
 
-const { dir, host, cli } = useGateHost();
+const { cli, ...made } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const VERIFIED = 'refs/fireforge/verified';
@@ -29,43 +41,15 @@ const DEEP = 'refs/fireforge/deep';
 const STATE = 'refs/fireforge/deep-state';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** A run of one native test, which passes. */
-const NATIVE: MachScript = {
-  rawLog: [
-    { action: 'suite_start', source: 'gtest', name: 'gtest', tests: {} },
-    { action: 'test_start', test: 'Layers.Clip' },
-    { action: 'test_end', test: 'Layers.Clip', status: 'PASS' },
-    { action: 'suite_end', source: 'gtest' },
-  ],
-};
-
-type Project = { root: string; engine: string };
-
 /** A committed patch-mode project on the downloaded pin. */
-async function patchProject(gate: Record<string, unknown>): Promise<Project> {
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify(harness()),
-    '.mach-state/script-gtest.json': JSON.stringify(NATIVE),
+const patchProject = (gate: Record<string, unknown>): Promise<GateProject> =>
+  made.patchProject(gate, {
+    engine: { '.mach-state/script-gtest.json': JSON.stringify(nativeScript(false)) },
   });
-  const project = await makeEngineProject(dir(), {
-    config: { test: { mochitestPorts: 'auto' }, gate },
-    files: { '.gitignore': 'engine/\n.fireforge/\n' },
-  });
-  expect((await cli(project, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-  await initRepo(project.root);
-  return { root: project.root, engine: join(project.root, 'engine') };
-}
-
-/** Commits a change to `files` and gives the commit. */
-async function commit(project: Project, files: Readonly<Record<string, string>>): Promise<string> {
-  await writeTree(project.root, files);
-  return commitAll(project.root, Object.keys(files).join(', '));
-}
 
 /** Rewrites `fireforge.json` through `edit` and commits it with `files`. */
 async function reconfigure(
-  project: Project,
+  project: GateProject,
   edit: (config: { gate: Record<string, unknown> } & Record<string, unknown>) => void,
   files: Readonly<Record<string, string>> = {}
 ): Promise<string> {
@@ -77,22 +61,10 @@ async function reconfigure(
   return commit(project, { 'fireforge.json': JSON.stringify(config), ...files });
 }
 
-/** The tests a command ran, by the calls the stand-in logged while it did. */
-async function ranBy(
-  project: Project,
-  run: () => Promise<CliResult>
-): Promise<[CliResult, string[]]> {
-  const before = (await tests(project.engine)).length;
-  const result = await run();
-  return [result, (await tests(project.engine)).slice(before)];
-}
-
 type Left = { id: string; state: string; why: string };
 const notRun = (result: CliResult): Left[] => json(result)['notRun'] as Left[];
 const ids = (result: CliResult): string[] =>
   (json(result)['entries'] as { id: string }[]).map((entry) => entry.id);
-const entryOf = (result: CliResult, id: string): Record<string, unknown> | undefined =>
-  (json(result)['entries'] as Record<string, unknown>[]).find((entry) => entry['id'] === id);
 
 describe('fireforge gate and the paths of a lane', () => {
   const LANES = [
@@ -327,21 +299,15 @@ describe('fireforge gate and the paths of a lane', () => {
 
 describe('fireforge gate and the tests of a lane with paths', () => {
   it('owes a lane a change beside its own tests, whatever its paths name', async () => {
-    await seedPristine(host(), {
-      ...TEST_ENGINE_FILES,
-      '.mach-state/script-mochitest.json': JSON.stringify(harness()),
-    });
-    const project = await makeSourceProject(dir(), {
-      config: {
-        test: { mochitestPorts: 'auto' },
-        gate: {
-          lanes: [
-            { id: 'a', files: [A], paths: ['tools/a/**'] },
-            { id: 'x', files: [`${TEST_PATHS.xpcshellDir}/test_*.js`], paths: ['tools/x/**'] },
-          ],
-        },
+    const project = await made.sourceProject(
+      {
+        lanes: [
+          { id: 'a', files: [A], paths: ['tools/a/**'] },
+          { id: 'x', files: [`${TEST_PATHS.xpcshellDir}/test_*.js`], paths: ['tools/x/**'] },
+        ],
       },
-    });
+      0
+    );
     await writeTree(
       project.root,
       Object.fromEntries(
@@ -388,16 +354,10 @@ describe('fireforge gate and the tests of a lane with paths', () => {
 
 describe('fireforge gate and the tests of a lane declared with engine/', () => {
   it('derives the directory of its tests as the planner reads the declaration', async () => {
-    await seedPristine(host(), {
-      ...TEST_ENGINE_FILES,
-      '.mach-state/script-mochitest.json': JSON.stringify(harness()),
-    });
-    const project = await makeSourceProject(dir(), {
-      config: {
-        test: { mochitestPorts: 'auto' },
-        gate: { lanes: [{ id: 'a', files: [`engine/${A}`], paths: ['tools/a/**'] }] },
-      },
-    });
+    const project = await made.sourceProject(
+      { lanes: [{ id: 'a', files: [`engine/${A}`], paths: ['tools/a/**'] }] },
+      0
+    );
     expect(json(await cli(project, 'gate', '--lane', 'a', '--json'))).toMatchObject({ pass: true });
     await git(project.root, ['update-ref', VERIFIED, 'HEAD']);
     await writeTree(project.root, { [`src/${TEST_PATHS.browserSupport}`]: '// changed\n' });
@@ -418,7 +378,7 @@ describe('fireforge gate and the deep run', () => {
   const LANE_A = { id: 'a', files: [A] };
 
   /** A project with a landing lane, a deep lane and a control, committed with the control's diff. */
-  async function deepProject(gate: Record<string, unknown> = {}): Promise<Project> {
+  async function deepProject(gate: Record<string, unknown> = {}): Promise<GateProject> {
     const project = await patchProject({ lanes: [LANE_A, SLOW], controls: [GUARD], ...gate });
     await writeTree(project.root, { 'tools/.keep': '' });
     await writeScriptMutation(
@@ -439,13 +399,13 @@ describe('fireforge gate and the deep run', () => {
     owed: boolean;
     reasons: { reason: string; detail: string }[];
   };
-  const deepOf = async (project: Project): Promise<Deep> =>
+  const deepOf = async (project: GateProject): Promise<Deep> =>
     json(await cli(project, 'gate', 'status', '--json'))['deep'] as Deep;
-  const reasons = async (project: Project): Promise<string[]> =>
+  const reasons = async (project: GateProject): Promise<string[]> =>
     (await deepOf(project)).reasons.map((entry) => entry.reason);
 
   /** Replaces the times kept for the deep run, as time passing would leave them. */
-  async function keepState(project: Project, state: Record<string, unknown>): Promise<void> {
+  async function keepState(project: GateProject, state: Record<string, unknown>): Promise<void> {
     const blob = (
       await gitBytes(
         project.root,
@@ -669,7 +629,7 @@ describe('fireforge gate and the deep run', () => {
     };
     const slowDeep = async (): Promise<unknown> => {
       const deep = await cli(project, 'gate', '--deep', '--json');
-      return entryOf(deep, 'lane:slow')?.['status'];
+      return entry(deep, 'lane:slow')?.['status'];
     };
 
     // In a feedback run at the commit that passed: a landing gate is not concerned, a deep run is owed.
@@ -695,7 +655,7 @@ describe('fireforge gate and the deep run', () => {
     await commit(project, { 'tools/five.mjs': 'export {};\n' });
     await red(true);
     const every = await cli(project, 'gate', '--deep', '--all-lanes', '--json');
-    expect(entryOf(every, 'lane:slow')).toMatchObject({ status: 'fail' });
+    expect(entry(every, 'lane:slow')).toMatchObject({ status: 'fail' });
     expect(await slowDeep()).toBe('fail');
     expect(await refAt(project, DEEP)).toBe(head);
     await red(false);
@@ -733,8 +693,8 @@ describe('fireforge gate and the deep run', () => {
     expect(await release()).toEqual({ owed: false, controls: ['guard:missed'] });
     const control = await cli(project, 'gate', '--deep', '--json');
     expect(json(control)).toMatchObject({ outcome: 'verified', basis: 'run' });
-    expect(entryOf(control, 'control:guard')).toMatchObject({ status: 'pass', control: 'caught' });
-    expect(entryOf(control, 'control:guard')).not.toHaveProperty('reused');
+    expect(entry(control, 'control:guard')).toMatchObject({ status: 'pass', control: 'caught' });
+    expect(entry(control, 'control:guard')).not.toHaveProperty('reused');
     expect(await release()).toEqual({ owed: false, controls: [] });
 
     // A deep lane that is red in a run made anew, once the record of the one that passed is gone.
@@ -776,7 +736,7 @@ describe('fireforge gate and the deep run', () => {
       outcome: 'verified',
       resume: { reused: ['lane:a'] },
     });
-    expect(entryOf(continued, 'control:guard')).toMatchObject({ control: 'caught' });
+    expect(entry(continued, 'control:guard')).toMatchObject({ control: 'caught' });
 
     // Neither does the recorded result of a deep run answer, nor the proof its control left.
     await redElsewhere('gtest:layers', 'control:guard');
@@ -786,7 +746,7 @@ describe('fireforge gate and the deep run', () => {
       basis: 'run',
       resume: { reused: ['lane:a', 'lane:slow'] },
     });
-    expect(entryOf(again, 'control:guard')).not.toHaveProperty('carried');
+    expect(entry(again, 'control:guard')).not.toHaveProperty('carried');
     expect(json(await deep())).toMatchObject({ basis: 'already-verified' });
 
     // While the record cannot be read, any entry may have been red.
@@ -861,7 +821,7 @@ describe('fireforge gate and the deep run', () => {
     expect((await cli(project, 'gate', '--lane', 'a')).exitCode).toBe(ExitCode.SUCCESS);
     const deep = await cli(project, 'gate', '--deep', '--json');
     expect(json(deep)).toMatchObject({ outcome: 'pending' });
-    expect(entryOf(deep, 'lane:a')?.['stood']).toBeDefined();
+    expect(entry(deep, 'lane:a')?.['stood']).toBeDefined();
     const accepted = await cli(project, 'gate', 'accept', 'look', '--note', 'seen');
     expect(accepted.exitCode).toBe(ExitCode.SUCCESS);
     expect(json(await cli(project, 'gate', '--deep', '--json'))).toMatchObject({
@@ -962,6 +922,31 @@ describe('fireforge gate and the deep run', () => {
       deep: { ran: true },
     });
     expect(await refAt(project, DEEP)).toBe(await refAt(project, VERIFIED));
+  }, 300_000);
+
+  it('lands on a recorded deep pass without moving the deep ref when a deep run was red since', async () => {
+    const project = await deepProject({
+      acceptance: [{ id: 'look', reason: 'A person looks at the numbers.' }],
+    });
+    const head = await commit(project, { 'tools/one.mjs': 'export {};\n' });
+    expect(json(await cli(project, 'gate', '--deep', '--json'))).toMatchObject({
+      outcome: 'pending',
+      deep: { ran: true },
+    });
+    await cli(project, 'gate', 'accept', 'look', '--note', 'seen');
+    // Another worktree's deep run of the commit was red on a control no landing gate looks at.
+    const failed = [{ commit: head, at: new Date().toISOString(), entries: ['control:guard'] }];
+    await keepState(project, { failed });
+
+    const landing = await cli(project, 'gate', '--json');
+    expect(json(landing)).toMatchObject({
+      outcome: 'verified',
+      basis: 'recorded',
+      deep: { ran: false },
+    });
+    expect(landing.stderr).toContain(`${DEEP} stays where it is: the last deep run`);
+    expect(await refAt(project, VERIFIED)).toBe(head);
+    expect(await refAt(project, DEEP)).toBe('');
   }, 300_000);
 
   it('leaves an acceptance with paths on a deep entry to the deep run of the same commit', async () => {
@@ -1087,7 +1072,7 @@ describe('fireforge gate and the deep run', () => {
   }, 300_000);
 
   /** Removes the loose object of a commit's tree, so that a comparison with the commit cannot be read. */
-  async function loseTreeOf(project: Project, commitId: string): Promise<void> {
+  async function loseTreeOf(project: GateProject, commitId: string): Promise<void> {
     const tree = (await git(project.root, ['rev-parse', `${commitId}^{tree}`])).trim();
     await rm(join(project.root, '.git', 'objects', tree.slice(0, 2), tree.slice(2)));
   }

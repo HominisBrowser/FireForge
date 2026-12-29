@@ -92,6 +92,11 @@ describe('hasLicenseHeader', () => {
     expect(hasUpstreamMplHeader(rewrapped)).toBe(true);
   });
 
+  it.each(['js', 'css', 'hash'] as const)('accepts CRLF line endings in %s comments', (style) => {
+    const header = licenseHeader('GPL-2.0-or-later', style).replaceAll('\n', '\r\n');
+    expect(hasLicenseHeader(`${header}\r\n`, style)).toBe(true);
+  });
+
   it('refuses a file without a header, and a header that is not at the top', () => {
     expect(hasLicenseHeader('export const value = 1;\n', 'js')).toBe(false);
     expect(hasLicenseHeader(`const a = 1;\n${UPSTREAM_HTTPS}`, 'js')).toBe(false);

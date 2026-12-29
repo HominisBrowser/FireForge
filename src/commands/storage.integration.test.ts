@@ -10,31 +10,20 @@ import { describe, expect, it } from 'vitest';
 
 import { pinKey } from '../engine/pin.js';
 import { ExitCode } from '../kernel/errors.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
+import { cliJson as json, type CliResult } from '../testing/cli.js';
 import { TEST_PIN } from '../testing/config.js';
-import {
-  makeSourceProject,
-  seedPristine,
-  storePristine,
-  useMachSandbox,
-} from '../testing/engine.js';
+import { makeSourceProject, seedPristine, storePristine } from '../testing/engine.js';
+import { useGateHost } from '../testing/gate.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
 import { createPatchProject } from '../testing/patch-project.js';
 import { leaveHalfDone } from '../testing/source.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const MULTI = 'browser/base/content/multi.js';
 const LINES = 'one\ntwo\nthree\nfour\nfive\n';
 const NEXT_PIN = { version: '140.10.0esr', product: 'firefox-esr' } as const;
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
 
 const config = async (root: string): Promise<Record<string, unknown>> =>
   JSON.parse(await readFile(join(root, 'fireforge.json'), 'utf8')) as Record<string, unknown>;

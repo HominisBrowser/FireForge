@@ -6,18 +6,24 @@
  * here, so they apply whichever mode produced the groups.
  */
 import { join, posix, relative } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
 
 import type { FireForgeConfig } from '../config/schema/index.js';
 import type { ProjectMode } from '../config/schema/sections.js';
-import { listPristineTree, readPristineFiles } from '../engine/pristine.js';
+import { pendingJournals } from '../engine/pool.js';
 import { engineLockPath, type Workspace } from '../engine/workspace.js';
-import { componentHostFiles, loadFurnaceConfig, WIDGETS_JAR } from '../furnace/config.js';
+import {
+  componentHostFiles,
+  loadFurnaceConfig,
+  loadFurnaceConfigIfExists,
+  WIDGETS_JAR,
+} from '../furnace/config.js';
 import { componentFiles } from '../furnace/deploy.js';
 import { type ComponentSources, componentSources } from '../furnace/sources.js';
+import { listTree, readBlobs } from '../git/objects.js';
 import { defined, errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
-import { exists, listDir, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
+import { exists, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
+import { inBatches } from '../kernel/turns.js';
 import type { EngineReader, TokenPolicy } from '../lint/rule.js';
 import {
   type ChangeGroup,
@@ -28,10 +34,11 @@ import {
   textContent,
 } from '../project/changes.js';
 import type { Project, SourceProject } from '../project/project.js';
+import { engineHead } from '../queue/baseline.js';
 import { engineChanges, queueChanges } from '../queue/changes.js';
 import { sourceChanges } from '../source/changes.js';
 import { readSourceFiles } from '../source/edit.js';
-import { pinnedPristine, requireEngine } from './pristine.js';
+import { pinnedPristine } from './pristine.js';
 import { trackedFiles } from './tracked.js';
 
 /** Which owned changes are asked for. */
@@ -102,8 +109,6 @@ function withConfiguredGroups(project: Project, changes: ChangeSet): ChangeSet {
  * reads the owned files against the pinned pristine repository and needs no
  * engine.
  *
- * @param project - The project
- * @param options - See {@link OwnedScope}
  * @throws `pristine-missing` or `engine-missing` before `download`,
  *   `queue-does-not-apply` for a stored queue that does not replay
  */
@@ -112,36 +117,17 @@ export async function ownedChanges(project: Project, options: OwnedScope = {}): 
     const changes = await sourceChanges(project, await pinnedPristine(project));
     return withConfiguredGroups(project, changes);
   }
-  await requireEngine(project);
   const changes =
     options.scope === 'queue' ? await queueChanges(project) : await engineChanges(project);
   return withConfiguredGroups(project, changes);
 }
 
-/** A group of the files one Furnace component deploys, as `status --groups` lists it. */
-export interface ComponentGroup {
-  /** The component's name, which is the group's ID. */
-  readonly id: string;
-  /** Engine paths the component deploys. */
-  readonly paths: readonly string[];
-}
-
 /** The files each Furnace component of a source-mode project deploys, read from `components/`. */
-async function deployedComponents(project: SourceProject): ReturnType<typeof componentFiles> {
+export async function deployedComponents(
+  project: SourceProject
+): ReturnType<typeof componentFiles> {
   if (!(await exists(project.paths.furnace))) return [];
   return componentFiles(project, await loadFurnaceConfig(project));
-}
-
-/**
- * The groups of files a source-mode project's Furnace components deploy.
- *
- * @param project - A source-mode project
- */
-export async function componentGroups(project: SourceProject): Promise<ComponentGroup[]> {
-  return (await deployedComponents(project)).map(({ name, files }) => ({
-    id: name,
-    paths: [...files.keys()].sort(),
-  }));
 }
 
 /**
@@ -165,8 +151,6 @@ export interface MutationSourceRoot {
  * The checkout directories whose files an engine holds, for a mutation
  * written against the checkout: a source-mode project's source root, each
  * Furnace component's directory, and the shared fragments.
- *
- * @param project - The project
  */
 export async function mutationRoots(project: Project): Promise<MutationSourceRoot[]> {
   const roots: MutationSourceRoot[] =
@@ -205,10 +189,10 @@ async function withComponentFiles(project: SourceProject, changes: ChangeSet): P
   const own = (path: string): boolean => changes.at(path).length === 0;
   const deployed = components.flatMap(({ files }) => [...files.keys()]).filter(own);
   const upstream = new Map(
-    (deployed.length === 0 ? [] : await listPristineTree(pristine, deployed)).map((entry) => [
-      entry.path,
-      entry,
-    ])
+    (deployed.length === 0
+      ? []
+      : await listTree(pristine.repo, pristine.commit, { paths: deployed })
+    ).map((entry) => [entry.path, entry])
   );
   const taken = new Set(changes.groups.map((group) => group.id));
   const groups: ChangeGroup[] = [];
@@ -251,7 +235,7 @@ async function withComponentFiles(project: SourceProject, changes: ChangeSet): P
           previousMode: entry.mode === '100755' ? '100755' : '100644',
           before: async () =>
             defined(
-              (await readPristineFiles(pristine, [path])).get(path),
+              (await readBlobs(pristine.repo, [entry.oid])).get(entry.oid),
               () => `the pristine tree holds ${path}`
             ),
         });
@@ -266,32 +250,9 @@ async function withComponentFiles(project: SourceProject, changes: ChangeSet): P
 }
 
 /**
- * Turns a reader of many files into one of single files: what is asked for in
- * one turn of the event loop is read at once. When that fails, each path is
- * read alone, so one that cannot be read fails nobody else's request.
- */
-function inBatches(
-  readAll: (paths: readonly string[]) => Promise<Map<string, Buffer>>
-): (path: string) => Promise<Buffer | undefined> {
-  let open: { paths: string[]; files: Promise<Map<string, Buffer>> } | undefined;
-  return async (path) => {
-    if (open === undefined) {
-      const paths: string[] = [];
-      const turn = setImmediate().then(() => {
-        open = undefined;
-        return readAll(paths);
-      });
-      open = { paths, files: turn };
-    }
-    open.paths.push(path);
-    return (await open.files.catch(() => readAll([path]))).get(path);
-  };
-}
-
-/**
  * Reads engine files as the project builds them: a patch-mode project's
  * `engine/`, a leased workspace's engine, or (source mode without a
- * workspace) the owned files and the files Furnace deploys, over the
+ * workspace) the files Furnace deploys, over the owned files, over the
  * pristine blobs.
  *
  * @param project - The project
@@ -306,7 +267,7 @@ async function engineReader(project: Project, workspace?: Workspace): Promise<En
   const pristine = await pinnedPristine(project);
   const deployed = new Map((await deployedComponents(project)).flatMap(({ files }) => [...files]));
   const read = inBatches((paths) => readSourceFiles(project, pristine, paths));
-  return { read: async (path) => (await read(path)) ?? deployed.get(path) };
+  return { read: async (path) => deployed.get(path) ?? read(path) };
 }
 
 /**
@@ -320,8 +281,15 @@ async function engineInFlux(project: Project): Promise<boolean> {
   if (lease.unidentified > 0 || lease.holders.some((holder) => holder.mode === 'exclusive')) {
     return true;
   }
-  const journals = await listDir(join(project.paths.stateDir, 'journals'));
-  return journals.some((entry) => entry.kind === 'file');
+  return (await pendingJournals(project.paths.stateDir)).length > 0;
+}
+
+/** Whether an error says only that this host has not downloaded what the project builds on. */
+function isHostLack(error: unknown): boolean {
+  return (
+    error instanceof FireForgeError &&
+    ['pristine-missing', 'pristine-unsatisfied', 'engine-missing'].includes(error.code)
+  );
 }
 
 /**
@@ -336,7 +304,6 @@ async function engineInFlux(project: Project): Promise<boolean> {
  * writing, or beside an interrupted change, is refused, so the caller leaves
  * that judgement to the command that will hold the engine itself.
  *
- * @param project - The project
  * @returns Undefined when this host lacks what the reading takes: the
  *   pristine source, a patch-mode project's downloaded engine, or an engine
  *   nobody else is changing
@@ -344,7 +311,7 @@ async function engineInFlux(project: Project): Promise<boolean> {
 export async function checkoutEngine(project: Project): Promise<EngineReader | undefined> {
   try {
     if (project.mode !== 'patches') return await engineReader(project);
-    await requireEngine(project);
+    await engineHead(project);
     if (await engineInFlux(project)) return undefined;
     const reader = await engineReader(project);
     return {
@@ -357,8 +324,9 @@ export async function checkoutEngine(project: Project): Promise<EngineReader | u
         return bytes;
       },
     };
-  } catch {
-    return undefined;
+  } catch (error: unknown) {
+    if (isHostLack(error)) return undefined;
+    throw error;
   }
 }
 
@@ -393,8 +361,9 @@ export async function checkoutLacks(project: Project, paths: readonly string[]):
   }
   if (tooLong.length > 0 || project.mode === 'patches' || paths.length === 0) return tooLong;
   try {
+    const { repo, commit } = await pinnedPristine(project);
     const files = [
-      ...(await listPristineTree(await pinnedPristine(project), paths)).map((entry) => entry.path),
+      ...(await listTree(repo, commit, { paths })).map((entry) => entry.path),
       ...(await deployedComponents(project)).flatMap((component) => [...component.files.keys()]),
     ];
     const lacking: string[] = [];
@@ -403,15 +372,14 @@ export async function checkoutLacks(project: Project, paths: readonly string[]):
       if (!held && !(await exists(join(project.paths.source, path)))) lacking.push(path);
     }
     return lacking;
-  } catch {
-    return [];
+  } catch (error: unknown) {
+    if (isHostLack(error)) return [];
+    throw error;
   }
 }
 
 /**
  * Where a project keeps the TypeScript result cache `lint` and `typecheck` share.
- *
- * @param project - The project
  */
 export function typeCacheDir(project: Project): string {
   return join(project.paths.stateDir, 'cache', 'typescript');
@@ -439,9 +407,7 @@ export async function lintSubject(
   project: Project,
   options: OwnedScope & { workspace?: Workspace } = {}
 ): Promise<LintSubject> {
-  const furnace = (await exists(project.paths.furnace))
-    ? await loadFurnaceConfig(project)
-    : undefined;
+  const furnace = await loadFurnaceConfigIfExists(project);
   const owned = await ownedChanges(project, options);
   return {
     changes: project.mode === 'source' ? await withComponentFiles(project, owned) : owned,
@@ -476,8 +442,6 @@ export interface OwnedFiles {
  * the source root also owns stays the source root's). This is what token
  * coverage and token lint judge. In patch mode the caller holds the engine
  * still (`withOwnedRead`) while it reads them.
- *
- * @param project - The project
  */
 export async function ownedFiles(project: Project): Promise<OwnedFiles> {
   const tracked = await trackedFiles(project);

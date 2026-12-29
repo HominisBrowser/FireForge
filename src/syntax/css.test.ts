@@ -15,11 +15,7 @@ describe('parseCss', () => {
     const sheet = parseCss(
       ':root {\n  --a: 1;\n  --b: calc(1px + 2px); /* c */\n}\n@media (x) {\n  :root {\n    --a: 2;\n  }\n}\n'
     );
-    expect(sheet.blocks.map((block) => [block.selector, block.open, block.close])).toEqual([
-      [':root', 0, 3],
-      ['@media (x)', 4, 8],
-      [':root', 5, 7],
-    ]);
+    expect(sheet.blocks.map((block) => block.selector)).toEqual([':root', '@media (x)', ':root']);
     expect(sheet.declarations.map((d) => [d.name, d.value, d.line, d.block.selector])).toEqual([
       ['--a', '1', 1, ':root'],
       ['--b', 'calc(1px + 2px)', 2, ':root'],
@@ -33,7 +29,6 @@ describe('parseCss', () => {
       ':root {\n  /* --x: 1; } */\n  --a: "}{;"; /* { */\n  --b: url("a;b"); \n}\n--c: 3;\n'
     );
     expect(sheet.blocks).toHaveLength(1);
-    expect(sheet.blocks[0]?.close).toBe(4);
     expect(sheet.declarations.map((d) => d.name)).toEqual(['--a', '--b']);
     expect(sheet.declarations[0]?.value).toBe('"}{;"');
   });
@@ -48,21 +43,14 @@ describe('parseCss', () => {
 
   it('reports a block that never closes and keeps what it read', () => {
     const sheet = parseCss(':root {\n  --a: 1;\n');
-    expect(sheet.blocks[0]?.close).toBe(-1);
+    expect(sheet.blocks).toHaveLength(1);
     expect(sheet.declarations).toHaveLength(1);
   });
 
-  it('keeps comment text and positions', () => {
-    const sheet = parseCss('/* one */\n/*\n * two\n */\n');
-    expect(sheet.comments).toEqual([
-      { text: ' one ', start: 0, end: 0 },
-      { text: '\n * two\n ', start: 1, end: 3 },
-    ]);
-  });
-
   it('reads a long line of repeated openers', () => {
-    expect(parseCss(`${'/*'.repeat(200_000)}\n${':root['.repeat(100_000)}`).blocks).toEqual([]);
-    expect(parseCss(`${'"'.repeat(200_000)}\n`).declarations).toEqual([]);
+    expect(parseCss('/*'.repeat(200_000)).blocks).toEqual([]);
+    // Each quote opens a string whose closing quote is escaped.
+    expect(parseCss(`${'"\\'.repeat(200_000)}\na {}`).blocks).toHaveLength(1);
   });
 });
 

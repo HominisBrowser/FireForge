@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -73,6 +75,11 @@ describe('expandFragments', () => {
       code: 'furnace-fragment-missing',
       message: /"gone\.css" does not exist/,
     });
+    // A file outside the fragments directory is no fragment.
+    await writeTree(shared, { 'sub/a.css': '', 'secret.css': '.secret {}\n' });
+    await expect(
+      expandFragments('/* @fireforge-include ../secret.css */\n', join(shared, 'sub'))
+    ).rejects.toMatchObject({ code: 'furnace-fragment-missing' });
     await expect(expandFragments('/* @fireforge-include outer.css */\n', shared)).rejects.toThrow(
       'outer.css -> inner.css -> outer.css'
     );

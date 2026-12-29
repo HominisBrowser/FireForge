@@ -16,24 +16,24 @@
  */
 import { join } from 'node:path';
 
-import { build, ensureBuilt, judgeAfterBuild } from '../engine/build.js';
+import { build, buildGtestVariant, ensureBuilt, judgeAfterBuild } from '../engine/build.js';
 import { readHostConfig } from '../engine/hostLocks.js';
 import type { Workspace } from '../engine/workspace.js';
 import { auditCapture, captureWorktree } from '../git/capture.js';
+import { diskReader, GIB, gib } from '../kernel/disk.js';
 import { ExitCode, FireForgeError, invariant, toError } from '../kernel/errors.js';
 import { ensureDir, move, remove } from '../kernel/fs.js';
 import { COMMAND_WAIT_MS, tallyingWaits } from '../kernel/lock.js';
 import { info, logWhole, step } from '../kernel/log.js';
-import { isShuttingDown } from '../kernel/signals.js';
+import { isInterrupt, isShuttingDown } from '../kernel/signals.js';
 import { inTurns } from '../kernel/turns.js';
 import { refuseForeignFiles } from '../mode/foreign.js';
 import { deployComponents } from '../mode/workspace.js';
 import type { HostPaths, Project } from '../project/project.js';
+import type { ChunkWorkspacePool } from '../test/chunkWorkspaces.js';
 import type { ControlSession } from '../test/control.js';
-import type { ChunkWorkspacePool } from '../test/run.js';
 import { engineTree } from '../test/runDirectory.js';
 import { type CheckOptions, type CheckReport, renderCheck, runCheck } from './check.js';
-import { diskLow } from './disk.js';
 import { readGreens } from './gateBaselines.js';
 import { runWithCopy } from './gateCopy.js';
 import { type Declared, type Judged, otherEngine, type RunContext } from './gateEntries.js';
@@ -41,16 +41,18 @@ import { rerunBudget } from './gateFlakes.js';
 import { cleanHead, requireConsumed, requireUnmoved } from './gateHead.js';
 import type { PassRecorder } from './gatePasses.js';
 import { buildsInFull, laneWorkers, type QueueRun, runQueue } from './gateQueue.js';
-import { isInterrupt, type SparePool, type SpareRun, withSparePool } from './gateSpares.js';
+import { type SparePool, type SpareRun, withSparePool } from './gateSpares.js';
 import { hasActiveFullGate } from './gateTurn.js';
 import { controlWorkers, runControls } from './gateWorkers.js';
-import { type LoadSample, type PeakLoad, sampleLoad } from './hostLoad.js';
+import { loadReader, type LoadSample, type PeakLoad } from './hostLoad.js';
 import { decide, type Decided, hostNotes, hostReaders, interrupted } from './hostWatch.js';
 import { attributeLoad, hostLoad, renderLoad, watchPeakLoad } from './load.js';
 import {
   type Blocked,
   type GateEntry,
   type GateLoad,
+  isControl,
+  outputName,
   recordedDurations,
   type RunRecorder,
 } from './record.js';
@@ -59,7 +61,6 @@ import {
 function blockedBy(error: unknown): Blocked | undefined {
   if (!(error instanceof FireForgeError)) return undefined;
   if (error.code === 'disk-low') return 'disk';
-  if (error.code === 'workspace-setup-failed') return 'inconclusive';
   if (error.exitCode === ExitCode.LOCK_TIMEOUT) return 'lock-timeout';
   return error.exitCode === ExitCode.INCONCLUSIVE ? 'inconclusive' : undefined;
 }
@@ -95,7 +96,10 @@ async function noteInterrupt(
 
 /**
  * The error of a volume the run writes to that has less free space than the
- * host's floor, or undefined when the workspace and the checkout have room.
+ * host's floor, or undefined when the workspace and the checkout have room. A
+ * volume that fills up while a negative control is applied cannot put the
+ * engine back, so no entry starts below the floor. A volume whose free space
+ * cannot be read is not held against the run.
  *
  * @param project - The project, whose checkout holds the run's outputs
  * @param workspace - The workspace the run mutates, once it holds one
@@ -105,7 +109,19 @@ export async function lowDisk(
   workspace?: Workspace
 ): Promise<FireForgeError | undefined> {
   const { minFreeGb } = await readHostConfig(project.host);
-  return diskLow([workspace?.engineDir ?? project.host.workspaces, project.root], minFreeGb);
+  for (const path of [workspace?.engineDir ?? project.host.workspaces, project.root]) {
+    const free = await diskReader.free(path);
+    if (free === undefined || free >= minFreeGb * GIB) continue;
+    return new FireForgeError(
+      'disk-low',
+      `Only ${gib(free)} GB are free on the volume of ${path}; the gate starts no work below ${minFreeGb} GB ("minFreeGb" in host.json).`,
+      {
+        exitCode: ExitCode.INCONCLUSIVE,
+        hint: 'Free disk space, then run "fireforge gate" again; what passed is not run again.',
+      }
+    );
+  }
+  return undefined;
 }
 
 function finish(
@@ -176,7 +192,7 @@ async function timed(
     return skipped;
   }
   const startedAt = Date.now();
-  const startLoad = sampleLoad();
+  const startLoad = loadReader.sample();
   step(`Gate: ${id}`);
   await recorder?.begin(id, workspace?.name);
   let kept: string | undefined;
@@ -247,9 +263,6 @@ const PRINTED_FILE = 'printed.log';
 /** A lane, a stress run or a native test entry: what runs from one queue in several workspaces. */
 const isQueued = ({ id }: Declared): boolean => /^(?:lane|stress|gtest):/.test(id);
 
-/** A negative control: what runs as one block after the queue. */
-const isControl = ({ id }: Declared): boolean => id.startsWith('control:');
-
 /**
  * What the run of an entry counts for: it says something about the commit
  * only when it tested the engine tree the gate's own workspace holds after
@@ -261,7 +274,10 @@ function judgedIn(entry: Declared, judged: Judged, where: Workspace, reference: 
 }
 
 /** Fails a gate that ends without a result for an entry it owed: nothing may drop one unseen. */
-function requireResults(entries: readonly Declared[], results: readonly GateEntry[]): void {
+export function requireResults(
+  entries: readonly Pick<Declared, 'id'>[],
+  results: readonly Pick<GateEntry, 'id'>[]
+): void {
   const missing = entries.filter((entry) => !results.some((result) => result.id === entry.id));
   invariant(
     missing.length === 0,
@@ -334,14 +350,21 @@ async function refuseMoved(workspace: Workspace, before: string, now: string): P
  * find what the scanner found: here the engine is at rest but for the build,
  * which hardly writes into it, and the look costs little beside the build.
  *
- * @returns The entry, and the engine's tree after a build that passed
+ * With `native` the gtest variant of the library is built as well. It is a
+ * compile of its own, and one that runs beside the lanes takes the processors
+ * from tests with time limits. One that fails is left to the native tests,
+ * which build it again and are red for it.
+ *
+ * @returns The entry, the engine's tree after a build that passed, and whether the variant was built
  */
 async function buildEntry(
   project: Project,
-  context: Pick<RunContext, 'workspace' | 'waitMs' | 'recorder' | 'source'>
-): Promise<{ built: GateEntry; reference: string }> {
+  context: Pick<RunContext, 'workspace' | 'waitMs' | 'recorder' | 'source'>,
+  native: boolean
+): Promise<{ built: GateEntry; reference: string; variant: boolean }> {
   const { workspace, waitMs, recorder } = context;
   let reference = '';
+  let variant = false;
   const built = await timed(
     'build',
     async () => {
@@ -364,6 +387,15 @@ async function buildEntry(
         throw error;
       }
       if (audited.status === 'rejected') throw audited.reason;
+      if (native) {
+        try {
+          await buildGtestVariant(workspace, { waitMs });
+          variant = true;
+        } catch (error: unknown) {
+          if (isInterrupt(error)) throw error;
+          info(`Gate: the gtest variant was not built: ${toError(error).message}`);
+        }
+      }
       reference = await captureWorktree(workspace.engineDir);
       if (project.mode === 'source' && reference !== tree && ended.value !== undefined) {
         await judgeAfterBuild(workspace, reference);
@@ -376,11 +408,8 @@ async function buildEntry(
     },
     { project, workspace, recorder }
   );
-  return { built, reference };
+  return { built, reference, variant };
 }
-
-/** The directory an entry writes its output to, in the run's. */
-const outputOf = ({ id }: Declared): string => id.replace(':', '-');
 
 /** Runs one declared entry in a workspace with its own artifacts directory and disturbance handling. */
 function makeEntryRunner(
@@ -401,7 +430,7 @@ function makeEntryRunner(
     reruns: rerunBudget(context.reuse?.values()),
   };
   return async (entry, session, where = workspace, chunkWorkspaces) => {
-    const artifacts = outputOf(entry);
+    const artifacts = outputName(entry);
     const output = join(dir, artifacts);
     const aside = `${DISTURBED_DIR}/${artifacts}`;
     let cleared = false;
@@ -583,8 +612,9 @@ export async function buildAndRun(
   { release, ...context }: HeldContext,
   dir: string
 ): Promise<GateEntry[]> {
-  const { workspace, reuse, recorder } = context;
-  const { built, reference } = await buildEntry(project, context);
+  const { workspace, reuse, recorder, earlier = [] } = context;
+  const native = entries.some(({ id }) => id.startsWith('gtest:') && reuse?.has(id) !== true);
+  const { built, reference, variant } = await buildEntry(project, context, native);
   const results = [built];
   /** Adds the entries of a kind in the order declared: as they stand from an earlier run, else as they ended. */
   const add = (
@@ -606,13 +636,19 @@ export async function buildAndRun(
     return results;
   }
   const { browserSlots } = await readHostConfig(project.host);
-  const runEntry = makeEntryRunner(project, { ...context, browserSlots }, dir, reference);
+  const variantIn = variant ? workspace.name : undefined;
+  const runEntry = makeEntryRunner(
+    project,
+    { ...context, browserSlots, variantIn },
+    dir,
+    reference
+  );
   const fullGateActive = context.source === 'feedback' && (await hasActiveFullGate(project));
   const spares = sparesFor(project, context, reference, fullGateActive);
   const owed = entries.filter((entry) => reuse?.has(entry.id) !== true);
   const lanes = owed.filter(isQueued);
-  const controls = owed.filter(isControl);
-  const last = owed.filter((entry) => !isQueued(entry) && !isControl(entry));
+  const controls = owed.filter(({ id }) => isControl(id));
+  const last = owed.filter((entry) => !isQueued(entry) && !isControl(entry.id));
   const runOwedControls = async (pool?: SparePool): Promise<Map<string, GateEntry>> => {
     if (controls.length === 0) return new Map();
     const stopped = await controlsStopped(context, results);
@@ -620,15 +656,20 @@ export async function buildAndRun(
       info(`Gate: the controls are ${stopped}.`);
       return new Map(controls.map(({ id }) => [id, notStarted(id, stopped)]));
     }
-    await pool?.trimTo(controlWorkers(project, controls) - 1);
+    await pool?.trimTo(controlWorkers(project, controls, browserSlots) - 1);
+    const ran =
+      context.source === 'gate'
+        ? await readGreens(dir, results, { reused: new Set(reuse?.keys()) })
+        : [];
+    // An entry of this run speaks for itself, red or green.
+    const before = earlier.filter(({ from }) => !results.some(({ id }) => id === from));
     return runControls(controls, {
       ...spares,
       pool,
       workspace,
-      greens:
-        context.source === 'gate'
-          ? await readGreens(dir, results, { reused: new Set(reuse?.keys()) })
-          : [],
+      browserSlots,
+      greens: [...ran, ...before],
+      fresh: context.fresh,
       run: (control, where, session) => runEntry(control, session, where),
       halted: async () => recorder?.halted?.(),
     });
@@ -641,7 +682,7 @@ export async function buildAndRun(
       browserSlots,
       durations: await recordedDurations(project).catch(() => undefined),
       run: (entry, where, chunkWorkspaces) => runEntry(entry, undefined, where, chunkWorkspaces),
-      keptAt: (entry) => join(dir, `${outputOf(entry)}.${PRINTED_FILE}`),
+      keptAt: (entry) => join(dir, `${outputName(entry)}.${PRINTED_FILE}`),
     };
     // A control needs the workspace after the lanes.
     const ran =
@@ -650,24 +691,27 @@ export async function buildAndRun(
         : await runWithCopy({ lanes, last }, queue, {
             ...context,
             release,
-            outputOf: (entry) => join(dir, outputOf(entry)),
+            outputOf: (entry) => join(dir, outputName(entry)),
           });
     add(isQueued, ({ id }) => ran.get(id));
     const judged = await runOwedControls(pool);
-    add(isControl, ({ id }) => judged.get(id));
+    add(
+      ({ id }) => isControl(id),
+      ({ id }) => judged.get(id)
+    );
     // Smoke starts come last and use no further workspace: the spares are free for other work meanwhile.
     if (last.length > 0) await pool?.trimTo(0);
     for (const entry of last) {
       if (!ran.has(entry.id)) ran.set(entry.id, await runEntry(entry, undefined));
     }
     add(
-      (entry) => !isQueued(entry) && !isControl(entry),
+      (entry) => !isQueued(entry) && !isControl(entry.id),
       ({ id }) => ran.get(id)
     );
   };
   // Spares both the lanes and the controls work in are held from one to the other.
   const forLanes = buildsInFull(project) ? 0 : laneWorkers(project, lanes, browserSlots) - 1;
-  const forControls = controlWorkers(project, controls) - 1;
+  const forControls = controlWorkers(project, controls, browserSlots) - 1;
   if (forLanes > 0 && forControls > 0) {
     await withSparePool(spares, Math.max(forLanes, forControls), 'lanes', runAll);
   } else {

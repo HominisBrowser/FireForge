@@ -6,13 +6,14 @@ import { describe, expect, it } from 'vitest';
 
 import { exists } from '../kernel/fs.js';
 import { sleep } from '../kernel/time.js';
+import type { Project } from '../project/project.js';
 import { makeEngineProject } from '../testing/engine.js';
 import { damageObject, initRepo } from '../testing/git.js';
 import { useTempDir } from '../testing/temp.js';
+import { inputsHash } from './gateInputs.js';
 import {
   type Acceptance,
   ACCEPTED_REF_PREFIX,
-  declarationHash,
   forgetDetached,
   gateDir,
   type GateEntry,
@@ -25,7 +26,6 @@ import {
   readResult,
   readResumable,
   readRunningGates,
-  readRunPositions,
   recordAcceptance,
   recordedDurations,
   withFeedbackDir,
@@ -203,6 +203,28 @@ describe('a gate that outlives its caller', () => {
     expect(read).toMatchObject({ why: expect.stringContaining('declaration') as string });
   });
 
+  it('does not take a lock whose record cannot be read for no gate', async () => {
+    const project = await makeEngineProject(dir());
+    const lock = join(project.paths.stateDir, 'gate', '.lock-run');
+    await mkdir(lock, { recursive: true });
+    await writeFile(join(lock, 'gate.1'), '{');
+    await expect(readRunningGates(project)).rejects.toMatchObject({ code: 'gate-lock-unreadable' });
+  });
+
+  it('still names the readable gates to whoever takes the error of a damaged record', async () => {
+    const project = await makeEngineProject(dir());
+    const lock = join(project.paths.stateDir, 'gate', '.lock-feedback-2');
+    await mkdir(lock, { recursive: true });
+    await writeFile(join(lock, 'gate.1'), '');
+    const sha = commit('ab');
+    await withGateRun(project, sha, 0, async () => {
+      const errors: string[] = [];
+      const gates = await readRunningGates(project, (error) => errors.push(error.message));
+      expect(gates).toMatchObject([{ kind: 'full', commit: sha }]);
+      expect(errors).toEqual([expect.stringContaining(lock)]);
+    });
+  });
+
   it('shows the holder and the entry it is on, and no one once it is done', async () => {
     const project = await makeEngineProject(dir());
     const sha = commit('ab');
@@ -222,11 +244,9 @@ describe('a gate that outlives its caller', () => {
       ]);
       expect((await readRunningGates(project))[0]?.entry).toBeUndefined();
       await recorder.begin('build', 'w1');
-      expect(await readRunPositions(project, sha, process.pid)).toMatchObject([
+      expect((await readRunningGates(project))[0]?.entries).toMatchObject([
         { id: 'build', position: 2, total: 3, workspace: 'w1' },
       ]);
-      // A record that another process wrote is not this holder's progress.
-      expect(await readRunPositions(project, sha, process.pid + 1)).toEqual([]);
       // Two entries at once: the run is on the one that started first, and names both where they run.
       await recorder.begin('lane:a', 'w2');
       const [gate] = await readRunningGates(project);
@@ -237,12 +257,18 @@ describe('a gate that outlives its caller', () => {
         { id: 'lane:a', position: 3, total: 3, workspace: 'w2' },
       ]);
       await recorder.complete(passed('build'));
-      expect(await readRunPositions(project, sha, process.pid)).toMatchObject([
+      expect((await readRunningGates(project))[0]?.entries).toMatchObject([
         { id: 'lane:a', workspace: 'w2' },
       ]);
       expect((await readRunningGates(project))[0]?.reds).toEqual([]);
       await recorder.complete(passed('lane:a'));
-      expect(await readRunPositions(project, sha, process.pid)).toEqual([]);
+      expect((await readRunningGates(project))[0]?.entries).toEqual([]);
+      // A record that another process wrote is not this holder's progress.
+      await recorder.begin('lane:a', 'w2');
+      const progress = join(gateDir(project, sha), 'progress.json');
+      const written = JSON.parse(await readFile(progress, 'utf8')) as object;
+      await writeFile(progress, JSON.stringify({ ...written, pid: process.pid + 1 }));
+      expect((await readRunningGates(project))[0]?.entries).toEqual([]);
       await recorder.close();
     });
     expect(await readRunningGates(project)).toEqual([]);
@@ -298,7 +324,7 @@ describe('a gate that outlives its caller', () => {
     const project = await makeEngineProject(dir());
     const sha = commit('ab');
     const tree = commit('ee');
-    const declaration = declarationHash({ lanes: [{ id: 'a' }] });
+    const declaration = 'declared';
     const killed = await openRunRecord(project, {
       commit: sha,
       tree,
@@ -314,7 +340,7 @@ describe('a gate that outlives its caller', () => {
       how: 'interrupted',
       entries: [{ id: 'check' }, { id: 'lane:a' }],
     });
-    expect(await readResumable(project, sha, tree, declarationHash({ lanes: [] }))).toEqual({
+    expect(await readResumable(project, sha, tree, 'declared otherwise')).toEqual({
       why: 'the gate declaration changed since the recorded run',
     });
     expect(await readResumable(project, sha, commit('ff'), declaration)).toEqual({
@@ -349,13 +375,13 @@ describe('a gate that outlives its caller', () => {
     });
   });
 
-  it('hashes a declaration by content, not by the order of its keys', () => {
-    expect(declarationHash({ lanes: [{ id: 'a', files: ['x'] }], build: 'ui' })).toBe(
-      declarationHash({ build: 'ui', lanes: [{ files: ['x'], id: 'a' }] })
+  it('hashes a declaration by content, not by the order of its keys', async () => {
+    const of = (gate: object): Promise<string> =>
+      inputsHash({ root: dir(), config: { gate } } as unknown as Project);
+    expect(await of({ lanes: [{ id: 'a', files: ['x'] }], build: 'ui' })).toBe(
+      await of({ build: 'ui', lanes: [{ files: ['x'], id: 'a' }] })
     );
-    expect(declarationHash({ lanes: [{ id: 'a' }] })).not.toBe(
-      declarationHash({ lanes: [{ id: 'b' }] })
-    );
+    expect(await of({ lanes: [{ id: 'a' }] })).not.toBe(await of({ lanes: [{ id: 'b' }] }));
   });
 
   it('keeps the entries that run beside an interrupted one in the record, and the note of the first interrupt', async () => {

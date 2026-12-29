@@ -25,8 +25,6 @@ const ERROR_PATTERNS: readonly RegExp[] = [
 
 /**
  * Whether a console line is a runtime error of the browser.
- *
- * @param line - One output line
  */
 export function isSmokeError(line: string): boolean {
   return ERROR_PATTERNS.some((pattern) => pattern.test(line));
@@ -48,11 +46,7 @@ const LAUNCHER_LINES: readonly RegExp[] = [
   /^(?:\S+\.py:\d+: )?[A-Za-z]*Warning: /,
 ];
 
-/**
- * Whether a line is the launch line mach logs as it starts the browser.
- *
- * @param line - One output line
- */
+/** Whether a line is the launch line mach logs as it starts the browser. */
 export function isLaunchLine(line: string): boolean {
   return LAUNCH_LINE.test(line);
 }
@@ -61,8 +55,6 @@ export function isLaunchLine(line: string): boolean {
  * Whether a line is output of the browser rather than of mach or Python,
  * judged by the line alone. Whether the browser had started is
  * {@link isLaunchLine}'s to say.
- *
- * @param line - One output line
  */
 export function isBrowserLine(line: string): boolean {
   return (
@@ -275,13 +267,11 @@ export function smokeFailure(report: SmokeReport, exit: SmokeExit): FireForgeErr
       }
     );
   }
-  const clean = exit.exitCode === 0 || exit.exitCode === 130 || exit.exitCode === 143;
+  const clean = exit.exitCode === 0;
   if (clean && report.browserLines > 0) return undefined;
   return new FireForgeError(
     'smoke-launch-failed',
-    clean
-      ? `The browser exited ${exit.exitCode} before the smoke window elapsed without printing anything`
-      : `The browser exited ${exit.exitCode} before the smoke window elapsed`,
+    `The browser exited ${exit.exitCode} before the smoke window elapsed${clean ? ' without printing anything' : ''}`,
     {
       exitCode: ExitCode.SMOKE_LAUNCH_FAILURE,
       hint: clean

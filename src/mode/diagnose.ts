@@ -9,13 +9,13 @@ import { join } from 'node:path';
 import { pinKey } from '../engine/pin.js';
 import { readPool } from '../engine/pool.js';
 import type { Pristine } from '../engine/pristine.js';
-import { deploymentStatus } from '../furnace/deploy.js';
+import { behindDeployment, deploymentStatus } from '../furnace/deploy.js';
 import { getConfig, isRepository, resolveRevision } from '../git/repo.js';
-import { git } from '../git/run.js';
+import { gitVersion } from '../git/run.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import type { PatchProject, Project, SourceProject } from '../project/project.js';
-import { MERGE_DRIVER, mergeDriverCommand } from '../source/merge.js';
+import { LABEL_GIT, MERGE_DRIVER, mergeDriverCommand } from '../source/merge.js';
 import { pinnedPristine } from './pristine.js';
 import { verify } from './report.js';
 
@@ -30,24 +30,21 @@ export type Diagnosis = {
   fix?: string;
 };
 
-type Answer = Pick<Diagnosis, 'status' | 'detail' | 'fix'>;
+/** What a check says, without the name it is reported under. */
+export type Answer = Pick<Diagnosis, 'status' | 'detail' | 'fix'>;
 
-const failed = (error: unknown): Answer => ({
+/** The answer of a check that could not run. */
+export const failed = (error: unknown): Answer => ({
   status: 'fail',
   detail: toError(error).message,
   ...(error instanceof FireForgeError && error.hint !== undefined ? { fix: error.hint } : {}),
 });
 
 /** Git old enough to lack the ancestor label breaks first-touch merges; older still lacks plumbing options. */
-async function gitVersion(project: Project): Promise<Answer> {
-  const needed = project.mode === 'source' ? [2, 44] : [2, 35];
-  const text = (await git(['version'], { cwd: project.root })).trim();
-  const found = /(\d+)\.(\d+)/.exec(text);
-  const [major, minor] = [Number(found?.[1]), Number(found?.[2])];
-  const [needMajor = 0, needMinor = 0] = needed;
-  if (major > needMajor || (major === needMajor && minor >= needMinor)) {
-    return { status: 'ok', detail: text };
-  }
+async function recentGit(project: Project): Promise<Answer> {
+  const needed = project.mode === 'source' ? LABEL_GIT : ([2, 35] as const);
+  const { text, suffices } = await gitVersion(project.root, needed);
+  if (suffices) return { status: 'ok', detail: text };
   return {
     status: 'fail',
     detail: `${text}; this project needs git ${needed.join('.')} or later`,
@@ -81,12 +78,14 @@ async function deployment(project: PatchProject): Promise<Answer> {
     stateDir: project.paths.stateDir,
     checkout: undefined,
   });
-  const stale = status.components.filter((component) => component.status !== 'current');
-  return stale.length === 0
+  const behind = behindDeployment(status);
+  return behind === undefined
     ? { status: 'ok', detail: `${status.components.length} component(s) deployed` }
     : {
         status: 'warn',
-        detail: `Not deployed as the project has them: ${stale.map((component) => component.name).join(', ')}`,
+        detail: behind.registrationOnly
+          ? 'The engine does not register the components as a deployment would'
+          : `Not deployed as the project has them: ${behind.components.map((component) => component.name).join(', ')}`,
         fix: 'Run "fireforge furnace apply"; every build, run and test does it first.',
       };
 }
@@ -180,8 +179,6 @@ async function storage(project: Project): Promise<Answer> {
  * The mode-dependent diagnostics of a project, in the order a broken one
  * should be repaired. A check that cannot run because an earlier one failed
  * is left out.
- *
- * @param project - The project
  */
 export async function diagnose(project: Project): Promise<Diagnosis[]> {
   const found: Diagnosis[] = [];
@@ -190,7 +187,7 @@ export async function diagnose(project: Project): Promise<Diagnosis[]> {
     found.push({ id, title, ...answer });
     return answer.status !== 'fail';
   };
-  await check('git', 'Git', () => gitVersion(project));
+  await check('git', 'Git', () => recentGit(project));
   let pristine: Pristine | undefined;
   await check('pristine', 'Pinned Firefox source', async () => {
     pristine = await pinnedPristine(project);

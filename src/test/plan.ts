@@ -15,14 +15,19 @@
 import { join, posix } from 'node:path';
 
 import { usageError } from '../cli/command.js';
+import { OBJDIR_NAME } from '../engine/workspace.js';
 import { errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { listDir, pathInfo, readTextIfExists, walkFiles } from '../kernel/fs.js';
 import { globToRegExp } from '../kernel/glob.js';
-import { escapeRegExp } from '../kernel/text.js';
+import { readJsonIfExists } from '../kernel/json.js';
+import { s } from '../kernel/schema.js';
+import { escapeRegExp, firstFew } from '../kernel/text.js';
+import { conditionHolds, type ConditionValue } from '../mozbuild/condition.js';
 import { mozBuildTestManifests } from '../mozbuild/mozbuild.js';
 import { type TestFlavor, testManifestFlavor } from '../mozbuild/paths.js';
 import {
   listTests,
+  type ManifestKey,
   parseTestManifest,
   supportUsers,
   type TestManifest,
@@ -33,9 +38,9 @@ export type Suite = 'mochitest' | 'xpcshell' | 'generic';
 
 /**
  * How mochitest files share browsers: one browser per file, one browser for
- * all, or one invocation that restarts the browser between files. xpcshell
- * runs every file in a process of its own, so its files always go to one
- * invocation.
+ * all, or one browser per file with the harness told that it runs each file
+ * on its own. xpcshell runs every file in a process of its own, so its files
+ * always go to one invocation.
  */
 export type DispatchMode = 'shards' | 'one-browser' | 'standalone';
 
@@ -121,8 +126,10 @@ export interface PlannedChunk {
 export interface TestPlan extends TestRequest {
   /** Every test file the run covers, sorted, with its suite. */
   tests: { path: string; suite: Suite }[];
-  /** Requested files a headless run does not start, since their manifest says that they need a window. */
+  /** Requested files the run does not start, since their manifest rules them out: they need a window it has not, or are `elsewhere`. */
   leftOut?: string[];
+  /** Those of `leftOut` that are for another build or system. */
+  elsewhere?: string[];
   /**
    * The invocations of one repetition, in order; for a split plan, those of
    * its chunks, chunk after chunk.
@@ -165,12 +172,12 @@ interface NearManifest {
 }
 
 /**
- * Reads manifests once per plan, and knows which files are test manifests:
+ * Reads each manifest once, and knows which files are test manifests:
  * a name that says so, or a manifest a moz.build in its directory or above
  * lists in a test-manifest variable (`eval.toml` under
  * `BROWSER_CHROME_MANIFESTS`).
  */
-class Manifests {
+export class Manifests {
   private readonly texts = new Map<string, string | undefined>();
   private readonly listed = new Map<string, Promise<Map<string, TestFlavor>>>();
   private readonly beside = new Map<string, Promise<NearManifest[]>>();
@@ -250,6 +257,11 @@ class Manifests {
     }
     return found;
   }
+
+  /** The test manifests near a test that list it, the nearest first. */
+  async listing(test: string): Promise<NearManifest[]> {
+    return (await this.near(test)).filter((manifest) => manifest.tests.has(test));
+  }
 }
 
 /** The tests a manifest lists, with its suite. */
@@ -277,11 +289,9 @@ async function resolveFile(
   }
   const users = supportUsers(path, near);
   if (users.length > 0) {
-    const shown = users.slice(0, 5).join(', ');
-    const more = users.length > 5 ? ` and ${users.length - 5} more` : '';
     return refusal(
       'not-a-test',
-      `${path} is a support file, not a test: its manifest lists it for ${shown}${more}.`,
+      `${path} is a support file, not a test: its manifest lists it for ${firstFew(users, 5)}.`,
       'Name those tests instead.'
     );
   }
@@ -451,11 +461,7 @@ export async function resolveTests(
     }
     for (const test of tests) selected.set(test.path, test.suite);
   }
-  const excluded = exclude
-    .map(normalizeRequest)
-    .map((entry) =>
-      GLOB.test(entry) ? globToRegExp(entry) : new RegExp(`^${escapeRegExp(entry)}(?:/|$)`)
-    );
+  const excluded = pathMatchers(exclude);
   const tests = [...selected]
     .filter(([path]) => !excluded.some((pattern) => pattern.test(path)))
     .map(([path, suite]) => ({ path, suite }))
@@ -464,9 +470,9 @@ export async function resolveTests(
   return tests;
 }
 
-/** Compiles `runAlone` path/glob patterns into matchers. */
-function runAloneMatchers(patterns: readonly string[] | undefined): RegExp[] {
-  return (patterns ?? [])
+/** Compiles paths and globs into matchers; a path matches what lies below it, too. */
+function pathMatchers(patterns: readonly string[]): RegExp[] {
+  return patterns
     .map(normalizeRequest)
     .map((entry) =>
       GLOB.test(entry) ? globToRegExp(entry) : new RegExp(`^${escapeRegExp(entry)}(?:/|$)`)
@@ -500,7 +506,7 @@ export function planDispatches(
       dispatches.push({ suite: 'mochitest', paths: [path], restart: mode === 'standalone' });
     }
   } else if (mochitest.length > 0) {
-    const alonePatterns = runAloneMatchers(runAlone);
+    const alonePatterns = pathMatchers(runAlone ?? []);
     const shared: string[] = [];
     const isolated: string[] = [];
     for (const path of mochitest) {
@@ -708,8 +714,14 @@ export function envAssignments(assignments: readonly string[]): Record<string, s
   return env;
 }
 
-/** How many browsers a request spreads its tests over, once it may. */
-function checkBrowsers(request: TestRequest): number {
+/**
+ * How many browsers a request spreads its tests over, once it may.
+ *
+ * @throws `invalid-argument` for several browsers with a window or with coverage
+ */
+export function checkBrowsers(
+  request: Pick<TestRequest, 'browsers' | 'headed' | 'coverageDir'>
+): number {
   const browsers = request.browsers ?? 1;
   if (!Number.isSafeInteger(browsers) || browsers < 1) {
     throw usageError('--browsers must be at least 1');
@@ -729,22 +741,20 @@ function checkBrowsers(request: TestRequest): number {
   return browsers;
 }
 
-/** Extracts complete condition expressions from a `skip-if` or `run-if` manifest key (without splitting INI expressions on whitespace). */
-function manifestConditions(
-  format: 'toml' | 'ini',
-  key: { raw: string; items: readonly { value: string }[] }
-): string[] {
+/** The condition expressions of a `skip-if` or `run-if` manifest key: the strings of a TOML value, the lines of an INI one. */
+function manifestConditions(format: 'toml' | 'ini', key: ManifestKey): string[] {
   if (format === 'toml') {
     return key.items.map((item) => item.value.trim()).filter((value) => value !== '');
   }
-  return key.raw
-    .split(/\r?\n/)
-    .map((line) => line.replace(/\s+#.*$/, '').trim())
-    .filter((value) => value !== '');
+  return key.lines;
 }
 
-/** Returns true when a manifest unconditionally marks `testPath` incompatible with headless mode (`skip-if = ["headless"]` or all effective `run-if` items are `"!headless"`). */
-function isSkippedWhenHeadless({ path, parsed }: NearManifest, testPath: string): boolean {
+/** Whether what is known makes a manifest rule a test out: one of its `skip-if` conditions holds, or none of its `run-if` ones can. */
+function ruledOut(
+  { path, parsed }: NearManifest,
+  testPath: string,
+  known: ReadonlyMap<string, ConditionValue>
+): boolean {
   const dir = posix.dirname(path);
   let defaultRunIf: string[] | undefined;
   let ownRunIf: string[] | undefined;
@@ -757,9 +767,8 @@ function isSkippedWhenHeadless({ path, parsed }: NearManifest, testPath: string)
     if (!isDefault && !isOwn) continue;
     for (const key of section.keys) {
       if (key.name === 'skip-if') {
-        if (manifestConditions(parsed.format, key).some((expr) => expr === 'headless')) {
-          return true;
-        }
+        const exprs = manifestConditions(parsed.format, key);
+        if (exprs.some((expr) => conditionHolds(expr, known) === true)) return true;
       } else if (key.name === 'run-if') {
         const exprs = manifestConditions(parsed.format, key);
         if (isOwn) ownRunIf = exprs;
@@ -772,22 +781,104 @@ function isSkippedWhenHeadless({ path, parsed }: NearManifest, testPath: string)
   return (
     effectiveRunIf !== undefined &&
     effectiveRunIf.length > 0 &&
-    effectiveRunIf.every((expr) => expr === '!headless')
+    effectiveRunIf.every((expr) => conditionHolds(expr, known) === false)
   );
 }
 
-/** The mochitest files of a request that need a window: the harness runs a file it is given alone whatever its manifest says. */
-async function needWindow(
+/** The system as manifests name it, for an engine that was never configured. */
+const SYSTEMS: Partial<Record<NodeJS.Platform, string>> = {
+  darwin: 'mac',
+  linux: 'linux',
+  win32: 'win',
+};
+
+/** What the build records of itself and the machine (`mozinfo.json`), by the names manifests use. */
+async function buildFacts(engineDir: string): Promise<Map<string, ConditionValue>> {
+  const facts = new Map<string, ConditionValue>();
+  const system = SYSTEMS[process.platform];
+  if (system !== undefined) facts.set('os', system);
+  const file = join(engineDir, OBJDIR_NAME, 'mozinfo.json');
+  const recorded = await readJsonIfExists(file, s.record(s.unknown())).catch(() => undefined);
+  for (const [name, value] of Object.entries(recorded ?? {})) {
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+      facts.set(name, value);
+    }
+  }
+  // The harness decides this one anew, by the version of macOS.
+  facts.delete('crashreporter');
+  return facts;
+}
+
+/** The files of a request a run leaves out, by why their manifest rules them out. */
+interface RuledOut {
+  /** They need a window, and the run has none. */
+  windowed: string[];
+  /** They are not for this build or this system, with or without a window. */
+  elsewhere: string[];
+}
+
+/** Those of `alone` their manifest rules out: the harness runs a mochitest file it is given alone whatever its manifest says. */
+async function findRuledOut(
+  engineDir: string,
   manifests: Manifests,
-  tests: readonly { path: string; suite: Suite }[]
-): Promise<string[]> {
-  const found: string[] = [];
-  for (const { path, suite } of tests) {
-    if (suite !== 'mochitest') continue;
-    const owner = (await manifests.near(path)).find((manifest) => manifest.tests.has(path));
-    if (owner !== undefined && isSkippedWhenHeadless(owner, path)) found.push(path);
+  alone: readonly string[],
+  headed: boolean
+): Promise<RuledOut> {
+  const facts = await buildFacts(engineDir);
+  const withWindow = new Map([...facts, ['headless', false] as const]);
+  const without = new Map([...facts, ['headless', true] as const]);
+  const found: RuledOut = { windowed: [], elsewhere: [] };
+  for (const path of alone) {
+    const [owner] = await manifests.listing(path);
+    if (owner === undefined) continue;
+    // A file only for headless runs is ruled out with a window alone, and no reason to leave it out here.
+    const headless = ruledOut(owner, path, without);
+    if (headless && ruledOut(owner, path, withWindow)) found.elsewhere.push(path);
+    else if (headless && !headed) found.windowed.push(path);
   }
   return found;
+}
+
+/**
+ * The files a run leaves out of those it gives a browser of their own. When
+ * that would leave none, those that need a window run as asked, and so do
+ * files for another system that the request names one by one.
+ *
+ * @throws `no-tests` when a directory, a manifest or a glob selects only files for another build or system
+ */
+async function filesLeftOut(
+  engineDir: string,
+  manifests: Manifests,
+  tests: readonly { path: string; suite: Suite }[],
+  request: TestRequest
+): Promise<RuledOut> {
+  const mode = request.dispatch ?? 'shards';
+  const windowed: string[] = [];
+  const elsewhere: string[] = [];
+  let left = tests;
+  let found: string[];
+  // Without the files found, the rest is cut anew, which can leave another file alone in its browser.
+  do {
+    const alone = cutChunks(left, mode, request.browsers ?? 1, request.weights)
+      .flatMap((part) => planDispatches(part, mode, request.runAlone))
+      .filter(({ suite, paths }) => suite === 'mochitest' && paths.length === 1)
+      .flatMap(({ paths }) => paths);
+    const more = await findRuledOut(engineDir, manifests, alone, request.headed === true);
+    windowed.push(...more.windowed);
+    elsewhere.push(...more.elsewhere);
+    found = [...more.windowed, ...more.elsewhere];
+    left = left.filter(({ path }) => !found.includes(path));
+  } while (found.length > 0 && left.length > 0);
+  if (windowed.length + elsewhere.length < tests.length) return { windowed, elsewhere };
+  if (windowed.length > 0) return { windowed: [], elsewhere };
+  const named = new Set(request.paths.map(normalizeRequest));
+  const unnamed = elsewhere.filter((path) => !named.has(path));
+  if (unnamed.length < elsewhere.length) return { windowed, elsewhere: unnamed };
+  throw refusal(
+    'no-tests',
+    `The manifests rule out every selected test on this build and system: ${firstFew(elsewhere, 5)}`,
+    'Run them where their skip-if and run-if conditions allow it, or name a single file to run it all the same.'
+  );
 }
 
 /** Validates suite-specific flags (`--shuffle`, `--coverage`, `--profile-file`) against planned dispatches. */
@@ -812,9 +903,9 @@ function validateSuiteOptions(request: TestRequest, dispatches: readonly Planned
 }
 
 /**
- * Resolves requested test paths, leaves the files that need a window out of a
- * headless run that gives each file its own browser and has others to run,
- * and cuts browser chunks and dispatches.
+ * Resolves requested test paths, leaves out the files that would get a browser
+ * of their own although their manifest rules them out, unless nothing else is
+ * left to run, and cuts browser chunks and dispatches.
  */
 export async function planTests(engineDir: string, request: TestRequest): Promise<TestPlan> {
   if (request.paths.length === 0) throw usageError('Name at least one test path');
@@ -826,9 +917,10 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
   const manifests = new Manifests(engineDir);
   let tests = await resolveTests(engineDir, request.paths, request.exclude, manifests);
   const mode = request.dispatch ?? 'shards';
-  const windowed =
-    request.headed !== true && mode === 'shards' ? await needWindow(manifests, tests) : [];
-  const leftOut = windowed.length < tests.length ? windowed : [];
+  const { windowed, elsewhere } = await filesLeftOut(engineDir, manifests, tests, request);
+  const leftOut = tests
+    .map(({ path }) => path)
+    .filter((path) => windowed.includes(path) || elsewhere.includes(path));
   tests = tests.filter(({ path }) => !leftOut.includes(path));
   const cut = cutChunks(tests, mode, browsers, request.weights);
   const chunks =
@@ -846,6 +938,7 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
     ...request,
     tests,
     ...(leftOut.length === 0 ? {} : { leftOut }),
+    ...(elsewhere.length === 0 ? {} : { elsewhere }),
     dispatches,
     repeat,
     headed: request.headed === true,

@@ -242,74 +242,18 @@ describe('combinators', () => {
 });
 
 describe('describeKeys and schemaAt', () => {
-  it('lists every declared key with its type, documentation and requiredness', () => {
-    expect(
-      describeKeys(Config).map(({ path, type, doc, required, container }) => ({
-        path,
-        type,
-        doc,
-        required,
-        container,
-      }))
-    ).toEqual([
-      {
-        path: 'name',
-        type: 'a non-empty string',
-        doc: 'Display name of the browser',
-        required: true,
-        container: false,
-      },
-      {
-        path: 'mode',
-        type: 'one of: patches, source',
-        doc: undefined,
-        required: false,
-        container: false,
-      },
-      { path: 'firefox', type: 'an object', doc: undefined, required: true, container: true },
-      {
-        path: 'firefox.version',
-        type: 'a Firefox version such as 140.0',
-        doc: undefined,
-        required: true,
-        container: false,
-      },
-      {
-        path: 'firefox.sha256',
-        type: 'a string',
-        doc: undefined,
-        required: false,
-        container: false,
-      },
-      { path: 'build', type: 'an object', doc: undefined, required: false, container: true },
-      {
-        path: 'build.jobs',
-        type: 'an integer between 1 and 256',
-        doc: 'Parallel compile jobs',
-        required: false,
-        container: false,
-      },
-      {
-        path: 'build.lanes',
-        type: 'an array of an object',
-        doc: undefined,
-        required: false,
-        container: false,
-      },
-      {
-        path: 'env',
-        type: 'an object of a string',
-        doc: undefined,
-        required: false,
-        container: false,
-      },
-      {
-        path: 'check',
-        type: 'a boolean, or an object',
-        doc: undefined,
-        required: false,
-        container: false,
-      },
+  it('lists every declared key with its documentation', () => {
+    expect(describeKeys(Config)).toEqual([
+      { path: 'name', doc: 'Display name of the browser' },
+      { path: 'mode', doc: undefined },
+      { path: 'firefox', doc: undefined },
+      { path: 'firefox.version', doc: undefined },
+      { path: 'firefox.sha256', doc: undefined },
+      { path: 'build', doc: undefined },
+      { path: 'build.jobs', doc: 'Parallel compile jobs' },
+      { path: 'build.lanes', doc: undefined },
+      { path: 'env', doc: undefined },
+      { path: 'check', doc: undefined },
     ]);
   });
 
@@ -319,6 +263,7 @@ describe('describeKeys and schemaAt', () => {
     expect(() => jobs?.parse(0, { source: 'build.jobs' })).toThrow('between 1 and 256');
     expect(schemaAt(Config, ['env', 'ANYTHING'])?.type).toBe('a string');
     expect(schemaAt(Config, ['build', 'lanes', '0', 'name'])?.type).toBe('a string');
+    expect(schemaAt(Config, ['build', 'lanes', 'name'])).toBeUndefined();
     expect(schemaAt(Config, ['build', 'nope'])).toBeUndefined();
     expect(schemaAt(Config, ['name', 'deeper'])).toBeUndefined();
     expect(schemaAt(Config, [])).toBe(Config);

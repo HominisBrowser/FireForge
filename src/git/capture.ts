@@ -31,6 +31,7 @@ import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { verbose } from '../kernel/log.js';
 import { isProcessAlive } from '../kernel/process/identity.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { foldCase } from '../kernel/text.js';
 import { changedPaths } from './diff.js';
 import { emptyTree } from './objects.js';
 import { gitDir, resolveRevision } from './repo.js';
@@ -44,7 +45,7 @@ import {
   withPrivateIndex,
 } from './run.js';
 import { findScanner, type ScannedChange, scanWorktree } from './scan.js';
-import { flaggedFiles } from './status.js';
+import { flaggedEntries } from './status.js';
 
 /** What {@link captureWorktree} captures. */
 export interface CaptureOptions {
@@ -92,10 +93,6 @@ async function changedFiles(
  * changed and untracked files through the repository's own index and records
  * them. It is what every capture with `paths`, `includeIgnored` or another
  * base does, and the answer the kept capture index must agree with.
- *
- * @param cwd - The repository
- * @param options - See {@link CaptureOptions}
- * @returns The tree's id
  */
 export async function captureFresh(cwd: string, options: CaptureOptions = {}): Promise<string> {
   const base =
@@ -194,12 +191,11 @@ async function onDisk(
   cwd: string,
   paths: readonly string[]
 ): Promise<Map<string, 'exact' | 'renamed' | 'absent'>> {
-  const folded = (name: string): string => name.normalize('NFC').toLowerCase();
   const read = async (directory: string): Promise<Map<string, DirEntry>> => {
     const entries = new Map<string, DirEntry>();
     for (const entry of await listDir(join(cwd, directory))) {
       entries.set(entry.name, entry);
-      if (!entries.has(folded(entry.name))) entries.set(folded(entry.name), entry);
+      if (!entries.has(foldCase(entry.name))) entries.set(foldCase(entry.name), entry);
     }
     return entries;
   };
@@ -213,7 +209,7 @@ async function onDisk(
       listings.set(directory, listing);
       const entries = await listing;
       if (entries === undefined) return undefined;
-      const entry = entries.get(name) ?? entries.get(folded(name));
+      const entry = entries.get(name) ?? entries.get(foldCase(name));
       const wanted = at < names.length - 1 ? ['directory'] : ['file', 'symlink'];
       if (entry === undefined || !wanted.includes(entry.kind)) return 'absent';
       if (entry.name !== name) exact = false;
@@ -241,11 +237,6 @@ async function onDisk(
  * dropped is taken again when it is back, ignored or not. All that comes
  * before the search for untracked files, which leaves out a file the index
  * has under any spelling.
- *
- * @param cwd - The repository
- * @param base - The tree the index was built from, or undefined when unborn
- * @param index - The capture index to refresh and write a tree from
- * @returns The tree's id
  */
 async function refreshCaptureIndex(
   cwd: string,
@@ -291,7 +282,7 @@ async function seedFromRepositoryIndex(
   try {
     await duplicate(join(gitDirectory, 'index'), work);
     if ((await git(['write-tree'], { cwd, index: work })).trim() !== base) return false;
-    return (await flaggedFiles(cwd, work)).length === 0;
+    return (await flaggedEntries(cwd, work)).length === 0;
   } catch {
     return false;
   }
@@ -482,10 +473,10 @@ async function ignoredDirectories(cwd: string, around: Surroundings): Promise<st
     [
       ...nulFields(await gitBytes(['ls-tree', '-z', '--name-only', around.base], { cwd })),
       ...around.staged.map((path) => path.split('/', 1)[0] ?? ''),
-    ].map((name) => name.toLowerCase())
+    ].map(foldCase)
   );
   const ignored = await ignoredAmong(cwd, directories);
-  return directories.filter((name) => ignored.has(name) && !held.has(name.toLowerCase()));
+  return directories.filter((name) => ignored.has(name) && !held.has(foldCase(name)));
 }
 
 /** Names whose spelling the file system and git agree on, but for case. */
@@ -528,9 +519,9 @@ async function applyChanges(
     ...record.staged,
     ...(await indexDelta(cwd, record.base, index, 'D')),
   ]);
-  const spellings = new Set([...known].map((path) => path.toLowerCase()));
+  const spellings = new Set([...known].map(foldCase));
   const unknown = changes.filter(({ path }) => !known.has(path));
-  if (unknown.some(({ path }) => spellings.has(path.toLowerCase()))) return undefined;
+  if (unknown.some(({ path }) => spellings.has(foldCase(path)))) return undefined;
 
   const inIndex = new Set(tracked);
   const old = changes.filter(({ path }) => inIndex.has(path));
@@ -742,10 +733,6 @@ export async function auditCapture(cwd: string): Promise<void> {
  * changed, added and deleted file under `paths` taken from the working
  * tree. Untracked files are included, ignored ones only when asked or named
  * outright. The repository's index, HEAD and branches do not move.
- *
- * @param cwd - The repository
- * @param options - See {@link CaptureOptions}
- * @returns The tree's id
  */
 export async function captureWorktree(cwd: string, options: CaptureOptions = {}): Promise<string> {
   const everything =

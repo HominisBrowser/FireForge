@@ -6,10 +6,11 @@
  * optional helpers back to the owner, and checking post-run engine drift.
  */
 import type { Workspace } from '../engine/workspace.js';
-import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { changedPaths } from '../git/diff.js';
+import { FireForgeError, toError } from '../kernel/errors.js';
 import { warn } from '../kernel/log.js';
-import { isShuttingDown } from '../kernel/signals.js';
-import { detectEngineMove, prepareHostAndTree } from './runDirectory.js';
+import { interruptedError, isInterrupt, isShuttingDown } from '../kernel/signals.js';
+import { engineTree, prepareHostAndTree } from './runDirectory.js';
 
 /**
  * Optional workspace pool supplied by `gateQueue` so a multi-chunk lane can
@@ -42,12 +43,7 @@ export interface HelperWorkspaces {
 }
 
 const chunkInterrupted = (): FireForgeError =>
-  new FireForgeError('interrupted', 'Interrupted before starting a test chunk.', {
-    exitCode: ExitCode.TERMINATED,
-  });
-
-const isInterruptError = (error: unknown): boolean =>
-  error instanceof FireForgeError && error.code === 'interrupted';
+  interruptedError('Interrupted before starting a test chunk.');
 
 /**
  * Creates a helper-workspace tracker for one `runTests` invocation.
@@ -127,8 +123,13 @@ export async function detectAllEngineMoves(
   helpers: readonly HelperWorkspaceState[]
 ): Promise<string[] | undefined> {
   const workspaces = [workspace, ...helpers.map((helper) => helper.workspace)];
-  const moved = await Promise.all(workspaces.map((each) => detectEngineMove(each, tree)));
-  const paths = new Set(moved.flatMap((found) => found ?? []));
+  const moved = await Promise.all(
+    workspaces.map(async (each) => {
+      const after = await engineTree(each);
+      return after === tree ? [] : changedPaths(each.engineDir, tree, after);
+    })
+  );
+  const paths = new Set(moved.flat());
   return paths.size === 0 ? undefined : [...paths];
 }
 
@@ -156,7 +157,7 @@ export async function withChunkWorkspace<T>(
         try {
           chunkEnded = (await helpers.prepareChunk(lease.workspace)).ended;
         } catch (error: unknown) {
-          if (isShuttingDown() || isInterruptError(error)) throw error;
+          if (isShuttingDown() || isInterrupt(error)) throw error;
           warn(
             `Helper workspace "${lease.workspace.name}" could not prepare a chunk (${toError(error).message}); falling back to another workspace.`
           );

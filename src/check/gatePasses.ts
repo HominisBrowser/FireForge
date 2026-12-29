@@ -17,10 +17,11 @@ import { proofSemanticsVersion } from '../cli/version.js';
 import { createRefStore } from '../git/refStore.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { cloneTree, ensureDir, listDir, pathInfo, remove, walkFiles } from '../kernel/fs.js';
+import { cloneTree, ensureDir, pathInfo, remove, walkFiles } from '../kernel/fs.js';
 import { hash, hashFile } from '../kernel/hash.js';
 import { stringifyJson } from '../kernel/json.js';
 import { info, verbose, warn } from '../kernel/log.js';
+import { pruneDirectories } from '../kernel/retention.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
@@ -29,9 +30,9 @@ import { evidenceOf } from './gateCarry.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { type EntryState, owedSincePass, type RedSince, type RunScope } from './gateLanes.js';
-import { compareLaneScenes, scenesLanes, sceneSuffix } from './gateScenes.js';
+import { compareLaneScenes, SCENE_SUFFIX, scenesLanes, sceneSuffix } from './gateScenes.js';
 import { declaredLane } from './gateTakes.js';
-import { gateDir, type GateEntry } from './record.js';
+import { gateDir, type GateEntry, isRecorded, outputName } from './record.js';
 
 /** The ref holding the shared passes. */
 const PASSES_REF = 'refs/fireforge/passes';
@@ -137,24 +138,6 @@ export const redStore = createRefStore<EntryRed>({
   identity: ({ commit, tool, platform, arch }) => JSON.stringify([commit, tool, platform, arch]),
 });
 
-/** Reads stored passes from `refs/fireforge/passes`, returning an empty map when absent or unreadable. */
-export async function readStoredPasses(repository: string): Promise<Record<string, EntryPass[]>> {
-  try {
-    const { entries, foreign } = await passStore.read(repository);
-    if (foreign) {
-      info(
-        `refs/fireforge/passes was written by a newer FireForge version; skipping export of passes.`
-      );
-    }
-    return entries;
-  } catch (error: unknown) {
-    info(
-      `refs/fireforge/passes could not be read (${toError(error).message}); exporting no passes.`
-    );
-    return {};
-  }
-}
-
 /**
  * Reads the stored reds.
  *
@@ -199,9 +182,6 @@ function outputLooked(project: Project, id: string): boolean {
     evidenceOf(project).has(id) || scenesLanes(project).some((lane) => `lane:${lane.id}` === id)
   );
 }
-
-/** Whether the passes and the reds of an entry are recorded: those of a lane or a stress run. */
-export const isRecorded = ({ id }: Pick<Declared, 'id'>): boolean => /^(?:lane|stress):/.test(id);
 
 /**
  * A digest of an entry's output directory: every file's path and content,
@@ -400,30 +380,16 @@ export async function recordFeedbackPasses(
       count.lost -= 1;
     }
   }
-  if (copiedAny) await pruneFeedbackPassDirs(passesRoot, runDirName);
-  return count;
-}
-
-/** Keeps the newest {@link KEPT_FEEDBACK_PASS_DIRS} feedback pass output directories, never removing `keep`. */
-async function pruneFeedbackPassDirs(root: string, keep: string): Promise<void> {
-  try {
-    const names = (await listDir(root))
-      .filter((entry) => entry.kind === 'directory')
-      .map((entry) => entry.name);
-    if (names.length <= KEPT_FEEDBACK_PASS_DIRS) return;
-    const dated = await Promise.all(
-      names.map(async (name) => ({
-        name,
-        mtimeMs: (await pathInfo(join(root, name)).catch(() => undefined))?.mtimeMs ?? 0,
-      }))
-    );
-    dated.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const item of dated.slice(KEPT_FEEDBACK_PASS_DIRS)) {
-      if (item.name !== keep) await remove(join(root, item.name)).catch(() => undefined);
-    }
-  } catch {
-    // Best-effort pruning never fails a feedback run.
+  if (copiedAny) {
+    // This run's own directory is one of the kept, and pruning never fails a feedback run.
+    await pruneDirectories(
+      passesRoot,
+      KEPT_FEEDBACK_PASS_DIRS - 1,
+      0,
+      (name) => name !== runDirName
+    ).catch(() => undefined);
   }
+  return count;
 }
 
 /** An entry a gate of HEAD does not run, because an earlier pass of it stands. */
@@ -582,7 +548,6 @@ export async function redsSince(
  * @param project - The project
  * @param head - The commit
  * @param owed - The entries a gate of HEAD owes against the verified commit
- * @param scope - See {@link PassScope}
  */
 export async function standingPasses(
   project: Project,
@@ -631,31 +596,21 @@ export async function standingPasses(
         answers(pass, red, head, holds).catch(() => false)
       );
       if (answered.includes(false)) continue;
-      // Exact-tree carry: identical tree on a distinct commit needs no diff check and works even without `paths`.
-      if (pass.tree === head.tree) {
-        const tree = await resolveRevision(head.repository, pass.commit, 'tree').catch(
-          () => undefined
-        );
-        if (tree !== pass.tree) continue;
-        if (output && !(await outputIntact(pass))) continue;
-        standing.set(entry.id, {
-          id: entry.id,
-          pass,
-          why: 'passed on this exact tree',
-          output,
-        });
-        break;
+      // On the gated tree itself nothing changed since, so the pass stands even without `paths`.
+      let why = 'passed on this exact tree';
+      if (pass.tree !== head.tree) {
+        if (entry.paths === undefined || judge === undefined) continue;
+        const state = await judge(entry, pass.commit).catch(() => undefined);
+        if (state?.state !== 'not-owed') continue;
+        why = state.why;
       }
-      if (entry.paths === undefined || judge === undefined) continue;
-      const state = await judge(entry, pass.commit).catch(() => undefined);
-      if (state?.state !== 'not-owed') continue;
       // A pass names the tree its commit had; a commit rewritten under the same name is no such pass.
       const tree = await resolveRevision(head.repository, pass.commit, 'tree').catch(
         () => undefined
       );
       if (tree !== pass.tree) continue;
       if (output && !(await outputIntact(pass))) continue;
-      standing.set(entry.id, { id: entry.id, pass, why: state.why, output });
+      standing.set(entry.id, { id: entry.id, pass, why, output });
       break;
     }
   }
@@ -685,10 +640,7 @@ function stoodEntry(
   const { pass, id, why } = standing;
   const { compared, ...kept } = extra;
   // A detail that ends in what the pass's comparison said is replaced by what the comparison of this commit says.
-  const base = pass.detail.replace(
-    /, (?:scenes not compared|no scene baseline|scenes-changed=\d+(?:, scenes-renamed=\d+)?(?:, scenes-small=\d+)?)$/,
-    ''
-  );
+  const base = pass.detail.replace(SCENE_SUFFIX, '');
   return {
     id,
     status: 'pass',
@@ -728,7 +680,7 @@ export async function bringStanding(
       info(`${entry.id} stands on its pass at ${short}: ${entry.why}.`);
       continue;
     }
-    const artifacts = entry.id.replace(':', '-');
+    const artifacts = outputName(entry);
     const target = join(dir, artifacts);
     const brought = await bringOutput(entry.pass, target);
     if (brought !== undefined) {
@@ -773,9 +725,6 @@ async function bringOutput(pass: EntryPass, target: string): Promise<string | un
 /**
  * The commits whose run directories in this checkout hold the output of a
  * pass the gate is about to bring, which the pruning of old runs keeps.
- *
- * @param project - The project
- * @param standing - From {@link standingPasses}
  */
 export function standingSources(
   project: Project,
@@ -791,9 +740,6 @@ export function standingSources(
 /**
  * The lane states of a status with the owed entries that stand on an
  * earlier pass marked `stood`, with the commit of that pass.
- *
- * @param states - From `entryStates`
- * @param standing - From {@link standingPasses}
  */
 export function markStanding(
   states: readonly EntryState[],

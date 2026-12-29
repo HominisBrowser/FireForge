@@ -29,7 +29,7 @@ import { runTests } from './run.js';
 import { controlReport } from './verdict.js';
 
 const dir = useTempDir();
-useMachSandbox();
+const logged = useMachSandbox();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const BROWSER_JS = 'browser/base/content/browser.js';
@@ -113,6 +113,21 @@ describe('controls through a session', () => {
     );
     // The build matches the restored engine: tests run without building first.
     expect((await runTests(ws, planA)).pass).toBe(true);
+  });
+
+  it('says of a green the workspace had recorded that it was recorded, each time it stands in', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const diff = join(dir(), 'control.diff');
+    await writeScriptMutation(ws.engineDir, 'mochitest', harnessScript([A], { [A]: 'x' }), diff);
+    const plan = await planTests(ws.engineDir, { paths: [A] });
+    await runTests(ws, plan);
+    const session = controlSession();
+    for (const time of [1, 2]) {
+      const result = await runControl(ws, plan, { diff, expect: ['x'] }, {}, session);
+      expect(result).toMatchObject({ outcome: 'caught', baselineFrom: 'recorded' });
+      expect(logged().match(/recorded green on this engine state/g)).toHaveLength(time);
+    }
   });
 
   it('builds the restored engine itself when the next control needs a baseline it does not have', async () => {
@@ -335,7 +350,7 @@ describe('what a control reports and when it holds back', () => {
     const addOn = 'Could not install Add-on: ERROR_FILE_ACCESS: undefined';
     const red = harnessScript([A], { [A]: 'the guard holds' });
     // The harness starts a server for each manifest, so one can fail behind the red.
-    const behind = { ...red, stdout: [` 0:01.00 TEST_START: ${A}`, server] };
+    const behind = { ...red, stdout: [...(red.stdout ?? []), server] };
     for (const [line, first, second] of [
       [server, red, { stdout: [server], exit: 1 }],
       [addOn, red, { stdout: [addOn], exit: 1 }],

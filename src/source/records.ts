@@ -12,7 +12,7 @@ import { posix } from 'node:path';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
-import { foldCase } from '../kernel/text.js';
+import { enginePathProblem } from '../project/changes.js';
 
 /** The modes an owned file may have: regular or executable. */
 export type RegularMode = '100644' | '100755';
@@ -70,18 +70,20 @@ export function encodeRecord(record: OverrideRecord): string {
 
 /**
  * The component a path belongs to when none is named: its top directory (or
- * top-level file), without leading dots or other characters a component name
- * cannot start with.
+ * top-level file), as a component name may be spelled: without leading dots
+ * and the like, and with `-` for characters such a name cannot hold.
  *
  * @param path - An engine path
  */
 export function defaultComponent(path: string): string {
-  const top = (path.split('/')[0] ?? path).replace(/^[^a-zA-Z0-9]+/, '');
+  const top = (path.split('/')[0] ?? path)
+    .replace(/^[^a-zA-Z0-9]+/, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-');
   return top === '' ? 'root' : top;
 }
 
 /** File names that, under the source root, configure git instead of supplying an engine file. */
-const GIT_CONTROL_NAMES = new Set(['.gitattributes', '.gitignore']);
+export const GIT_CONTROL_NAMES = new Set(['.gitattributes', '.gitignore']);
 
 /** Top-level engine paths FireForge itself writes. */
 const RESERVED_ENGINE_PATHS = new Set(['mozconfig']);
@@ -97,25 +99,6 @@ export function unownableReason(path: string): string | undefined {
     return `is named ${name}, which under the source root would configure git for the owned files instead of supplying an engine file`;
   }
   return RESERVED_ENGINE_PATHS.has(path) ? 'is written by FireForge' : undefined;
-}
-
-/**
- * Why a string cannot be an engine path, or undefined: it must be one
- * canonical relative POSIX spelling with no `.`, `..` or `.git` segment and
- * no backslash or control character.
- *
- * @param path - The candidate
- */
-export function enginePathProblem(path: string): string | undefined {
-  if (path === '' || posix.isAbsolute(path) || /^[A-Za-z]:/.test(path)) {
-    return 'is not a relative path';
-  }
-  if (/[\\\p{Cc}]/u.test(path)) return 'holds a backslash or a control character';
-  if (posix.normalize(path) !== path || path.endsWith('/')) return 'is not in canonical form';
-  if (path.split('/').some((part) => part === '.' || part === '..' || foldCase(part) === '.git')) {
-    return 'has a ".", ".." or ".git" segment';
-  }
-  return undefined;
 }
 
 /**

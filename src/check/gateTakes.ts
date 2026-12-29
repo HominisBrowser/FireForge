@@ -33,13 +33,11 @@ import { toError } from '../kernel/errors.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
-import { isGlob, normalizeRequest } from '../test/plan.js';
 import { ownedTests, selectTests } from './affected.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { repositoryPath } from './proofMapping.js';
 import { type TestReach, testReach } from './proofs.js';
-import { isManifestName } from './testDirectory.js';
 
 /**
  * The declared lane or stress run behind a `kind:id`, as `fireforge.json` holds it.
@@ -143,9 +141,7 @@ export function testTakes(project: Project, head: Head): TakesJudge {
       const tests = new Set<string>();
       for (const spec of entry.tests ?? []) {
         const selected = selectTests(spec, owned);
-        const request = normalizeRequest(spec);
-        const file = !isGlob(request) && /\.[^./]+$/.test(request) && !isManifestName(request);
-        if (sourceRoot && (selected.length === 0 || (file && !owned.has(request)))) {
+        if (sourceRoot && (selected.length === 0 || selected.some((test) => !owned.has(test)))) {
           return `${spec} names no test file the checkout holds, so what its tests take since ${proved} cannot be read`;
         }
         for (const test of selected) tests.add(test);

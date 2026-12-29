@@ -8,11 +8,13 @@
  */
 import type { Pristine } from '../engine/pristine.js';
 import { listTree, readBlobs } from '../git/objects.js';
+import { objectFormat } from '../git/repo.js';
 import { parseJson } from '../kernel/json.js';
 import type { SourceProject } from '../project/project.js';
 import { type MaterializeTarget, readMaterialized } from './materialize.js';
-import { compareText, overrideRecordSchema } from './records.js';
-import { filteredByAttributes, layoutOf, SOURCE_CONTROL_FILES } from './tree.js';
+import { blobId } from './objects.js';
+import { compareText, GIT_CONTROL_NAMES, overrideRecordSchema } from './records.js';
+import { filteredByAttributes, layoutOf } from './tree.js';
 
 /** How many paths a report names. */
 const NAMED = 5;
@@ -59,9 +61,9 @@ async function committedTombstones(
  * Compares the owned files the last materialization of an engine wrote, from
  * its ledger, with the files `commit` holds under the source root, read from
  * git's object store and not from the working tree: the same set of paths,
- * each with the same blob and mode. A file git attributes could change when
- * it is committed (its bytes in the working tree legitimately differ from
- * its blob) is left out of the comparison, as are the contents of the
+ * each with the same blob and mode. The bytes of a file git attributes could
+ * change when it is committed (those in the working tree legitimately differ
+ * from its blob) are left out of the comparison, as are the contents of the
  * override records. The paths the engine had deleted must be the commit's
  * tombstones, its delete records of files upstream at the pin; a record the
  * commit holds that cannot be read is named as differing.
@@ -84,20 +86,36 @@ export async function materializedFromCommit(
   for (const entry of await listTree(layout.worktree, commit, { paths: [layout.source] })) {
     if (entry.type !== 'blob' || !entry.path.startsWith(sourcePrefix)) continue;
     const path = entry.path.slice(sourcePrefix.length);
-    if (!SOURCE_CONTROL_FILES.has(path)) committed.set(path, { oid: entry.oid, mode: entry.mode });
+    if (!GIT_CONTROL_NAMES.has(path)) committed.set(path, { oid: entry.oid, mode: entry.mode });
   }
+  // The ledger names blobs in the engine's object format, which the project's repository need not have.
+  const format = await objectFormat(target.engineDir);
+  const contents =
+    format === (await objectFormat(layout.worktree))
+      ? undefined
+      : await readBlobs(
+          layout.worktree,
+          [...committed.values()].map((entry) => entry.oid)
+        );
   const differing = new Set<string>();
+  const otherBytes: string[] = [];
   for (const [path, now] of committed) {
     const was = written.files.get(path);
-    if (was === undefined || was.blob !== now.oid || was.mode !== now.mode) differing.add(path);
+    const bytes = contents?.get(now.oid);
+    if (was?.mode !== now.mode) differing.add(path);
+    else if (was.blob !== (bytes === undefined ? now.oid : blobId(bytes, format))) {
+      otherBytes.push(path);
+    }
   }
   for (const path of written.files.keys()) if (!committed.has(path)) differing.add(path);
-  if (differing.size > 0) {
+  if (otherBytes.length > 0) {
     const filtered = await filteredByAttributes(
       layout.worktree,
-      [...differing].map((path) => `${sourcePrefix}${path}`)
+      otherBytes.map((path) => `${sourcePrefix}${path}`)
     );
-    for (const file of filtered) differing.delete(file.slice(sourcePrefix.length));
+    for (const path of otherBytes) {
+      if (!filtered.has(`${sourcePrefix}${path}`)) differing.add(path);
+    }
   }
   const tombstones = await committedTombstones(
     layout.worktree,

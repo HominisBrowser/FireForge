@@ -19,14 +19,16 @@ import { listDir, pathInfo } from '../kernel/fs.js';
 import { isProcessAlive } from '../kernel/process/identity.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { installFile, type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
-import { makeTestWorkspace, TEST_PATHS } from '../testing/harness.js';
+import { lineDiff } from '../testing/git.js';
+import { calls, makeTestWorkspace, TEST_PATHS } from '../testing/harness.js';
 import { countScans } from '../testing/scanner.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 import { controlSession, proveBaselines, runControl } from './control.js';
 import { appArguments, planOverlay, withOverlay } from './overlay.js';
 import { planTests, type TestPlan } from './plan.js';
-import { buildIdentity, runTests } from './run.js';
+import { runTests } from './run.js';
+import { buildIdentity } from './runDirectory.js';
 
 const dir = useTempDir();
 const logged = useMachSandbox();
@@ -64,18 +66,6 @@ const FILES = {
     tests: { 'browser/base/content/test/fork/head.js': HEAD },
   }),
 };
-
-/** A diff that changes the one line of a file. */
-const lineDiff = (path: string, before: string, after: string): string =>
-  [
-    `diff --git a/${path} b/${path}`,
-    `--- a/${path}`,
-    `+++ b/${path}`,
-    '@@ -1 +1 @@',
-    `-${before}`,
-    `+${after}`,
-    '',
-  ].join('\n');
 
 const titleDiff = (to: string): string =>
   lineDiff(
@@ -121,11 +111,6 @@ async function fixture(
     },
   };
 }
-
-const calls = async (ws: Workspace, command: string): Promise<string[][]> =>
-  (await readMachLog(ws.engineDir))
-    .filter((call) => call.args[0] === command)
-    .map((call) => call.args);
 
 /** The applications the harnesses of a workspace were pointed at, one per call that was. */
 const pointedAt = async (ws: Workspace, command = 'mochitest'): Promise<string[]> =>
@@ -249,6 +234,28 @@ describe.skipIf(process.platform !== 'darwin')(
       expect((await pointedAt(ws)).map((app) => basename(dirname(app)))).toEqual([left, left]);
       await session.overlayPool?.close();
       expect(await clones(ws)).toEqual([]);
+    });
+
+    it('clones the application anew once the engine was built again', async () => {
+      const { ws, diff } = await fixture(harness(READS.title));
+      const tests = await plan(ws, A);
+      const session = controlSession(ws);
+      const control = {
+        diff: await diff('title', titleDiff('mutated')),
+        expect: [READS.title.red],
+        overlay: 'on' as const,
+      };
+      await runControl(ws, tests, control, {}, session);
+      await writeTree(ws.engineDir, { [COMPILED]: 'int version = 2;\n' });
+      const { tree } = await runTests(ws, tests, { build: true });
+      session.engineTree = tree;
+      expect(await runControl(ws, tests, control, {}, session)).toMatchObject({
+        outcome: 'caught',
+        via: 'overlay',
+      });
+      const [before, after] = await pointedAt(ws);
+      expect(after).not.toBe(before);
+      await session.overlayPool?.close();
     });
 
     it('runs two controls of one workspace at once, each seeing only its own mutation, each with a browser slot', async () => {
@@ -400,8 +407,10 @@ describe.skipIf(process.platform !== 'darwin')(
       const tests = await plan(ws, A);
       const session = controlSession();
       await proveBaselines(ws, [tests], session);
-      // The workspace's last green becomes that of another test, so a green written from here on shows.
-      expect((await runTests(ws, await plan(ws, B))).pass).toBe(true);
+      const greens = async (): Promise<unknown> =>
+        (JSON.parse(await readFile(ws.paths.state, 'utf8')) as { test: unknown }).test;
+      const recorded = await greens();
+      expect(recorded).toMatchObject({ greens: { runs: [{ tests: [A] }] } });
       const builds = (await calls(ws, 'build')).length;
 
       const result = await runControl(
@@ -422,11 +431,8 @@ describe.skipIf(process.platform !== 'darwin')(
       // The application links to the file, so the engine's mutation needs no build either.
       expect((await calls(ws, 'build')).length).toBe(builds);
       expect(await clones(ws)).toEqual([]);
-      // The green run over the clone ran a mutated application: it is no green of the engine.
-      const state = JSON.parse(await readFile(ws.paths.state, 'utf8')) as {
-        test: { lastGreen: { tests: string[] } };
-      };
-      expect(state.test.lastGreen.tests).toEqual([B]);
+      // Green over the clone, red in the engine: both ran the mutation, and the engine's green stands.
+      expect(await greens()).toEqual(recorded);
     });
 
     it.each([
@@ -609,7 +615,7 @@ describe.skipIf(process.platform !== 'darwin')(
     });
 
     it('is not handed to a run that names its application directory itself', async () => {
-      const { ws, diff } = await fixture(harness(READS.title));
+      const { ws } = await fixture(harness(READS.title));
       const tests = await planTests(ws.engineDir, {
         paths: [A],
         machArgs: ['--app-path=/elsewhere/browser'],
@@ -623,7 +629,6 @@ describe.skipIf(process.platform !== 'darwin')(
       expect(refusal).toEqual({
         refused: 'the run names its application directory itself (--app-path=/elsewhere/browser)',
       });
-      expect(diff).toBeDefined();
     });
   }
 );

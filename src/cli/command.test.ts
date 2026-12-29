@@ -5,6 +5,7 @@ import { describe, expect, expectTypeOf, it } from 'vitest';
 
 import {
   arg,
+  type CommandContext,
   defineCommand,
   kebabCase,
   lockOptions,
@@ -13,13 +14,12 @@ import {
   type RawInvocation,
   resolveInvocation,
 } from './command.js';
-import type { CommandContext } from './context.js';
 
 const build = defineCommand({
   name: 'build',
   summary: 'Build the browser',
   args: {
-    target: arg.enum(['browser', 'tests'], 'What to build', { optional: true }),
+    target: arg.string('What to build', { optional: true }),
     paths: arg.list('Directories to rebuild'),
   },
   options: {
@@ -44,7 +44,7 @@ const build = defineCommand({
   run: (ctx, args, opts) => {
     expectTypeOf(ctx).toEqualTypeOf<CommandContext>();
     expectTypeOf(args).toEqualTypeOf<{
-      target: 'browser' | 'tests' | undefined;
+      target: string | undefined;
       paths: string[];
     }>();
     expectTypeOf(opts).toEqualTypeOf<{
@@ -202,12 +202,6 @@ describe('resolveInvocation', () => {
     );
   });
 
-  it('refuses an argument outside its choices, by its usage name', () => {
-    expect(() => resolved(raw({ name: 'x' }, { target: 'docs' }))).toThrow(
-      '<target> must be one of: browser, tests (got "docs")'
-    );
-  });
-
   it('enforces the declared combinations on what was actually given', () => {
     expect(() => resolved(raw({ name: 'x', ui: true, full: true }))).toThrow(
       '--ui, --full cannot be used together'
@@ -225,7 +219,7 @@ describe('resolveInvocation', () => {
       summary: 'Remove patches',
       args: {
         patch: arg.string('Patch to remove', { optional: true }),
-        rest: arg.list('More', { required: false }),
+        rest: arg.list('More'),
       },
       options: { all: opt.flag('Remove every patch'), force: opt.flag('Skip checks') },
       constraints: { oneOf: [['patch', 'all']] },
@@ -240,20 +234,20 @@ describe('resolveInvocation', () => {
     expect(run({}, { patch: '001' })).toMatchObject({ args: { patch: '001' } });
   });
 
-  it('requires a required argument and at least one value of a required list', () => {
+  it('requires every argument that is not optional, and no value of a list', () => {
     const add = defineCommand({
       name: 'add',
       summary: 'Add files',
       args: {
         name: arg.string('Name'),
         file: arg.path('File'),
-        files: arg.list('Files', { required: true }),
+        files: arg.list('Files'),
       },
     });
     expect(() => resolveInvocation(add, raw(), '/work')).toThrow('<name> is required');
-    expect(() => resolveInvocation(add, raw({}, { name: 'n', file: 'a' }), '/work')).toThrow(
-      '<files> is required'
-    );
+    expect(
+      resolveInvocation(add, raw({}, { name: 'n', file: 'a' }), '/work').args['files']
+    ).toEqual([]);
     expect(
       resolveInvocation(add, raw({}, { name: 'n', file: 'a/b', files: ['c'] }), '/work').args
     ).toEqual({

@@ -15,7 +15,7 @@ import {
   matchesLabel,
   unaccounted,
 } from './control.js';
-import { labelOverlap } from './controlDiff.js';
+import { refuseLabels } from './controlDiff.js';
 import type { TestPlan } from './plan.js';
 import type { AssertionFailure } from './rawLog.js';
 import type { TestRunResult } from './run.js';
@@ -249,12 +249,19 @@ describe('control labels', () => {
     });
   });
 
-  it('refuses a label that is both expected and allowed', () => {
-    expect(labelOverlap(['a', 'b'], ['c'])).toBeUndefined();
-    expect(labelOverlap(['a', 'b'], [])).toBeUndefined();
-    expect(labelOverlap(['a', 'b'], ['b', 'c', 'b'])).toBe(
-      'A label is either expected or allowed, not both: "b".'
-    );
+  it('refuses a label that is both expected and allowed, and none at all unless the tests stay green', () => {
+    expect(() => {
+      refuseLabels({ expect: ['a', 'b'], allow: ['c'] });
+    }).not.toThrow();
+    expect(() => {
+      refuseLabels({ expect: ['a', 'b'], allow: ['b', 'c', 'b'] });
+    }).toThrow('A label is either expected or allowed, not both: "b".');
+    expect(() => {
+      refuseLabels({ expect: [] });
+    }).toThrow(/at least one expected assertion/);
+    expect(() => {
+      refuseLabels({ expect: [], green: true });
+    }).not.toThrow();
   });
 
   it('names every label a red carried, so a refusal can be copied into --expect', () => {
@@ -638,16 +645,8 @@ describe('adoptBaselines', () => {
       tests: [{ path: A }],
       ...extra,
     }) as unknown as TestPlan;
-  const workspaceOf = (
-    engineDir: string,
-    controlBaseline?: 'invocation' | 'file' | 'run'
-  ): Workspace =>
-    ({
-      engineDir,
-      project: {
-        config: { gate: { ...(controlBaseline === undefined ? {} : { controlBaseline }) } },
-      },
-    }) as unknown as Workspace;
+  const workspaceOf = (engineDir: string): Workspace =>
+    ({ engineDir, project: { config: { gate: {} } } }) as unknown as Workspace;
   const readySession = (engineTree = 'tree-1', buildId = 'built-1'): ControlSession => {
     const session = controlSession();
     session.engineTree = engineTree;

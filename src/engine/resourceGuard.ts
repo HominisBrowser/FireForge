@@ -22,7 +22,14 @@ import { homedir } from 'node:os';
 import { basename, delimiter, join, resolve } from 'node:path';
 
 import { toError } from '../kernel/errors.js';
-import { ensureDir, exists, listDir, realPath, setMode, writeFileIfChanged } from '../kernel/fs.js';
+import {
+  ensureDir,
+  exists,
+  listDir,
+  pathSpellings,
+  setMode,
+  writeFileIfChanged,
+} from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { verbose } from '../kernel/log.js';
 
@@ -124,8 +131,9 @@ async function sitePackagesUnder(virtualenvs: string): Promise<string[]> {
  * trees on the host keep their own virtualenvs, which are left alone.
  */
 async function srcdirStateNames(engineDir: string): Promise<string[]> {
-  const spellings = new Set([resolve(engineDir), await realPath(engineDir).catch(() => engineDir)]);
-  return [...spellings].map((path) => `${basename(path)}-${hash(path).slice(0, 12)}`);
+  return (await pathSpellings(resolve(engineDir))).map(
+    (path) => `${basename(path)}-${hash(path).slice(0, 12)}`
+  );
 }
 
 /** Where {@link installResourceGuard} looks and writes beyond the engine. */
@@ -146,8 +154,6 @@ export interface ResourceGuardOptions {
  * virtualenv yet. Idempotent; call it before every run, since a run can
  * create a virtualenv the next one needs guarded.
  *
- * @param engineDir - The engine
- * @param options - See {@link ResourceGuardOptions}
  * @returns The environment to merge into mach's
  */
 export async function installResourceGuard(

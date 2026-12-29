@@ -22,14 +22,17 @@ function stillMissing(
   started: ReadonlySet<string>
 ): IncompleteRun | undefined {
   if (incomplete === undefined) return undefined;
-  const [first, ...more] = (incomplete.unstarted ?? []).filter((file) => !started.has(file));
-  if (first !== undefined) {
-    return { ...incomplete, firstUnstarted: first, unstarted: [first, ...more] };
-  }
+  const { unstarted = [] } = incomplete;
+  const missing = unstarted.filter((file) => !started.has(file));
+  const [firstUnstarted] = missing;
+  const evidence = {
+    ...incomplete,
+    started: incomplete.started + unstarted.length - missing.length,
+  };
+  if (firstUnstarted !== undefined) return { ...evidence, firstUnstarted, unstarted: missing };
   const { unfinished, shutdownLine, crashLine, appExit, leaks, exitEvidence } = incomplete;
   const besides = unfinished ?? shutdownLine ?? crashLine ?? appExit ?? leaks ?? exitEvidence;
   if (besides === undefined) return undefined;
-  const evidence = { ...incomplete };
   delete evidence.firstUnstarted;
   delete evidence.unstarted;
   return evidence;

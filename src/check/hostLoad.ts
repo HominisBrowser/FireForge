@@ -31,13 +31,6 @@ export interface Busiest {
   cpu: number;
 }
 
-/** The host's load right now, or undefined where the platform has no load average (Windows). */
-export function sampleLoad(): LoadSample | undefined {
-  if (process.platform === 'win32') return undefined;
-  const [load] = loadavg();
-  return load === undefined ? undefined : { load, cpus: Math.max(1, availableParallelism()) };
-}
-
 /**
  * The process using the most CPU that is not `own` or one of its descendants.
  *
@@ -70,12 +63,22 @@ export function parseBusiest(
 }
 
 /**
- * The busiest process outside this command's own tree, with one `ps` call, or
- * undefined on Windows or when the listing fails.
- *
- * @param own - The process whose tree is left out (default this one)
+ * The reader of the host's load. It is one object so that tests give every
+ * host the same load, whatever machine they run on.
  */
-export async function busiestOutsider(own: number = process.pid): Promise<Busiest | undefined> {
-  if (process.platform === 'win32') return undefined;
-  return parseBusiest(await listProcesses(['pid', 'ppid', 'pcpu', 'comm']), own);
-}
+export const loadReader: {
+  /** The load right now, or undefined where the platform has no load average (Windows). */
+  sample: () => LoadSample | undefined;
+  /** The busiest process outside this command's own tree, with one `ps` call; undefined on Windows or when the listing fails. */
+  busiest: () => Promise<Busiest | undefined>;
+} = {
+  sample: () => {
+    if (process.platform === 'win32') return undefined;
+    const [load] = loadavg();
+    return load === undefined ? undefined : { load, cpus: Math.max(1, availableParallelism()) };
+  },
+  busiest: async () => {
+    if (process.platform === 'win32') return undefined;
+    return parseBusiest(await listProcesses(['pid', 'ppid', 'pcpu', 'comm']), process.pid);
+  },
+};

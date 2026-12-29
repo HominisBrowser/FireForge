@@ -20,7 +20,6 @@ import { updateRef } from '../git/refs.js';
 import { readRefBlob } from '../git/refStore.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { listDir, pathInfo, readTextIfExists, remove, writeFile } from '../kernel/fs.js';
-import { hash } from '../kernel/hash.js';
 import { parseJson, readJsonIfExists, stringifyJson, writeJson } from '../kernel/json.js';
 import {
   acquireLock,
@@ -32,7 +31,7 @@ import {
 } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import { isProcessAlive } from '../kernel/process/identity.js';
-import { HOUR_MS, removable } from '../kernel/retention.js';
+import { HOUR_MS, pruneDirectories } from '../kernel/retention.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { Project } from '../project/project.js';
 import { sceneCounts } from '../scenes/compare.js';
@@ -47,6 +46,15 @@ export const ACCEPTED_REF_PREFIX = 'refs/fireforge/accepted/';
 
 /** A run's directory is named after its commit. */
 const COMMIT_NAME = /^[0-9a-f]{40,64}$/;
+
+/** Whether an entry is a negative control. */
+export const isControl = (id: string): boolean => id.startsWith('control:');
+
+/** Whether the passes and the reds of an entry are recorded: those of a lane or a stress run. */
+export const isRecorded = ({ id }: { id: string }): boolean => /^(?:lane|stress):/.test(id);
+
+/** The directory an entry writes its output to, in the run's. */
+export const outputName = ({ id }: { id: string }): string => id.replace(':', '-');
 
 /** The ways an entry can fail without judging the commit. */
 const BLOCKED = ['lock-timeout', 'inconclusive', 'host', 'disk'] as const;
@@ -263,9 +271,6 @@ export type GateResult = Infer<typeof resultSchema>;
 
 /**
  * The directory holding a commit's gate result and artifacts.
- *
- * @param project - The project
- * @param commit - The commit the gate ran on
  */
 export function gateDir(project: Project, commit: string): string {
   return join(project.paths.stateDir, 'gate', commit);
@@ -274,10 +279,6 @@ export function gateDir(project: Project, commit: string): string {
 /**
  * The recorded result of a commit, when it still stands: produced by this
  * FireForge build for the tree the commit has.
- *
- * @param project - The project
- * @param commit - The commit
- * @param tree - The commit's tree
  */
 export async function readResult(
   project: Project,
@@ -315,8 +316,6 @@ export async function writeResult(
  * How long each entry took when it last ran, in milliseconds, from the
  * results this checkout keeps: of the results in which an entry ran to a
  * judgement, the newest gives its time.
- *
- * @param project - The project
  */
 export async function recordedDurations(project: Project): Promise<Map<string, number>> {
   const root = join(project.paths.stateDir, 'gate');
@@ -374,21 +373,11 @@ const runSchema = s.object({
 });
 
 /** What a gate run keeps while it works, and leaves behind when it is killed. */
-export type RunRecord = Infer<typeof runSchema>;
+type RunRecord = Infer<typeof runSchema>;
 
 const RUN_RECORD = 'progress.json';
 const runRecordPath = (project: Project, commit: string): string =>
   join(gateDir(project, commit), RUN_RECORD);
-
-/**
- * A short hash of what the gate declares. A run is resumed only under the
- * declaration it was made under.
- *
- * @param gate - The `gate` section of the configuration
- */
-export function declarationHash(gate: unknown): string {
-  return hash(stringifyJson(gate ?? null, { sortKeys: true })).slice(0, 16);
-}
 
 /** What a run records as it goes. Every write is advisory: one that fails is dropped. */
 export interface RunRecorder {
@@ -425,8 +414,6 @@ export interface RunPlan {
  * to say which entry a running gate is on, and what the next gate of the commit
  * reads after the run is killed. It never blocks or fails the run.
  *
- * @param project - The project
- * @param plan - See {@link RunPlan}
  * @returns The recorder; `saved` says whether the record, with the entries it carries, is on disk
  */
 export async function openRunRecord(
@@ -550,8 +537,6 @@ export type RunningEntry = RunPosition & { workspace?: string };
 /**
  * A running entry as the JSON documents show it: the workspace is `null`
  * when the record does not say.
- *
- * @param entry - From {@link readRunPositions}
  */
 export function runningEntryJson(entry: RunningEntry): {
   id: string;
@@ -570,23 +555,10 @@ export function runningEntryJson(entry: RunningEntry): {
 }
 
 /**
- * The entries the gate run of `pid` on `commit` is at work on, in the order
- * they started, when its record says. A record another process wrote does
- * not count.
- *
- * @param project - The project
- * @param commit - The commit being gated, or the name of a feedback run's directory
- * @param pid - The process holding the run
+ * The entries the gate run of `pid` on `commit` (or in a feedback directory of
+ * that name) is at work on, in the order they started, and those that ended
+ * red so far. A record another process wrote does not count.
  */
-export async function readRunPositions(
-  project: Project,
-  commit: string,
-  pid: number
-): Promise<RunningEntry[]> {
-  return (await readRunState(project, commit, pid)).entries;
-}
-
-/** The entries a running gate is at work on, and those that ended red so far. */
 async function readRunState(
   project: Project,
   commit: string,
@@ -618,9 +590,6 @@ export interface EndedRun {
 /**
  * The run of `commit` that ended without a verdict, when there is one: its
  * record names a process that no longer exists, and no result was written.
- *
- * @param project - The project
- * @param commit - The commit
  */
 export async function readEndedRun(
   project: Project,
@@ -662,7 +631,7 @@ export interface Resumable {
  * @param project - The project
  * @param commit - The commit
  * @param tree - Its tree
- * @param declaration - {@link declarationHash} of the gate as declared now
+ * @param declaration - The hash of the gate as declared now
  */
 export async function readResumable(
   project: Project,
@@ -712,9 +681,6 @@ export async function hasArtifacts(
 /**
  * Removes the record of a result that a resumed run is about to replace, once
  * the new run's own record holds everything the old one did.
- *
- * @param project - The project
- * @param commit - The commit
  */
 export async function dropResult(project: Project, commit: string): Promise<void> {
   await remove(join(gateDir(project, commit), 'result.json'));
@@ -800,7 +766,6 @@ export async function forgetDetached(project: Project, pid: number): Promise<voi
  * @param project - The project
  * @param commit - The commit about to be gated
  * @param waitMs - How long to wait for the other run (default as long as a run takes)
- * @param body - The work
  * @throws `lock-timeout` (exit code 15) when the other run did not finish in time
  */
 export async function withGateRun<T>(
@@ -819,7 +784,7 @@ export async function withGateRun<T>(
     const where = describeRunning(
       holder.pid,
       holder.requestedAt,
-      await readRunPositions(project, other ?? commit, holder.pid)
+      (await readRunState(project, other ?? commit, holder.pid)).entries
     );
     label = same
       ? `running gate of this same commit (${short})`
@@ -886,8 +851,6 @@ export interface RunningGate {
 /**
  * How many gates wait in line for the run slot of this checkout, read
  * without joining the line. A ticket does not say its commit.
- *
- * @param project - The project
  */
 export async function queuedRuns(project: Project): Promise<number> {
   return (await readLockStatus(runLock(project))).waiting;
@@ -903,9 +866,15 @@ export interface RunningGateIdentity extends RunningGate {
  * stored in each lock record so callers can signal them safely without
  * re-probing a potentially reused PID.
  *
- * @param project - The project
+ * `onUnreadable` gets the error of a lock that is held and does not say by
+ * whom, whose gates are then left out.
+ *
+ * @throws `gate-lock-unreadable` for such a lock without `onUnreadable`
  */
-export async function readRunningGateIdentities(project: Project): Promise<RunningGateIdentity[]> {
+export async function readRunningGateIdentities(
+  project: Project,
+  onUnreadable?: (error: FireForgeError) => void
+): Promise<RunningGateIdentity[]> {
   const found: RunningGateIdentity[] = [];
   const slots = [
     { path: runLock(project), feedback: undefined },
@@ -916,8 +885,17 @@ export async function readRunningGateIdentities(project: Project): Promise<Runni
     })),
   ];
   for (const { path, feedback } of slots) {
-    const status = await readLockStatus(path).catch(() => undefined);
-    for (const holder of status?.holders ?? []) {
+    const { holders, unidentified } = await readLockStatus(path);
+    if (unidentified > 0) {
+      const error = new FireForgeError(
+        'gate-lock-unreadable',
+        `Whether a gate runs in this checkout cannot be read: a record in ${path} is unreadable.`,
+        { hint: 'Make it readable, or remove that directory if no gate runs here.' }
+      );
+      if (onUnreadable === undefined) throw error;
+      onUnreadable(error);
+    }
+    for (const holder of holders) {
       const commit = holder.info['commit'];
       const run = feedback ?? commit;
       const { entries, reds } =
@@ -946,12 +924,13 @@ export async function readRunningGateIdentities(project: Project): Promise<Runni
 
 /**
  * The gates running in this checkout right now, read from the locks without
- * taking or changing any.
- *
- * @param project - The project
+ * taking or changing any. `onUnreadable` is as in {@link readRunningGateIdentities}.
  */
-export async function readRunningGates(project: Project): Promise<RunningGate[]> {
-  return (await readRunningGateIdentities(project)).map((gate) => {
+export async function readRunningGates(
+  project: Project,
+  onUnreadable?: (error: FireForgeError) => void
+): Promise<RunningGate[]> {
+  return (await readRunningGateIdentities(project, onUnreadable)).map((gate) => {
     const copy: RunningGateIdentity = { ...gate };
     delete copy.start;
     return copy;
@@ -1016,8 +995,6 @@ export interface FeedbackEnd {
 
 /**
  * The last feedback run of each feedback directory, when it is over.
- *
- * @param project - The project
  */
 export async function readFeedbackEnds(project: Project): Promise<FeedbackEnd[]> {
   const found: FeedbackEnd[] = [];
@@ -1051,21 +1028,13 @@ export async function prepareGateDir(
 ): Promise<string> {
   const root = gateRoot(project);
   const { keepGateRuns, keepRunsHours } = await readHostConfig(project.host);
-  const dated: { name: string; mtimeMs: number | undefined }[] = [];
-  for (const entry of await listDir(root)) {
-    if (entry.kind !== 'directory' || entry.name === commit || !COMMIT_NAME.test(entry.name)) {
-      continue;
-    }
-    if (options.spare?.includes(entry.name) === true) continue;
-    dated.push({
-      name: entry.name,
-      mtimeMs: (await pathInfo(join(root, entry.name)))?.mtimeMs,
-    });
-  }
   // The run about to start counts as one of the kept.
-  for (const stale of removable(dated, keepGateRuns - 1, keepRunsHours * HOUR_MS, Date.now())) {
-    await remove(join(root, stale.name));
-  }
+  await pruneDirectories(
+    root,
+    keepGateRuns - 1,
+    keepRunsHours * HOUR_MS,
+    (name) => name !== commit && COMMIT_NAME.test(name) && options.spare?.includes(name) !== true
+  );
   if (options.keep !== true) await remove(gateDir(project, commit));
   return gateDir(project, commit);
 }
@@ -1121,9 +1090,6 @@ async function readAcceptanceBlob(
 
 /**
  * The decisions recorded for a tree, by acceptance ID.
- *
- * @param repository - The repository's top directory
- * @param tree - The tree
  */
 export async function readAcceptances(
   repository: string,

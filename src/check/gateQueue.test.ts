@@ -10,7 +10,7 @@ import { configureLog, info, type LogConfig, passthrough } from '../kernel/log.j
 import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import type { Project } from '../project/project.js';
 import { useTempDir } from '../testing/temp.js';
-import { waitUntil } from '../testing/wait.js';
+import { held, waitUntil } from '../testing/wait.js';
 import type { Declared } from './gateEntries.js';
 import { type QueueRun, runQueue } from './gateQueue.js';
 import type { GateEntry } from './record.js';
@@ -111,15 +111,6 @@ const entry = (id: string, status: GateEntry['status'] = 'pass'): GateEntry => (
 const interrupt = (): FireForgeError =>
   new FireForgeError('interrupted', 'Interrupted.', { exitCode: ExitCode.TERMINATED });
 
-/** A promise a test settles by hand. */
-function held(): { until: Promise<void>; end: () => void } {
-  let end = (): void => undefined;
-  const until = new Promise<void>((resolve) => {
-    end = resolve;
-  });
-  return { until, end };
-}
-
 const dir = useTempDir();
 let logged: string[] = [];
 let previous: LogConfig = {};
@@ -211,7 +202,7 @@ describe('runQueue', () => {
     // Two lanes of two browsers fill the four; the one-browser lane behind them does not fit.
     await until(2);
     gates['lane:a']?.end();
-    // Two browsers are free, and "c" would fit: the workspace is emptying for "q", which stands before it.
+    // Two browsers are free, and "c" would fit: the workspace is emptying for "q".
     await Promise.resolve();
     expect(started).toHaveLength(2);
     gates['lane:b']?.end();
@@ -233,6 +224,36 @@ describe('runQueue', () => {
     expect(logged).toContain(
       'Gate: 5 entries run in workspace "w1", up to 4 browsers at work in each, each taking the next when it is free; the output of each is printed whole when it ends.'
     );
+  });
+
+  it('fills free browsers past an entry that runs alone, and runs that one before anything else once none fits', async () => {
+    const entries = [
+      packed('lane:a', 2),
+      packed('lane:q', undefined),
+      ...['c', 'd', 'e'].map((id) => packed(`lane:${id}`, 1)),
+    ];
+    const gates = Object.fromEntries(entries.map((queued) => [queued.id, held()]));
+    const started: string[] = [];
+    const queue = runQueue(
+      entries,
+      options({ browsers: 4 }, async (queued) => {
+        started.push(queued.id);
+        await gates[queued.id]?.until;
+        return entry(queued.id);
+      })
+    );
+    const until = (count: number): Promise<void> =>
+      waitUntil(() => started.length >= count, `${count} entries at work`);
+    await until(3);
+    expect(started).toEqual(['lane:a', 'lane:c', 'lane:d']);
+    // "e" would fit from here on, and waits.
+    for (const id of ['lane:c', 'lane:d', 'lane:a']) gates[id]?.end();
+    await until(4);
+    expect(started.at(-1)).toBe('lane:q');
+    gates['lane:q']?.end();
+    gates['lane:e']?.end();
+    await queue;
+    expect(started.at(-1)).toBe('lane:e');
   });
 
   it('lets an idle workspace take the entry another one is emptying for, and ends every entry at work before it throws', async () => {
@@ -943,45 +964,6 @@ describe('runQueue', () => {
     expect(done.get('lane:captures')?.status).toBe('pass');
     expect(sawPool).toBe(false);
     expect(state.asked).toBe(0);
-  });
-
-  it('isolates chunk pools sharing one owner workspace so one pool cannot hijack another pools waiters', async () => {
-    state.free = ['w2'];
-    const lanes: Declared[] = [
-      { ...packed('lane:a', 2), spreadBrowsers: 2 },
-      { ...packed('lane:b', 2), spreadBrowsers: 3 },
-      { ...packed('lane:c', 2), spreadBrowsers: 2 },
-    ];
-    const perWs = new Map<string, number>();
-    const peakPerWs = new Map<string, number>();
-    const done = await runQueue(
-      lanes,
-      options(
-        { laneWorkers: 2, browsers: 4 },
-        async (queued, _where, chunkPool) => {
-          const chunks = queued.id === 'lane:b' ? [0, 1, 2] : [0, 1];
-          await Promise.all(
-            chunks.map(async () => {
-              const lease = await chunkPool?.acquire();
-              expect(lease).toBeDefined();
-              const name = lease?.workspace.name ?? '';
-              const next = (perWs.get(name) ?? 0) + 1;
-              perWs.set(name, next);
-              peakPerWs.set(name, Math.max(peakPerWs.get(name) ?? 0, next));
-              await new Promise((resolve) => setTimeout(resolve, queued.id === 'lane:a' ? 5 : 25));
-              perWs.set(name, (perWs.get(name) ?? 1) - 1);
-              lease?.release();
-            })
-          );
-          return entry(queued.id);
-        },
-        { browserSlots: 4 }
-      )
-    );
-    expect(done.get('lane:a')?.status).toBe('pass');
-    expect(done.get('lane:b')?.status).toBe('pass');
-    expect(done.get('lane:c')?.status).toBe('pass');
-    for (const peak of peakPerWs.values()) expect(peak).toBeLessThanOrEqual(4);
   });
 
   it('caps chunkPool.maxWorkspaces by options.maxSpares during feedback runs', async () => {

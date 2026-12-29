@@ -8,7 +8,8 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, beforeAll, beforeEach, vi } from 'vitest';
 
-import { type FirefoxPin, pinKey } from '../engine/pin.js';
+import type { FirefoxConfig } from '../config/schema/sections.js';
+import { pinKey } from '../engine/pin.js';
 import { type Workspace, workspaceAt } from '../engine/workspace.js';
 import { exists } from '../kernel/fs.js';
 import { configureLog, type LogConfig } from '../kernel/log.js';
@@ -106,42 +107,27 @@ export async function makeEngineProject(
   return loadProject(root, { FIREFORGE_HOME: join(directory, 'home') });
 }
 
-/** The trees pristine repositories are cloned from, by the files added to them. */
-const pristineTrees = new Map<string, Promise<{ tree: string; commit: string }>>();
+/** Repositories of the synthetic tree that tests clone or copy, by the files added to it. */
+const trees = new Map<string, Promise<{ tree: string; commit: string }>>();
 
 /** The synthetic tree with `extra` as a repository, built once for all tests of a file that ask for the same one. */
-function pristineTree(extra: FileTree): Promise<{ tree: string; commit: string }> {
+function syntheticRepo(extra: FileTree = {}): Promise<{ tree: string; commit: string }> {
   const key = JSON.stringify(extra);
   const build = async (): Promise<{ tree: string; commit: string }> => {
     const tree = await makeTemplateDir();
     await writeSyntheticFirefox(tree, { '.mach-state/binary-name': 'testbrowser', ...extra });
-    // The stand-in's state is part of the checkout here, so every workspace's mach has its binary name.
-    await writeFile(join(tree, '.gitignore'), 'obj-*/\nmozconfig\n.mach-state/commands.jsonl\n');
     return { tree, commit: await initRepo(tree) };
   };
-  const found = pristineTrees.get(key) ?? build();
-  pristineTrees.set(key, found);
+  const found = trees.get(key) ?? build();
+  trees.set(key, found);
   return found;
-}
-
-let defaultEngineTemplate: Promise<string> | undefined;
-
-function getDefaultEngineTemplate(): Promise<string> {
-  if (defaultEngineTemplate !== undefined) return defaultEngineTemplate;
-  defaultEngineTemplate = (async () => {
-    const dir = await makeTemplateDir();
-    await writeSyntheticFirefox(dir, { '.mach-state/binary-name': 'testbrowser' });
-    await initRepo(dir);
-    return dir;
-  })();
-  return defaultEngineTemplate;
 }
 
 /** What an import records about an archive that matched its published digest. */
 const IMPORTED = { sha256: '0'.repeat(64), verification: 'published' };
 
 /** What names a pristine repository. */
-type SeededPin = Pick<FirefoxPin, 'version' | 'product' | 'candidate'>;
+type SeededPin = Pick<FirefoxConfig, 'version' | 'product' | 'candidate'>;
 
 /**
  * Creates the pristine repository of {@link TEST_PIN} on a host, the way an
@@ -153,7 +139,11 @@ export async function seedPristine(
   extra: FileTree = {},
   pin: SeededPin = TEST_PIN
 ): Promise<string> {
-  const { tree, commit } = await pristineTree(extra);
+  const { tree, commit } = await syntheticRepo({
+    ...extra,
+    // The stand-in's state is part of the checkout here, so every workspace's mach has its binary name.
+    '.gitignore': 'obj-*/\nmozconfig\n.mach-state/commands.jsonl\n',
+  });
   await storePristine(host, pin, tree, commit);
   return commit;
 }
@@ -237,8 +227,8 @@ export async function makeProjectEngine(
   extra: FileTree = {}
 ): Promise<Workspace> {
   const engineDir = join(project.root, 'engine');
-  const template = await getDefaultEngineTemplate();
-  await cp(template, engineDir, { recursive: true });
+  const { tree } = await syntheticRepo();
+  await cp(tree, engineDir, { recursive: true });
   if (Object.keys(extra).length > 0) {
     await writeTree(engineDir, extra);
     await git(engineDir, ['add', '-A']);

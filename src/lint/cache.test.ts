@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { mkdir, readdir, writeFile } from 'node:fs/promises';
+import { readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -42,22 +42,16 @@ describe('the result cache of the strict pass', () => {
   });
 
   it('survives a cache that cannot be read, written or pruned, telling the caller', async () => {
-    // A directory where the entry file belongs: reading it fails with a real I/O error.
-    await mkdir(join(dir(), 'key.json'));
+    // No file system takes a name this long.
+    const cache = join(dir(), 'x'.repeat(300));
     const failures: unknown[] = [];
     const onFailure = (error: unknown): void => void failures.push(error);
-    expect(await readCached(dir(), 'key', schema, onFailure)).toBeUndefined();
-    await writeCached(dir(), 'key', RESULT, onFailure);
-    expect(failures).toHaveLength(2);
-    // The cache directory itself is a file.
-    const file = join(dir(), 'file');
-    await writeFile(file, '');
-    await writeCached(file, 'key', RESULT, onFailure);
-    await pruneCache(file, 'key', onFailure);
-    expect(await readCached(file, 'key', schema, onFailure)).toBeUndefined();
-    expect(failures.length).toBeGreaterThanOrEqual(3);
+    expect(await readCached(cache, 'key', schema, onFailure)).toBeUndefined();
+    await writeCached(cache, 'key', RESULT, onFailure);
+    await pruneCache(cache, 'key', onFailure);
+    expect(failures).toHaveLength(3);
     // Without a handler the failures are still not thrown.
-    await expect(writeCached(file, 'key', RESULT)).resolves.toBeUndefined();
+    await expect(writeCached(cache, 'key', RESULT)).resolves.toBeUndefined();
   });
 
   it('warns once however many operations fail', () => {

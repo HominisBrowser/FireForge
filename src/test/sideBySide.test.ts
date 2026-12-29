@@ -2,20 +2,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { countWait, tallyingWaits } from '../kernel/lock.js';
+import { held as latch } from '../testing/wait.js';
 import { idleMs, sideBySide, under } from './sideBySide.js';
 
 afterEach(() => {
   vi.useRealTimers();
 });
-
-/** A promise a test settles by hand. */
-const latch = (): { until: Promise<void>; end: () => void } => {
-  let end = (): void => undefined;
-  const until = new Promise<void>((resolve) => {
-    end = resolve;
-  });
-  return { until, end };
-};
 
 const held = { release: (): Promise<void> => Promise.resolve() };
 
@@ -85,6 +77,27 @@ describe('parts side by side', () => {
     });
     // From 1300, when the part at work ended, to 1600, when the one in line got its hold.
     expect(waitedMs).toBe(300);
+  });
+
+  it('count the wait of the first part although a later one found its hold free', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000);
+    const { waitedMs } = await tallyingWaits(async () => {
+      const beside = sideBySide();
+      const work = (): Promise<void> => {
+        vi.setSystemTime(Date.now() + 100);
+        return Promise.resolve();
+      };
+      await beside.part(() => {
+        vi.setSystemTime(1_500);
+        countWait(1_000);
+        return Promise.resolve(held);
+      }, work);
+      // It had no workspace before the first part ended.
+      await beside.part(() => Promise.resolve(held), work);
+      beside.ended();
+    });
+    expect(waitedMs).toBe(500);
   });
 
   it('count nothing when a part was at work throughout', async () => {

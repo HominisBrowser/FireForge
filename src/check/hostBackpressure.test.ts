@@ -5,11 +5,13 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { withQuiet } from '../engine/hostLocks.js';
-import { ExitCode, type FireForgeError } from '../kernel/errors.js';
+import { ExitCode } from '../kernel/errors.js';
+import { acquireLock } from '../kernel/lock.js';
 import { configureLog, type LogConfig } from '../kernel/log.js';
 import { sleep } from '../kernel/time.js';
 import { hostPaths, type Project } from '../project/project.js';
 import { useTempDir } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import type { Head } from './gateHead.js';
 import { type GateRef, withGateTurn } from './gateTurn.js';
 import {
@@ -43,53 +45,52 @@ afterEach(() => {
   configureLog(previous);
 });
 
-describe('waitForHostCapacity', () => {
-  it('returns immediately when neither yieldToGate nor maxLoadFactor is configured', async () => {
-    const project = await projectWithHostConfig({});
-    let called = false;
-    await waitForHostCapacity(project, {
-      label: 'test run',
-      activeGate: () => {
-        called = true;
-        return Promise.resolve(true);
-      },
-    });
-    expect(called).toBe(false);
-    expect(lines).toEqual([]);
-  });
+/** The project as a clone with its own git directory holds it, on the same host. */
+async function clone(name: string, hostConfig: Record<string, unknown>): Promise<Project> {
+  return {
+    ...(await projectWithHostConfig(hostConfig)),
+    root: join(dir(), name),
+    checkout: { commonDir: join(dir(), name, 'git') },
+  } as unknown as Project;
+}
 
-  it('waits until an active landing gate finishes when yieldToGate is true', async () => {
-    const project = await projectWithHostConfig({ yieldToGate: true });
-    let checks = 0;
-    await waitForHostCapacity(project, {
-      label: 'test run',
-      waitMs: 5_000,
-      pollMs: 15,
-      activeGate: () => {
-        checks += 1;
-        return Promise.resolve(checks < 3);
-      },
+/** What `look` finds as another process of the host, one no gate started. */
+async function asAnother<T>(look: () => Promise<T>): Promise<T> {
+  const { pid } = process;
+  const pretended = vi.spyOn(process, 'pid', 'get').mockReturnValue(pid + 1);
+  vi.stubEnv('FIREFORGE_ACTIVE_GATE_PID', '');
+  try {
+    return await look();
+  } finally {
+    pretended.mockRestore();
+    vi.unstubAllEnvs();
+  }
+}
+
+const HEAD = { commit: 'a'.repeat(40) } as unknown as Head;
+
+describe('waitForHostCapacity', () => {
+  it('waits until a landing gate finishes when yieldToGate is true, and for none without it', async () => {
+    const gating = await clone('main', { yieldToGate: true });
+    const testing = await clone('other', { yieldToGate: true });
+    const wait = (): Promise<void> =>
+      asAnother(() => waitForHostCapacity(testing, { label: 'test run', pollMs: 15 }));
+    let waiting: Promise<void> | undefined;
+    await withGateTurn(gating, HEAD, [VERIFIED_REF], { env: {} }, async () => {
+      let through = false;
+      waiting = wait().then(() => {
+        through = true;
+      });
+      await waitUntil(() => lines.length > 0, 'the wait to say what it waits for');
+      expect(through).toBe(false);
     });
-    expect(checks).toBe(3);
+    await waiting;
     expect(lines.join('')).toContain('waiting for an active landing gate');
     expect(lines.join('')).not.toContain('load average');
-  });
-
-  it('throws lock-timeout when yieldToGate wait expires while a gate remains active', async () => {
-    const project = await projectWithHostConfig({ yieldToGate: true });
-    let caught: FireForgeError | undefined;
-    try {
-      await waitForHostCapacity(project, {
-        label: 'feedback gate',
-        waitMs: 40,
-        pollMs: 15,
-        activeGate: () => Promise.resolve(true),
-      });
-    } catch (error: unknown) {
-      caught = error as FireForgeError;
-    }
-    expect(caught?.code).toBe('lock-timeout');
-    expect(caught?.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+    lines = [];
+    await clone('other', {});
+    await withGateTurn(gating, HEAD, [VERIFIED_REF], { env: {} }, wait);
+    expect(lines).toEqual([]);
   });
 
   it('waits for host load to drop below maxLoadFactor * cpus, then proceeds', async () => {
@@ -133,63 +134,45 @@ describe('waitForHostCapacity', () => {
     expect(lines.join('')).toContain(
       'load average 24.0 stayed above 1x 8 CPUs after 60s; proceeding with test run'
     );
+    expect(lines.join('')).not.toContain('cleared');
   });
 });
 
 describe('waitForRunningTests', () => {
-  const running = { pid: 4711, command: 'test', workspace: 'w2', checkout: '/work/other' };
+  /** A test run that works from a copy of a workspace, until it is released. */
+  const testRun = ({ host }: Project): ReturnType<typeof acquireLock> =>
+    mkdir(join(host.copies, '1'), { recursive: true }).then(() =>
+      acquireLock(join(host.locks, 'copy-1'), {
+        groups: false,
+        info: { checkout: '/work/other', command: 'test', workspace: 'w2' },
+      })
+    );
 
   it('lets the tests at work finish, names them, and then goes ahead', async () => {
     const project = await projectWithHostConfig({ yieldToGate: true });
-    let reads = 0;
-    await waitForRunningTests(project, {
-      pollMs: 10,
-      tests: () => Promise.resolve((reads += 1) < 3 ? [running] : []),
-    });
-    expect(reads).toBe(3);
-    expect(lines.join('')).toContain('test from /work/other in w2 (PID 4711)');
+    const run = await testRun(project);
+    const waiting = asAnother(() => waitForRunningTests(project, { pollMs: 10 }));
+    await waitUntil(() => lines.length > 0, 'the wait to name the tests');
+    await run.release();
+    await waiting;
+    expect(lines.join('')).toContain(`test from /work/other in w2 (copy) (PID ${process.pid})`);
+    expect(lines.join('')).toContain('The tests at work have finished');
   });
 
   it('goes ahead beside tests that outlast the wait, and never waits without yieldToGate', async () => {
-    const tests = (): Promise<(typeof running)[]> => Promise.resolve([running]);
-    const yielding = await projectWithHostConfig({ yieldToGate: true });
-    await waitForRunningTests(yielding, { waitMs: 30, pollMs: 10, tests });
+    const project = await projectWithHostConfig({ yieldToGate: true });
+    const run = await testRun(project);
+    const wait = (): Promise<void> =>
+      asAnother(() => waitForRunningTests(project, { waitMs: 30, pollMs: 10 }));
+    await wait();
     expect(lines.join('')).toContain('going ahead beside tests still at work');
-    const plain = await projectWithHostConfig({});
-    let asked = false;
-    await waitForRunningTests(plain, {
-      tests: () => {
-        asked = true;
-        return tests();
-      },
-    });
-    expect(asked).toBe(false);
+    lines = [];
+    await projectWithHostConfig({});
+    await wait();
+    expect(lines).toEqual([]);
+    await run.release();
   });
 });
-
-/** The project as a clone with its own git directory holds it, on the same host. */
-async function clone(name: string, hostConfig: Record<string, unknown>): Promise<Project> {
-  return {
-    ...(await projectWithHostConfig(hostConfig)),
-    root: join(dir(), name),
-    checkout: { commonDir: join(dir(), name, 'git') },
-  } as unknown as Project;
-}
-
-/** What `look` finds as another process of the host, one no gate started. */
-async function asAnother<T>(look: () => Promise<T>): Promise<T> {
-  const { pid } = process;
-  const pretended = vi.spyOn(process, 'pid', 'get').mockReturnValue(pid + 1);
-  vi.stubEnv('FIREFORGE_ACTIVE_GATE_PID', '');
-  try {
-    return await look();
-  } finally {
-    pretended.mockRestore();
-    vi.unstubAllEnvs();
-  }
-}
-
-const HEAD = { commit: 'a'.repeat(40) } as unknown as Head;
 
 describe('landingAtWork', () => {
   /** What `from` sees while this process gates in the clone `main`, holding the turns of `refs`. */
@@ -247,7 +230,7 @@ describe('landingAtWork', () => {
 
   it('counts a gate only once it has every turn it takes', async () => {
     const waiting = await clone('main', { yieldToGate: true });
-    const looking = await clone('other', { yieldToGate: true });
+    const elsewhere = await clone('other', { yieldToGate: true });
     await withGateTurn(waiting, HEAD, [DEEP_REF], { env: {} }, async () => {
       const second = withGateTurn(
         waiting,
@@ -258,7 +241,8 @@ describe('landingAtWork', () => {
       );
       const ended = expect(second).rejects.toMatchObject({ code: 'lock-timeout' });
       await sleep(150);
-      expect(await asAnother(() => landingAtWork(looking))).toBe(false);
+      expect(await asAnother(() => landingAtWork(elsewhere))).toBe(false);
+      expect(await asAnother(() => landingAtWork(waiting))).toBe(false);
       await ended;
     });
   });
@@ -275,8 +259,8 @@ describe('a wait for a landing gate', () => {
     await withGateTurn(gating, HEAD, [VERIFIED_REF], { env: {} }, () =>
       asAnother(() =>
         expect(
-          waitForHostCapacity(testing, { label: 'test run', waitMs: 120, pollMs: 10, repeatMs: 40 })
-        ).rejects.toMatchObject({ code: 'lock-timeout' })
+          waitForHostCapacity(testing, { label: 'test run', waitMs: 600, pollMs: 10, repeatMs: 40 })
+        ).rejects.toMatchObject({ code: 'lock-timeout', exitCode: ExitCode.LOCK_TIMEOUT })
       )
     );
     const said = lines.filter((line) => line.includes('waiting for an active landing gate'));

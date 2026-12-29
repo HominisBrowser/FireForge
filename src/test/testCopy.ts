@@ -17,6 +17,7 @@
 import { availableParallelism } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative } from 'node:path';
 
+import { forgetBuild, registerHelpers } from '../engine/appRecords.js';
 import { readHostConfig } from '../engine/hostLocks.js';
 import { installTestSymlinks } from '../engine/installManifests.js';
 import { OBJDIR_NAME, type Workspace, workspaceAt } from '../engine/workspace.js';
@@ -30,8 +31,10 @@ import {
   listDir,
   move,
   pathInfo,
+  pathSpellings,
   readTextIfExists,
   realPath,
+  realPathIfExists,
   remove,
   removeAbandoned,
   sameVolume,
@@ -128,9 +131,6 @@ export function expectedMs(
 /**
  * Why the tests of a plan can only run in the workspace itself, as the end of
  * a sentence; undefined when they can run from a copy.
- *
- * @param workspace - The workspace
- * @param plan - The tests
  */
 export async function copyRefusal(
   workspace: Workspace,
@@ -155,7 +155,7 @@ export async function copyRefusal(
     return 'their artifacts go to a folder inside the engine';
   }
   const homes = [workspace.engineDir, workspace.stateDir];
-  const spellings = [...homes, ...(await Promise.all(homes.map(realOr)))];
+  const spellings = (await Promise.all(homes.map(pathSpellings))).flat();
   // Where the command was run from says nothing about what it reads.
   const environment = { ...process.env, PWD: undefined, OLDPWD: undefined };
   const said = [
@@ -170,13 +170,13 @@ export async function copyRefusal(
     : undefined;
 }
 
-const realOr = (path: string): Promise<string> => realPath(path).catch(() => path);
-
 const lockOf = (host: HostPaths, number: string | number): string =>
   join(host.locks, `copy-${number}`);
 
 /** Takes a copy away, under another name first: a half-removed one is no copy to anybody. */
 async function discard(dir: string): Promise<void> {
+  // Records go by the path, so before the copy moves.
+  await forgetBuild(join(dir, 'engine', OBJDIR_NAME, 'dist'));
   const gone = tempPathFor(dir);
   await move(dir, gone);
   await remove(gone);
@@ -220,8 +220,6 @@ async function clearLeftover(dir: string): Promise<void> {
 /**
  * Removes the copies of killed commands, with what still runs from them. A
  * copy whose lock is held stays as it is.
- *
- * @param host - The host locations
  */
 export async function clearDeadCopies(host: HostPaths): Promise<void> {
   for (const { name: number } of await listDir(host.copies)) {
@@ -447,7 +445,11 @@ async function fillCopy(
   if (!bundle.endsWith('.app')) throw new Error('the build holds no application bundle');
 
   const search = await readSearchPath(environment);
-  const folders = harnessFolders(workspace.engineDir, await realOr(engineDir), search.text);
+  const folders = harnessFolders(
+    workspace.engineDir,
+    await realPathIfExists(engineDir),
+    search.text
+  );
   const tests = [...new Set([...mochitests, ...xpcshell].map((path) => posix.dirname(path)))];
   if (tests.includes('.')) throw new Error('a test lies at the top of the engine');
   const wanted = outermost([...folders, ...tests]);
@@ -480,13 +482,12 @@ async function fillCopy(
   if (await exists(join(environments, machPackages))) {
     await cloneTree(join(environments, machPackages), join(ownEnvironments, machPackages));
   }
-  await linkFlatFolder(objDir, copied.objDir, bundle);
   await renamePlaces(
     [
       [engineDir, copied.engineDir],
-      [await realOr(engineDir), copied.engineDir],
+      [await realPathIfExists(engineDir), copied.engineDir],
       [environments, ownEnvironments],
-      [await realOr(environments), ownEnvironments],
+      [await realPathIfExists(environments), ownEnvironments],
     ],
     [
       join(copied.engineDir, 'mozconfig'),
@@ -496,6 +497,8 @@ async function fillCopy(
       join(ownEnvironments, 'common', search.packages, 'mach.pth'),
     ]
   );
+  await linkFlatFolder(objDir, copied.objDir, bundle);
+  await registerHelpers(join(copied.objDir, 'dist'));
 }
 
 /** The search path of the harness's Python environment, and where its packages lie below it. */
@@ -586,7 +589,11 @@ async function leadsNowhere(path: string): Promise<boolean> {
   );
 }
 
-/** `dist/bin`: the application as one flat folder, by links into the copy's own bundle. */
+/**
+ * `dist/bin`: the application as one flat folder, by links into the copy's own
+ * bundle. A helper bundle is a folder of its own, as in the build: macOS
+ * registers no bundle that is a link.
+ */
 async function linkFlatFolder(objDir: string, copiedObjDir: string, bundle: string): Promise<void> {
   const contents = join(copiedObjDir, bundle, 'Contents');
   const place = new Map<string, string>();
@@ -596,8 +603,9 @@ async function linkFlatFolder(objDir: string, copiedObjDir: string, bundle: stri
   for (const { name } of await listDir(join(objDir, 'dist/bin'))) {
     const part = place.get(name);
     if (part === undefined || name === 'components') continue;
-    const target = join('..', basename(bundle), 'Contents', part, name);
-    await createSymlink(target, join(copiedObjDir, 'dist/bin', name));
+    const flat = join(copiedObjDir, 'dist/bin', name);
+    if (name.endsWith('.app')) await cloneTree(join(contents, part, name), flat);
+    else await createSymlink(join('..', basename(bundle), 'Contents', part, name), flat);
   }
 }
 

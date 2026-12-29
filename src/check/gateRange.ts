@@ -58,8 +58,13 @@ const JSON_LOCKS = new Set(['package-lock.json', 'npm-shrinkwrap.json']);
 /** Lock files of formats not read here. */
 const OTHER_LOCKS = new Set(['pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']);
 
-/** `fireforge.json` as a revision holds it: the pin, and everything but `gate.controls`. */
-function splitConfig(bytes: Buffer | undefined): { rest: unknown; pin: unknown } | undefined {
+/**
+ * `fireforge.json` as a revision holds it: the pin, `gate.controls`, and everything but these
+ * controls. An absent `gate` is an empty one. Undefined when it cannot be read.
+ */
+export function splitConfig(
+  bytes: Buffer | undefined
+): { rest: unknown; pin: unknown; controls: unknown } | undefined {
   if (bytes === undefined) return undefined;
   let document;
   try {
@@ -68,12 +73,13 @@ function splitConfig(bytes: Buffer | undefined): { rest: unknown; pin: unknown }
     return undefined;
   }
   if (!isRecord(document)) return undefined;
-  const { gate, ...others } = document;
-  const gateRest = isRecord(gate) ? { ...gate } : gate;
-  if (isRecord(gateRest)) delete gateRest['controls'];
+  const { gate = {}, ...others } = document;
+  // A `gate` that is no object differs from every one that is.
+  const { controls, ...gateRest } = isRecord(gate) ? gate : { malformed: gate, controls: null };
   const source = document['source'];
   return {
     rest: { ...others, gate: gateRest },
+    controls,
     pin: {
       firefox: document['firefox'],
       commit: isRecord(source) ? source['pristineCommit'] : undefined,
@@ -84,7 +90,8 @@ function splitConfig(bytes: Buffer | undefined): { rest: unknown; pin: unknown }
 /**
  * What a package file says about one package, as a value that differs
  * exactly when that differs: the versions a `package.json` asks for, the
- * entries an npm lock file resolves it to. A file that does not parse, and a
+ * entries an npm lock file resolves it to. It is null when the file is absent
+ * or does not name the package. A file that does not parse, and a
  * lock file of another format that names the package, is its own content.
  */
 function pinnedBy(file: string, bytes: Buffer | undefined, name: string): unknown {
@@ -99,21 +106,21 @@ function pinnedBy(file: string, bytes: Buffer | undefined, name: string): unknow
   }
   if (!isRecord(document)) return null;
   if (!JSON_LOCKS.has(base)) {
-    return DEPENDENCY_KEYS.map((key) => {
+    const asked = DEPENDENCY_KEYS.map((key) => {
       const map = document[key];
       return isRecord(map) ? (map[name] ?? null) : null;
     });
+    return asked.every((version) => version === null) ? null : asked;
   }
   const packages = document['packages'];
-  const legacy = document['dependencies'];
-  return {
-    packages: isRecord(packages)
-      ? Object.entries(packages).filter(
-          ([key]) => key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`)
-        )
-      : [],
-    legacy: isRecord(legacy) ? (legacy[name] ?? null) : null,
-  };
+  const dependencies = document['dependencies'];
+  const resolved = isRecord(packages)
+    ? Object.entries(packages).filter(
+        ([key]) => key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`)
+      )
+    : [];
+  const legacy = isRecord(dependencies) ? (dependencies[name] ?? null) : null;
+  return resolved.length === 0 && legacy === null ? null : { resolved, legacy };
 }
 
 /** Whether a changed path is a file that can pin a package. */

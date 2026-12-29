@@ -8,9 +8,9 @@
 import { join, posix } from 'node:path';
 
 import type { FireForgeConfig } from '../config/schema/index.js';
+import { plainPath, text } from '../config/schema/sections.js';
 import { type ErrorDetails, ExitCode, FireForgeError } from '../kernel/errors.js';
-import { readTextIfExists } from '../kernel/fs.js';
-import { isRecord, parseJson } from '../kernel/json.js';
+import { readJsonIfExists } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { foldCase } from '../kernel/text.js';
 import type { ProjectPaths } from '../project/project.js';
@@ -42,23 +42,18 @@ const NAME = s.string({
   pattern: TAG,
   format: 'a custom element name such as moz-my-widget',
 });
-const RELATIVE_PATH = s.string({
-  pattern: /^(?!\/)(?![A-Za-z]:)(?!.*\.\.)[^\0\\]+$/,
-  format: 'a relative path without ".." or backslashes',
-});
-const NON_EMPTY = s.string({ pattern: /\S/, format: 'a non-empty string' });
 
 const overrideSchema = s.object({
   type: s.enum(['css-only', 'full']).describe('css-only deploys only stylesheets'),
   description: s.string(),
-  basePath: RELATIVE_PATH.describe('Engine directory the stock component lives in'),
+  basePath: plainPath.describe('Engine directory the stock component lives in'),
   baseVersion: s.string().describe('Firefox version the override was taken from'),
 });
 
 const customSchema = s
   .object({
     description: s.string(),
-    targetPath: RELATIVE_PATH.describe('Engine directory the component deploys into'),
+    targetPath: plainPath.describe('Engine directory the component deploys into'),
     register: s.boolean().describe('List the element in customElements.js'),
     localized: s.boolean().describe('The component uses Fluent strings'),
     kind: s
@@ -90,10 +85,10 @@ const customSchema = s
 
 const exceptionSchema = s
   .object({
-    component: NON_EMPTY,
-    check: NON_EMPTY,
-    reason: NON_EMPTY.describe('The review record'),
-    tag: NON_EMPTY.describe('Only findings about this element tag').optional(),
+    component: text,
+    check: text,
+    reason: text.describe('The review record'),
+    tag: text.describe('Only findings about this element tag').optional(),
     file: s
       .string({ pattern: /^(?!\.\.?$)[^/\\]+$/, format: 'a file name of the component' })
       .describe('Only findings in this module of the component')
@@ -112,11 +107,9 @@ const furnaceSchema = s
     stock: s.array(NAME).describe('Stock components the project composes').default([]),
     overrides: s.record(overrideSchema, { key: NAME }).default({}),
     custom: s.record(customSchema, { key: NAME }).default({}),
-    ftlBasePath: RELATIVE_PATH.describe(
-      'Engine directory localized components deploy into'
-    ).optional(),
+    ftlBasePath: plainPath.describe('Engine directory localized components deploy into').optional(),
     typecheckJsconfig: s
-      .union(RELATIVE_PATH, s.array(RELATIVE_PATH, { min: 1 }))
+      .union(plainPath, s.array(plainPath, { min: 1 }))
       .describe('jsconfig files whose chrome-module paths Furnace maintains')
       .optional(),
     typecheckTagMap: s
@@ -203,10 +196,6 @@ function composesCycle(custom: FurnaceConfig['custom']): string[] | undefined {
 
 /**
  * A failure of component management (exit code 9).
- *
- * @param code - The stable error code
- * @param message - What went wrong
- * @param details - The hint and cause
  */
 export function furnaceError(
   code: string,
@@ -226,32 +215,27 @@ const invalid = (path: string): ErrorDetails & { code: string; source: string } 
 /**
  * The configuration of a document, validated.
  *
- * @param document - The raw document
- * @param source - The file, for messages
  * @throws `furnace-config-invalid` (exit code 2), naming every key at fault
  */
 export function parseFurnaceConfig(document: unknown, source: string): FurnaceConfig {
   return furnaceSchema.parse(document, invalid(source));
 }
 
+/** {@link loadFurnaceConfig}, or undefined for a project without the file. */
+export async function loadFurnaceConfigIfExists(
+  project: FurnaceProject
+): Promise<FurnaceConfig | undefined> {
+  const path = project.paths.furnace;
+  return readJsonIfExists(path, furnaceSchema, invalid(path));
+}
+
 /**
  * Loads `furnace.json`; a project without one has no components.
  *
- * @param project - The project
- * @throws `furnace-config-invalid` (exit code 2) for a file that does not parse or validate
+ * @throws `json-invalid` or `furnace-config-invalid` (exit code 2) for a file that does not parse or validate
  */
 export async function loadFurnaceConfig(project: FurnaceProject): Promise<FurnaceConfig> {
-  const path = project.paths.furnace;
-  const text = await readTextIfExists(path);
-  if (text === undefined) return emptyConfig();
-  const document = parseJson(text, invalid(path));
-  if (!isRecord(document)) {
-    throw new FireForgeError('furnace-config-invalid', `${path} must hold a JSON object`, {
-      exitCode: ExitCode.CONFIG_ERROR,
-      hint: 'Restore furnace.json from version control, or recreate its component entries.',
-    });
-  }
-  return parseFurnaceConfig(document, path);
+  return (await loadFurnaceConfigIfExists(project)) ?? emptyConfig();
 }
 
 /** The configuration of a project without the file. */
@@ -283,8 +267,6 @@ export function ftlDir(config: Pick<FurnaceConfig, 'ftlBasePath'>): string {
  * The engine paths of the files `furnace validate` judges for raw colours,
  * token prefixes and relative imports: each component's host module and
  * stylesheet where it deploys them.
- *
- * @param config - The configuration
  */
 export function componentHostFiles(config: FurnaceConfig): string[] {
   const hosts = (dir: string, name: string): string[] => [
@@ -300,12 +282,6 @@ export function componentHostFiles(config: FurnaceConfig): string[] {
 /** An engine path as the source of a {@link WIDGETS_JAR} line names it: relative to the manifest. */
 export function jarSource(path: string): string {
   return posix.relative(posix.dirname(WIDGETS_JAR), path);
-}
-
-/** The typing files `typecheckJsconfig` names. */
-export function jsconfigPaths(config: FurnaceConfig): string[] {
-  const value = config.typecheckJsconfig;
-  return value === undefined ? [] : typeof value === 'string' ? [value] : value;
 }
 
 /** A component of the configuration, located. */
@@ -325,8 +301,6 @@ export function components(config: FurnaceConfig): ComponentRef[] {
 /**
  * The component of that name.
  *
- * @param config - The configuration
- * @param name - The component
  * @throws `furnace-unknown-component` (exit code 8) when it is not an override or custom component
  */
 export function findComponent(config: FurnaceConfig, name: string): ComponentRef {

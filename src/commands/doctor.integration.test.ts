@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** `doctor` through the CLI: a healthy project in each mode, and broken ones with their fixes. */
-import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
@@ -11,27 +11,21 @@ import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
-import { type HostPaths, hostPaths, JOURNALS, LOCKS } from '../project/project.js';
-import { type CliResult, runCli } from '../testing/cli.js';
+import { JOURNALS, LOCKS } from '../project/project.js';
+import { gitPassesAncestorLabel } from '../source/merge.js';
+import type { CliResult } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
-import {
-  makeEngineProject,
-  makeSourceProject,
-  seedPristine,
-  useMachSandbox,
-} from '../testing/engine.js';
+import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
 import { makeFurnaceFixture } from '../testing/furnace.js';
-import { commitAll, git, GIT_PASSES_ANCESTOR_LABEL } from '../testing/git.js';
+import { useGateHost } from '../testing/gate.js';
+import { commitAll, git } from '../testing/git.js';
+import { REPO_ROOT } from '../testing/script.js';
 import { leaveHalfDone } from '../testing/source.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: { root: string }, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
+const PASSES_ANCESTOR_LABEL = await gitPassesAncestorLabel(REPO_ROOT);
 
 interface Check {
   id: string;
@@ -145,11 +139,56 @@ describe('fireforge doctor', () => {
     expect(recoveredFurnace.exitCode).toBe(ExitCode.SUCCESS);
     expect(await exists(furnaceJournal)).toBe(false);
 
+    // A journal that cannot be read does not keep the others from being undone; nothing but doctor undoes this one.
+    const other = join(project.root, '.fireforge', JOURNALS.furnaceEdit);
+    await writeFile(join(project.root, '.fireforge', 'a-broken.journal'), 'not a\njournal\n');
+    await writeFile(other, dead);
+    const rest = await cli(project, 'doctor', '--recover', '--json');
+    expect(checks(rest)['journals']).toMatchObject({
+      status: 'fail',
+      detail: expect.stringContaining('a-broken.journal is damaged at line 1') as unknown,
+    });
+    expect(await exists(other)).toBe(false);
+    await rm(join(project.root, '.fireforge', 'a-broken.journal'));
+
     await git(join(project.root, 'engine'), ['commit', '--quiet', '--allow-empty', '-m', 'moved']);
     const moved = await cli(project, 'doctor', '--json');
     expect(checks(moved)['engine']).toMatchObject({
       status: 'fail',
       fix: 'Run "fireforge download --force" to replace engine/ with the pin.',
+    });
+  });
+
+  it('calls components deployed only while the engine registers them as a deployment would', async () => {
+    await seedPristine(host());
+    const project = await makeEngineProject(dir());
+    await cli(project, 'download');
+    const component = {
+      description: '',
+      targetPath: 'toolkit/content/widgets/moz-acme-x',
+      register: true,
+      localized: false,
+    };
+    await writeTree(project.root, {
+      'furnace.json': JSON.stringify({ version: 1, custom: { 'moz-acme-x': component } }),
+      'components/custom/moz-acme-x/moz-acme-x.mjs': 'export {};\n',
+      'components/custom/moz-acme-x/moz-acme-x.css': ':host {}\n',
+    });
+    const components = async (): Promise<Check | undefined> =>
+      checks(await cli(project, 'doctor', '--json'))['components'];
+    expect((await cli(project, 'furnace', 'apply')).exitCode).toBe(ExitCode.SUCCESS);
+    expect(await components()).toMatchObject({ status: 'ok' });
+
+    // Every line is there, and a deployment would still move one.
+    const jar = join(project.root, 'engine/toolkit/content/jar.mn');
+    const rows = (await readFile(jar, 'utf8')).split('\n');
+    const css = rows.findIndex((row) => row.includes('moz-acme-x.css'));
+    const [moved = ''] = rows.splice(css, 1);
+    rows.splice(rows.findIndex((row) => row.includes('moz-acme-x.mjs')) + 1, 0, moved);
+    await writeFile(jar, rows.join('\n'));
+    expect(await components()).toMatchObject({
+      status: 'warn',
+      detail: 'The engine does not register the components as a deployment would',
     });
   });
 
@@ -357,11 +396,20 @@ describe('fireforge doctor', () => {
         /^fail +Toolchain release: notary +notary, which toolchain "release" requires, was not found at tools\/notary$/m
       );
       expect(required.stderr).toContain('1 check(s) failed: toolchain:release/notary.');
+
+      // A tool that cannot be looked for is a row of the report, not the end of it.
+      await rm(join(project.root, 'tools'), { recursive: true });
+      await symlink('tools', join(project.root, 'tools'));
+      const unreadable = await cli(project, 'doctor', '--json');
+      expect(checks(unreadable)['toolchain:release/notary']).toMatchObject({
+        status: 'fail',
+        detail: expect.stringContaining('ELOOP') as unknown,
+      });
     }
   );
 
   // A git without the ancestor label is itself a finding, so no project is healthy on it.
-  it.skipIf(!GIT_PASSES_ANCESTOR_LABEL)(
+  it.skipIf(!PASSES_ANCESTOR_LABEL)(
     'checks a source-mode project: the pin, the merge driver, the pool and the records',
     async () => {
       const project = await makeSourceProject(dir(), {

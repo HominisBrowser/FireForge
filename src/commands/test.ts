@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { join, resolve } from 'node:path';
-
 import {
   type Affected,
   affectedJson,
@@ -8,6 +6,7 @@ import {
   renderAffected,
   topAffectedReasons,
 } from '../check/affected.js';
+import { rememberCheckout } from '../check/checkoutHeld.js';
 import { requireConsumed, requireUnmoved } from '../check/gateHead.js';
 import { waitForHostCapacity } from '../check/hostBackpressure.js';
 import { arg, defineCommand, lockWaitMs, opt, usageError } from '../cli/command.js';
@@ -16,11 +15,10 @@ import { withHostAwake } from '../engine/hostLocks.js';
 import type { Workspace } from '../engine/workspace.js';
 import { captureWorktree } from '../git/capture.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { pathInfo, readTextIfExists } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import { checkoutEngine, checkoutLacks, mutationRoots } from '../mode/changes.js';
 import { describeForeign, foreignFiles } from '../mode/foreign.js';
-import { deployComponents, withWorkspace } from '../mode/workspace.js';
+import { withWorkspace } from '../mode/workspace.js';
 import { engineRelative, loadProject, type Project } from '../project/project.js';
 import { runControl, runHeld } from '../test/control.js';
 import { preflightControl } from '../test/controlDiff.js';
@@ -35,6 +33,8 @@ import {
 } from '../test/gtest.js';
 import { requireThrottle, resolveProfileFiles } from '../test/options.js';
 import {
+  checkBrowsers,
+  checkMachArgument,
   envAssignments,
   planTests,
   refuseMissingPaths,
@@ -43,6 +43,7 @@ import {
 } from '../test/plan.js';
 import { describeLostPref, type LostPref, lostPrefs } from '../test/prefPins.js';
 import { type RunOptions, runTests } from '../test/run.js';
+import { readUnstartedList } from '../test/runDirectory.js';
 import { clearDeadCopies } from '../test/testCopy.js';
 import {
   controlReport,
@@ -64,7 +65,8 @@ function idleReport(
   found: Affected | undefined,
   listing: boolean,
   requested: readonly string[],
-  explicit: readonly string[]
+  explicit: readonly string[],
+  extra: VerdictFields
 ): TestReport | undefined {
   if (found === undefined || !(listing || requested.length === 0)) return undefined;
   const fields = { note: listing ? 'list' : 'nothing-affected' };
@@ -73,7 +75,7 @@ function idleReport(
     lines: [],
     document: { verdict: 'pass', pass: true, tests: listed, ...fields },
     pass: true,
-    fields,
+    fields: { ...fields, ...extra },
   };
 }
 
@@ -84,7 +86,7 @@ function idleReport(
  */
 function withoutResults(report: TestReport, path: string, error: Error): TestReport {
   const said = `The results document could not be written to ${path}: ${error.message}`;
-  const fields = { ...report.fields, results: undefined };
+  const fields = { reason: undefined, ...report.fields, results: undefined };
   if (report.failure !== undefined) {
     warn(said);
     return { ...report, fields };
@@ -115,30 +117,6 @@ interface PlanOptions {
   env: readonly string[];
   coverage: string | undefined;
   throttle: boolean;
-}
-
-/** Reads non-empty test paths from a previous run's `unstarted.txt` file or run directory. */
-async function readUnstartedPaths(cwd: string, target: string): Promise<string[]> {
-  const resolved = resolve(cwd, target);
-  const stat = await pathInfo(resolved);
-  const file = stat?.kind === 'directory' ? join(resolved, 'unstarted.txt') : resolved;
-  const text = await readTextIfExists(file);
-  if (text === undefined) {
-    throw new FireForgeError('invalid-argument', `No unstarted test list found at ${file}.`, {
-      exitCode: ExitCode.INVALID_ARGUMENT,
-      hint: 'Pass the unstarted.txt path or run directory printed by a previous incomplete run.',
-    });
-  }
-  const paths = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#'));
-  if (paths.length === 0) {
-    throw new FireForgeError('invalid-argument', `${file} lists no unstarted test files.`, {
-      exitCode: ExitCode.INVALID_ARGUMENT,
-    });
-  }
-  return paths;
 }
 
 /** What `planTests` is asked for. */
@@ -345,7 +323,6 @@ async function executeInWorkspace(
   release: (() => Promise<boolean>) | undefined
 ): Promise<TestReport> {
   const { project, paths, gtest, opts } = params;
-  await deployComponents(workspace, { waitMs: params.run.waitMs });
   const { run, extra, against } = await lookAtEngine(workspace, params);
   /** `extra` for a run that tested `tree`: what was written while it built is in it. */
   const extraOf = async (tree = run.knownEngineTree): Promise<typeof extra> =>
@@ -455,12 +432,8 @@ function validateTestArgs(
     gtest: readonly string[];
     affected: boolean;
     unstarted: string | undefined;
-    repeat: number;
   }
 ): void {
-  if (opts.checkOnly && opts.repeat !== 1) {
-    throw usageError('--check-only cannot be combined with --repeat');
-  }
   if (
     opts.control !== undefined &&
     !opts.checkOnly &&
@@ -478,6 +451,21 @@ function validateTestArgs(
   ) {
     throw usageError('One of <paths>, --affected, --unstarted, --gtest is required');
   }
+}
+
+/** Refuses what no harness would take as given, before the wait for a workspace. */
+function refuseOptions(opts: PlanOptions, gtest: WorkspaceExecutionParams['gtest']): void {
+  if (gtest !== undefined) {
+    planGtest(gtest);
+    return;
+  }
+  opts.machArg.forEach(checkMachArgument);
+  checkBrowsers({
+    headed: opts.headed,
+    ...(opts.browsers === undefined ? {} : { browsers: opts.browsers }),
+    ...(opts.coverage === undefined ? {} : { coverageDir: opts.coverage }),
+  });
+  if (opts.throttle) requireThrottle();
 }
 
 /** Preflights a `--control` diff before leasing a workspace, returning checked and skipped target paths. */
@@ -521,7 +509,11 @@ async function preflightControlOption(
 }
 
 /** Builds the dry-run report for `fireforge test --control <diff> --check-only`. */
-function checkOnlyReport(targets: readonly string[], skipped: readonly string[]): TestReport {
+function checkOnlyReport(
+  targets: readonly string[],
+  skipped: readonly string[],
+  extra: VerdictFields
+): TestReport {
   const checked = targets.filter((target) => !skipped.includes(target));
   const lines = [
     checked.length > 0
@@ -534,7 +526,6 @@ function checkOnlyReport(targets: readonly string[], skipped: readonly string[])
   return {
     lines,
     document: {
-      schemaVersion: 1,
       verdict: 'pass',
       pass: true,
       checkOnly: true,
@@ -542,7 +533,7 @@ function checkOnlyReport(targets: readonly string[], skipped: readonly string[])
       ...(skipped.length > 0 ? { skipped: [...skipped] } : {}),
     },
     pass: true,
-    fields: { note: 'check-only' },
+    fields: { note: 'check-only', ...extra },
   };
 }
 
@@ -660,6 +651,7 @@ export const test = defineCommand({
       ['checkOnly', 'shard'],
       ['checkOnly', 'standalone'],
       ['checkOnly', 'browsers'],
+      ['checkOnly', 'repeat'],
       ['checkOnly', 'shuffle'],
       ['checkOnly', 'coverage'],
       ['checkOnly', 'overlay'],
@@ -713,6 +705,7 @@ export const test = defineCommand({
     validateTestArgs(paths, opts);
     try {
       const project = await loadProject(ctx.cwd, ctx.env);
+      const requireSameCheckout = await rememberCheckout(project, [opts.control]);
       const normalizedPaths = engineRelative(project, paths);
       // What the change affects, found from the repository alone, before any wait for a workspace.
       if (opts.affected) {
@@ -725,8 +718,9 @@ export const test = defineCommand({
         enforceAffectedLimit(found, opts.max, opts.list);
       }
       const unstartedPaths =
-        opts.unstarted === undefined ? [] : await readUnstartedPaths(ctx.cwd, opts.unstarted);
+        opts.unstarted === undefined ? [] : await readUnstartedList(opts.unstarted);
       const requested = [...normalizedPaths, ...affectedPaths(found), ...unstartedPaths];
+      const env = envAssignments(opts.env);
       const gtest =
         opts.gtest.length === 0
           ? undefined
@@ -734,11 +728,9 @@ export const test = defineCommand({
               filters: opts.gtest,
               repeat: opts.repeat,
               machArgs: opts.machArg,
-              env: envAssignments(opts.env),
+              env,
             };
-      // A filter googletest would not read as given is refused before the wait for a workspace.
-      if (gtest !== undefined) planGtest(gtest);
-      if (opts.throttle) requireThrottle();
+      refuseOptions(opts, gtest);
       const profileFiles = await resolveProfileFiles(project.root, ctx.cwd, opts.profileFile);
       // A control that cannot run is refused before the wait for a workspace.
       const preflighted =
@@ -756,10 +748,10 @@ export const test = defineCommand({
         await refuseMissingPaths(requested, (named) => checkoutLacks(project, named));
       }
       if (opts.checkOnly) {
-        report = checkOnlyReport(preflighted?.targets ?? [], preflighted?.skipped ?? []);
+        report = checkOnlyReport(preflighted?.targets ?? [], preflighted?.skipped ?? [], extra);
       } else {
         // A listing, or a change that affects no test file: nothing to run, so no workspace.
-        const idle = idleReport(found, opts.list, requested, normalizedPaths);
+        const idle = idleReport(found, opts.list, requested, normalizedPaths, extra);
         // Held from before the lease, so preparing the workspace is covered too.
         report =
           idle ??
@@ -775,6 +767,8 @@ export const test = defineCommand({
                 workspace: opts.workspace,
                 waitMs,
                 giveBack: true,
+                deploy: true,
+                before: requireSameCheckout,
               },
               (workspace, release) =>
                 executeInWorkspace(

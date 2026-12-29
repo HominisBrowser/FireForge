@@ -4,13 +4,12 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { git as testGit, initRepo } from '../testing/git.js';
+import { git as testGit, gitBytes as testGitBytes, initRepo } from '../testing/git.js';
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
-import { resolveRevision } from './repo.js';
 import {
   checkAttributes,
   cleanWorktree,
-  flaggedFiles,
+  flaggedEntries,
   listFiles,
   reset,
   status,
@@ -74,7 +73,7 @@ describe('status', () => {
 
   it('names the files whose edits it does not see, in the index it is given', async () => {
     const repo = await changedRepo();
-    expect(await flaggedFiles(repo)).toEqual([]);
+    expect(await flaggedEntries(repo)).toEqual([]);
     await writeTree(repo, { 'für uns.txt': 'one\n' });
     await testGit(repo, ['add', 'für uns.txt']);
     const plain = join(repo, '.git', 'plain-index');
@@ -82,8 +81,21 @@ describe('status', () => {
     await testGit(repo, ['update-index', '--assume-unchanged', 'für uns.txt']);
     await testGit(repo, ['update-index', '--skip-worktree', 'tracked.txt']);
     expect((await status(repo)).map((entry) => entry.path)).not.toContain('tracked.txt');
-    expect(await flaggedFiles(repo)).toEqual(['für uns.txt', 'tracked.txt']);
-    expect(await flaggedFiles(repo, plain)).toEqual([]);
+    expect(await flaggedEntries(repo)).toEqual([
+      { path: 'für uns.txt', skipped: false },
+      { path: 'tracked.txt', skipped: true },
+    ]);
+    expect(await flaggedEntries(repo, plain)).toEqual([]);
+  });
+
+  it('refuses a flagged file whose name is not UTF-8', async () => {
+    const repo = await changedRepo();
+    const blob = (await testGit(repo, ['rev-parse', 'HEAD:tracked.txt'])).trim();
+    const name = Buffer.from('caf\xe9.txt\0', 'latin1');
+    const entry = Buffer.concat([Buffer.from(`100644 ${blob}\t`), name]);
+    await testGitBytes(repo, ['update-index', '-z', '--index-info'], entry);
+    await testGitBytes(repo, ['update-index', '--skip-worktree', '-z', '--stdin'], name);
+    await expect(flaggedEntries(repo)).rejects.toMatchObject({ code: 'git-path-encoding' });
   });
 
   it('answers what attributes a path has', async () => {
@@ -110,7 +122,6 @@ describe('putting a working tree back', () => {
     expect(await readFile(join(repo, 'tracked.txt'), 'utf8')).toBe('one\n');
     const tree = await readTree(repo);
     expect(tree['gone.txt']).toBe('bye\n');
-    expect(await resolveRevision(repo, 'HEAD')).toBeDefined();
   });
 });
 
@@ -124,7 +135,9 @@ describe('the ignore file a person keeps for every repository', () => {
     await writeTree(home, {
       // Git reads a backslash in a configuration value as an escape, so the path is written with slashes.
       gitconfig: `[core]\n\texcludesFile = ${named.replaceAll('\\', '/')}\n`,
+      nothing: '[core]\n\texcludesFile =\n',
       'xdg/git/ignore': '*.default\n',
+      '.config/git/ignore': '*.default\n',
     });
 
     const none = { HOME: home, XDG_CONFIG_HOME: join(home, 'empty') };
@@ -133,6 +146,10 @@ describe('the ignore file a person keeps for every repository', () => {
     expect(await userExcludesFile(repo, byDefault)).toBe(join(home, 'xdg', 'git', 'ignore'));
     const configured = { ...none, GIT_CONFIG_GLOBAL: join(home, 'gitconfig') };
     expect(await userExcludesFile(repo, configured)).toBe(named);
+    const emptyXdg = { HOME: home, XDG_CONFIG_HOME: '' };
+    expect(await userExcludesFile(repo, emptyXdg)).toBe(join(home, '.config', 'git', 'ignore'));
+    const switchedOff = { ...byDefault, GIT_CONFIG_GLOBAL: join(home, 'nothing') };
+    expect(await userExcludesFile(repo, switchedOff)).toBeUndefined();
   });
 
   it('is read by status only when it is passed', async () => {

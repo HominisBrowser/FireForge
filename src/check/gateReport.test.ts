@@ -481,6 +481,17 @@ describe('what a gate left out', () => {
     });
   });
 
+  it('names a directory the scenes were compared with in full, and a commit by its start', () => {
+    const counts = { before: 1, after: 1, same: 1, changed: 0, resized: 0, added: 0, removed: 0 };
+    const none = { ...counts, renamed: 0, small: 0, volatile: 0 };
+    const said = (baseline: string): string =>
+      renderGate(
+        report(entry('lane:b', { scenes: { baseline, differing: 0, counts: none } }))
+      ).join('\n');
+    expect(said('/Users/someone/captures')).toContain('0 of 1 differ from /Users/someone/captures');
+    expect(said('c'.repeat(40))).toMatch(/differ from c{12}$/m);
+  });
+
   it('names the first three IDs of a list that grows with the declaration, then counts the rest', () => {
     const lanes = ['a', 'b', 'c', 'd'].map((id) => `lane:${id}`);
     const long = {
@@ -576,6 +587,23 @@ describe('the time of a gate against its budget', () => {
     durationMs,
   });
   const note = (lines: string[]): string[] => lines.filter((line) => line.includes('budget'));
+
+  it('names no entry that ran nothing among the longest', () => {
+    const carried = {
+      tree: 'b'.repeat(40),
+      at: '2026-01-01T00:00:00.000Z',
+      source: 'local' as const,
+    };
+    const long: GateReport = {
+      ...report(
+        entry('build', { durationMs: 1_300_000 }),
+        entry('lane:a', { status: 'skipped', durationMs: 0 }),
+        entry('control:x', { carried, durationMs: 0 })
+      ),
+      durationMs: 1_300_000,
+    };
+    expect(note(renderGate(long, 20))[0]).toContain('the longest entries: build (21m 40s).');
+  });
 
   it('carries the total on the verdict line of a project with a budget, and says when a full run took longer', () => {
     expect(gateVerdict(took(1_300_000), undefined, 20)).toMatchObject({ 'duration-ms': 1_300_000 });

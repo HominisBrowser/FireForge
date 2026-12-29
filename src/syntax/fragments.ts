@@ -14,8 +14,6 @@ const END = /^\s*\/\*\s*@fireforge-end-include\s+([\w./-]+)\s*\*\/\s*$/;
 
 /**
  * The fragment a line includes, or undefined when it is no include directive.
- *
- * @param line - One line of a stylesheet
  */
 export function fragmentInclude(line: string): string | undefined {
   return INCLUDE.exec(line)?.[1];
@@ -23,8 +21,6 @@ export function fragmentInclude(line: string): string | undefined {
 
 /**
  * The end marker of a fragment.
- *
- * @param name - The fragment
  */
 export function fragmentEnd(name: string): string {
   return `/* @fireforge-end-include ${name} */`;
@@ -34,7 +30,6 @@ export function fragmentEnd(name: string): string {
  * The fenced expansions of a stylesheet's lines: each directive and the
  * line of its matching end marker. A directive without one is not fenced.
  *
- * @param lines - The stylesheet's lines
  * @returns Zero-based `[directive, end]` line pairs, in order
  */
 export function fragmentExpansions(lines: readonly string[]): [number, number][] {
@@ -50,11 +45,17 @@ export function fragmentExpansions(lines: readonly string[]): [number, number][]
   return fenced;
 }
 
-/**
- * The fragment names a stylesheet includes, in order, each once.
- *
- * @param css - Stylesheet text
- */
+/** Whether a 1-based line of a stylesheet lies in a fenced expansion, its markers included. */
+export function inFragment(css: string): (line: number) => boolean {
+  const lines = css.split('\n');
+  const expansions = fragmentExpansions(lines);
+  if (expansions.length === 0) return () => false;
+  const mask = new Array<boolean>(lines.length).fill(false);
+  for (const [start, end] of expansions) mask.fill(true, start, end + 1);
+  return (line) => mask[line - 1] === true;
+}
+
+/** The fragment names a stylesheet includes, in order, each once. */
 export function fragmentIncludes(css: string): string[] {
   const names: string[] = [];
   for (const line of css.split('\n')) {

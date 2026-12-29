@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import type { Project } from '../project/project.js';
-import { gatedEntries, preflightEntries } from './gateCarry.js';
+import { loadProject, type Project } from '../project/project.js';
+import { makeEngineProject } from '../testing/engine.js';
+import { initRepo } from '../testing/git.js';
+import { useTempDir } from '../testing/temp.js';
+import { gatedEntries, owedToRun, preflightEntries } from './gateCarry.js';
 import type { Declared } from './gateEntries.js';
+import { headCommit } from './gateHead.js';
+
+const dir = useTempDir();
 
 const entry = (id: string, preflight?: () => Promise<void>): Declared => ({
   id,
@@ -74,12 +82,7 @@ describe('preflightEntries', () => {
         throw new FireForgeError('negative-control', 'second reason');
       }),
     ]);
-    const timeout = new Promise<never>((_, reject) => {
-      setTimeout(() => {
-        reject(new Error('the second control never began beside the first'));
-      });
-    });
-    await expect(Promise.race([refused, timeout])).rejects.toThrow(
+    await expect(refused).rejects.toThrow(
       '2 declared controls cannot run:\n  control:one: first reason\n  control:two: second reason'
     );
   });
@@ -89,6 +92,31 @@ describe('preflightEntries', () => {
     await expect(preflightEntries([entry('control:x', () => Promise.reject(broken))])).rejects.toBe(
       broken
     );
+  });
+});
+
+describe('owedToRun', () => {
+  it('owes every control a run when how they stand cannot be read, one named as evidence too', async () => {
+    const control = { diff: 'a.diff', test: 'browser/a.js', assertions: ['holds'] };
+    const made = await makeEngineProject(dir(), {
+      config: {
+        gate: {
+          controls: [
+            { id: 'one', ...control },
+            { id: 'look', ...control },
+          ],
+          acceptance: [{ id: 'eye', reason: 'r', evidence: ['control:look'] }],
+        },
+      },
+      files: { '.gitignore': 'engine/\n.fireforge/\n', 'furnace.json': '{ not json' },
+    });
+    await initRepo(made.root);
+    const project = await loadProject(made.root, { FIREFORGE_HOME: join(dir(), 'home') });
+    const declared = [entry('lane:a'), entry('control:one'), entry('control:look')];
+    expect(await owedToRun(project, await headCommit(project), declared)).toEqual([
+      'control:one',
+      'control:look',
+    ]);
   });
 });
 

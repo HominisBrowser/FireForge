@@ -16,6 +16,7 @@ import { changedPaths } from '../git/diff.js';
 import { isAncestor, resolveRevision, userName } from '../git/repo.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
+import { firstFew } from '../kernel/text.js';
 import type { Project } from '../project/project.js';
 import type { ScenesDocument } from '../scenes/compare.js';
 import { deepEntryIds } from './gateEntries.js';
@@ -36,12 +37,6 @@ import {
   recordAcceptance,
   VERIFIED_REF,
 } from './record.js';
-
-/** The first few of an acceptance's or entry's globs, and how many more there are: a project may list dozens. */
-export const namedPaths = (paths: readonly string[]): string =>
-  paths.length <= 3
-    ? paths.join(', ')
-    : `${paths.slice(0, 3).join(', ')} and ${paths.length - 3} more`;
 
 /** A declared acceptance the commit does not owe, and why. */
 export interface NotOwed {
@@ -342,7 +337,7 @@ export async function acceptanceState(
     } else {
       state.notOwed.push({
         id: entry.id,
-        why: `no path changed since ${onDeep ? 'the last deep pass' : 'the verified commit'} matches its paths (${namedPaths(paths)})`,
+        why: `no path changed since ${onDeep ? 'the last deep pass' : 'the verified commit'} matches its paths (${firstFew(paths, 3)})`,
       });
     }
   }

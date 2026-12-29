@@ -24,7 +24,7 @@
 import { join, posix } from 'node:path';
 
 import { markerComment } from '../config/schema/sections.js';
-import { readBlobs } from '../git/objects.js';
+import { readFilesAt } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
   type FileWrite,
@@ -111,8 +111,6 @@ type DeploymentRecord = Infer<typeof DeploymentRecord>;
 type DeployedComponent = Infer<typeof DeployedComponent>;
 
 const RECORD_FILE = 'furnace-deployment.json';
-const JOURNAL_FILE = JOURNALS.furnaceDeploy;
-const LOCK_DIR = LOCKS.furnaceDeploy;
 
 /** Where one component stands against the engine. */
 export type ComponentDeployment = {
@@ -268,8 +266,6 @@ async function wantedComponents(project: FurnaceProject, config: FurnaceConfig):
  * The engine files every configured component deploys, read from the
  * project's component sources without an engine.
  *
- * @param project - The project
- * @param config - Its component configuration
  * @returns Per component, the content by engine path and the jar.mn lines it needs
  * @throws `furnace-component-missing`, `furnace-component-empty` or `furnace-component-overlap` (exit code 9)
  */
@@ -303,8 +299,6 @@ async function readRecord(workspace: Pick<DeployedEngine, 'stateDir'>): Promise<
 /**
  * Whether a deployment record exists in the workspace: something was deployed
  * there that a project without components would have to take away.
- *
- * @param workspace - The engine's workspace
  */
 export async function hasDeployment(workspace: Pick<DeployedEngine, 'stateDir'>): Promise<boolean> {
   return Object.keys((await readRecord(workspace)).components).length > 0;
@@ -541,7 +535,8 @@ async function makePlan(
   const deployed = new Set(recorded.flatMap(([, before]) => Object.keys(before.files)));
   const gone = [...deployed].filter((path) => !desired.has(path));
   const paths = [...gone, WIDGETS_JAR, CUSTOM_ELEMENTS_JS];
-  const beneath = await (workspace.checkout?.(paths) ?? upstreamFiles(workspace, paths));
+  const beneath = await (workspace.checkout?.(paths) ??
+    readFilesAt(workspace.engineDir, 'HEAD', paths));
   plan.removals = await planRemovals(workspace, gone, beneath);
   // A file renamed only in case may be one file under both names, which leaves with the former.
   const leaving = new Set([...plan.removals.keys()].map(foldCase));
@@ -622,7 +617,6 @@ export interface ApplyOptions {
  *
  * @param project - The project whose `furnace.json` and `components/` are deployed
  * @param workspace - The engine to deploy into
- * @param options - See {@link ApplyOptions}
  * @throws `furnace-component-missing`, `furnace-override-target-missing`,
  *   `furnace-fragment-missing`, `furnace-engine-incomplete`, `manifest-edit`
  *   (a jar.mn conflict) or `furnace-custom-elements-unreadable`; the engine is then unchanged
@@ -632,12 +626,12 @@ export async function applyComponents(
   workspace: FurnaceWorkspace,
   options: ApplyOptions = {}
 ): Promise<DeploymentResult> {
-  const journal = join(workspace.stateDir, JOURNAL_FILE);
+  const journal = join(workspace.stateDir, JOURNALS.furnaceDeploy);
   const lockOptions = {
     label: 'furnace deployment',
     ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),
   };
-  return withLock(join(workspace.stateDir, LOCK_DIR), lockOptions, async () => {
+  return withLock(join(workspace.stateDir, LOCKS.furnaceDeploy), lockOptions, async () => {
     if (options.dryRun !== true) await recoverJournal(journal);
     const plan = await makePlan(project, workspace, await loadFurnaceConfig(project));
     const result = summarize(plan);
@@ -664,20 +658,6 @@ export async function applyComponents(
 }
 
 /**
- * Undoes the deployment a command that died left unfinished in a workspace,
- * putting the engine and the deployment record back as they were before it.
- * The caller holds the workspace.
- *
- * @param workspace - The engine's workspace
- * @returns Whether there was one to undo
- * @throws `journal-busy` when its writer is still running, `journal-conflict`
- *   when a file it wrote was edited since
- */
-export function undoInterruptedDeployment(workspace: DeployedEngine): Promise<boolean> {
-  return recoverJournal(join(workspace.stateDir, JOURNAL_FILE));
-}
-
-/**
  * Whether an error of a deployment says that the components as the project
  * has them cannot be deployed, rather than that the workspace or the host
  * stood in the way. The engine is then as it was, and `furnace validate`
@@ -699,12 +679,24 @@ export type DeploymentStatus = {
   components: ComponentDeployment[];
 };
 
+/** What a deployment would put right. */
+export interface BehindDeployment {
+  /** The components the engine does not hold as the project has them. */
+  components: ComponentDeployment[];
+  /** Every component is current, and yet lines of `jar.mn` or `customElements.js` differ. */
+  registrationOnly: boolean;
+}
+
+/** Judges a {@link deploymentStatus}: what is behind, or undefined when nothing is. */
+export function behindDeployment(status: DeploymentStatus): BehindDeployment | undefined {
+  const components = status.components.filter((component) => component.status !== 'current');
+  if (status.current && components.length === 0) return undefined;
+  return { components, registrationOnly: components.length === 0 };
+}
+
 /**
  * Compares the deployed components with the project without changing
  * anything: the question a build asks before deciding to apply first.
- *
- * @param project - The project
- * @param workspace - The engine to compare
  */
 export async function deploymentStatus(
   project: FurnaceProject,
@@ -715,34 +707,10 @@ export async function deploymentStatus(
 }
 
 /**
- * The upstream bytes of engine paths at the engine's `HEAD`.
- *
- * @param workspace - The engine
- * @param paths - Engine paths
- * @returns Content by path; a path upstream does not have is absent
- */
-export async function upstreamFiles(
-  workspace: DeployedEngine,
-  paths: readonly string[]
-): Promise<Map<string, Buffer>> {
-  const blobs = await readBlobs(
-    workspace.engineDir,
-    paths.map((path) => `HEAD:${path}`)
-  );
-  return new Map(
-    paths.flatMap((path) => {
-      const blob = blobs.get(`HEAD:${path}`);
-      return blob === undefined ? [] : [[path, blob] as const];
-    })
-  );
-}
-
-/**
  * What the last deployment into an engine left at each path it wrote, the two
  * registration files included. An engine file that holds these bytes holds
  * the deployment's work and nobody's edit.
  *
- * @param workspace - The engine's workspace
  * @returns The SHA-256 of the bytes by engine path
  * @throws `furnace-deployment-invalid` for a record that cannot be read
  */
@@ -759,8 +727,6 @@ export async function deployedDigests(workspace: DeployedEngine): Promise<Map<st
  * engine does not hold what {@link deployedDigests} says a deployment left
  * there. A record that cannot be read accounts for nothing.
  *
- * @param workspace - The engine and the directory holding the record
- * @param paths - Engine paths
  * @returns The paths the deployment does not account for
  */
 export async function unaccountedByDeployment(

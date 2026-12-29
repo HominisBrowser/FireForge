@@ -17,6 +17,7 @@
  */
 import { join, posix } from 'node:path';
 
+import { readFilesAt } from '../git/objects.js';
 import { listDir, readTextIfExists } from '../kernel/fs.js';
 import { escapeRegExp } from '../kernel/text.js';
 import type { TrackedFiles } from '../project/project.js';
@@ -28,7 +29,7 @@ import {
   rawColors,
   type Stylesheet,
 } from '../syntax/css.js';
-import { jsTokens, relativeImportLines } from '../syntax/js.js';
+import { blankJsComments, jsTokens, relativeImportLines } from '../syntax/js.js';
 import {
   componentDir,
   type ComponentKind,
@@ -45,11 +46,11 @@ import {
   WIDGETS_JAR,
 } from './config.js';
 import {
+  behindDeployment,
   customDeploys,
   deploymentStatus,
   type FurnaceWorkspace,
   isUndeployable,
-  upstreamFiles,
 } from './deploy.js';
 import { reachedFragments } from './fragments.js';
 import { elementUrlFiles, packagedElements, undeployedEntries } from './packaging.js';
@@ -70,6 +71,10 @@ export type Finding = {
   /** Module files the finding is in, by name. */
   files?: string[];
 };
+
+/** A finding as a line of output. */
+export const componentFindingLine = ({ severity, component, check, message }: Finding): string =>
+  `${severity} ${component} [${check}] ${message}`;
 
 /** A finding a reviewed exception accepts. */
 export type ExceptedFinding = Finding & {
@@ -99,7 +104,7 @@ interface Facts {
   undeployed: string[];
   /** The host module and its companions; empty when the host is missing. */
   modules: { name: string; content: string }[];
-  /** The modules joined. */
+  /** The modules joined, without comments. */
   composed: string;
   /** The host stylesheet without comments, as written, and parsed. */
   css: string | undefined;
@@ -132,8 +137,14 @@ interface Rule {
 const isLibrary = (facts: Facts): boolean => facts.custom?.kind === 'library';
 const hostMjs = (facts: Facts): string | undefined => facts.files.get(`${facts.name}.mjs`);
 
-/** Lit `html` template text, expressions masked as `${expression}`, nested templates kept. */
-function litTemplates(content: string): string[] {
+/** The host module without comments, of a component that must define an element. */
+function elementCode(facts: Facts): string | undefined {
+  const mjs = isLibrary(facts) ? undefined : hostMjs(facts);
+  return mjs === undefined ? undefined : blankJsComments(mjs);
+}
+
+/** The text of Lit templates with one of `tags`, expressions masked as `${expression}`, nested templates kept. */
+function litTemplates(content: string, tags: readonly string[] = ['html']): string[] {
   const regions: string[] = [];
   const stack: { html: boolean; text: string }[] = [];
   let previous = '';
@@ -145,7 +156,7 @@ function litTemplates(content: string): string[] {
         const closed = stack.pop();
         if (closed?.html === true) regions.push(closed.text);
       } else {
-        stack.push({ html: previous === 'name' && previousText === 'html', text: '' });
+        stack.push({ html: previous === 'name' && tags.includes(previousText), text: '' });
       }
     } else if (label === 'template' || label === '${') {
       const current = stack.at(-1);
@@ -190,16 +201,17 @@ const NATIVELY_ACTIVATED = new Set([
 /** Tags of elements with an `@click` handler but no native keyboard activation, in order. */
 function syntheticClickTags(content: string): string[] {
   const tags: string[] = [];
-  for (const match of content.matchAll(/@click\s*=\s*\$\{/g)) {
-    const before = content.slice(0, match.index);
+  const markup = litTemplates(content, ['html', 'svg', 'staticHtml']).join('\n');
+  for (const match of markup.matchAll(/@click\s*=\s*\$\{/g)) {
+    const before = markup.slice(0, match.index);
     const open = before.lastIndexOf('<');
     const tag =
       open === -1 || before.lastIndexOf('>') > open
         ? '?'
-        : (/^<([a-zA-Z][a-zA-Z0-9-]*)/.exec(content.slice(open))?.[1]?.toLowerCase() ?? '?');
-    const end = content.indexOf('>', open);
+        : (/^<([a-zA-Z][a-zA-Z0-9-]*)/.exec(markup.slice(open))?.[1]?.toLowerCase() ?? '?');
+    const end = markup.indexOf('>', open);
     const anchorWithHref =
-      tag === 'a' && /\shref\s*=/.test(content.slice(open, end === -1 ? undefined : end));
+      tag === 'a' && /\shref\s*=/.test(markup.slice(open, end === -1 ? undefined : end));
     if (!NATIVELY_ACTIVATED.has(tag) && !anchorWithHref && !tags.includes(tag)) tags.push(tag);
   }
   return tags;
@@ -232,33 +244,43 @@ function isProse(text: string): boolean {
 /** Whether a module renders hardcoded user-visible text. */
 export function hasHardcodedText(content: string): boolean {
   if (/furnace-ignore:\s*hardcoded-text/.test(content)) return false;
-  for (const region of litTemplates(content)) {
-    for (const match of region.matchAll(/>([^<$\s][^<$]*)</g)) {
+  for (const template of litTemplates(content)) {
+    // A `>` in a comment or an attribute value ends no tag.
+    const region = template
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/=\s*(?:"[^"]*"|'[^']*')/g, '=""');
+    for (const match of region.matchAll(/>([^<$]*)</g)) {
       const opening = region.slice(0, match.index + 1);
-      const localized = /data-l10n-id\s*=/.test(opening.slice(opening.lastIndexOf('<')));
-      if (isProse(match[1] ?? '') && !localized) return true;
+      const exempt = /^<style\b|data-l10n-id\s*=/i.test(opening.slice(opening.lastIndexOf('<')));
+      if (isProse(match[1] ?? '') && !exempt) return true;
     }
   }
   const assigned = /\.(?:textContent|innerHTML)\s*=\s*(["'])((?:\\.|(?!\1).)*)\1/g;
   const attribute =
     /setAttribute\s*\(\s*["'](?:label|title|tooltiptext)["']\s*,\s*(["'])((?:\\.|(?!\1).)*)\1/g;
-  return [...content.matchAll(assigned), ...content.matchAll(attribute)].some((match) =>
+  const code = blankJsComments(content);
+  return [...code.matchAll(assigned), ...code.matchAll(attribute)].some((match) =>
     isProse(match[2] ?? '')
   );
 }
 
+/** The opening tag of a form control that needs a label. */
+const FORM_CONTROL = /<(input|select|textarea)\b((?:"[^"]*"|'[^']*'|[^'">])*)>/gi;
+
 function hasUnlabelledInput(content: string): boolean {
   const markup = litTemplates(content).join('\n');
   const labels = [...markup.matchAll(/<label\b([^>]*)>([\s\S]*?)<\/label\s*>/gi)]
-    .filter((match) => /\S/.test((match[2] ?? '').replace(/<[^>]*>/g, ' ')))
+    .filter(
+      (match) =>
+        /\bdata-l10n-id\s*=/.test(match[0].replace(FORM_CONTROL, '')) ||
+        hasVisibleText(match[2] ?? '')
+    )
     .map((match) => ({
       start: match.index,
       end: match.index + match[0].length,
       target: attributes(match[1] ?? '').get('for'),
     }));
-  for (const match of markup.matchAll(
-    /<(input|select|textarea)\b((?:"[^"]*"|'[^']*'|[^'">])*)>/gi
-  )) {
+  for (const match of markup.matchAll(FORM_CONTROL)) {
     const attrs = attributes(match[2] ?? '');
     const id = attrs.get('id');
     const named =
@@ -340,7 +362,7 @@ function extendsMozLitElement(content: string, bases: ReadonlySet<string>): bool
   }
   return (
     /class\s+\w+\s+extends\s+HTML[A-Z]\w*Element\b/.test(content) &&
-    /customElements\.define\s*\([^)]*\bextends\s*:\s*["'`]/.test(content)
+    /customElements\.define\s*\([^;]*\bextends\s*:\s*["'`]/.test(content)
   );
 }
 
@@ -534,8 +556,8 @@ const RULES: readonly Rule[] = [
     check: 'no-custom-element-define',
     severity: 'error',
     test: (f) => {
-      const mjs = hostMjs(f);
-      return mjs !== undefined && !isLibrary(f) && !/customElements\.define\s*\(/.test(mjs)
+      const code = elementCode(f);
+      return code !== undefined && !/customElements\.define\s*\(/.test(code)
         ? 'The module never calls customElements.define(), so the element is never defined.'
         : undefined;
     },
@@ -544,8 +566,8 @@ const RULES: readonly Rule[] = [
     check: 'not-moz-lit-element',
     severity: 'error',
     test: (f) => {
-      const mjs = hostMjs(f);
-      return mjs !== undefined && !isLibrary(f) && !extendsMozLitElement(mjs, f.litBases)
+      const code = elementCode(f);
+      return code !== undefined && !extendsMozLitElement(code, f.litBases)
         ? 'The component class must extend MozLitElement.'
         : undefined;
     },
@@ -680,7 +702,8 @@ async function gatherFacts(
   let inherited: Set<string> | undefined;
   if (override !== undefined && workspace !== undefined) {
     const path = posix.join(override.basePath, `${name}.css`);
-    const upstream = (await upstreamFiles(workspace, [path])).get(path)?.toString('utf8') ?? '';
+    const upstream =
+      (await readFilesAt(workspace.engineDir, 'HEAD', [path])).get(path)?.toString('utf8') ?? '';
     inherited = new Set(cssVarReferences(parseCss(upstream)).map((reference) => reference.name));
   }
   return {
@@ -691,7 +714,7 @@ async function gatherFacts(
     files,
     undeployed,
     modules,
-    composed: modules.map((module) => module.content).join('\n'),
+    composed: modules.map((module) => blankJsComments(module.content)).join('\n'),
     css: rawCss === undefined ? undefined : blankCssComments(rawCss),
     rawCss,
     sheet: rawCss === undefined ? undefined : parseCss(rawCss),
@@ -875,7 +898,6 @@ export interface ValidateOptions {
  *
  * @param project - The project
  * @param tracked - The project's tracked engine files, for typing files under `engine/`
- * @param options - See {@link ValidateOptions}
  */
 export async function validateComponents(
   project: FurnaceProject,
@@ -941,8 +963,18 @@ export async function validateComponents(
       }
     } else {
       findings.push(...(await unpackagedElementUrls(project, config, options.workspace, gathered)));
-      for (const component of status.components) {
-        if (component.status === 'current' || !judged(component.name)) continue;
+      const behind = behindDeployment(status);
+      if (behind?.registrationOnly === true && options.component === undefined) {
+        findings.push({
+          component: 'furnace',
+          severity: 'error',
+          check: 'deployment-stale',
+          message:
+            'The engine does not register the components as a deployment would. Run "fireforge furnace apply".',
+        });
+      }
+      for (const component of behind?.components ?? []) {
+        if (!judged(component.name)) continue;
         findings.push({
           component: component.name,
           severity: 'error',
@@ -965,9 +997,6 @@ export async function validateComponents(
 /**
  * Whether a validation run passes: no error, and no more warnings than the
  * ceiling when one is given.
- *
- * @param report - The run
- * @param maxWarnings - The most warnings that still pass
  */
 export function validationPasses(report: ValidationReport, maxWarnings?: number): boolean {
   return report.errors === 0 && (maxWarnings === undefined || report.warnings <= maxWarnings);

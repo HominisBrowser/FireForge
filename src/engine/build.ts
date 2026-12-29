@@ -14,6 +14,7 @@ import { appendText, exists } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { signalName } from '../kernel/signals.js';
 import { formatDuration } from '../kernel/time.js';
+import { registerHelpers } from './appRecords.js';
 import { unpackagedChanges } from './audit.js';
 import { holdCompileLocks, type HostHold, withCompileLocks } from './hostLocks.js';
 import { machFailure, type MachResult, runMach } from './mach.js';
@@ -56,11 +57,6 @@ export interface BuildResult {
   kind: BuildKind;
   /** Why the build that catches up is a full one, when that was asked for. */
   escalated?: string;
-  /**
-   * The source directory the object directory had been configured for, when
-   * that was another path: it was removed and this build started from nothing.
-   */
-  discardedObjdirOf?: string;
   durationMs: number;
   /** Changed front-end files that nothing packages (see `audit.ts`). */
   unpackaged: string[];
@@ -75,14 +71,22 @@ function signalNote(exitCode: number): string {
   return ` (killed by ${signalName(exitCode - 128)}: interrupted from outside, not a compile error)`;
 }
 
-function buildFailure(command: string, result: MachResult, durationMs: number): FireForgeError {
+function buildFailure(
+  command: string,
+  result: MachResult,
+  durationMs: number,
+  note = ''
+): FireForgeError {
   const how = result.timedOut
     ? 'timed out'
     : `exited ${result.exitCode}${signalNote(result.exitCode)}`;
   return new FireForgeError(
     'build-failed',
     `${command} ${how} after ${formatDuration(durationMs)}`,
-    { exitCode: ExitCode.BUILD_ERROR, hint: 'The first error in the output above is the cause.' }
+    {
+      exitCode: ExitCode.BUILD_ERROR,
+      hint: `The first error in the output above is the cause.${note}`,
+    }
   );
 }
 
@@ -116,8 +120,6 @@ function describeStaleness(staleness: { why: string; paths: readonly string[] })
  * a build slot, taken without holding the lease while it waits when the
  * workspace may be given back (see `compileLocks`).
  *
- * @param workspace - The workspace
- * @param options - See {@link BuildOptions}
  * @throws `build-failed` (exit code 5) when mach fails, `mozconfig-invalid`
  *   (exit code 2), `lock-timeout` (exit code 15) when the quiet lock, a build
  *   slot or a workspace given back did not come free
@@ -236,18 +238,16 @@ async function compileLocks(
 /**
  * Discards an object directory configured at another path, and says what a
  * full build will take when that is more than usual.
- *
- * @returns The source directory the discarded object directory was configured for
  */
-async function prepareObjdir(workspace: Workspace, kind: BuildKind): Promise<string | undefined> {
-  const discardedObjdirOf = await discardMovedObjdir(workspace);
-  if (discardedObjdirOf !== undefined) {
+async function prepareObjdir(workspace: Workspace, kind: BuildKind): Promise<void> {
+  const configuredFor = await discardMovedObjdir(workspace);
+  if (configuredFor !== undefined) {
     warn(
-      `The object directory of workspace "${workspace.name}" was configured for ${discardedObjdirOf}, ` +
+      `The object directory of workspace "${workspace.name}" was configured for ${configuredFor}, ` +
         `not ${workspace.engineDir}. A build cannot be moved to another path, so it was removed and this is a full build from nothing.`
     );
   }
-  if (kind === 'ui') return discardedObjdirOf;
+  if (kind === 'ui') return;
   if (!(await exists(workspace.objDir))) {
     const free = await diskReader.free(workspace.engineDir);
     if (free !== undefined && free < FULL_BUILD_BYTES) {
@@ -263,7 +263,6 @@ async function prepareObjdir(workspace: Workspace, kind: BuildKind): Promise<str
         'if this build configures again, it compiles every C++ source anew.'
     );
   }
-  return discardedObjdirOf;
 }
 
 /**
@@ -280,7 +279,7 @@ async function runBuild(
   const escalated = judged !== undefined && kind === 'full' ? describeStaleness(judged) : undefined;
   const backend = kind === 'ui' && judged?.backend === true;
   await writeMozconfig(workspace);
-  const discardedObjdirOf = await prepareObjdir(workspace, kind);
+  await prepareObjdir(workspace, kind);
   const previous = await readBuildBaseline(workspace);
   const jobs = requestedJobs ?? project.config.build?.jobs;
   const args =
@@ -318,6 +317,7 @@ async function runBuild(
     );
   }
   await recordBuild(workspace, kind, snapshot);
+  await registerHelpers(join(workspace.objDir, 'dist'));
   // Persist host-level build duration telemetry for historical tracking across runs.
   try {
     const entry = JSON.stringify({
@@ -336,7 +336,6 @@ async function runBuild(
   return {
     kind,
     ...(escalated === undefined ? {} : { escalated }),
-    ...(discardedObjdirOf === undefined ? {} : { discardedObjdirOf }),
     durationMs,
     unpackaged,
   };
@@ -469,19 +468,20 @@ export async function buildGtestVariant(
   const { project } = workspace;
   const jobs = project.config.build?.jobs;
   const args = ['build', ...(jobs === undefined ? [] : ['-j', String(jobs)]), 'recurse_gtest'];
-  const startedAt = Date.now();
-  const result = await withCompileLocks(
+  await withCompileLocks(
     project.host,
     { waitMs: options.waitMs, info: COMPILE_INFO(workspace) },
-    () => {
+    async () => {
       info(`Running mach ${args.join(' ')} in workspace "${workspace.name}".`);
-      return runMach(workspace, args);
+      const startedAt = Date.now();
+      const result = await runMach(workspace, args);
+      if (result.exitCode === 0) return;
+      throw buildFailure(
+        `mach ${args.join(' ')}`,
+        result,
+        Date.now() - startedAt,
+        ' A build configured with --disable-tests has no gtest variant.'
+      );
     }
   );
-  if (result.exitCode === 0) return;
-  const failure = buildFailure(`mach ${args.join(' ')}`, result, Date.now() - startedAt);
-  throw new FireForgeError(failure.code, failure.message, {
-    exitCode: ExitCode.BUILD_ERROR,
-    hint: 'The first error in the output above is the cause. A build configured with --disable-tests has no gtest variant.',
-  });
 }

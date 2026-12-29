@@ -27,6 +27,7 @@ import type { FileDiff, Patch } from '../diff/model.js';
 import { apply, type ApplyConflict } from '../git/apply.js';
 import { emptyTree, listTree, writeTree } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
+import { enginePathProblem } from '../project/changes.js';
 import { pathsOf, readQueue } from './queue.js';
 
 /** What applying needs of a patch. */
@@ -63,17 +64,6 @@ export interface ApplyRefused {
 /** The outcome of {@link applyToTree}. */
 export type TreeApplyOutcome = TreeApplied | ApplyRefused;
 
-/** Why an engine path in a patch is unsafe to write, or undefined. */
-function unsafePath(path: string): string | undefined {
-  if (path === '' || path.includes('\0') || path.includes('\\')) return 'is not a valid path';
-  if (path.startsWith('/')) return 'is absolute';
-  const segments = path.split('/');
-  if (segments.some((segment) => segment === '..' || segment === '.' || segment === '')) {
-    return 'leaves the engine or is not canonical';
-  }
-  return segments[0]?.toLowerCase() === '.git' ? 'is inside .git' : undefined;
-}
-
 /** Path and content problems that make a patch unappliable before git sees it. */
 export function patchProblems(diff: Patch): ApplyConflict[] {
   const problems: ApplyConflict[] = [];
@@ -82,7 +72,7 @@ export function patchProblems(diff: Patch): ApplyConflict[] {
   }
   for (const file of diff.files) {
     for (const path of new Set([file.oldPath, file.newPath])) {
-      const why = unsafePath(path);
+      const why = enginePathProblem(path);
       if (why !== undefined) problems.push({ path, reason: `path ${why}` });
     }
     if (file.binary === 'stub') {
@@ -184,10 +174,6 @@ export async function sparseTree(
 
 /**
  * The state of each path in a tree; a path the tree lacks maps to null.
- *
- * @param repo - The repository
- * @param tree - The tree
- * @param paths - The paths to look up
  */
 export async function statesIn(
   repo: string,

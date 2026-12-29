@@ -14,18 +14,28 @@ import { matchesGlob } from '../kernel/glob.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { withWorkspace } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
+import type { GreenRun } from '../test/control.js';
 import { type ControlRun, shareControlRuns } from '../test/controlRecord.js';
 import { clearDeadCopies } from '../test/testCopy.js';
-import { type OwedControl, owedControls } from './controls.js';
+import { owedControls } from './controls.js';
+import { earlierGreens } from './gateBaselines.js';
 import { preflightEntries } from './gateCarry.js';
-import { type Declared, declaredEntries, judgedBeforeWait, selectEntries } from './gateEntries.js';
+import { type Declared, declaredEntries, judgedBeforeWait } from './gateEntries.js';
 import { cleanHead, type Head, requireConsumed, requireUnmoved } from './gateHead.js';
-import { openPassRecorder, recordFeedbackPasses } from './gatePasses.js';
+import { openPassRecorder, recordFeedbackPasses, redsSince } from './gatePasses.js';
 import { buildAndRun, lowDisk } from './gateRun.js';
 import { scenesLanes, validateAgainstBaseline } from './gateScenes.js';
 import { waitForHostCapacity } from './hostBackpressure.js';
 import { slowHost } from './hostSpeed.js';
-import { type GateEntry, openFeedbackRecord, type RunRecorder, withFeedbackDir } from './record.js';
+import type { OwedControl } from './proofs.js';
+import {
+  type GateEntry,
+  isControl,
+  isRecorded,
+  openFeedbackRecord,
+  type RunRecorder,
+  withFeedbackDir,
+} from './record.js';
 
 /** The controls owed a run, read against the tree when the checkout is clean. */
 export async function owedFor(project: Project): Promise<OwedControl[]> {
@@ -46,7 +56,7 @@ export async function sharePassingControlRuns(
 ): Promise<void> {
   const passed = new Set(
     entries
-      .filter((entry) => entry.status === 'pass' && entry.id.startsWith('control:'))
+      .filter((entry) => entry.status === 'pass' && isControl(entry.id))
       .map((entry) => entry.id.slice('control:'.length))
   );
   await shareControlRuns(
@@ -87,6 +97,27 @@ async function resolveLaneNames(
   return { ids, hadOwed };
 }
 
+/**
+ * The declared entries whose `kind:id` or bare ID is among `names`, in the order the gate runs them.
+ *
+ * @throws `invalid-argument` for a name the gate does not declare
+ */
+function selectEntries(all: readonly Declared[], names: readonly string[]): Declared[] {
+  const selects = ({ id }: Declared, name: string): boolean =>
+    id === name || id.endsWith(`:${name}`);
+  for (const name of names) {
+    if (!all.some((entry) => selects(entry, name))) {
+      throw usageError(
+        `The gate declares no "${name}"`,
+        all.length === 0
+          ? 'fireforge.json declares no lanes, stress runs, controls or runs under "gate".'
+          : `Declared: ${all.map((entry) => entry.id).join(', ')}.`
+      );
+    }
+  }
+  return all.filter((entry) => names.some((name) => selects(entry, name)));
+}
+
 /** Options for a feedback `--lane` run. */
 export interface FeedbackOptions {
   only: readonly string[];
@@ -111,8 +142,22 @@ export interface FeedbackReport {
   deep: { ran: false };
 }
 
-/** Whether an entry is a lane or a stress run, whose pass a landing gate can stand on. */
-const isLane = ({ id }: GateEntry): boolean => /^(?:lane|stress):/.test(id);
+/**
+ * What the lanes of the last full gate of the clean commit `head` passed in
+ * this checkout, for the controls among `entries`; none from a lane that was
+ * red since.
+ */
+async function lanesBefore(
+  project: Project,
+  head: Head,
+  declared: readonly Declared[],
+  entries: readonly Declared[]
+): Promise<GreenRun[]> {
+  if (!entries.some(({ id }) => isControl(id))) return [];
+  const reds = await redsSince(head, declared, { deep: true });
+  const lanes = declared.filter(({ id }) => !reds.has(id)).map(({ id }) => id);
+  return earlierGreens(project, head.commit, lanes);
+}
 
 /**
  * Wraps the record of a feedback run of the clean commit `head` so that a
@@ -132,7 +177,7 @@ function atCommit(
   return {
     ...opened,
     complete: async (entry) => {
-      if (isLane(entry)) {
+      if (isRecorded(entry)) {
         const now = await cleanHead(project).catch(() => undefined);
         if (now?.commit !== head.commit) run.astray.add(entry.id);
         else if (entry.status === 'fail') await reds.record(entry);
@@ -154,7 +199,7 @@ async function shareFeedback(
   results: readonly GateEntry[],
   run: { dir: string; astray: ReadonlySet<string> }
 ): Promise<void> {
-  const passed = results.filter((entry) => entry.status === 'pass' && isLane(entry));
+  const passed = results.filter((entry) => entry.status === 'pass' && isRecorded(entry));
   try {
     await requireUnmoved(project, head.commit);
   } catch (error: unknown) {
@@ -265,14 +310,19 @@ export async function runFeedbackGate(
                 : atCommit(project, againstHead, recorder, { dir, astray }),
             proofs,
             against: options.against,
+            earlier:
+              againstHead === undefined
+                ? []
+                : await lanesBefore(project, againstHead, declared, entries),
             release,
           },
           dir
         );
       }
     ).finally(() => recorder.close());
-    if (againstHead === undefined) await sharePassingControlRuns(project, proofs, results);
-    else await shareFeedback(project, againstHead, proofs, results, { dir, astray });
+    if (againstHead !== undefined) {
+      await shareFeedback(project, againstHead, proofs, results, { dir, astray });
+    }
     return { dir, results };
   };
   const { dir, results } = await withFeedbackDir(project, options.waitMs, run);

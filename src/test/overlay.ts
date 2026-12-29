@@ -13,7 +13,13 @@
  */
 import { basename, join, relative } from 'node:path';
 
-import { type InstallIndex, installsOf, readInstallIndex } from '../engine/installManifests.js';
+import { forgetApps, registerHelpers } from '../engine/appRecords.js';
+import {
+  type InstallIndex,
+  installsOf,
+  linksTo,
+  readInstallIndex,
+} from '../engine/installManifests.js';
 import type { Workspace } from '../engine/workspace.js';
 import { FireForgeError, invariant, toError } from '../kernel/errors.js';
 import {
@@ -25,7 +31,6 @@ import {
   makeTempDir,
   pathInfo,
   readLink,
-  realPath,
   remove,
   sameVolume,
   supportsClone,
@@ -137,16 +142,6 @@ async function harnessRefusal(
   return undefined;
 }
 
-/** Whether a path inside the bundle is a symlink that ends at the source file. */
-async function linksTo(place: string, source: string): Promise<boolean> {
-  try {
-    if ((await pathInfo(place))?.kind !== 'symlink') return false;
-    return (await realPath(place)) === (await realPath(source));
-  } catch {
-    return false;
-  }
-}
-
 /** The places of one mutated file inside the bundle, or why it takes the engine. */
 async function placesOf(
   workspace: Workspace,
@@ -200,7 +195,6 @@ async function placesOf(
  * @param workspace - The workspace, with a build that matches its engine
  * @param plan - The tests the mutation is run under
  * @param files - The engine files the mutation changes
- * @param build - The identity of the workspace's build, so the install manifests are read once per build
  * @returns Where the clone holds each file, or why the mutation takes the engine
  */
 export async function planOverlay(
@@ -248,6 +242,7 @@ export async function pruneOverlays(workspace: Workspace): Promise<number> {
     const dir = join(overlaysDir(workspace), entry.name);
     if (live.has(dir)) continue;
     try {
+      await forgetApps(dir);
       await remove(dir);
       removed += 1;
     } catch (error: unknown) {
@@ -294,6 +289,7 @@ export function createOverlayPool(workspace: Workspace): OverlayPool {
   const removeSlot = async (dir: string): Promise<void> => {
     live.delete(dir);
     all.delete(dir);
+    await forgetApps(dir);
     await remove(dir).catch((error: unknown) => {
       warn(`The clone of the application was not removed (${dir}): ${toError(error).message}`);
     });
@@ -319,6 +315,7 @@ export function createOverlayPool(workspace: Workspace): OverlayPool {
       const appDir = join(dir, basename(built));
       try {
         await clone(built, appDir);
+        await registerHelpers(dir);
       } catch (error: unknown) {
         await removeSlot(dir);
         if (!(error instanceof FireForgeError) || error.code !== 'clone-unsupported') throw error;

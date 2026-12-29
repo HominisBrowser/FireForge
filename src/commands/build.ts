@@ -5,7 +5,7 @@ import { build as buildWorkspace, ensureBuilt } from '../engine/build.js';
 import { packageBrowser } from '../engine/package.js';
 import { runBrowser } from '../engine/run.js';
 import { formatDuration } from '../kernel/time.js';
-import { deployComponents, withWorkspace } from '../mode/workspace.js';
+import { withWorkspace } from '../mode/workspace.js';
 import { loadProject } from '../project/project.js';
 import { workspaceOptions } from './workspace.js';
 
@@ -28,9 +28,8 @@ export const build = defineCommand({
     const waitMs = lockWaitMs(opts.waitLock);
     const { workspace, result } = await withWorkspace(
       project,
-      { command: 'build', workspace: opts.workspace, waitMs, giveBack: true },
+      { command: 'build', workspace: opts.workspace, waitMs, giveBack: true, deploy: true },
       async (leased) => {
-        await deployComponents(leased, { waitMs });
         const built = opts.ui
           ? await ensureBuilt(leased, { build: true, jobs: opts.jobs, waitMs })
           : await buildWorkspace(leased, { jobs: opts.jobs, waitMs });
@@ -77,16 +76,18 @@ export const run = defineCommand({
     headless: opt.flag('Launch without a window'),
     ...workspaceOptions,
   },
-  constraints: { exclusive: [['profile', 'tempProfile']] },
+  constraints: {
+    exclusive: [['profile', 'tempProfile']],
+    requires: { consoleAllow: ['smokeExit'], consoleAllowFile: ['smokeExit'] },
+  },
   json: true,
   run: async (ctx, { args }, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
     const waitMs = lockWaitMs(opts.waitLock);
     const result = await withWorkspace(
       project,
-      { command: 'run', workspace: opts.workspace, waitMs, giveBack: true },
+      { command: 'run', workspace: opts.workspace, waitMs, giveBack: true, deploy: true },
       async (workspace) => {
-        await deployComponents(workspace, { waitMs });
         await ensureBuilt(workspace, { build: opts.build, waitMs });
         return runBrowser(workspace, {
           args,
@@ -146,9 +147,8 @@ export const packageCommand = defineCommand({
     const waitMs = lockWaitMs(opts.waitLock);
     const result = await withWorkspace(
       project,
-      { command: 'package', workspace: opts.workspace, waitMs },
+      { command: 'package', workspace: opts.workspace, waitMs, deploy: true },
       async (workspace) => {
-        await deployComponents(workspace, { waitMs });
         if (!opts.release) await ensureBuilt(workspace, { build: opts.build, waitMs });
         return packageBrowser(workspace, {
           release: opts.release,

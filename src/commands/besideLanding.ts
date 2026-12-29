@@ -48,7 +48,7 @@ export async function runBesideLanding(
   info(`A landing gate is at work, so ${name} runs at a lower priority (host.json yieldToGate).`);
   const { exitCode } = await run(lowered.command, lowered.args, {
     cwd: io.cwd,
-    env: { [LOWERED_ENV]: '1' },
+    env: { ...io.env, [LOWERED_ENV]: '1' },
     output: 'inherit',
   });
   return exitCode;

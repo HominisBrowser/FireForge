@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { commitAll, git, initRepo } from '../testing/git.js';
+import { createSourceFixture } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { ancestorAbsent, completedAttributes, mergeContent } from './merge.js';
+import { ancestorAbsent, completedAttributes, mergeContent, runMergeDriver } from './merge.js';
 
 const dir = useTempDir();
 const PATH = 'tracked.txt';
@@ -107,6 +110,30 @@ describe('mergeContent', () => {
       clean: false,
       reason: 'binary',
     });
+  });
+});
+
+describe('runMergeDriver', () => {
+  it('asks for no pristine repository to merge a file both sides created', async () => {
+    const value = await createSourceFixture(dir());
+    const ancestor = (await git(value.root, ['rev-parse', '--short', 'HEAD'])).trim();
+    await writeTree(value.root, { base: '', ours: 'ours\n', theirs: 'theirs\n' });
+    let asked = false;
+    const clean = await runMergeDriver(
+      await value.load(),
+      () => {
+        asked = true;
+        return Promise.resolve(value.pristine);
+      },
+      {
+        base: join(value.root, 'base'),
+        ours: join(value.root, 'ours'),
+        theirs: join(value.root, 'theirs'),
+        path: 'src/browser/new.js',
+        label: ancestor,
+      }
+    );
+    expect([clean, asked]).toEqual([false, false]);
   });
 });
 

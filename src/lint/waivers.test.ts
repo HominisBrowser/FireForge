@@ -53,6 +53,7 @@ describe('applyWaivers', () => {
 
     const unmeasured = applyWaivers(changes([ceiling]), [finding()]);
     expect(unmeasured.kept).toHaveLength(1);
+    expect(unmeasured.waivers[0]).toMatchObject({ measurement: null, state: 'exceeded' });
   });
 
   it('surfaces a notice past its ceiling unannotated, and marks a ceiling with nothing to waive removable', () => {
@@ -64,7 +65,7 @@ describe('applyWaivers', () => {
       ['file-too-large', 'Too large.'],
       [
         'lint-ignore-removable',
-        "The waiver's ceiling for file-too-large (max 10) is no longer needed: the rule reports nothing at warning or error on g. Remove it.",
+        "The waiver's ceiling for file-too-large (max 10) is no longer needed: it judges no warning or error of the rule on g. Remove it.",
       ],
     ]);
     expect(notice.waivers[0]).toMatchObject({ state: 'removable' });
@@ -140,6 +141,22 @@ describe('applyWaivers', () => {
     expect(grown.kept[0]?.message).toContain('(max 900: bundle)');
   });
 
+  it.each<[string, LintIgnoreEntry]>([
+    ['a file', { rule: 'file-too-large', max: 900, reason: 'bundle', files: ['browser/a.js'] }],
+    ['a share', { rule: 'file-too-large', max: 900, reason: 'tests', share: 'test' }],
+    ['the rule at any size', 'file-too-large'],
+  ])('judges a ceiling only by the findings that no waiver of %s judges', (_, narrower) => {
+    const broad: LintIgnoreEntry = { rule: 'file-too-large', max: 100, reason: 'whole group' };
+    const outcome = applyWaivers(changes([broad, narrower]), [
+      finding({ measurement: 900, share: 'test' }),
+    ]);
+    expect(outcome.kept.map((kept) => kept.rule)).toEqual(['lint-ignore-removable']);
+    expect(outcome.waivers.map(({ measurement, state }) => [measurement, state])).toEqual([
+      [null, 'removable'],
+      [900, 'within'],
+    ]);
+  });
+
   it('reports a waiver whose files match no file of its group, and a file ceiling nothing reaches', () => {
     const outcome = applyWaivers(
       changes([
@@ -160,7 +177,7 @@ describe('applyWaivers', () => {
       [
         'lint-ignore-removable',
         'notice',
-        `The waiver's ceiling for file-too-large (max 10, files "a.js") is no longer needed: the rule reports nothing at warning or error on those files of g. Remove it.`,
+        `The waiver's ceiling for file-too-large (max 10, files "a.js") is no longer needed: it judges no warning or error of the rule on those files of g. Remove it.`,
       ],
     ]);
     expect(outcome.waivers.map((waiver) => waiver.state)).toEqual([

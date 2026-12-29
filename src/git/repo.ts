@@ -5,13 +5,12 @@ import { dirname, join, resolve } from 'node:path';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { ensureDir, exists, readTextIfExists } from '../kernel/fs.js';
 import { escapeRegExp } from '../kernel/text.js';
-import { git, gitBytes, gitFailure, gitResult, nulFields } from './run.js';
+import { sleep } from '../kernel/time.js';
+import { git, gitBytes, gitFailure, type GitResult, gitResult, nulFields } from './run.js';
 
 /**
  * Whether `directory` is itself a repository: a checkout's top level or a
  * bare repository. A subdirectory of a checkout is not.
- *
- * @param directory - The directory
  */
 export async function isRepository(directory: string): Promise<boolean> {
   if (!(await exists(directory))) return false;
@@ -23,16 +22,9 @@ export interface InitOptions {
   bare?: boolean;
   /** Default `sha1`. */
   objectFormat?: 'sha1' | 'sha256';
-  /** The unborn branch HEAD names. Default `main`. */
-  branch?: string;
 }
 
-/**
- * Creates an empty repository, and the directory if needed.
- *
- * @param directory - Where
- * @param options - See {@link InitOptions}
- */
+/** Creates an empty repository whose unborn branch is `main`, and the directory if needed. */
 export async function initRepository(directory: string, options: InitOptions = {}): Promise<void> {
   await ensureDir(directory);
   await git(
@@ -41,7 +33,7 @@ export async function initRepository(directory: string, options: InitOptions = {
       '--quiet',
       ...(options.bare === true ? ['--bare'] : []),
       `--object-format=${options.objectFormat ?? 'sha1'}`,
-      `--initial-branch=${options.branch ?? 'main'}`,
+      '--initial-branch=main',
     ],
     { cwd: directory }
   );
@@ -130,16 +122,37 @@ export async function defaultBranch(cwd: string): Promise<string | undefined> {
   return undefined;
 }
 
-/**
- * How many commits `head` holds that `base` does not.
- *
- * @param cwd - The repository
- * @param base - A commit
- * @param head - A commit
- */
+/** How many commits `head` holds that `base` does not. */
 export async function countAhead(cwd: string, base: string, head: string): Promise<number> {
   const count = await git(['rev-list', '--count', '--end-of-options', `${base}..${head}`], { cwd });
   return Number(count.trim());
+}
+
+/** How {@link refTransaction} calls git, for the error of one that failed. */
+export const REF_TRANSACTION = ['update-ref', '--stdin'] as const;
+
+/** Times a ref transaction is tried while another git process holds a lock file it needs. */
+const LOCKED_ATTEMPTS = 20;
+
+/**
+ * Runs ref commands (`update`, `delete`, `verify` of `git update-ref --stdin`)
+ * in one transaction: all of them happen or none does. While another git
+ * process holds the lock file of a ref, or of the refs git packs, it waits and
+ * tries again, so the loser of a race is judged by the winner's value and not
+ * by the one from before it.
+ *
+ * @param cwd - The repository
+ * @param commands - One command each
+ * @returns How the last try ended
+ */
+export async function refTransaction(cwd: string, commands: readonly string[]): Promise<GitResult> {
+  const input = ['start', ...commands, 'prepare', 'commit', ''].join('\n');
+  for (let attempt = 1; ; attempt += 1) {
+    const result = await gitResult(REF_TRANSACTION, { cwd, input });
+    const locked = /Unable to create '[^']*\.lock': File exists/i.test(result.stderr);
+    if (result.exitCode === 0 || !locked || attempt === LOCKED_ATTEMPTS) return result;
+    await sleep(10 * attempt);
+  }
 }
 
 /**
@@ -169,7 +182,6 @@ export async function deleteBranch(
   commit: string,
   options: { verify?: { branch: string; commit: string } } = {}
 ): Promise<void> {
-  const ref = `refs/heads/${branch}`;
   const user = await branchUser(cwd, branch);
   if (user !== undefined) {
     throw new FireForgeError(
@@ -179,17 +191,11 @@ export async function deleteBranch(
     );
   }
   const { verify } = options;
-  await git(['update-ref', '--stdin'], {
-    cwd,
-    input: [
-      'start',
-      ...(verify === undefined ? [] : [`verify refs/heads/${verify.branch} ${verify.commit}`]),
-      `delete ${ref} ${commit}`,
-      'prepare',
-      'commit',
-      '',
-    ].join('\n'),
-  });
+  const result = await refTransaction(cwd, [
+    ...(verify === undefined ? [] : [`verify refs/heads/${verify.branch} ${verify.commit}`]),
+    `delete refs/heads/${branch} ${commit}`,
+  ]);
+  if (result.exitCode !== 0) throw gitFailure(REF_TRANSACTION, result, cwd);
   await removeConfigSection(cwd, `branch.${branch}`);
 }
 
@@ -299,13 +305,7 @@ export async function stagedAgainst(cwd: string, commit: string): Promise<string
   );
 }
 
-/**
- * Whether `ancestor` is `descendant` or one of its ancestors.
- *
- * @param cwd - The repository
- * @param ancestor - A commit
- * @param descendant - A commit
- */
+/** Whether `ancestor` is `descendant` or one of its ancestors. */
 export async function isAncestor(
   cwd: string,
   ancestor: string,
@@ -317,14 +317,7 @@ export async function isAncestor(
   throw gitFailure(args, result, cwd);
 }
 
-/**
- * The best common ancestor of two commits.
- *
- * @param cwd - The repository
- * @param a - A commit
- * @param b - A commit
- * @returns Undefined when the two share no history
- */
+/** The best common ancestor of two commits, or undefined when they share no history. */
 export async function mergeBase(cwd: string, a: string, b: string): Promise<string | undefined> {
   const args = ['merge-base', '--end-of-options', a, b];
   const result = await gitResult(args, { cwd });
@@ -333,11 +326,7 @@ export async function mergeBase(cwd: string, a: string, b: string): Promise<stri
   throw gitFailure(args, result, cwd);
 }
 
-/**
- * The repository's object format, which fixes the length of its ids.
- *
- * @param cwd - The repository
- */
+/** The repository's object format, which fixes the length of its ids. */
 export async function objectFormat(cwd: string): Promise<'sha1' | 'sha256'> {
   const format = (await git(['rev-parse', '--show-object-format'], { cwd })).trim();
   return format === 'sha256' ? 'sha256' : 'sha1';
@@ -346,9 +335,6 @@ export async function objectFormat(cwd: string): Promise<'sha1' | 'sha256'> {
 /**
  * The absolute path of the repository's git directory, or with `common` of
  * the directory a linked worktree shares with its main checkout.
- *
- * @param cwd - The repository
- * @param options - `common`
  */
 export async function gitDir(cwd: string, options: { common?: boolean } = {}): Promise<string> {
   const which = options.common === true ? '--git-common-dir' : '--git-dir';
@@ -416,7 +402,8 @@ async function removeConfigSection(cwd: string, section: string): Promise<void> 
   const args = ['config', '--local', '--remove-section', section];
   const result = await gitResult(args, { cwd });
   if (result.exitCode === 0) return;
-  const settings = `^${escapeRegExp(section)}\\.`;
+  // A setting's own name has no dot, so those of `branch.a.b` are not taken for some of `branch.a`.
+  const settings = `^${escapeRegExp(section)}\\.[^.]+$`;
   const left = await gitResult(['config', '--local', '--get-regexp', settings], { cwd });
   // 1: no key matches, so there was nothing to remove.
   if (left.exitCode !== 1) throw gitFailure(args, result, cwd);
@@ -475,8 +462,10 @@ export async function listWorktrees(cwd: string): Promise<Worktree[]> {
       current = { path: resolve(value), bare: false, locked: false, prunable: false };
       worktrees.push(current);
     } else if (current === undefined) continue;
-    else if (key === 'HEAD') current.head = value;
-    else if (key === 'branch') current.branch = value;
+    else if (key === 'HEAD') {
+      // Git names an unborn branch's commit as all zeros.
+      if (!/^0+$/.test(value)) current.head = value;
+    } else if (key === 'branch') current.branch = value;
     else if (key === 'bare') current.bare = true;
     else if (key === 'locked') current.locked = true;
     else if (key === 'prunable') current.prunable = true;

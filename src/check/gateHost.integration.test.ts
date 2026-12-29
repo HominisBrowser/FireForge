@@ -4,7 +4,7 @@
  * entry runs: which reds run once more, what the second run decides, and
  * which earlier run the next gate of the commit continues.
  */
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,10 +12,19 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { cliJson as json } from '../testing/cli.js';
-import { makeEngineProject, seedPristine } from '../testing/engine.js';
-import { type Entry, head, refAt, tests, useGateHost, verdict } from '../testing/gate.js';
-import { commitAll, initRepo } from '../testing/git.js';
-import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
+import {
+  type Entry,
+  type GateProject,
+  harness,
+  head,
+  killAtB,
+  refAt,
+  tests,
+  useGateHost,
+  verdict,
+} from '../testing/gate.js';
+import { commitAll } from '../testing/git.js';
+import { TEST_PATHS } from '../testing/harness.js';
 import { writeTree } from '../testing/temp.js';
 import type * as HostWatch from './hostWatch.js';
 
@@ -43,12 +52,7 @@ vi.mock('./hostWatch.js', async (importOriginal) => {
   return { ...actual, decide };
 });
 
-vi.mock('./hostLoad.js', () => ({
-  sampleLoad: () => ({ load: 1, cpus: 4 }),
-  busiestOutsider: () => Promise.resolve(undefined),
-}));
-
-const { dir, host, cli } = useGateHost();
+const { cli, patchProject } = useGateHost();
 beforeEach(() => {
   hostDid.clear();
   hostIdle.clear();
@@ -72,61 +76,46 @@ const recorded = async (project: { root: string }): Promise<Record<string, Entry
  * without a new commit. With `redB`, the test file of lane `b` fails an
  * assertion in every run, and its log says when the file ended.
  */
-async function project(
-  redsOfA: number,
-  redB = false,
-  headedA = false
-): Promise<{ root: string; engine: string }> {
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify({
-      byArg: {
-        [A]: harnessScript([A]),
-        [B]: harnessScript([B], redB ? { [B]: 'the tile is shown' } : {}),
-      },
-    }),
-  });
-  const made = await makeEngineProject(dir(), {
-    config: {
-      test: { mochitestPorts: 'auto' },
-      // Red for as many runs as `.fireforge/reds-check` says.
-      check: {
-        extraSteps: [
-          { name: 'judge', command: ['node', 'tools/judge.mjs', '.fireforge/reds-check'] },
-        ],
-      },
-      gate: {
-        documents: ['*.md'],
-        lanes: [
-          {
-            id: 'a',
-            files: [A],
-            ...(headedA ? { headed: true } : {}),
-            validate: { command: ['node', 'tools/judge.mjs', '.fireforge/reds-a'] },
-          },
-          { id: 'b', files: [B] },
-        ],
-      },
+async function project(redsOfA: number, redB = false, headedA = false): Promise<GateProject> {
+  const made = await patchProject(
+    {
+      documents: ['*.md'],
+      lanes: [
+        {
+          id: 'a',
+          files: [A],
+          ...(headedA ? { headed: true } : {}),
+          validate: { command: ['node', 'tools/judge.mjs', '.fireforge/reds-a'] },
+        },
+        { id: 'b', files: [B] },
+      ],
     },
-    files: {
-      '.gitignore': 'engine/\n.fireforge/\n',
-      'tools/judge.mjs': [
-        'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
-        'const file = process.argv[2];',
-        'const left = existsSync(file) ? Number(readFileSync(file, "utf8")) : 0;',
-        'if (left > 0) {',
-        '  writeFileSync(file, String(left - 1));',
-        '  process.exit(1);',
-        '}',
-        '',
-      ].join('\n'),
-    },
-  });
-  expect((await cli(made, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-  await initRepo(made.root);
-  await commitAll(made.root, 'lanes');
+    {
+      script: harness(redB ? { [B]: 'the tile is shown' } : {}),
+      config: {
+        // Red for as many runs as `.fireforge/reds-check` says.
+        check: {
+          extraSteps: [
+            { name: 'judge', command: ['node', 'tools/judge.mjs', '.fireforge/reds-check'] },
+          ],
+        },
+      },
+      files: {
+        'tools/judge.mjs': [
+          'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+          'const file = process.argv[2];',
+          'const left = existsSync(file) ? Number(readFileSync(file, "utf8")) : 0;',
+          'if (left > 0) {',
+          '  writeFileSync(file, String(left - 1));',
+          '  process.exit(1);',
+          '}',
+          '',
+        ].join('\n'),
+      },
+    }
+  );
   await writeTree(made.root, { '.fireforge/reds-a': String(redsOfA) });
-  return { root: made.root, engine: join(made.root, 'engine') };
+  return made;
 }
 
 describe('fireforge gate on a host that was disturbed', () => {
@@ -297,36 +286,12 @@ describe('fireforge gate on a host that was disturbed', () => {
 });
 
 describe('fireforge gate after a gate that was killed', () => {
-  /** Leaves what a kill at lane `b` leaves: the entries that ended before it, and no result. */
-  async function killAtB(made: { root: string }, keep: (entry: Entry) => boolean): Promise<void> {
-    const run = join(made.root, '.fireforge', 'gate', await head(made));
-    const result = JSON.parse(await readFile(join(run, 'result.json'), 'utf8')) as {
-      entries: Entry[];
-    } & Record<string, unknown>;
-    await rm(join(run, 'result.json'));
-    await writeFile(
-      join(run, 'progress.json'),
-      JSON.stringify({
-        commit: result['commit'],
-        tree: result['tree'],
-        tool: result['tool'],
-        declaration: result['declaration'],
-        pid: 2 ** 22 - 1,
-        startedAt: new Date().toISOString(),
-        full: true,
-        total: 4,
-        running: [{ id: 'lane:b', position: 4, since: new Date().toISOString() }],
-        entries: result.entries.filter(keep),
-      })
-    );
-  }
-
   it('continues it without being asked when nothing in it was red', async () => {
     const made = await project(2);
     hostDid.set('lane:a', [LOST, SLEPT]);
     expect((await cli(made, 'gate')).exitCode).toBe(ExitCode.INCONCLUSIVE);
     // Killed while lane b ran, after lane a had passed.
-    await killAtB(made, (entry) => entry.id !== 'lane:b');
+    await killAtB(made);
     const run = join(made.root, '.fireforge', 'gate', await head(made));
     const progress = JSON.parse(await readFile(join(run, 'progress.json'), 'utf8')) as {
       entries: Entry[];
@@ -350,7 +315,7 @@ describe('fireforge gate after a gate that was killed', () => {
   it('runs everything when an entry in it was red', async () => {
     const made = await project(1);
     expect((await cli(made, 'gate')).exitCode).toBe(ExitCode.BUILD_ERROR);
-    await killAtB(made, (entry) => entry.id !== 'lane:b');
+    await killAtB(made);
     const again = await cli(made, 'gate', '--json');
     expect(again.stderr).not.toContain('Continuing');
     expect(json(again)).toMatchObject({ outcome: 'verified', resume: null });

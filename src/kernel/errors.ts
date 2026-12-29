@@ -124,20 +124,12 @@ function internalError(message: InvariantMessage): FireForgeError {
 /**
  * Asserts state FireForge itself established. Never input validation: anything
  * derived from the user, the filesystem or a subprocess gets a real error.
- *
- * @param condition - The invariant
- * @param message - What was supposed to be true
  */
 export function invariant(condition: unknown, message: InvariantMessage): asserts condition {
   if (!condition) throw internalError(message);
 }
 
-/**
- * Returns a value that must be present, as an inline {@link invariant}.
- *
- * @param value - The value
- * @param message - What was supposed to be present
- */
+/** Returns a value that must be present, as an inline {@link invariant}. */
 export function defined<T>(value: T, message: InvariantMessage): NonNullable<T> {
   if (value === null || value === undefined) throw internalError(message);
   return value;

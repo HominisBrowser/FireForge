@@ -92,7 +92,13 @@ describe('recordControlRun crediting', () => {
           lanes: [{ id: 'custom', files: [TEST_FILE] }],
           controls: [
             { id: 'c1', diff: 'controls/a.diff', test: TEST_FILE, assertions: ['A holds'] },
-            { id: 'c2', diff: 'controls/a.diff', test: TEST_FILE, assertions: ['A holds'] },
+            // Named like an inherited property of an object.
+            {
+              id: 'constructor',
+              diff: 'controls/a.diff',
+              test: TEST_FILE,
+              assertions: ['A holds'],
+            },
             {
               id: 'c-headed',
               diff: 'controls/a.diff',
@@ -117,7 +123,7 @@ describe('recordControlRun crediting', () => {
     const against = await cleanCheckout(project);
     expect(against).toBeDefined();
 
-    // Single-file one-browser dispatch counts as plain and credits both c1 and c2, but not c-headed or c-lane.
+    // Single-file one-browser dispatch counts as plain and credits both c1 and constructor, but not c-headed or c-lane.
     await recordControlRun(project, {
       source: 'test',
       diff: 'controls/a.diff',
@@ -127,9 +133,9 @@ describe('recordControlRun crediting', () => {
       against,
     });
     const shared = await readControlProofs(made.root);
-    expect(Object.keys(shared).sort()).toEqual(['c1', 'c2']);
+    expect(Object.keys(shared).sort()).toEqual(['c1', 'constructor']);
     expect(shared['c1']?.[0]?.test).toBe(TEST_FILE);
-    expect(logged()).toContain('Recorded shared proof for declared control(s): c1, c2.');
+    expect(logged()).toContain('Recorded shared proof for declared control(s): c1, constructor.');
 
     // Dirty tree records locally without sharing new proofs.
     await writeFile(join(made.root, 'dirty.txt'), 'uncommitted\n');
@@ -141,7 +147,7 @@ describe('recordControlRun crediting', () => {
       result: browserResult({ headed: true }),
       against: await cleanCheckout(project),
     });
-    expect(Object.keys(await readControlProofs(made.root)).sort()).toEqual(['c1', 'c2']);
+    expect(Object.keys(await readControlProofs(made.root)).sort()).toEqual(['c1', 'constructor']);
     expect(logged()).toContain('Control proof was not shared for declared control(s) (c-headed)');
   });
 

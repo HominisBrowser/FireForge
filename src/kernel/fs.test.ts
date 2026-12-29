@@ -32,6 +32,7 @@ import {
   readText,
   readTextIfExists,
   remove,
+  replaceDirectory,
   resolveContained,
   resolveInside,
   supportsClone,
@@ -42,6 +43,7 @@ import {
   writeAll,
   writeFile,
   writeFileIfChanged,
+  writeFiles,
   writeLink,
 } from './fs.js';
 import { hash, hashFile, randomId } from './hash.js';
@@ -94,9 +96,15 @@ describe('writeFile', () => {
   it('replaces a symlink instead of writing through it', async () => {
     await writeTree(dir(), { 'real.txt': 'original' });
     await symlink(join(dir(), 'real.txt'), join(dir(), 'link.txt'));
+    await symlink(join(dir(), 'real.txt'), join(dir(), 'batch.txt'));
     await writeFile(join(dir(), 'link.txt'), 'new');
+    await writeFiles([{ path: join(dir(), 'batch.txt'), content: 'new' }]);
     expect(await readText(join(dir(), 'real.txt'))).toBe('original');
-    expect((await lstat(join(dir(), 'link.txt'))).isSymbolicLink()).toBe(false);
+    // The link's own mode is not the file's.
+    await writeFile(join(dir(), 'fresh.txt'), 'new');
+    const { mode } = await lstat(join(dir(), 'fresh.txt'));
+    expect((await lstat(join(dir(), 'link.txt'))).mode).toBe(mode);
+    expect((await lstat(join(dir(), 'batch.txt'))).mode).toBe(mode);
   });
 
   it('does not truncate the other name of a hard link', async () => {
@@ -229,12 +237,18 @@ describe('directories', () => {
 
 describe('copying', () => {
   // Windows has no POSIX permission bits.
-  it.skipIf(process.platform === 'win32')('copies a file with its mode', async () => {
-    await writeTree(dir(), { 'tool.sh': '#!/bin/sh\n' });
-    await chmod(join(dir(), 'tool.sh'), 0o755);
-    await copyFile(join(dir(), 'tool.sh'), join(dir(), 'out/tool.sh'));
-    expect((await stat(join(dir(), 'out/tool.sh'))).mode & 0o777).toBe(0o755);
-  });
+  it.skipIf(process.platform === 'win32')(
+    'copies a file with its mode, also through a link',
+    async () => {
+      await writeTree(dir(), { 'tool.sh': '#!/bin/sh\n' });
+      await chmod(join(dir(), 'tool.sh'), 0o750);
+      await symlink('tool.sh', join(dir(), 'link'));
+      for (const source of ['tool.sh', 'link']) {
+        await copyFile(join(dir(), source), join(dir(), 'out', source));
+        expect((await lstat(join(dir(), 'out', source))).mode & 0o777).toBe(0o750);
+      }
+    }
+  );
 
   it('copies with the permission bits asked for', async () => {
     await writeTree(dir(), { 'tool.sh': '#!/bin/sh\n' });
@@ -289,6 +303,16 @@ describe('copying', () => {
     }
   );
 
+  it.runIf(process.platform === 'darwin')(
+    'refuses to clone from another disk, where the system would copy without a word',
+    async () => {
+      await expect(cloneTree('/dev/null', join(dir(), 'null'))).rejects.toMatchObject({
+        code: 'clone-unsupported',
+        message: expect.stringContaining('another disk') as string,
+      });
+    }
+  );
+
   it('reads a symlink as stored and replaces one in place', async () => {
     await writeTree(dir(), { 'a.txt': 'a', 'b.txt': 'b' });
     await writeLink(join(dir(), 'links/alias'), '../a.txt');
@@ -306,6 +330,22 @@ describe('copying', () => {
     await expect(cloneTree(join(dir(), 'src'), join(dir(), 'taken'))).rejects.toMatchObject({
       code: 'clone-target-exists',
     });
+  });
+});
+
+describe('replaceDirectory', () => {
+  it('puts the staged directory in place and leaves nothing beside it', async () => {
+    await writeTree(dir(), { 'out/old.txt': 'old\n', 'staged/new.txt': 'new\n' });
+    await replaceDirectory(join(dir(), 'staged'), join(dir(), 'out'));
+    expect(await readdir(join(dir(), 'out'))).toEqual(['new.txt']);
+    expect((await readdir(dir())).sort()).toEqual(['out']);
+  });
+
+  it('keeps the previous directory when the new one cannot be moved in', async () => {
+    await writeTree(dir(), { 'out/old.txt': 'old\n' });
+    await expect(replaceDirectory(join(dir(), 'missing'), join(dir(), 'out'))).rejects.toThrow();
+    expect(await readdir(join(dir(), 'out'))).toEqual(['old.txt']);
+    expect((await readdir(dir())).sort()).toEqual(['out']);
   });
 });
 
@@ -366,7 +406,6 @@ describe('disk and hashing', () => {
     expect(hash(Buffer.from('hello'))).toBe(expected);
     await writeFile(join(dir(), 'h.txt'), 'hello');
     expect(await hashFile(join(dir(), 'h.txt'))).toBe(expected);
-    expect(await hashFile(join(dir(), 'h.txt'), 'sha512')).toBe(hash('hello', 'sha512'));
     expect(randomId()).toMatch(/^[0-9a-f-]{36}$/);
     expect(randomId()).not.toBe(randomId());
   });

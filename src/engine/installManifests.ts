@@ -22,7 +22,9 @@ import {
   createSymlink,
   exists,
   listDir,
+  type PathInfo,
   pathInfo,
+  pathSpellings,
   readText,
   readTextIfExists,
   realPath,
@@ -114,9 +116,13 @@ function parse(
   }
 }
 
-/** Cached install index per (engineDir, objDir), invalidated when any manifest's mtime or size changes. */
+/** Cached install index per (engineDir, objDir), invalidated when any manifest is written or replaced. */
 const installIndexCache = new Map<string, { sig: string; index: InstallIndex | undefined }>();
 const testManifestCache = new Map<string, { sig: string; index: InstallIndex }>();
+
+/** What changes whenever a file is written or replaced, also by one of equal size within one tick of the clock. */
+const signatureOf = (file: PathInfo): string =>
+  `${file.mtimeMs}:${file.ctimeMs}:${file.size}:${file.ino}`;
 
 async function directorySignature(
   directory: string,
@@ -127,15 +133,15 @@ async function directorySignature(
     if (entry.kind !== 'file' || !filter(entry.name)) continue;
     const info = await pathInfo(join(directory, entry.name));
     if (info !== undefined) {
-      parts.push(`${entry.name}:${info.mtimeMs}:${info.ctimeMs}:${info.size}:${info.ino}`);
+      parts.push(`${entry.name}:${signatureOf(info)}`);
     }
   }
   return parts.join('|');
 }
 
 /**
- * Reads the install manifests of an object directory, cached by manifest file
- * mtime and size.
+ * Reads the install manifests of an object directory, cached until one of them
+ * is written or replaced.
  */
 export async function readInstallIndex(
   engineDir: string,
@@ -151,12 +157,12 @@ export async function readInstallIndex(
     directorySignature(fasterDir, isManifest),
     pathInfo(makefilePath),
   ]);
-  const sig = `${buildSig}#${fasterSig}#${makefileInfo?.mtimeMs ?? ''}:${makefileInfo?.ctimeMs ?? ''}:${makefileInfo?.size ?? ''}:${makefileInfo?.ino ?? ''}`;
+  const sig = `${buildSig}#${fasterSig}#${makefileInfo === undefined ? '' : signatureOf(makefileInfo)}`;
   const key = `${engineDir}\0${objDir}`;
   const cached = installIndexCache.get(key);
   if (cached?.sig === sig) return cached.index;
 
-  const roots = [...new Set([toPosixPath(engineDir), toPosixPath(await realPath(engineDir))])];
+  const roots = (await pathSpellings(engineDir)).map(toPosixPath);
   const index: InstallIndex = { files: new Map(), patterns: [] };
   const readAll = async (
     directory: string,
@@ -196,7 +202,8 @@ export async function readInstallIndex(
   return result;
 }
 
-async function linksTo(destination: string | undefined, source: string): Promise<boolean> {
+/** Whether a path is a symlink that ends at the source file. */
+export async function linksTo(destination: string | undefined, source: string): Promise<boolean> {
   if (destination === undefined) return false;
   try {
     if ((await pathInfo(destination))?.kind !== 'symlink') return false;
@@ -268,10 +275,9 @@ export async function generatorInputs(
 ): Promise<Set<string>> {
   const found = new Set<string>();
   if (paths.length === 0) return found;
-  const root = toPosixPath(engineDir);
-  const real = toPosixPath(await realPath(engineDir));
+  const roots = (await pathSpellings(engineDir)).map(toPosixPath);
   const wanted = new Map<string, string>(
-    paths.flatMap((path) => [root, real].map((base) => [`${base}/${path}`, path] as const))
+    paths.flatMap((path) => roots.map((base) => [`${base}/${path}`, path] as const))
   );
   const scan = (text: string): void => {
     for (const word of text.split(/[\s:]+/)) {
@@ -280,7 +286,7 @@ export async function generatorInputs(
     }
   };
   const makefile = ((await readTextIfExists(join(objDir, 'faster', 'Makefile'))) ?? '')
-    .replaceAll('$(TOPSRCDIR)', root)
+    .replaceAll('$(TOPSRCDIR)', toPosixPath(engineDir))
     .replaceAll('$(TOPOBJDIR)', toPosixPath(objDir))
     .replaceAll('$(MDDEPDIR)', '.deps');
   scan(makefile);
@@ -302,14 +308,14 @@ async function readTestManifestIndex(
   const manifestPath = join(objDir, '_build_manifests', 'install', TEST_MANIFEST);
   const info = await pathInfo(manifestPath);
   if (info === undefined) return undefined;
-  const sig = `${info.mtimeMs}:${info.size}`;
+  const sig = signatureOf(info);
   const key = `${engineDir}\0${objDir}`;
   let index =
     testManifestCache.get(key)?.sig === sig ? testManifestCache.get(key)?.index : undefined;
   if (index === undefined) {
     const content = await readTextIfExists(manifestPath);
     if (content === undefined) return undefined;
-    const roots = [...new Set([toPosixPath(engineDir), toPosixPath(await realPath(engineDir))])];
+    const roots = (await pathSpellings(engineDir)).map(toPosixPath);
     index = { files: new Map(), patterns: [] };
     parse(index, content, roots, { base: join(objDir, '_tests'), atTest: true });
     testManifestCache.set(key, { sig, index });
@@ -353,7 +359,7 @@ const isTestManifestName = (name: string): boolean =>
   name !== 'Cargo.toml' &&
   name !== 'pyproject.toml';
 
-/** Per-process record of manifests already regenerated at a given `(mtimeMs, size)` signature so structural mismatches never loop. */
+/** Per-process record of manifests already regenerated at a given signature so structural mismatches never loop. */
 const regeneratedManifests = new Map<string, string>();
 
 /** Records that `manifests` in `engineDir` were just regenerated for `objDir` so unchanged manifests are not retried in a loop. */
@@ -365,15 +371,39 @@ export async function markTestManifestsRegenerated(
   for (const relManifest of manifests) {
     const info = await pathInfo(join(engineDir, relManifest));
     if (info !== undefined) {
-      regeneratedManifests.set(`${objDir}\0${relManifest}`, `${info.mtimeMs}:${info.size}`);
+      regeneratedManifests.set(`${objDir}\0${relManifest}`, signatureOf(info));
     }
   }
+}
+
+/** The directories the test files lie in. */
+const directoriesOf = (tests: readonly string[]): Set<string> =>
+  new Set(tests.map((test) => posix.dirname(test)).filter((dir) => dir !== '.'));
+
+/** The test manifests in the directories of planned tests that list one of them, with their text. */
+async function plannedManifests(
+  engineDir: string,
+  tests: readonly string[]
+): Promise<{ manifest: string; text: string }[]> {
+  const planned = new Set(tests);
+  const found: { manifest: string; text: string }[] = [];
+  for (const dir of directoriesOf(tests)) {
+    for (const entry of await listDir(join(engineDir, dir))) {
+      if (entry.kind !== 'file' || !isTestManifestName(entry.name)) continue;
+      const manifest = `${dir}/${entry.name}`;
+      const text = await readTextIfExists(join(engineDir, manifest));
+      if (text === undefined) continue;
+      if (listTests(manifest, text).some((listed) => planned.has(listed))) {
+        found.push({ manifest, text });
+      }
+    }
+  }
+  return found;
 }
 
 /** Whether a manifest lists a concrete `support-files` file present in `engineDir` but absent from `_test_files`. */
 async function hasMissingSupportFile(
   engineDir: string,
-  dir: string,
   relManifest: string,
   text: string,
   index: InstallIndex
@@ -382,16 +412,13 @@ async function hasMissingSupportFile(
     if (item.key !== 'support-files') continue;
     const written = item.entry;
     if (written.startsWith('!') || /[*?@[\]{}]/.test(written) || written.endsWith('/')) continue;
-    const rooted = written.startsWith('/');
-    const bare = rooted ? written.replace(/^\/+/, '') : written;
-    const resolved = posix.normalize(rooted ? bare : posix.join(dir, bare));
-    if (resolved === '' || resolved === '.' || resolved === '..' || resolved.startsWith('../')) {
-      continue;
-    }
-    if (!indexHas(index, resolved)) {
-      const targetInfo = await pathInfo(join(engineDir, resolved));
-      if (targetInfo?.kind === 'file') return true;
-    }
+    const resolved = posix.join(
+      posix.dirname(relManifest),
+      // As in `sharedEntry`: the file lies beside the manifest, only its installed place is rooted.
+      written.startsWith('/') ? posix.basename(written) : written
+    );
+    if (resolved.startsWith('../') || indexHas(index, resolved)) continue;
+    if ((await pathInfo(join(engineDir, resolved)))?.kind === 'file') return true;
   }
   return false;
 }
@@ -414,35 +441,16 @@ export async function staleTestManifests(
   const backendStamp = await pathInfo(join(objDir, 'backend.TestManifestBackend'));
   if (backendStamp === undefined) return [];
   const backendMtimeMs = Math.max(loaded.mtimeMs, backendStamp.mtimeMs);
-  const byDir = new Map<string, Set<string>>();
-  for (const test of tests) {
-    const dir = posix.dirname(test);
-    if (dir === '.' || dir === '') continue;
-    const set = byDir.get(dir) ?? new Set<string>();
-    set.add(test);
-    byDir.set(dir, set);
-  }
   const stale: string[] = [];
-  for (const [dir, planned] of byDir) {
-    const absDir = join(engineDir, dir);
-    for (const entry of await listDir(absDir)) {
-      if (entry.kind !== 'file' || !isTestManifestName(entry.name)) continue;
-      const relManifest = `${dir}/${entry.name}`;
-      const absManifest = join(absDir, entry.name);
-      const text = await readTextIfExists(absManifest);
-      if (text === undefined) continue;
-      if (!listTests(relManifest, text).some((listed) => planned.has(listed))) continue;
-      const stat = await pathInfo(absManifest);
-      const sig = stat === undefined ? undefined : `${stat.mtimeMs}:${stat.size}`;
-      if (sig !== undefined && regeneratedManifests.get(`${objDir}\0${relManifest}`) === sig) {
-        continue;
-      }
-      if (
-        (stat !== undefined && stat.mtimeMs > backendMtimeMs) ||
-        (await hasMissingSupportFile(engineDir, dir, relManifest, text, loaded.index))
-      ) {
-        stale.push(relManifest);
-      }
+  for (const { manifest, text } of await plannedManifests(engineDir, tests)) {
+    const stat = await pathInfo(join(engineDir, manifest));
+    if (stat === undefined) continue;
+    if (regeneratedManifests.get(`${objDir}\0${manifest}`) === signatureOf(stat)) continue;
+    if (
+      stat.mtimeMs > backendMtimeMs ||
+      (await hasMissingSupportFile(engineDir, manifest, text, loaded.index))
+    ) {
+      stale.push(manifest);
     }
   }
   return stale;
@@ -517,9 +525,9 @@ async function ensurePatternInstalled(
     // Copy-pattern completeness cannot be guaranteed without verifying every matching source file.
     for (const rel of await walkFiles(baseAbs)) {
       if (!pattern.pattern.test(rel)) continue;
-      if ((await pathInfo(join(pattern.destination, rel))) === undefined) return false;
+      if (!(await exists(join(pattern.destination, rel)))) return false;
     }
-    return exists(pattern.destination);
+    return true;
   }
   let ready = true;
   for (const rel of await walkFiles(baseAbs)) {
@@ -554,24 +562,12 @@ function sharedEntry(manifest: string, key: string, written: string): SharedFile
  * file installs, one written `/path`, and a `head` or `tail`, which may be
  * outside the manifest's own folder.
  */
-async function sharedFiles(
-  engineDir: string,
-  tests: readonly string[],
-  dirs: ReadonlySet<string>
-): Promise<SharedFiles[]> {
-  const planned = new Set(tests);
+async function sharedFiles(engineDir: string, tests: readonly string[]): Promise<SharedFiles[]> {
   const found = new Map<string, SharedFiles>();
-  for (const dir of dirs) {
-    for (const entry of await listDir(join(engineDir, dir))) {
-      if (entry.kind !== 'file' || !isTestManifestName(entry.name)) continue;
-      const manifest = `${dir}/${entry.name}`;
-      const text = await readTextIfExists(join(engineDir, manifest));
-      if (text === undefined) continue;
-      if (!listTests(manifest, text).some((listed) => planned.has(listed))) continue;
-      for (const { key, entry: written } of supportEntries(manifest, text)) {
-        const shared = sharedEntry(manifest, key, written);
-        if (shared !== undefined) found.set(`${dir}\0${written}`, shared);
-      }
+  for (const { manifest, text } of await plannedManifests(engineDir, tests)) {
+    for (const { key, entry: written } of supportEntries(manifest, text)) {
+      const shared = sharedEntry(manifest, key, written);
+      if (shared !== undefined) found.set(`${posix.dirname(manifest)}\0${written}`, shared);
     }
   }
   return [...found.values()];
@@ -608,11 +604,7 @@ export async function installTestSymlinks(
   if (paths.length === 0) return true;
   const loaded = await readTestManifestIndex(engineDir, objDir);
   if (loaded === undefined) return true;
-  const dirs = new Set<string>();
-  for (const path of paths) {
-    const dir = posix.dirname(path);
-    if (dir !== '.' && dir !== '') dirs.add(dir);
-  }
+  const dirs = directoriesOf(paths);
   if (dirs.size === 0) return true;
   const roots = [
     ...(suite === 'xpcshell'
@@ -623,7 +615,7 @@ export async function installTestSymlinks(
   // `/path` is relative to the root of the harness, not to that of its browser tests.
   const suiteRoots = roots.map((root) => root.replace(/\/browser$/, ''));
   const prefixes = roots.flatMap((root) => [...dirs].map((dir) => `${root}/${dir}/`));
-  const shared = await sharedFiles(engineDir, paths, dirs);
+  const shared = await sharedFiles(engineDir, paths);
   const inScope = (destination: string, named: (matcher: SharedFiles) => boolean): boolean => {
     const dest = toPosixPath(destination);
     return (

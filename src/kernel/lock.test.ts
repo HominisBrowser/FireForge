@@ -6,11 +6,13 @@
  */
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdir, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { readdirSync } from 'node:fs';
+import { chmod, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { deadPid } from '../testing/script.js';
 import { useTempDir } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 import { ExitCode } from './errors.js';
@@ -102,13 +104,6 @@ function meetingPoint(count: number): { arrive(): Promise<void>; peak(): number 
     },
     peak: () => peak,
   };
-}
-
-/** A pid that existed a moment ago and is certainly gone now. */
-async function deadPid(): Promise<number> {
-  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-  await once(child, 'exit');
-  return child.pid ?? 0;
 }
 
 describe('exclusive', () => {
@@ -211,8 +206,7 @@ describe('exclusive', () => {
 describe('a holder that is gone', () => {
   it('is taken over at once when its process no longer exists', async () => {
     await forgeGate(1, { pid: await deadPid(), start: 'whenever' });
-    const lock = await take({ waitMs: 0 });
-    expect(lock.path).toBe(lockPath());
+    await take({ waitMs: 0 });
     expect(logged.join('')).toContain('holder PID');
   });
 
@@ -346,7 +340,7 @@ describe('process groups started under a lock', () => {
         processGroup: true,
         onProcessGroup: () => {
           // Synchronously after the spawn, the marker is already on disk.
-          void readdir(lockPath()).then((names) => seen.push(names));
+          seen.push(readdirSync(lockPath()));
         },
       });
       expect(seen[0]?.some((name) => name.startsWith('group.'))).toBe(true);
@@ -548,6 +542,20 @@ describe('waiting', () => {
     await ahead;
   });
 
+  it('turns away a taker that does not wait behind a line, without a ticket of its own', async () => {
+    const line = join(lockPath(), 'waiters');
+    await mkdir(line, { recursive: true });
+    const ticket = join(line, `${Date.now() - 1_000}-${process.pid}-first`);
+    await writeFile(ticket, JSON.stringify({ pid: process.pid }));
+    const old = new Date(Date.now() - 60_000);
+    await utimes(line, old, old);
+    // Nobody holds the lock: the one in line has not looked yet.
+    expect(await tryAcquireLock(lockPath())).toBeUndefined();
+    expect((await stat(line)).mtimeMs).toBeLessThan(Date.now() - 30_000);
+    await rm(ticket);
+    await take({ waitMs: 0 });
+  });
+
   it('grants a high-priority waiter ahead of normal waiters already in line', async () => {
     const holder = await take({ info: { command: 'build' } });
     const order: string[] = [];
@@ -602,11 +610,11 @@ describe('readLockStatus', () => {
 describe('interrupts', () => {
   it('releases every lock this process holds, so the next command does not wait on a dead holder', async () => {
     await take();
-    const shared = await acquireLock(join(dir(), 'locks', 'build.lock'), { mode: 'shared' });
-    held.push(shared);
+    const sharedPath = join(dir(), 'locks', 'build.lock');
+    held.push(await acquireLock(sharedPath, { mode: 'shared' }));
     await runShutdown('SIGTERM');
     expect((await readLockStatus(lockPath())).holders).toEqual([]);
-    expect((await readLockStatus(shared.path)).holders).toEqual([]);
+    expect((await readLockStatus(sharedPath)).holders).toEqual([]);
   });
 
   it('waits for a release that has begun', async () => {

@@ -105,9 +105,6 @@ export interface Rule {
  * Runs one rule under the configured severity: `patchLint.rules[id]` turns it
  * off or replaces the severity of every finding; otherwise a finding keeps
  * its own severity (a size band) or takes the rule's default.
- *
- * @param rule - The rule
- * @param context - What it reads
  */
 export async function runRule(rule: Rule, context: RuleContext): Promise<Finding[]> {
   const configured = context.config.patchLint.rules?.[rule.id];

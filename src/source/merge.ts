@@ -14,13 +14,13 @@
  * the driver merges the empty ancestor as given, which is git's own add/add
  * conflict.
  */
-import { join, relative } from 'node:path';
+import { relative } from 'node:path';
 
 import type { Pristine } from '../engine/pristine.js';
 import { mergeFile } from '../git/apply.js';
 import { listTree, readBlobs } from '../git/objects.js';
 import { getConfig, resolveRevision, setConfig } from '../git/repo.js';
-import { git } from '../git/run.js';
+import { git, gitVersion } from '../git/run.js';
 import { toError } from '../kernel/errors.js';
 import { readBytes, toPosixPath, writeFile } from '../kernel/fs.js';
 import { parseJson } from '../kernel/json.js';
@@ -35,7 +35,7 @@ import { layoutOf, recordFile } from './tree.js';
 export const MERGE_DRIVER = 'fireforge';
 
 /** The oldest Git that passes the ancestor label `%S` to a merge driver. */
-const LABEL_GIT = [2, 44] as const;
+export const LABEL_GIT = [2, 44] as const;
 
 const ABBREVIATED_ID = '[0-9a-f]{4,64}';
 
@@ -81,10 +81,8 @@ export async function mergeContent(
  *
  * @param cwd - Any directory git can run in
  */
-async function gitPassesAncestorLabel(cwd: string): Promise<boolean> {
-  const version = /(\d+)\.(\d+)/.exec(await git(['--version'], { cwd }));
-  const [major, minor] = [Number(version?.[1] ?? 0), Number(version?.[2] ?? 0)];
-  return major > LABEL_GIT[0] || (major === LABEL_GIT[0] && minor >= LABEL_GIT[1]);
+export async function gitPassesAncestorLabel(cwd: string): Promise<boolean> {
+  return (await gitVersion(cwd, LABEL_GIT)).suffices;
 }
 
 /**
@@ -162,14 +160,9 @@ export async function installMergeDriver(project: SourceProject): Promise<Driver
   return { driver, changed, labelSupported };
 }
 
-/** The commit `name` resolves to, or undefined. */
-async function commitOf(worktree: string, name: string): Promise<string | undefined> {
-  return resolveRevision(worktree, name, 'commit').catch(() => undefined);
-}
-
 /** The single parent of a commit; a root or merge commit has none. */
 async function parentOf(worktree: string, name: string): Promise<string | undefined> {
-  const child = await commitOf(worktree, name);
+  const child = await resolveRevision(worktree, name, 'commit');
   if (child === undefined) return undefined;
   const parents = (await git(['rev-list', '--parents', '-n', '1', child], { cwd: worktree }))
     .trim()
@@ -184,11 +177,12 @@ async function parentOf(worktree: string, name: string): Promise<string | undefi
  * or rebase step, `<id> (<subject>)` for a revert. Other labels name none.
  */
 async function labelledAncestor(worktree: string, label: string): Promise<string | undefined> {
-  if (new RegExp(`^${ABBREVIATED_ID}$`).test(label)) return commitOf(worktree, label);
+  if (new RegExp(`^${ABBREVIATED_ID}$`).test(label))
+    return resolveRevision(worktree, label, 'commit');
   const picked = new RegExp(`^parent of (${ABBREVIATED_ID}) `).exec(label)?.[1];
   if (picked !== undefined) return parentOf(worktree, picked);
   const reverted = new RegExp(`^(${ABBREVIATED_ID}) \\(`).exec(label)?.[1];
-  return reverted === undefined ? undefined : commitOf(worktree, reverted);
+  return reverted === undefined ? undefined : resolveRevision(worktree, reverted, 'commit');
 }
 
 /**
@@ -216,7 +210,7 @@ export async function ancestorAbsent(
 /** The pristine bytes a first touch of an owned file started from, per the record at HEAD. */
 async function firstTouchBase(
   project: SourceProject,
-  pristine: Pristine,
+  resolvePristine: () => Promise<Pristine>,
   path: string
 ): Promise<Buffer | undefined> {
   const layout = layoutOf(project);
@@ -228,6 +222,7 @@ async function firstTouchBase(
   const record = overrideRecordSchema.parse(parseJson(raw.toString('utf8'), { source: spec }), {
     source: spec,
   });
+  const pristine = await resolvePristine();
   const [entry] = await listTree(pristine.repo, pristine.commit, {
     paths: [enginePath],
     recursive: false,
@@ -282,8 +277,7 @@ export async function runMergeDriver(
       }
       const absent = await ancestorAbsent(worktree, input.path, label);
       if (absent === undefined) throw new Error(`"${label}" names no single ancestor commit`);
-      if (absent)
-        ancestor = (await firstTouchBase(project, await pristine(), input.path)) ?? ancestor;
+      if (absent) ancestor = (await firstTouchBase(project, pristine, input.path)) ?? ancestor;
     } catch (error: unknown) {
       warn(
         `No pristine ancestor for ${input.path}: ${toError(error).message}. Merging as add/add.`
@@ -317,13 +311,4 @@ export function completedAttributes(current: string | undefined): string | undef
   if (missing.length === 0) return undefined;
   const text = current ?? '';
   return `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}${missing.join('\n')}\n`;
-}
-
-/**
- * The absolute path of the source root's `.gitattributes`.
- *
- * @param project - A source-mode project
- */
-export function attributesFile(project: SourceProject): string {
-  return join(project.paths.source, '.gitattributes');
 }

@@ -8,7 +8,8 @@ import { loadProject, type Project } from '../project/project.js';
 import type { ControlOutcome, ControlResult } from '../test/control.js';
 import { cleanCheckout, readControlRuns, recordControlRun } from '../test/controlRecord.js';
 import { makeEngineProject } from '../testing/engine.js';
-import { commitAll, git, initRepo } from '../testing/git.js';
+import { commitAll, git, headOf, initRepo, lineDiff } from '../testing/git.js';
+import { controlResult } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { lightChange, owedControls } from './controls.js';
 
@@ -26,10 +27,6 @@ const CONTROL_B = {
   test: 'browser/b.js',
   assertions: ['B holds'],
 };
-
-/** A control diff: one line of an engine file replaced. */
-const diffOf = (path: string, to: string): string =>
-  [`--- a/${path}`, `+++ b/${path}`, '@@ -1 +1 @@', '-original', `+${to}`, ''].join('\n');
 
 interface Fixture {
   /** The repository's top directory, where git runs. */
@@ -54,8 +51,8 @@ async function fixture(gate: Record<string, unknown> = {}, nested = false): Prom
       },
       files: {
         '.gitignore': 'engine/\n.fireforge/\n',
-        'controls/a.diff': diffOf('browser/a.txt', 'a'),
-        'controls/b.diff': diffOf('browser/b.txt', 'b'),
+        'controls/a.diff': lineDiff('browser/a.txt', 'original', 'a'),
+        'controls/b.diff': lineDiff('browser/b.txt', 'original', 'b'),
         'patches/001-ui.patch': 'a patch\n',
         'docs/guide.txt': 'words\n',
         'tools/script.mjs': 'export {};\n',
@@ -81,27 +78,6 @@ async function fixture(gate: Record<string, unknown> = {}, nested = false): Prom
   };
 }
 
-const head = async (root: string): Promise<{ commit: string; tree: string }> => ({
-  commit: (await git(root, ['rev-parse', 'HEAD'])).trim(),
-  tree: (await git(root, ['rev-parse', 'HEAD^{tree}'])).trim(),
-});
-
-/** A mutated run under the plan the gate makes of a control. */
-const plainRun = (headed = false): NonNullable<ControlResult['mutated']> =>
-  ({ plan: { headed, repeat: 1, tests: [], dispatches: [] } }) as unknown as NonNullable<
-    ControlResult['mutated']
-  >;
-
-const result = (outcome: ControlOutcome, extra: Partial<ControlResult> = {}): ControlResult => ({
-  outcome,
-  targets: ['x'],
-  engine: 'engine-tree',
-  red: [],
-  unexpected: [],
-  mutated: plainRun(),
-  ...extra,
-});
-
 async function ran(
   f: Fixture,
   control: typeof CONTROL_A,
@@ -114,7 +90,7 @@ async function ran(
     diff: control.diff,
     tests: [control.test],
     expect: control.assertions,
-    result: result(outcome, extra),
+    result: controlResult(outcome, extra),
     against: await cleanCheckout(await f.project()),
   });
 }
@@ -122,7 +98,7 @@ async function ran(
 describe('lightChange', () => {
   it('carries the proof over documents and over nothing at all', async () => {
     const f = await fixture();
-    const first = await head(f.root);
+    const first = await headOf(f.root);
     expect(await lightChange(await f.project(), first.commit, first.commit)).toEqual({
       rerun: [],
       documentsOnly: true,
@@ -139,7 +115,7 @@ describe('lightChange', () => {
 
   it('judges the paths of a project below the repository top as project paths', async () => {
     const f = await fixture({}, true);
-    const first = await head(f.repo);
+    const first = await headOf(f.repo);
     await writeTree(f.root, { 'docs/guide.txt': 'more words\n' });
     const docs = await commitAll(f.repo, 'docs');
     expect(await lightChange(await f.project(), first.commit, docs)).toEqual({
@@ -154,11 +130,18 @@ describe('lightChange', () => {
       documentsOnly: false,
       codeUntouched: false,
     });
+    // The same paths beside the project are none of the project's.
+    for (const path of ['docs/guide.txt', 'controls/a.diff', 'fireforge.json']) {
+      const before = (await headOf(f.repo)).commit;
+      await writeTree(f.repo, { [path]: '{}\n' });
+      const outside = await commitAll(f.repo, `${path} outside the project`);
+      expect(await lightChange(await f.project(), before, outside)).toBeUndefined();
+    }
   });
 
   it('reruns the control whose diff changed and nothing else', async () => {
     const f = await fixture();
-    const first = await head(f.root);
+    const first = await headOf(f.root);
     await writeTree(f.root, { 'controls/a.diff': 'diff a, edited\n', 'docs/guide.txt': 'x\n' });
     const second = await commitAll(f.root, 'edit a control');
     expect(await lightChange(await f.project(), first.commit, second)).toEqual({
@@ -170,7 +153,7 @@ describe('lightChange', () => {
 
   it('reruns an added control and a control whose declaration changed, and accepts a removed one', async () => {
     const f = await fixture();
-    const first = await head(f.root);
+    const first = await headOf(f.root);
     const added = { id: 'c', diff: 'controls/c.diff', test: 'browser/c.js', assertions: ['C'] };
     await writeTree(f.root, { 'controls/c.diff': 'diff c\n' });
     await f.declare({
@@ -195,7 +178,7 @@ describe('lightChange', () => {
 
   it('refuses anything else: product files, other configuration, diffs the build reads', async () => {
     const f = await fixture();
-    const first = await head(f.root);
+    const first = await headOf(f.root);
     await writeTree(f.root, { 'tools/script.mjs': 'export const x = 1;\n' });
     const product = await commitAll(f.root, 'product');
     expect(await lightChange(await f.project(), first.commit, product)).toBeUndefined();
@@ -272,13 +255,22 @@ describe('lightChange', () => {
       documentsOnly: false,
       codeUntouched: false,
     });
+
+    // Removing a sidecar with its diff reruns nothing.
+    await git(f.root, ['rm', '-q', 'controls/side.json', 'controls/side.diff']);
+    const removed = await commitAll(f.root, 'remove sidecar');
+    expect(await lightChange(await f.project(), added, removed)).toEqual({
+      rerun: [],
+      documentsOnly: false,
+      codeUntouched: false,
+    });
   });
 });
 
 describe('owedControls', () => {
   it('names a control that never ran, and one that was caught on this tree is not owed', async () => {
     const f = await fixture();
-    const now = await head(f.root);
+    const now = await headOf(f.root);
     expect(await owedControls(await f.project(), now)).toMatchObject([
       { id: 'a', reason: 'never-run' },
       { id: 'b', reason: 'never-run' },
@@ -301,7 +293,7 @@ describe('owedControls', () => {
 
   it('reads the last run: green is missed, red without the expected assertion is wrong-red', async () => {
     const f = await fixture();
-    const now = await head(f.root);
+    const now = await headOf(f.root);
     await ran(f, CONTROL_A, 'missed');
     await ran(f, CONTROL_B, 'wrong-red', {
       red: ['B holds', 'C breaks'],
@@ -341,24 +333,26 @@ describe('owedControls', () => {
     await ran(f, CONTROL_B, 'caught');
     await writeTree(f.root, { 'docs/guide.txt': 'more\n' });
     await commitAll(f.root, 'docs');
-    expect(await owedControls(await f.project(), await head(f.root))).toEqual([]);
+    expect(await owedControls(await f.project(), await headOf(f.root))).toEqual([]);
 
-    await writeTree(f.root, { 'controls/b.diff': diffOf('browser/b.txt', 'b, edited') });
+    await writeTree(f.root, {
+      'controls/b.diff': lineDiff('browser/b.txt', 'original', 'b, edited'),
+    });
     await commitAll(f.root, 'edit b');
-    expect(await owedControls(await f.project(), await head(f.root))).toMatchObject([
+    expect(await owedControls(await f.project(), await headOf(f.root))).toMatchObject([
       { id: 'b', reason: 'changed' },
     ]);
 
     await writeTree(f.root, { 'tools/script.mjs': 'export const x = 1;\n' });
     await commitAll(f.root, 'a script');
-    expect(await owedControls(await f.project(), await head(f.root))).toMatchObject([
+    expect(await owedControls(await f.project(), await headOf(f.root))).toMatchObject([
       { id: 'b', reason: 'changed' },
     ]);
 
     // A patch-mode project keeps its changes in the queue, where no file maps to one engine file.
     await writeTree(f.root, { 'patches/001-ui.patch': 'a patch, edited\n' });
     await commitAll(f.root, 'product');
-    expect(await owedControls(await f.project(), await head(f.root))).toMatchObject([
+    expect(await owedControls(await f.project(), await headOf(f.root))).toMatchObject([
       {
         id: 'a',
         reason: 'tree-changed',
@@ -377,7 +371,7 @@ describe('owedControls', () => {
       diff: join(f.root, 'controls/a.diff'),
       tests: ['browser/a.js'],
       expect: ['A holds'],
-      result: result('caught'),
+      result: controlResult('caught'),
       against: await cleanCheckout(await f.project()),
     });
     await recordControlRun(await f.project(), {
@@ -385,10 +379,10 @@ describe('owedControls', () => {
       diff: join(f.root, 'controls/b.diff'),
       tests: ['browser/b.js'],
       expect: ['something else'],
-      result: result('caught'),
+      result: controlResult('caught'),
       against: await cleanCheckout(await f.project()),
     });
-    expect(await owedControls(await f.project(), await head(f.root))).toMatchObject([
+    expect(await owedControls(await f.project(), await headOf(f.root))).toMatchObject([
       { id: 'b', reason: 'never-run' },
     ]);
   });

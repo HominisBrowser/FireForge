@@ -6,8 +6,6 @@ import {
   blankJsCommentsParsed,
   importSpecifiers,
   jsTokens,
-  lineIndent,
-  lineStart,
   parseEither,
   parseJs,
   relativeImportLines,
@@ -47,19 +45,21 @@ describe('comment blanking', () => {
     expect(blankJsCommentsParsed(source)).toBe('a = /\\/*x/;     \nb = "//";     \n   ');
   });
 
-  it('falls back to a regex blank for source that does not tokenize', () => {
+  it('is undefined for source that does not tokenize', () => {
     expect(blankJsCommentsParsed('@ // c\n')).toBeUndefined();
-    expect(blankJsComments('@ // c\n"//"')).toBe('@     \n"//"');
+  });
+
+  it.each([
+    ['@ // c\n"//"', '@     \n"//"'],
+    ["@ don't // c\nx; // d", "@ don't // c\nx;     "],
+    ['@ `a ${`chrome://b`} c`; // d', '@ `a ${`chrome://b`} c`;     '],
+    ['@ /* a\r\nb', '@     \r\n '],
+  ])('blanks %j, which does not tokenize, to %j', (source, blanked) => {
+    expect(blankJsComments(source)).toBe(blanked);
   });
 });
 
 describe('positions', () => {
-  it('finds the start and indentation of a line', () => {
-    const text = 'a\n  bc\n';
-    expect(lineStart(text, 4)).toBe(2);
-    expect(lineIndent(text, 5)).toBe('  ');
-  });
-
   it('tokenizes a module up to the first error', () => {
     expect(jsTokens('html`<b>${x}</b>`; @').map((token) => token.label)).toEqual([
       'name',
@@ -188,6 +188,10 @@ describe('importSpecifiers on strings and getter keys', () => {
     expect(specifiers('  "Quoted": "resource:///modules/D.sys.mjs",')).toEqual([
       'resource:///modules/D.sys.mjs',
     ]);
+    // The added lines end inside a template that the unchanged lines close.
+    expect(specifiers('const a = `${\n  D: "resource:///modules/D.sys.mjs",')).toEqual([
+      'resource:///modules/D.sys.mjs',
+    ]);
   });
 });
 
@@ -205,6 +209,11 @@ describe('relativeImportLines', () => {
     ['const s = "import x from \'./a.mjs\'";', []],
     ['import { a } from "resource:///modules/a.sys.mjs";', []],
     ['#ifdef X\nimport { a } from "./a.mjs";\n#endif', [2]],
+    [
+      '#ifdef X\nimport { A } from "resource:///modules/A.sys.mjs";\nconst b = await import("./b.mjs");\nimport { c } from "./c.mjs";\nCu.import("./d.jsm");\n#endif',
+      [3, 4, 5],
+    ],
+    ["#ifdef X\nexport const A = 1;\nconst s = \"import './x' from './x'\";\n#endif", []],
   ])('%j -> %j', (source, lines) => {
     expect(relativeImportLines(source)).toEqual(lines);
   });

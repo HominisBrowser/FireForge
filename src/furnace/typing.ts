@@ -19,9 +19,10 @@ import { dirname, join, relative, resolve } from 'node:path';
 
 import type * as estree from 'estree';
 
+import { type FireForgeError, toError } from '../kernel/errors.js';
 import { isInside, listDir, readTextIfExists, toPosixPath } from '../kernel/fs.js';
 import type { Transaction } from '../kernel/journal.js';
-import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
+import { isRecord, type JsonObject, type JsonValue, parseJson } from '../kernel/json.js';
 import { editJsonText } from '../kernel/json-edit.js';
 import { configuredPath, type TrackedFiles } from '../project/project.js';
 import { isStringLiteral, parseJs, walkJs } from '../syntax/js.js';
@@ -31,7 +32,6 @@ import {
   type FurnaceConfig,
   furnaceError,
   type FurnaceProject,
-  jsconfigPaths,
   loadFurnaceConfig,
 } from './config.js';
 
@@ -88,16 +88,22 @@ async function jsconfigFile(
   file: string
 ): Promise<TypingFile> {
   const { absolute, current } = await locate(project, tracked, file);
-  const document = current === undefined ? undefined : parseJson(current, { source: file });
-  if (current === undefined || !isRecord(document)) {
-    throw furnaceError(
+  const refused = (problem: string): FireForgeError =>
+    furnaceError(
       'furnace-jsconfig-invalid',
-      `furnace.json "typecheckJsconfig" names ${file}, which ${current === undefined ? 'does not exist' : 'is not a JSON object'}.`,
+      `furnace.json "typecheckJsconfig" names ${file}, which ${problem}.`,
       {
-        hint: 'Create the jsconfig (Furnace maintains only its component paths), or remove the setting.',
+        hint: 'Make it a JSON object without comments (Furnace maintains only its component paths), or remove the setting.',
       }
     );
+  if (current === undefined) throw refused('does not exist');
+  let document: JsonValue;
+  try {
+    document = parseJson(current, { source: 'it' });
+  } catch (error: unknown) {
+    throw refused(`cannot be read: ${toError(error).message}`);
   }
+  if (!isRecord(document)) throw refused('is not a JSON object');
   const base = dirname(absolute);
   const customRoot = join(project.paths.components, 'custom');
   const wanted = new Map<string, string>();
@@ -265,7 +271,7 @@ async function typingFiles(
   tracked: TrackedFiles
 ): Promise<TypingFile[]> {
   const files: TypingFile[] = [];
-  for (const file of jsconfigPaths(config))
+  for (const file of [config.typecheckJsconfig ?? []].flat())
     files.push(await jsconfigFile(project, config, tracked, file));
   if (config.typecheckTagMap !== undefined) {
     const file = config.typecheckTagMap;
@@ -281,9 +287,6 @@ async function typingFiles(
 /**
  * The generated typing files that are out of date.
  *
- * @param project - The project
- * @param config - Its configuration
- * @param tracked - The project's tracked engine files
  * @throws `furnace-jsconfig-invalid` when a named jsconfig is missing or not plain JSON
  */
 export async function typingDrift(

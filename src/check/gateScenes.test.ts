@@ -4,11 +4,14 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import type { GateScenes } from '../config/schema/gate.js';
 import { parseJson, stringifyJson } from '../kernel/json.js';
 import type { Project } from '../project/project.js';
 import type { ScenesDocument } from '../scenes/compare.js';
+import { storeScenes } from '../scenes/store.js';
 import { useTempDir } from '../testing/temp.js';
 import {
+  compareLaneScenes,
   refreshScenes,
   type ReviewedScenes,
   reviewedScenes,
@@ -16,7 +19,7 @@ import {
   sceneSuffix,
   UNREADABLE_CAPTURE,
 } from './gateScenes.js';
-import { acceptancesSchema } from './record.js';
+import { acceptancesSchema, type GateEntry } from './record.js';
 
 const dir = useTempDir();
 
@@ -120,6 +123,58 @@ describe('a scene named __proto__', () => {
 });
 
 describe('refreshScenes', () => {
+  /** A lane that passed for a commit, with one capture and a comparison that found no baseline. */
+  async function uncompared(): Promise<{
+    project: Project;
+    head: { commit: string; tree: string };
+  }> {
+    const head = { commit: 'c'.repeat(40), tree: 't'.repeat(40) };
+    const project = {
+      config: { gate: { lanes: [{ id: 'captures', scenes: { dir: '{artifacts}/captures' } }] } },
+      paths: { stateDir: dir() },
+      host: { scenes: join(dir(), 'scenes') },
+      checkout: { worktree: dir(), commonDir: join(dir(), '.git') },
+    } as unknown as Project;
+    const artifacts = join(dir(), 'gate', head.commit, 'lane-captures');
+    await mkdir(join(artifacts, 'captures'), { recursive: true });
+    await writeFile(join(artifacts, 'captures', 'menu.png'), 'one');
+    await compareLaneScenes(
+      project,
+      {
+        id: 'captures',
+        scenes: { dir: '{artifacts}/captures', tolerance: { channel: 0, ratio: 0 } } as GateScenes,
+      },
+      artifacts,
+      head
+    );
+    return { project, head };
+  }
+  const passed = (detail: string): GateEntry => ({
+    id: 'lane:captures',
+    status: 'pass',
+    detail,
+    durationMs: 1,
+  });
+  const NOTE = ', scenes-unsteady=1 (menu: changed once, then as in the baseline)';
+
+  it('says so when the stored scenes cannot be read, and drops the note of a comparison it replaces', async () => {
+    const { project, head } = await uncompared();
+    const entry = passed(`1 test file(s), no scene baseline${NOTE}`);
+    // The comparison still applies: the note stays with it.
+    expect((await refreshScenes(project, head, [entry])).entries[0]?.detail).toBe(entry.detail);
+
+    const { dir: stored } = await storeScenes(project.host, {
+      repository: join(dir(), '.git'),
+      commit: 'b'.repeat(40),
+      lane: 'captures',
+      from: join(dir(), 'gate', head.commit, 'lane-captures', 'captures'),
+    });
+    await writeFile(join(stored, 'set.json'), 'damaged');
+    const { fresh, entries } = await refreshScenes(project, head, [entry]);
+    expect(fresh.get('captures')?.error).toBeDefined();
+    expect(entries[0]?.detail).toBe('1 test file(s), scenes not compared');
+  });
+
   it('keeps captures that are gone from reading as removed scenes, on every retry', async () => {
     const head = { commit: 'c'.repeat(40), tree: 't'.repeat(40) };
     const project = {

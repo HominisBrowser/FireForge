@@ -17,7 +17,7 @@ import { exists } from '../kernel/fs.js';
 import type { HostPaths } from '../project/project.js';
 
 /** How long the gate waits before it reads a slow host again. */
-export const SLOW_RECHECK_MS = 3_000;
+const SLOW_RECHECK_MS = 3_000;
 
 /** What one `git status` takes on a healthy host, in milliseconds, for the message. */
 const USUAL_CALL_MS = 10;

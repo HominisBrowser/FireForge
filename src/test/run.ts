@@ -17,8 +17,7 @@ import { holdBrowserSlot, withDisplay } from '../engine/hostLocks.js';
 import { runMach } from '../engine/mach.js';
 import type { BuildKind } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
-import { toError } from '../kernel/errors.js';
-import { copyFile, ensureDir, makeTempDir, readTextIfExists, remove } from '../kernel/fs.js';
+import { ensureDir, makeTempDir, readTextIfExists, remove } from '../kernel/fs.js';
 import { info, warn } from '../kernel/log.js';
 import { interruptedError, isShuttingDown } from '../kernel/signals.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
@@ -69,18 +68,25 @@ import {
 } from './rawLog.js';
 import {
   compactFields,
+  keepGreens,
+  keepLog,
   type LogSink,
   logSink,
   openRunDirectory,
   prepareHostAndTree,
-  recordGreen,
+  type RunOutcome,
   writeUnstartedList,
 } from './runDirectory.js';
 import { type SideBySide, sideBySide, under } from './sideBySide.js';
 import { redsShown, type StopAtReds, stoppedVerdict } from './stopAtReds.js';
 import { withTestCopy } from './testCopy.js';
 import { runToTheLastFile } from './unstarted.js';
-import { appPathArguments, repairStaleInstallLink, withRunTempDir } from './xpcshell.js';
+import {
+  appPathArguments,
+  repairStaleInstallLink,
+  tempEnvironment,
+  withRunTempDir,
+} from './xpcshell.js';
 
 /** Retries of a dispatch the harness itself failed. */
 const HARNESS_RETRIES = 2;
@@ -221,8 +227,6 @@ export interface TestRunResult {
   helperChunks?: ReadonlyMap<number, Workspace>;
 }
 
-export type { ChunkWorkspacePool } from './chunkWorkspaces.js';
-
 /** What a run may do besides what its plan says. */
 export interface RunOptions {
   /** Build first when the build is stale, instead of refusing. */
@@ -254,7 +258,7 @@ export interface RunOptions {
    * again; the look after the run is compared with it.
    */
   knownEngineTree?: string | undefined;
-  /** The engine holds files that belong to no commit, so a pass is not recorded as the workspace's green. */
+  /** The engine holds a mutation or files that belong to no commit, so the result says nothing of the workspace's greens. */
   unrecorded?: boolean;
   /** Skip pre-run leftover sweep and overlay pruning between pooled runs in an active session. */
   skipLeftovers?: boolean;
@@ -282,8 +286,6 @@ export interface RunOptions {
   /** Hears that a browser of the run has its slot of the host. */
   onBrowser?: (() => void) | undefined;
 }
-
-export { buildIdentity, isRecordedGreen, planKey } from './runDirectory.js';
 
 /**
  * Whether a run of the plan holds the host's port locks exclusively, so that
@@ -484,13 +486,6 @@ const testListName = (context: RunContext): string => `fireforge-tests-${context
 /** Where the harness keeps that list. */
 const testListPath = (context: RunContext): string =>
   join(context.workspace.objDir, '_tests', 'testing', 'mochitest', testListName(context));
-
-/** The environment that makes a directory the temporary folder of a harness and everything it starts. */
-const tempEnvironment = (temp: string): Record<string, string> => ({
-  TMPDIR: temp,
-  TMP: temp,
-  TEMP: temp,
-});
 
 async function machArguments(
   context: RunContext,
@@ -1133,22 +1128,23 @@ async function validateRun(
 }
 
 /**
- * Keeps what later runs take from a pass: how long its files took and, when
- * all of it ran in this workspace's own engine as a commit holds it, the
- * green.
+ * Keeps what later runs take from a result: how long the files of a pass took
+ * and, when all of it ran in this workspace's own engine as a commit holds
+ * it, the green. A red ends the greens of its tests in every workspace that
+ * ran a part of it.
  */
-async function keepPass(
+async function keepResult(
   workspace: Workspace,
-  pass: { plan: TestPlan; tree: string; dispatches: DispatchResult[]; alone: boolean },
+  result: RunOutcome & Pick<TestRunResult, 'dispatches'> & { ranIn: ReadonlySet<Workspace> },
   options: RunOptions
 ): Promise<void> {
-  const { plan, tree, dispatches, alone } = pass;
+  const red = result.reason !== undefined;
   // What came into the engine while the run built was looked at by nobody.
-  const seen = (options.knownEngineTree ?? tree) === tree;
-  if (options.unrecorded !== true && alone && seen && workspace.copy === undefined) {
-    await recordGreen(workspace, plan, tree, dispatches);
-  }
-  await saveDispatchDurations(workspace.project, dispatches);
+  const seen = (options.knownEngineTree ?? result.tree) === result.tree;
+  const alone = result.ranIn.size === 1 && result.ranIn.has(workspace);
+  const speaks = options.unrecorded !== true && (red || (alone && seen));
+  if (speaks) await keepGreens(new Set([workspace, ...result.ranIn]), result);
+  if (!red) await saveDispatchDurations(workspace.project, result.dispatches);
 }
 
 /**
@@ -1262,9 +1258,10 @@ async function runHere(
         ? await validating(() => validateRun(workspace, plan, outcomes))
         : { chunks: await judgeChunks(outcomes, false) };
     if (validateExit !== undefined && validateExit !== 0) reason = 'validate';
-    if (reason === undefined && options.app === undefined) {
-      const alone = outcomes.every((outcome) => outcome.workspace === workspace);
-      await keepPass(workspace, { plan, tree, dispatches, alone }, options);
+    // The run of a mutation laid over a clone tests something else than the engine it stands on.
+    if (options.app === undefined) {
+      const ranIn = new Set(outcomes.map((outcome) => outcome.workspace));
+      await keepResult(workspace, { plan, tree, dispatches, ranIn, reason }, options);
     }
     const marionette = outcomes.map((o) => o.marionette).findLast((p) => p !== undefined);
     const unstartedFile = await writeUnstartedList(
@@ -1295,12 +1292,6 @@ async function runHere(
   } finally {
     live?.();
     await sink?.close();
-    if (options.keepLog !== undefined && log !== undefined) {
-      await copyFile(log, options.keepLog).catch((error: unknown) => {
-        warn(
-          `Could not keep the run's output at ${options.keepLog ?? ''}: ${toError(error).message}`
-        );
-      });
-    }
+    if (log !== undefined) await keepLog(log, options.keepLog);
   }
 }

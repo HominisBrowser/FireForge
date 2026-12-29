@@ -17,6 +17,7 @@
 import { posix as posixPath, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
+import type { GateConfig } from '../config/schema/gate.js';
 import { changedPaths } from '../git/diff.js';
 import { readBlobs } from '../git/objects.js';
 import { toError } from '../kernel/errors.js';
@@ -27,10 +28,10 @@ import { checkoutEngine, mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
 import { preflightControl } from '../test/controlDiff.js';
 import { planGtest } from '../test/gtest.js';
+import { splitConfig } from './gateRange.js';
+import type { StandingHead } from './proofContext.js';
 import { posix } from './proofMapping.js';
-import { controlStandings, type OwedControl, type StandingHead } from './proofs.js';
-
-export type { OwedControl } from './proofs.js';
+import { controlStandings, type OwedControl } from './proofs.js';
 
 /** A change that leaves the verified proof standing but for some controls. */
 export interface LightChange {
@@ -42,30 +43,20 @@ export interface LightChange {
   codeUntouched: boolean;
 }
 
-/** The raw `fireforge.json` at a revision, split into `gate.controls` and the rest. */
+/** The raw `fireforge.json` at a revision, split into `gate.controls` by ID and the rest. */
 async function rawConfigAt(
   project: Project,
   revision: string
 ): Promise<{ rest: unknown; controls: Map<string, unknown> } | undefined> {
   const repository = project.checkout.worktree ?? project.root;
   const spec = `${revision}:${posix(relative(repository, project.paths.config))}`;
-  const text = (await readBlobs(repository, [spec])).get(spec)?.toString('utf8');
-  if (text === undefined) return undefined;
-  let document;
-  try {
-    document = parseJson(text, { source: spec });
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(document)) return undefined;
-  const { gate, ...others } = document;
-  const { controls, ...gateRest } = isRecord(gate) ? gate : ({} as Record<string, unknown>);
-  const entries = Array.isArray(controls) ? controls : [];
+  const split = splitConfig((await readBlobs(repository, [spec])).get(spec));
+  if (split === undefined) return undefined;
   const byId = new Map<string, unknown>();
-  for (const entry of entries) {
+  for (const entry of Array.isArray(split.controls) ? split.controls : []) {
     if (isRecord(entry) && typeof entry['id'] === 'string') byId.set(entry['id'], entry);
   }
-  return { rest: { ...others, gate: gateRest }, controls: byId };
+  return { rest: split.rest, controls: byId };
 }
 
 /**
@@ -187,11 +178,10 @@ export async function lightChange(
 ): Promise<LightChange | undefined> {
   const repository = project.checkout.worktree ?? project.root;
   const offset = posix(relative(repository, project.root));
-  const changed = (await changedPaths(repository, from, to))
-    .map(posix)
-    .map((path) =>
-      offset !== '' && path.startsWith(`${offset}/`) ? path.slice(offset.length + 1) : path
-    );
+  // Relative to the project, so a path outside a project below the repository's top starts with `../`.
+  const changed = (await changedPaths(repository, from, to)).map((path) =>
+    posixPath.relative(offset, posix(path))
+  );
   const gate = project.config.gate;
   const documents = gate?.documents ?? [];
   const declared = gate?.controls ?? [];
@@ -237,12 +227,9 @@ export async function lightChange(
           !isDeepStrictEqual(before?.controls.get(control.id), after?.controls.get(control.id)))
     )
     .map((control) => control.id);
+  // Every path that is none of these is a document: any other returned above.
   const documentsOnly = changed.every(
-    (path) =>
-      !diffs.has(path) &&
-      !isSidecar(path) &&
-      path !== configPath &&
-      matchesAnyGlob(path, documents, { basename: true })
+    (path) => !diffs.has(path) && !isSidecar(path) && path !== configPath
   );
   const codeUntouched = documentsOnly && changed.every((path) => !readByTheBuild(project, path));
   return { rerun, documentsOnly, codeUntouched };
@@ -285,6 +272,26 @@ export interface ControlJudgement {
 export const CONTROLS_AT_ONCE = 8;
 
 /**
+ * Judges one declared control without a workspace, as {@link judgeControls} describes.
+ *
+ * @throws What the control cannot run for
+ */
+export async function preflightDeclared(
+  project: Project,
+  control: NonNullable<GateConfig['controls']>[number],
+  checkout: Pick<Parameters<typeof preflightControl>[1], 'roots' | 'engine'>
+): Promise<void> {
+  if (control.gtest !== undefined) planGtest({ filters: [control.gtest] });
+  await preflightControl(project, {
+    diff: control.diff,
+    expect: control.assertions,
+    allow: control.allowed,
+    tests: control.test === undefined ? [] : [control.test],
+    ...checkout,
+  });
+}
+
+/**
  * Judges every declared control as far as that needs no workspace: the
  * diff reads, each path it patches is an engine file of the project, its
  * hunks fit the file as the checkout builds it, its test exists, and no
@@ -292,8 +299,6 @@ export const CONTROLS_AT_ONCE = 8;
  * component deployment writes is judged only in a workspace. Without the
  * pristine source on this host, only the diff's own reading and its paths
  * are judged.
- *
- * @param project - The project
  */
 export async function judgeControls(project: Project): Promise<ControlJudgement> {
   const declared = project.config.gate?.controls ?? [];
@@ -302,15 +307,7 @@ export async function judgeControls(project: Project): Promise<ControlJudgement>
   // A judgement mostly waits for git to read a file, so several are at work at once; the findings keep the declared order.
   const found = await mapLimit(declared, CONTROLS_AT_ONCE, async (control) => {
     try {
-      if (control.gtest !== undefined) planGtest({ filters: [control.gtest] });
-      await preflightControl(project, {
-        diff: control.diff,
-        expect: control.assertions ?? [],
-        allow: control.allowed,
-        tests: control.test === undefined ? [] : [control.test],
-        roots,
-        engine,
-      });
+      await preflightDeclared(project, control, { roots, engine });
       return [];
     } catch (error: unknown) {
       return [{ id: control.id, message: toError(error).message }];

@@ -33,9 +33,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 
 import { errnoCode, ExitCode, FireForgeError, toError } from './errors.js';
 import { randomId } from './hash.js';
-import { info, verbose } from './log.js';
+import { info, verbose, warn } from './log.js';
 import { isProcessAlive } from './process/identity.js';
 import { run } from './process/spawn.js';
+import { tailLines } from './text.js';
 import { mapLimit, sleep } from './time.js';
 
 /** What a path is, without following a final symlink. */
@@ -75,8 +76,6 @@ function kindOf(entry: {
 /**
  * Describes a path, or returns undefined when nothing is there. A symlink is
  * reported as a symlink, never followed.
- *
- * @param path - The path
  */
 export async function pathInfo(path: string): Promise<PathInfo | undefined> {
   try {
@@ -98,27 +97,17 @@ export async function pathInfo(path: string): Promise<PathInfo | undefined> {
 /**
  * Whether something exists at `path` (a dangling symlink counts). Any failure
  * other than absence is thrown, so a permission problem never reads as "no".
- *
- * @param path - The path
  */
 export async function exists(path: string): Promise<boolean> {
   return (await pathInfo(path)) !== undefined;
 }
 
-/**
- * Reads a file as UTF-8.
- *
- * @param path - The file
- */
+/** Reads a file as UTF-8. */
 export function readText(path: string): Promise<string> {
   return readFile(path, 'utf8');
 }
 
-/**
- * Reads a file's bytes.
- *
- * @param path - The file
- */
+/** Reads a file's bytes. */
 export function readBytes(path: string): Promise<Buffer> {
   return readFile(path);
 }
@@ -132,29 +121,17 @@ async function absentAsUndefined<T>(read: Promise<T>): Promise<T | undefined> {
   }
 }
 
-/**
- * Reads a file as UTF-8, or returns undefined when it does not exist.
- *
- * @param path - The file
- */
+/** Reads a file as UTF-8, or returns undefined when it does not exist. */
 export function readTextIfExists(path: string): Promise<string | undefined> {
   return absentAsUndefined(readFile(path, 'utf8'));
 }
 
-/**
- * Reads a file's bytes, or returns undefined when it does not exist.
- *
- * @param path - The file
- */
+/** Reads a file's bytes, or returns undefined when it does not exist. */
 export function readBytesIfExists(path: string): Promise<Buffer | undefined> {
   return absentAsUndefined(readFile(path));
 }
 
-/**
- * Creates a directory and its parents.
- *
- * @param path - The directory
- */
+/** Creates a directory and its parents. */
 export async function ensureDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
 }
@@ -172,11 +149,7 @@ async function withRetries<T>(operation: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * Removes a file or a whole directory tree. Absence is not an error.
- *
- * @param path - What to remove
- */
+/** Removes a file or a whole directory tree. Absence is not an error. */
 export async function remove(path: string): Promise<void> {
   await withRetries(() => rm(path, { recursive: true, force: true }));
 }
@@ -184,8 +157,6 @@ export async function remove(path: string): Promise<void> {
 /**
  * Removes a directory that holds nothing. One that holds something, or is
  * not there, is left as it is.
- *
- * @param path - The directory
  */
 export async function removeIfEmpty(path: string): Promise<void> {
   try {
@@ -217,8 +188,6 @@ export const TEMP_PATH_PATTERN = /(^|\/)\.[^/]+\.fireforge-tmp-(\d+)-[0-9a-f-]{3
 /**
  * A unique sibling path for staging a replacement of `target`. The same
  * directory keeps the final rename atomic.
- *
- * @param target - The path that will be replaced
  */
 export function tempPathFor(target: string): string {
   return join(dirname(target), `.${basename(target)}${TEMP_MARKER}${process.pid}-${randomId()}`);
@@ -238,8 +207,6 @@ export function tempTargetOf(name: string): string | undefined {
  * Removes what {@link tempPathFor} named in a directory for a process that
  * has ended: a replacement it was staging, or what it had moved out of sight
  * to delete. Best effort: what cannot be removed stays for the next call.
- *
- * @param dir - The directory whose entries are looked at
  */
 export async function removeAbandoned(dir: string): Promise<void> {
   for (const { name } of await listDir(dir)) {
@@ -251,6 +218,34 @@ export async function removeAbandoned(dir: string): Promise<void> {
       verbose(`${left} stays: ${toError(error).message}`);
     });
   }
+}
+
+/**
+ * Puts a staged directory in place of `target`. The previous one is moved
+ * aside next to it first and removed only after the new one is in place; if
+ * the new one cannot be moved in, the previous one is put back.
+ *
+ * @param staging - The finished replacement, on the same filesystem as `target`
+ * @param target - The directory to replace
+ */
+export async function replaceDirectory(staging: string, target: string): Promise<void> {
+  if (!(await exists(target))) {
+    await move(staging, target);
+    return;
+  }
+  const aside = tempPathFor(target);
+  await move(target, aside);
+  try {
+    await move(staging, target);
+  } catch (error: unknown) {
+    await move(aside, target).catch(() => {
+      warn(`The previous ${target} was left at ${aside}.`);
+    });
+    throw error;
+  }
+  await remove(aside).catch(() => {
+    warn(`The previous ${target} could not be removed from ${aside}.`);
+  });
 }
 
 /**
@@ -284,9 +279,6 @@ const FLUSH_CONCURRENCY = 4;
  * directory's entries (so a rename or removal inside it survives a power
  * loss). Absent paths are skipped. A file that cannot be flushed is an error;
  * a directory the filesystem cannot sync is not.
- *
- * @param files - Files whose content must be durable
- * @param directories - Directories whose entries must be durable
  */
 export async function syncToDisk(
   files: Iterable<string>,
@@ -316,13 +308,21 @@ export interface WriteOptions {
   durable?: boolean;
 }
 
+/** The permission bits of a write to `target`: the ones asked for, or those of the file it replaces. */
+async function modeFor(target: string, asked: number | undefined): Promise<number | undefined> {
+  if (asked !== undefined) return asked;
+  const replaced = await pathInfo(target);
+  // A symlink's own bits say nothing about a file.
+  return replaced?.kind === 'file' ? replaced.mode : undefined;
+}
+
 async function publish(
   target: string,
   fill: (temp: string) => Promise<void>,
   options: WriteOptions
 ): Promise<void> {
   await ensureDir(dirname(target));
-  const mode = options.mode ?? (await pathInfo(target))?.mode;
+  const mode = await modeFor(target, options.mode);
   const temp = tempPathFor(target);
   try {
     await fill(temp);
@@ -377,15 +377,13 @@ export interface FileWrite {
  * of its own once it has been renamed, and next to none before that when
  * others are flushed with it, so all are staged and flushed and then renamed.
  * The caller flushes the directories ({@link syncToDisk}).
- *
- * @param files - The files
  */
 export async function writeFiles(files: readonly FileWrite[]): Promise<void> {
   const staged: { temp: string; path: string }[] = [];
   try {
     for (const { path, content, mode } of files) {
       await ensureDir(dirname(path));
-      const bits = mode ?? (await pathInfo(path))?.mode;
+      const bits = await modeFor(path, mode);
       const temp = tempPathFor(path);
       staged.push({ temp, path });
       const handle = await open(temp, 'wx');
@@ -434,8 +432,6 @@ export async function writeFileIfChanged(
  * `write` may take fewer bytes than it is given, so this repeats for the
  * remainder.
  *
- * @param handle - The open file
- * @param chunk - The bytes
  * @returns The number of bytes written, which is the chunk's length
  */
 export async function writeAll(
@@ -482,12 +478,7 @@ export async function appendFileFromStream(
   return bytes;
 }
 
-/**
- * Appends text to a file, creating it and its parent directories.
- *
- * @param path - The file
- * @param text - What to append
- */
+/** Appends text to a file, creating it and its parent directories. */
 export async function appendText(path: string, text: string): Promise<void> {
   await ensureDir(dirname(path));
   await appendFile(path, text, 'utf8');
@@ -499,12 +490,7 @@ export async function createSymlink(target: string, path: string): Promise<void>
   await symlink(target, path);
 }
 
-/**
- * Sets a path's permission bits.
- *
- * @param path - The path
- * @param mode - Permission bits
- */
+/** Sets a path's permission bits. */
 export async function setMode(path: string, mode: number): Promise<void> {
   await chmod(path, mode);
 }
@@ -515,23 +501,18 @@ export async function setMode(path: string, mode: number): Promise<void> {
  *
  * @param source - The file to copy
  * @param target - Where the copy goes
- * @param options - `mode` sets the copy's permission bits (default: the
- *   source's); `durable` as for {@link writeFile}, default false
+ * @param options - `mode` sets the copy's permission bits (default: the source's)
  */
 export async function copyFile(
   source: string,
   target: string,
-  options: WriteOptions = {}
+  options: { mode?: number } = {}
 ): Promise<void> {
-  const mode = options.mode ?? (await lstat(source)).mode & 0o7777;
-  await publish(
-    target,
-    async (temp) => {
-      await copyFileRaw(source, temp, fsConstants.COPYFILE_FICLONE);
-      if (options.durable === true) await syncToDisk([temp], []);
-    },
-    { mode, durable: options.durable === true }
-  );
+  const mode = options.mode ?? (await stat(source)).mode & 0o7777;
+  await publish(target, (temp) => copyFileRaw(source, temp, fsConstants.COPYFILE_FICLONE), {
+    mode,
+    durable: false,
+  });
 }
 
 /**
@@ -565,11 +546,7 @@ export async function touchFile(path: string, at: Date = new Date()): Promise<vo
   await utimes(path, at, at);
 }
 
-/**
- * The target of a symlink, exactly as stored (it may be relative).
- *
- * @param path - The symlink
- */
+/** The target of a symlink, exactly as stored (it may be relative). */
 export function readLink(path: string): Promise<string> {
   return readlink(path);
 }
@@ -592,11 +569,7 @@ export async function writeLink(path: string, target: string): Promise<void> {
   }
 }
 
-/**
- * Lists a directory, sorted by name. A missing directory lists as empty.
- *
- * @param path - The directory
- */
+/** Lists a directory, sorted by name. A missing directory lists as empty. */
 export async function listDir(path: string): Promise<DirEntry[]> {
   const entries = await absentAsUndefined(readdir(path, { withFileTypes: true }));
   return (entries ?? [])
@@ -647,7 +620,8 @@ export async function cloneTree(
   if (await exists(target)) {
     throw new FireForgeError('clone-target-exists', `Cannot clone onto existing path ${target}`);
   }
-  await ensureDir(dirname(target));
+  const parent = dirname(target);
+  await ensureDir(parent);
   const cloneArgs =
     process.platform === 'darwin'
       ? ['-c', '-R', '-p']
@@ -655,10 +629,12 @@ export async function cloneTree(
         ? ['--reflink=always', '-a']
         : undefined;
   let refusal = 'this platform has no copy-on-write clone';
-  if (cloneArgs !== undefined) {
+  if (process.platform === 'darwin' && !(await clonesOnto(source, parent))) {
+    refusal = `${parent} is on another disk, or on one without clones`;
+  } else if (cloneArgs !== undefined) {
     const cloned = await run('cp', [...cloneArgs, source, target]);
     if (cloned.exitCode === 0) return 'clone';
-    refusal = cloned.stderr.trim().split('\n').at(-1) ?? `cp exited ${cloned.exitCode}`;
+    refusal = tailLines(cloned.stderr, 1)[0] ?? `cp exited ${cloned.exitCode}`;
     await remove(target);
   }
   if (options.allowCopy !== true) {
@@ -707,6 +683,21 @@ async function onApfs(directory: string): Promise<boolean> {
   if (listed.exitCode !== 0 || device === undefined || device === '') return false;
   const mounts = await run('mount', ['-t', 'apfs']);
   return mounts.stdout.split('\n').some((line) => line.startsWith(`${device} on `));
+}
+
+/** What {@link onApfs} said of each device: cloning a workspace asks once per entry. */
+const cloningDevices = new Map<number, boolean>();
+
+/**
+ * Whether macOS can clone `source` into `directory`: `cp -c` would copy
+ * without a word. A link counts as itself, wherever it leads.
+ */
+async function clonesOnto(source: string, directory: string): Promise<boolean> {
+  const { dev } = await stat(directory);
+  if ((await lstat(source)).dev !== dev) return false;
+  const known = cloningDevices.get(dev) ?? (await onApfs(directory));
+  cloningDevices.set(dev, known);
+  return known;
 }
 
 /**
@@ -761,11 +752,17 @@ export function realPath(path: string): Promise<string> {
   return realpath(path);
 }
 
-/**
- * Converts a platform path to forward slashes.
- *
- * @param path - The path
- */
+/** {@link realPath}, or the path as given when it cannot be resolved. */
+export function realPathIfExists(path: string): Promise<string> {
+  return realpath(path).catch(() => path);
+}
+
+/** A path as given, and as the file system has it when that differs: a command line may name either. */
+export async function pathSpellings(path: string): Promise<string[]> {
+  return [...new Set([path, await realPathIfExists(path)])];
+}
+
+/** Converts a platform path to forward slashes. */
 export function toPosixPath(path: string): string {
   return sep === '/' ? path : path.split(sep).join('/');
 }
@@ -773,9 +770,6 @@ export function toPosixPath(path: string): string {
 /**
  * Whether `candidate` (absolute, or relative to `root`) lies at or under
  * `root`. Lexical: it resolves `..` but reads nothing from disk.
- *
- * @param root - The containing directory
- * @param candidate - The path to test
  */
 export function isInside(root: string, candidate: string): boolean {
   if (candidate.includes('\0')) return false;

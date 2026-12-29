@@ -4,10 +4,13 @@
  * lock in patch mode, a pool workspace leased and brought to the checkout's
  * owned files in source mode.
  */
-import { join } from 'node:path';
-
 import { build, type BuildResult } from '../engine/build.js';
-import { type PoolWorkspace, readPool, type UnreadableWorkspace } from '../engine/pool.js';
+import {
+  type PoolWorkspace,
+  readPool,
+  recoverInterrupted,
+  type UnreadableWorkspace,
+} from '../engine/pool.js';
 import { leaseWorkspace } from '../engine/poolLease.js';
 import { type QueuedWaiter, readPoolWaiters, type WorkspaceNeed } from '../engine/poolQueue.js';
 import { type OldWorkspace, oldWorkspaces } from '../engine/poolRenew.js';
@@ -26,16 +29,15 @@ import {
   type DeploymentResult,
   type FurnaceWorkspace,
   hasDeployment,
-  undoInterruptedDeployment,
 } from '../furnace/deploy.js';
 import { typingDrift } from '../furnace/typing.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { exists, listDir } from '../kernel/fs.js';
-import { recoverJournal } from '../kernel/journal.js';
+import { exists } from '../kernel/fs.js';
 import { type LockStatus, readLockStatus } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
+import { isInterrupt } from '../kernel/signals.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
-import { type HostPaths, JOURNALS, type Project } from '../project/project.js';
+import type { HostPaths, Project } from '../project/project.js';
 import { readSourceFiles } from '../source/edit.js';
 import { materialize } from '../source/materialize.js';
 import { reapLeftovers } from '../test/host.js';
@@ -62,10 +64,11 @@ export interface WorkspaceOptions {
    */
   write?: boolean | undefined;
   /**
-   * Source mode: false leases and materializes the owned files without
-   * deploying the components, for a command that inspects or plans the
-   * deployment and must find the workspace as it stands, or that deploys
-   * itself (default true).
+   * True deploys the components before the body, in either mode. False leaves
+   * the deployment as it stands, for a command that inspects or plans it, or
+   * that deploys itself. By default a pool workspace gets the checkout's
+   * components, since it may hold another's, and a patch-mode engine is left
+   * to the body.
    */
   deploy?: boolean | undefined;
   /**
@@ -87,9 +90,9 @@ export interface WorkspaceOptions {
 
 /**
  * Runs `body` in the project's workspace, holding it for the duration, with
- * the setup steps the project declares for its workspaces done. Whatever
- * else must be current before the body's work (deployed components, the
- * build) is the body's business.
+ * the setup steps the project declares for its workspaces done and, as
+ * {@link WorkspaceOptions.deploy} says, its components deployed. The build is
+ * the body's business.
  *
  * @param project - The project
  * @param options - See {@link WorkspaceOptions}
@@ -121,6 +124,7 @@ export async function withWorkspace<T>(
         await options.before?.();
         if (options.write !== false) await undoInterrupted(workspace);
         await setUpWorkspace(workspace);
+        if (options.deploy === true) await deployComponents(workspace, { waitMs: options.waitMs });
         return body(workspace);
       }
     );
@@ -134,7 +138,9 @@ export async function withWorkspace<T>(
       giveBack: options.giveBack,
       prepare: async (workspace) => {
         await options.before?.();
-        await (options.deploy === false ? materializeAndSetUp : bringToCheckout)(workspace);
+        await materializeIn(workspace);
+        await setUpWorkspace(workspace);
+        if (options.deploy !== false) await deployComponents(workspace, { waitMs: options.waitMs });
       },
     },
     body
@@ -208,7 +214,9 @@ export async function withSpareWorkspace<T>(
           await options.before?.();
           checkAborted();
           options.onPrepare?.(workspace.name);
-          await bringToCheckout(workspace);
+          await materializeIn(workspace);
+          await setUpWorkspace(workspace);
+          await deployComponents(workspace);
           checkAborted();
           await options.prepared?.(workspace);
         },
@@ -220,10 +228,7 @@ export async function withSpareWorkspace<T>(
     );
     return { taken: true, result };
   } catch (error: unknown) {
-    const interrupt =
-      error instanceof FireForgeError &&
-      (error.exitCode === ExitCode.USER_CANCELLED || error.exitCode === ExitCode.TERMINATED);
-    if (lease.entered || interrupt) throw error;
+    if (lease.entered || isInterrupt(error)) throw error;
     // A workspace that could not be prepared is one the command works without.
     if (lease.name !== undefined) {
       return {
@@ -240,43 +245,21 @@ export async function withSpareWorkspace<T>(
   }
 }
 
-/** Brings a leased pool workspace to the checkout's owned files and runs the setup steps it owes. */
-async function materializeAndSetUp(workspace: Workspace): Promise<void> {
-  await materializeIn(workspace);
-  await setUpWorkspace(workspace);
-}
-
-/**
- * Makes a leased pool workspace hold what the checkout builds: its owned
- * files, what its setup steps install, then the files its components deploy. A pool workspace serves any
- * checkout, so what an earlier lessee deployed says nothing about this one.
- */
-async function bringToCheckout(workspace: Workspace): Promise<void> {
-  await materializeAndSetUp(workspace);
-  await deployComponents(workspace);
-}
-
 /**
  * Undoes what a command that died left applied in the workspace's engine: a
- * journal under `journals/` is a change whose owner promised to take it back
- * (a negative control's mutation), and a component deployment, or in patch
- * mode an import, cut short left some of its files written. The browser and
- * the servers of a killed test run are ended first, since they do not keep the
- * workspace from the next command. The caller holds the workspace, so no live
- * command owns any of it. It runs before anything judges the engine, so what
- * was left behind is put back instead of being read as drift or built.
+ * negative control's mutation, or a materialization, component deployment or
+ * import that was cut short. The browser and the servers of a killed test run
+ * are ended first, since they do not keep the workspace from the next command.
+ * The caller holds the workspace, so no live command owns any of it. It runs
+ * before anything judges the engine, so what was left behind is put back
+ * instead of being read as drift or built.
  *
  * @param workspace - The workspace, held for writing by the caller
  * @throws `journal-conflict` when a file the change wrote was edited since
  */
 async function undoInterrupted(workspace: Workspace): Promise<void> {
   await reapLeftovers(workspace);
-  const directory = join(workspace.stateDir, 'journals');
-  for (const entry of await listDir(directory)) {
-    if (entry.kind === 'file') await recoverJournal(join(directory, entry.name));
-  }
-  await undoInterruptedDeployment(workspace);
-  await recoverJournal(join(workspace.stateDir, JOURNALS.engine));
+  await recoverInterrupted(workspace.stateDir);
 }
 
 /** States of a leased engine that only putting it back to pristine resolves. */
@@ -368,9 +351,8 @@ export async function listAllWorkspaces(
 
 /**
  * Runs the full build of a workspace that was just created, leasing it by
- * name: the components first, then `mach build`. A failure keeps the
- * workspace, unbuilt, and names the commands that build it later or remove
- * it.
+ * name. A failure keeps the workspace, unbuilt, and names the commands that
+ * build it later or remove it.
  *
  * @param project - The project whose source the workspace is built from
  * @param name - The new workspace
@@ -383,10 +365,9 @@ export function buildNewWorkspace(
   options: { command: string; waitMs?: number | undefined; after?: string | undefined }
 ): Promise<BuildResult> {
   const { command, waitMs } = options;
-  return withWorkspace(project, { command, workspace: name, waitMs }, async (leased) => {
-    await deployComponents(leased, { waitMs });
-    return build(leased, { waitMs });
-  }).catch((error: unknown) => {
+  return withWorkspace(project, { command, workspace: name, waitMs }, (leased) =>
+    build(leased, { waitMs })
+  ).catch((error: unknown) => {
     if (!(error instanceof FireForgeError)) throw error;
     throw new FireForgeError(error.code, error.message, {
       exitCode: error.exitCode,
@@ -458,8 +439,6 @@ export function withOwnedRead<T>(
 /**
  * A workspace as the component deployment sees it. A source-mode checkout says
  * what lies under its components; a patch-mode engine is itself the project's.
- *
- * @param workspace - The workspace
  */
 export function furnaceWorkspace(workspace: Workspace): FurnaceWorkspace {
   const { project, engineDir, stateDir } = workspace;
@@ -520,7 +499,6 @@ async function deployInTurn(
  * tag map) is out of date: a type check against stale typing files judges
  * the wrong program.
  *
- * @param project - The project
  * @throws `furnace-typing-drift` (exit code 9) naming the files
  */
 export async function requireCurrentTyping(project: Project): Promise<void> {

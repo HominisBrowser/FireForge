@@ -35,11 +35,11 @@ describe('parseTestManifest', () => {
         '[include:other.toml]'
       )
     );
-    expect(manifest.sections.map((s) => [s.kind, s.name, s.line, s.start, s.end])).toEqual([
-      ['preamble', undefined, -1, 0, 2],
-      ['default', 'DEFAULT', 2, 2, 9],
-      ['test', 'test_a.js', 10, 9, 13],
-      ['include', 'include:other.toml', 13, 13, 14],
+    expect(manifest.sections.map((s) => [s.kind, s.name, s.line, s.end])).toEqual([
+      ['preamble', undefined, -1, 2],
+      ['default', 'DEFAULT', 2, 9],
+      ['test', 'test_a.js', 10, 13],
+      ['include', 'include:other.toml', 13, 14],
     ]);
     const support = manifest.sections[1]?.keys.find((key) => key.name === 'support-files');
     expect(support).toMatchObject({
@@ -61,8 +61,15 @@ describe('parseTestManifest', () => {
         'support-files =',
         '  a.html',
         '  b.html',
-        '  # not a continuation',
+        '  # note',
+        '  ; note',
+        '# note',
+        '  c.html # note',
         'tags = x y',
+        'head = # none',
+        'skip-if =',
+        "  os == 'win' # note",
+        '  headless',
         '',
         '[test_a.html]'
       )
@@ -72,8 +79,11 @@ describe('parseTestManifest', () => {
     expect(keys?.[0]?.items.map((i) => [i.value, i.line])).toEqual([
       ['a.html', 2],
       ['b.html', 3],
+      ['c.html', 7],
     ]);
     expect(keys?.[1]?.items.map((i) => i.value)).toEqual(['x', 'y']);
+    expect(keys?.[2]?.items).toEqual([]);
+    expect(keys?.[3]?.lines).toEqual(["os == 'win'", 'headless']);
     expect(manifest.sections[2]?.name).toBe('test_a.html');
   });
 
@@ -113,10 +123,6 @@ describe('queries', () => {
       ['support-files', '../shared/', 2, undefined],
       ['support-files', 'a-only.json', 5, 'browser/modules/test/unit/test_a.js'],
     ]);
-    expect(supportEntries(MANIFEST, text, ['head']).map((e) => e.entry)).toEqual(['head.js']);
-    expect(supportEntries(MANIFEST, text)[1]?.text).toBe(
-      'support-files = ["fixtures/*.sqlite", "../shared/"]'
-    );
   });
 
   it('reads the added lines of a patch as a fragment', () => {
@@ -242,7 +248,9 @@ describe('installedPaths', () => {
 
   it('says when a value holds something it could not read', () => {
     expect(installedPaths(MANIFEST, lines('head = [', '  "head.js",')).unread).toBe(true);
-    expect(installedPaths(MANIFEST, lines('support-files = [  # none', ']')).unread).toBe(true);
+    expect(installedPaths(MANIFEST, 'support-files = ["a.js", ["b.js"]]').unread).toBe(true);
+    expect(installedPaths(MANIFEST, 'support-files = ["a.js", VAR]').unread).toBe(true);
+    expect(installedPaths(MANIFEST, lines('support-files = [  # none', ']')).unread).toBe(false);
     expect(installedPaths(MANIFEST, lines('["include:more.toml"]', 'head = [')).unread).toBe(false);
     for (const quotes of ['"""', "'''"]) {
       expect(

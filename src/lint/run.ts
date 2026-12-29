@@ -134,7 +134,6 @@ function configured(config: FireForgeConfig, finding: Finding): Finding[] {
  * @param changes - The owned changes, from either mode
  * @param engine - Reads engine files around them
  * @param config - The project configuration
- * @param options - See {@link LintOptions}
  * @throws FireForgeError when checkJs is on and TypeScript or a configured shim is missing
  */
 export async function runLint(
@@ -147,10 +146,8 @@ export async function runLint(
   const findings: Finding[] = [];
   for (const rule of RULES) findings.push(...(await runRule(rule, context)));
   const outcome = applyWaivers(changes, findings);
-  const paths = options.paths ?? [];
-  const wanted = under(paths);
   const selected = (finding: Finding): boolean =>
-    paths.length === 0 || finding.path === undefined || wanted(finding.path);
+    finding.path === undefined || context.selected(finding.path);
   return {
     findings: outcome.kept
       .filter(selected)
@@ -177,6 +174,7 @@ export async function checkOwnedTypes(
   config: FireForgeConfig,
   options: Pick<LintOptions, 'projectRoot' | 'cacheDir'>
 ): Promise<Finding[]> {
+  if (!config.patchLint.checkJs) return [];
   const context = await contextFor(changes, engine, config, options);
   const findings = await runRule(checkJs, context);
   return applyWaivers(changes, findings)

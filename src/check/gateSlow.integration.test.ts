@@ -4,55 +4,22 @@
  * that stops before it starts work, one that has nothing to run, and the
  * reading a red entry carries.
  */
-import { join } from 'node:path';
-
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
 import { cliJson as json } from '../testing/cli.js';
-import { makeEngineProject, seedPristine } from '../testing/engine.js';
-import { type MachScript, readMachLog } from '../testing/firefox.js';
-import { useGateHost, verdict } from '../testing/gate.js';
-import { commitAll, initRepo } from '../testing/git.js';
-import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
+import { readMachLog } from '../testing/firefox.js';
+import { harness, useGateHost, verdict } from '../testing/gate.js';
+import { commitAll } from '../testing/git.js';
+import { TEST_PATHS } from '../testing/harness.js';
 import { writeTree } from '../testing/temp.js';
+import { loadReader } from './hostLoad.js';
 
-const sampling = vi.hoisted(() => ({ loadAverage: true }));
-
-vi.mock('./hostLoad.js', () => ({
-  sampleLoad: () => (sampling.loadAverage ? { load: 1, cpus: 4 } : undefined),
-  busiestOutsider: () => Promise.resolve(undefined),
-}));
-
-const { dir, host, cli } = useGateHost();
+const { cli, patchProject } = useGateHost();
 
 const { browserA: A } = TEST_PATHS;
-
-/** A committed patch-mode project with one lane, red when `red` is set. */
-async function project(
-  red = false,
-  extra: { gate?: Record<string, unknown>; check?: Record<string, unknown> } = {}
-): Promise<{ root: string; engine: string }> {
-  const script: MachScript = {
-    byArg: { [A]: harnessScript([A], red ? { [A]: 'boom' } : {}) },
-  };
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify(script),
-  });
-  const made = await makeEngineProject(dir(), {
-    config: {
-      test: { mochitestPorts: 'auto' },
-      gate: { lanes: [{ id: 'a', files: [A] }], ...extra.gate },
-      ...(extra.check === undefined ? {} : { check: extra.check }),
-    },
-    files: { '.gitignore': 'engine/\n.fireforge/\n' },
-  });
-  expect((await cli(made, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-  await initRepo(made.root);
-  return { root: made.root, engine: join(made.root, 'engine') };
-}
+const LANES = { lanes: [{ id: 'a', files: [A] }] };
 
 /** Makes the host read `readings` in turn, then fast; notes each pause. */
 function reads(...readings: number[]): { paused: number[]; taken: () => number } {
@@ -71,7 +38,7 @@ function reads(...readings: number[]): { paused: number[]; taken: () => number }
 
 describe('fireforge gate on a host that is slow', () => {
   it('stops before any work on two slow readings, with the exit code of a full disk', async () => {
-    const made = await project();
+    const made = await patchProject(LANES);
     const seen = reads(180, 310);
     const refused = await cli(made, 'gate');
     expect(refused.exitCode).toBe(ExitCode.INCONCLUSIVE);
@@ -93,7 +60,7 @@ describe('fireforge gate on a host that is slow', () => {
   });
 
   it('takes no reading for a commit that is already verified', async () => {
-    const made = await project();
+    const made = await patchProject(LANES);
     expect((await cli(made, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
     const seen = reads(180, 310);
     expect((await cli(made, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
@@ -102,7 +69,7 @@ describe('fireforge gate on a host that is slow', () => {
   });
 
   it('notes the reading on a red entry, in the line and the JSON, and judges nothing by it', async () => {
-    const made = await project(true);
+    const made = await patchProject(LANES, { script: harness({ [A]: 'boom' }) });
     reads(9, 180);
     const red = await cli(made, 'gate', '--json');
     expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
@@ -131,21 +98,25 @@ describe('fireforge gate on a host that is slow', () => {
   }, 240_000);
 
   it('notes the reading on the red check of a documents-only commit, with or without a load average', async () => {
-    const made = await project(false, {
-      gate: { documents: ['docs/**'] },
-      check: {
-        extraSteps: [
-          {
-            name: 'policy',
-            command: [
-              process.execPath,
-              '-e',
-              "process.exit(require('node:fs').existsSync('docs/RED') ? 1 : 0)",
+    const made = await patchProject(
+      { ...LANES, documents: ['docs/**'] },
+      {
+        config: {
+          check: {
+            extraSteps: [
+              {
+                name: 'policy',
+                command: [
+                  process.execPath,
+                  '-e',
+                  "process.exit(require('node:fs').existsSync('docs/RED') ? 1 : 0)",
+                ],
+              },
             ],
           },
-        ],
-      },
-    });
+        },
+      }
+    );
     expect((await cli(made, 'gate')).exitCode).toBe(ExitCode.SUCCESS);
     await writeTree(made.root, { 'docs/RED': 'x\n' });
     await commitAll(made.root, 'documents');
@@ -158,24 +129,18 @@ describe('fireforge gate on a host that is slow', () => {
       entries: [{ id: 'check', status: 'fail', load: { cpus: 4, callMs: 180, limitMs: 75 } }],
     });
 
-    sampling.loadAverage = false;
-    try {
-      reads(9, 180);
-      const without = await cli(made, 'gate', '--json');
-      const entry = (json(without)['entries'] as Record<string, unknown>[])[0];
-      expect(entry).toMatchObject({
-        id: 'check',
-        status: 'fail',
-        load: { callMs: 180, limitMs: 75 },
-      });
-      expect(entry?.['load']).not.toHaveProperty('cpus');
-      reads(9, 180);
-      const human = await cli(made, 'gate');
-      expect(human.stdout).toMatch(
-        /^check +fail .*host slow: a git call takes 180 ms \(limit 75\)/m
-      );
-    } finally {
-      sampling.loadAverage = true;
-    }
+    loadReader.sample = () => undefined;
+    reads(9, 180);
+    const without = await cli(made, 'gate', '--json');
+    const entry = (json(without)['entries'] as Record<string, unknown>[])[0];
+    expect(entry).toMatchObject({
+      id: 'check',
+      status: 'fail',
+      load: { callMs: 180, limitMs: 75 },
+    });
+    expect(entry?.['load']).not.toHaveProperty('cpus');
+    reads(9, 180);
+    const human = await cli(made, 'gate');
+    expect(human.stdout).toMatch(/^check +fail .*host slow: a git call takes 180 ms \(limit 75\)/m);
   }, 240_000);
 });

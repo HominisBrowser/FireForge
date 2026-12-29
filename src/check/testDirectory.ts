@@ -3,29 +3,20 @@
  * What a control's proof reads of the directory its test lives in: how the
  * declared `test` selects tests, which files of the directory are tests,
  * whether a test names another file, and where a path a manifest installs
- * points. The files themselves are read in `proofs.ts`.
+ * points. The files themselves are read in `proofReach.ts`.
  */
 import { posix } from 'node:path';
 
 import { testManifestFlavor } from '../mozbuild/paths.js';
-import { installedPaths } from '../mozbuild/testManifest.js';
 import { globBase, isGlob, normalizeRequest } from '../test/plan.js';
 
 /** A test file by its name: one the harness runs on its own, as opposed to a helper script, a manifest or a support file. */
 const TEST_FILE = /^(?:browser|test)_.+\.(?:js|mjs|html|xhtml)$/;
 
-/**
- * Whether a file name is a test's.
- *
- * @param name - The base name
- */
+/** Whether a base name is a test's. */
 export const isTestFile = (name: string): boolean => TEST_FILE.test(name);
 
-/**
- * Whether a path is a test manifest by its name.
- *
- * @param path - A path with its file name last
- */
+/** Whether a path is a test manifest by its name. */
 export const isManifestName = (path: string): boolean => testManifestFlavor(path) !== undefined;
 
 /** What a declared `test` selects, as engine paths. */
@@ -41,7 +32,6 @@ export type Selection =
  * extension, a manifest by its name. A path named like a test file may still
  * be a directory, so the proof counts what is beneath it too.
  *
- * @param test - The declared `test`
  * @throws `invalid-argument` for a path outside the engine
  */
 export function selectionOf(test: string): Selection {
@@ -55,20 +45,9 @@ export function selectionOf(test: string): Selection {
 }
 
 /**
- * Whether a text holds a file name literally, which is how a test or a
- * manifest names a file it loads.
- *
- * @param text - The text of a test or of what it reads
- * @param name - The file's base name
- */
-export const namesFile = (text: string, name: string): boolean => text.includes(name);
-
-/**
  * A manifest's text without its table headers and its comment lines: a test
  * is listed in a header by its name, and a comment explains, but neither
  * says that another test reads the file.
- *
- * @param text - Manifest text
  */
 export const withoutHeaders = (text: string): string =>
   text
@@ -91,18 +70,6 @@ export interface Installed {
  * directory before its first wildcard, and a path with a substitution as the
  * directory before it. A path that climbs out of the engine, and a value that
  * could not be read, cannot be bounded.
- *
- * @param manifest - Engine path of the manifest
- * @param text - Manifest text
- */
-export function installedBy(manifest: string, text: string): Installed {
-  const { paths, unread } = installedPaths(manifest, text);
-  return installedFrom(manifest, paths, unread);
-}
-
-/**
- * Where paths a manifest installs point, read as {@link installedBy} reads
- * them, for paths already taken from the manifest.
  *
  * @param manifest - Engine path of the manifest
  * @param paths - The paths as written

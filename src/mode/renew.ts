@@ -16,11 +16,12 @@ import {
   type OldWorkspace,
   removeOldWorkspaces,
 } from '../engine/poolRenew.js';
-import { findPristine } from '../engine/pristine.js';
+import { unaccountedByDeployment } from '../furnace/deploy.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { formatDuration } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
-import { unaccounted } from './foreign.js';
+import { unaccountedByLedger } from '../source/materialize.js';
+import { pinnedPristine } from './pristine.js';
 import { buildNewWorkspace } from './workspace.js';
 
 /**
@@ -30,9 +31,10 @@ import { buildNewWorkspace } from './workspace.js';
  * when every changed engine path is one of these. Loading this module
  * registers the judgement with the pool.
  */
-explainEngineChangesWith((workspace, paths) =>
-  unaccounted({ engineDir: workspace.engineDir, stateDir: workspace.dir }, paths)
-);
+explainEngineChangesWith(async (workspace, paths) => {
+  const target = { engineDir: workspace.engineDir, stateDir: workspace.dir };
+  return unaccountedByDeployment(target, await unaccountedByLedger(target, paths));
+});
 
 /** How {@link renewWorkspaces} works. */
 export interface RenewOptions {
@@ -171,12 +173,9 @@ async function planned(
  * the project's Firefox for each built one it removed, within
  * `maxWorkspaces` and `minFreeGb` of `host.json`.
  *
- * @param project - The project the command runs in
- * @param options - See {@link RenewOptions}
- * @returns See {@link RenewReport}
  * @throws `invalid-argument` (exit code 8) for a patch-mode project;
- *   `pristine-missing` (exit code 3), before anything is removed, when a
- *   replacement is due and the host never downloaded the project's Firefox;
+ *   what {@link pinnedPristine} throws, before anything is removed, when a
+ *   replacement is due and the host lacks the project's Firefox;
  *   what a build throws, with the commands that finish the renewal
  */
 export async function renewWorkspaces(
@@ -200,20 +199,7 @@ export async function renewWorkspaces(
   const plan = await removeOldWorkspaces(project, { dryRun: true, pruneOrphans: prune });
   const replacing = (removed: readonly PoolWorkspace[]): PoolWorkspace[] =>
     removed.filter((workspace) => workspace.built && workspace.static !== true);
-  if (
-    !dryRun &&
-    replacing(plan.removed).length > 0 &&
-    (await findPristine(project.host, project.config.firefox)) === undefined
-  ) {
-    throw new FireForgeError(
-      'pristine-missing',
-      `This host has no pristine source for ${pin}, so no workspace can replace the old ones. Nothing was removed.`,
-      {
-        exitCode: ExitCode.DOWNLOAD_ERROR,
-        hint: 'Run "fireforge download", then "fireforge workspace renew" again.',
-      }
-    );
-  }
+  if (!dryRun && replacing(plan.removed).length > 0) await pinnedPristine(project);
   const done = dryRun
     ? plan
     : await removeOldWorkspaces(project, { waitMs: options.waitMs, pruneOrphans: prune });

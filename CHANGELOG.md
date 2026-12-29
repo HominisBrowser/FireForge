@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.76.0
+
+Negative controls repeat fewer tests, changed scenes are taken again without their whole lane, and a test that waited never runs on source you edited meanwhile. No setting changes, and passes and control proofs of 0.75.0 still count.
+
+This version also holds the result of an audit of the whole code base: about 180 defects are fixed, and duplicated, dead and needless code is gone.
+
+**When upgrading**: some checks find more, or count differently, than before.
+
+- `furnace validate`: `hardcoded-text` also reads text that starts on a new line. `no-keyboard-handler` no longer fires on native controls such as `<moz-button>`; remove `validationExceptions` that this leaves without a finding, since each is a warning.
+- `token coverage`: names in `runtimeVariables` and `tokenAllowlist` no longer count as uses of project tokens, so the percentage can drop.
+- `lint`: `forward-registration`, `unregistered-system-module`, `relative-import` and `test-needs-assertion` find cases they missed, and a waiver ceiling that another waiver replaces is reported as removable.
+- The command line refuses what it used to ignore: `--version` beside a command, `run --console-allow` and `--console-allow-file` without `--smoke-exit`, and `test --check-only --repeat 1`.
+
+### Gate
+
+- **Controls take the results of the landing gate**: A control needs its test green without the mutation first. A deep run or a feedback run of a clean commit now takes that from a lane of the commit's last full gate in the same checkout, where it used to run the test again. The lane must have run in the same workspace, on the same build and engine tree, and must not have been red since. `--fresh` takes nothing. Records that 0.75.0 left are not used, so this starts with the first landing gate of this version ([gate.md](docs/gate.md#the-baseline-of-a-control)).
+- **A lane of an earlier run counts only in the same kind of login session**: On macOS a lane that passed on the desktop gives no baseline over SSH. A test that needs the login keychain is red there without any mutation, and its control could read as caught. This also holds for the lanes a resumed gate reuses, and for the green runs a workspace remembers.
+- **Controls over clones take only the workspaces they can use**: With `gate.controlOverlay` on, a gate takes no more workspaces for them than it needs to fill the browser slots of the host. A further one only repeated unmutated runs.
+- **`scenes.recheckChanged` runs only the test files that wrote the changed scenes**: It used to run the whole lane again, and the second set of pictures alone counted. Now a scene that matches the baseline the second time is cleared and named in the lane's line (`scenes-unsteady=`), and any other keeps the picture the lane's validator judged ([gate.md](docs/gate.md#the-comparison)).
+- **The gtest variant is compiled with the build**, so its compile no longer takes processors from lanes whose tests have time limits. One that does not compile makes the native tests red, as before.
+- **`gate status --until-end`** waits for the end of a gate that is already red, where `--wait` returns at the first red entry.
+- **Fewer ways to a wrong pass**: A landing gate that takes over a recorded deep pass leaves `refs/fireforge/deep` alone when a deep run or a control was red since. A control that an acceptance names as evidence runs when the state of the controls cannot be read. A damaged `refs/fireforge/flakes` excuses no more reds. A gate notices missing, extra and wrong-mode owned files also where git attributes can change contents. A smoke start whose browser is ended early by a signal is red.
+- **What a commit owes is judged by the right files**: A lane that declares a directory counts that directory, where it used to count the one above it. Tests with paths of the same ending no longer hide each other's lanes. In a project below the top of its repository, a changed file outside the project is no longer taken for one inside. A `package.json` that does not name FireForge, or `gate.controls` added to a `fireforge.json` without a `gate` section, no longer makes every lane owed.
+- **Control proofs follow their inputs more closely**: They now depend on a manifest that a `moz.build` lists outside its directory, on files loaded by an assembled address, and on every value of a manifest list. They no longer depend on `stock` and `tokenSiblingSheets` of `furnace.json`, or on how the path of the test is spelled. A proof made on another commit with the same tree no longer displaces a shared one.
+- **Records survive errors**: A failed git call no longer erases the red deep runs in `refs/fireforge/deep-state`. `gate export-proofs` fails on an acceptance it cannot read, where it used to leave it out. `gate --detach` and `gate status --wait` fail when the records of running gates cannot be read; `gate status` and `gate stop` warn and go on with those they can read (`gate-lock-unreadable`).
+- **Controls**: An interrupted control ends as interrupted. One that ran over a clone never takes a clone of an earlier build. A test server that failed to start after a red file makes a control inconclusive, not `wrong-red`.
+- **Better reports**: Counts of changed scenes in a lane's line no longer contradict each other. `gate.budgetMinutes` lists only entries that ran. `--against <directory>` is printed whole. A damaged scene store is reported.
+- **Gates beside each other**: A gate that only waits for the deep turn no longer holds back tests and deep runs. Workspaces still being prepared are given up before the smoke starts. Checks that run side by side no longer delete each other's logs.
+
+### Workspaces and tests
+
+- **A test that waited runs only on the source it was asked about**: When the checkout was edited while `fireforge test` waited for a gate or a workspace, it ends as `checkout-moved` (exit 14) and names the files. It used to test the edited source. Edits that no workspace takes, such as in documents, do not matter ([testing.md](docs/testing.md#the-checkout-while-a-run-waits)).
+- **A native control can expect a crash**: When the mutation makes the process die in a test that `--expect` names, the control is `caught`. It used to be `wrong-red`. A death in another test, at the time limit or by a signal from outside still is.
+- **A workspace remembers more than one green run**: It keeps the greens of up to 200 selections of tests for the engine and build it holds, so controls that take turns in a workspace no longer repeat each other's unmutated runs. A red run ends the greens of its tests. The run of a mutation changes none, and neither do the runs with which a gate excuses a flaky file. A gate with `--fresh` or with `gate.controlBaseline` set to `run` takes none of them.
+- **Tests for another system are left out**: A run that gives each mochitest file its own browser now honours `skip-if` and `run-if`, such as `run-if = ["os == 'mac'"]` on Linux. It used to look only for `headless`. The files count in `skipped=` and are listed as `elsewhere` in the results document. A file you name alone still runs ([testing.md](docs/testing.md#files-left-out)).
+- **`workspace add --from` waits for a workspace in use**, up to `--wait-lock`, and holds up no other command meanwhile. It used to refuse at once.
+- **macOS keeps no records of deleted applications**: FireForge drops the record of each clone it deletes for a control, of each test copy, and of the build of a workspace it removes. It registers the helper applications of a build, a clone and a test copy, so page processes start without the delay of an unregistered one.
+- **Helper applications in a test copy are folders**: `dist/bin/<name>.app` used to be a link there, which macOS refuses to register.
+- **`worktree clear` keeps what it cannot judge**: A worktree stays when its records, the pool or the locks of running commands cannot be read. The command also copes with a branch without a commit, with a branch name that another extends by a dot, and with a ref lock of another git process.
+- **Test files left out in every mode**: `standalone` runs, files that match `test.runAlone`, and a file that is alone in its directory when several browsers share the work are left out when their manifest rules them out ([testing.md](docs/testing.md#files-left-out)). Conditions over several lines of an `.ini` manifest and comments in it are read correctly.
+- **Test runs**: Tests listed only through a `moz.build` can run again as flakes. xpcshell tests get their `--app-path` from every kind of manifest. A Python environment whose interpreter is gone falls back to mach. A red run with `--profile-file` keeps the recorded greens. `shards=`, `started=` and `results=` of the verdict line are right after a browser that ended early and in runs that start no test. Bad `--env`, `--mach-arg` and `--browsers` values are refused before a workspace is taken.
+- **Workspaces**: `workspace renew` checks that the host has the pinned pristine commit before it removes anything. A static clone no longer holds up other waiting commands. `--wait-lock` also bounds the wait for a component deployment. `build`, `run`, `package` and `test` deploy the components once instead of twice. On macOS `workspace add --from` refuses a disk without clones, where it used to make a full copy.
+- **Builds**: Changed files under `docs/`, `taskcluster/` or `gtest/` no longer ask for a build. New rooted support files and regenerated manifests are noticed. Quoted `--with-branding` paths are accepted. A release output directory inside the build is refused also through a symbolic link.
+- **`download`**: A download that stalls after the server refused the partial file goes on from where it was. `--force` only warns when the replaced engine cannot be removed.
+
+### Source and patches
+
+- **`export --out` deletes nothing**: It refuses an existing file or symbolic link, which it used to replace.
+- **Created files in place of a deleted upstream file**: A project can keep a directory of its own where it deleted an upstream file. Builds no longer stop there with `materialize-drift`, `override --delete` and `restore` leave the files alone, and `rebase` keeps them, which it used to remove when upstream deleted the file too.
+- **Interrupted changes**: `import` undoes everything a killed command left in `engine/` before it reads it, and nothing judges a half-written engine. The undo no longer reports a conflict for a file whose directory the killed run had removed. A damaged journal is reported, and `doctor --recover` still undoes the others.
+- **Patches**: Renames to a name git quotes and CRLF diffs are read. A hunk that inserts outside the file, or loses its no-newline marker, is refused, and so is a path with a nested `.git`. `status --groups` counts a file for every patch that changes it. `status` and `lint` work after `git gc` with a queue that only deletes files.
+- **`rebase`, `upstream` and `scenes export`** handle paths such as `./browser/file`, and an empty or ambiguous commit prefix is refused.
+
+### Components, lint and types
+
+- **`@fireforge-include` stays in `components/shared/`**: A name that leads out of it is refused.
+- **Registration**: A `customElements.js` with its module list on one line is no longer broken. `furnace validate` and `doctor` report `deployment-stale` when only `jar.mn` or `customElements.js` differ.
+- **`furnace validate`** ignores code in comments and accepts a `<label>` with `data-l10n-id`. In patch mode it changes nothing in `engine/`, like `furnace status` and `furnace apply --dry-run`.
+- **An unusable `furnace.json` or pristine source is reported** by `check` and `test`, which used to skip the checks that need it. Checks without a workspace read the files of Furnace overrides.
+- **`typecheck`** works with `allowJs: false`, and `--project` finds its `projectOverrides` however the path is written. A `jsconfig.json` with comments fails as `furnace-jsconfig-invalid` (exit code 9).
+- **`lint`** reads scripts with preprocessor lines and test shims without semicolons correctly.
+
+### Command line and host
+
+- **`--json` and `--verbose` may stand before any subcommand.** A command group alone with `--json` is refused.
+- **`config set`** can start a list, refuses `["mode"]` like `mode`, and refuses a name where a list takes a number.
+- **Interrupts**: An error during an interrupt no longer cuts off the rollback. An interrupt no longer deletes the compiled engine scanner. On Linux, running processes no longer look ended when the limit on open files is reached.
+- **Build identity**: A development checkout of FireForge includes untracked files in its identity, and records no proofs when its git state cannot be read. A strict release pack stops when it cannot tell whether the tree is clean.
+- **Files**: A file written in place of a symbolic link no longer becomes executable. A lock whose release failed in part can be released again.
+
+### Dependencies
+
+- `magic-string` 1.5.4; for development `fast-check` 5.0.1, `knip` 6.59.0, `typescript-eslint` 8.79.0, `vite` 8.4.6 and the minor updates of the lock file; `zizmorcore/zizmor-action` 0.10.0 with `zizmor` 1.34.0 in CI.
+
 ## 0.75.0
 
 A repair release: verdicts that hold, state that survives a killed command, faster looks at the engine, and workspaces that are free sooner. Landing gates run no negative controls any more; the deep run before a release runs them all.

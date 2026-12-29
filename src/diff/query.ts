@@ -16,8 +16,6 @@ export interface HunkSides {
  * Splits a hunk into its old and new lines. A `\ No newline at end of file`
  * marker applies to the side of the line before it: a removed line's marks
  * the old side, an added line's the new side, a context line's both.
- *
- * @param hunk - The hunk
  */
 export function hunkSides(hunk: Hunk): HunkSides {
   const old: string[] = [];
@@ -43,8 +41,6 @@ export function hunkSides(hunk: Hunk): HunkSides {
 /**
  * Every path a patch touches, sorted and unique: both sides of a rename, the
  * new side of a copy, the path of anything else.
- *
- * @param patch - The patch
  */
 export function affectedPaths(patch: Patch): string[] {
   const paths = new Set<string>();
@@ -57,8 +53,6 @@ export function affectedPaths(patch: Patch): string[] {
 
 /**
  * The lines a section adds, with their line numbers in the new file.
- *
- * @param file - The section
  */
 export function addedLines(file: FileDiff): Array<{ line: number; text: string }> {
   const added: Array<{ line: number; text: string }> = [];

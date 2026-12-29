@@ -11,10 +11,10 @@
  */
 import { posix } from 'node:path';
 
+import { FireForgeError } from '../kernel/errors.js';
 import { type ManifestReference, resolveManifestPath } from './paths.js';
 import {
   joinSource,
-  manifestError,
   sortedInsertIndex,
   type SourceLine,
   spliceLines,
@@ -189,7 +189,6 @@ export interface JarReferenceOptions {
  *
  * @param manifestPath - Engine-relative path of the manifest
  * @param text - Manifest text
- * @param options - See {@link JarReferenceOptions}
  */
 export function jarReferences(
   manifestPath: string,
@@ -219,11 +218,15 @@ export function jarReferences(
         kind: entry.localized ? 'jar-locale-source' : 'jar-source',
         token: entry.localized ? `%${token}` : token,
         line: entry.line,
-        text: entry.text.trim(),
         matcher,
       });
   }
   return references;
+}
+
+/** An edit that the manifest's structure does not allow. */
+function manifestError(message: string, hint?: string): FireForgeError {
+  return new FireForgeError('manifest-edit', message, hint === undefined ? {} : { hint });
 }
 
 /** Indentation when no neighbour shows one. */
@@ -292,7 +295,6 @@ function headOfSection(manifest: JarManifest, section: number): number {
  * @param text - Manifest text
  * @param entry - The entry to add
  * @param sortKey - What a target sorts by
- * @returns The new text
  */
 export function insertJarEntry(
   text: string,

@@ -79,6 +79,7 @@ describe('sharedText', () => {
       'function gShim() {}',
       'if (a) { var Array; }',
       '/** @typedef {{ a: {} }} helper */',
+      '/** @typedef {"}x"} helper */',
       '/**\n * @callback\n * gShim\n * @param {number} a\n */',
       // A type whose name cannot be read.
       '/** @typedef {number} */',

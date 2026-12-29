@@ -147,6 +147,21 @@ describe('registerElement', () => {
     expect(elementEntries(next).map((entry) => entry.tag)).toEqual(['moz-a', 'moz-b']);
   });
 
+  it.each([
+    ['', ['moz-m']],
+    ['["moz-a", "a.mjs"]', ['moz-a', 'moz-m']],
+    ['["moz-z", "z.mjs"]', ['moz-m', 'moz-z']],
+    ['["moz-a", "a.mjs"], ["moz-z", "z.mjs"]', ['moz-a', 'moz-m', 'moz-z']],
+  ])('adds to the list [%s] written on one line, and takes it out again', (list, tags) => {
+    const text = `document.addEventListener("DOMContentLoaded", () => { for (let [t, s] of [${list}]) {} });`;
+    const next = registerElement(text, 'moz-m', 'M');
+    parses(next);
+    expect(elementEntries(next).map((entry) => entry.tag)).toEqual(tags);
+    expect(elementEntries(unregisterElement(next, 'moz-m')).map((entry) => entry.tag)).toEqual(
+      tags.filter((tag) => tag !== 'moz-m')
+    );
+  });
+
   it('changes nothing for a listed module element or one with its own callback', () => {
     expect(registerElement(ELEMENTS, 'moz-card', 'ACME')).toBe(ELEMENTS);
     const own = `${ELEMENTS}customElements.setElementCreationCallback("moz-own", () => {});\n`;

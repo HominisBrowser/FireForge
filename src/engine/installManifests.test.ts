@@ -42,6 +42,23 @@ describe('testsUnknownToBuild', () => {
     ).toEqual([`${unit}/test_new.js`]);
   });
 
+  it('reads the manifest again when another of equal size and time took its place', async () => {
+    const engineDir = join(dir(), 'engine');
+    const objDir = join(engineDir, 'obj-fireforge');
+    await writeTree(engineDir, { 'a/test_a.js': '', 'a/test_b.js': '' });
+    const manifest = join(objDir, '_build_manifests/install/_test_files');
+    const stamp = new Date(Date.now() - 60_000);
+    const unknown = async (name: string): Promise<string[]> => {
+      await writeTree(objDir, {
+        '_build_manifests/install/_test_files': `5\n${['1', `xpcshell/a/${name}`, join(engineDir, 'a', name)].join(SEPARATOR)}\n`,
+      });
+      await utimes(manifest, stamp, stamp);
+      return testsUnknownToBuild(engineDir, objDir, ['a/test_a.js', 'a/test_b.js']);
+    };
+    expect(await unknown('test_a.js')).toEqual(['a/test_b.js']);
+    expect(await unknown('test_b.js')).toEqual(['a/test_a.js']);
+  });
+
   it('says nothing for an object directory without that manifest', async () => {
     const engineDir = join(dir(), 'engine');
     await writeTree(engineDir, { 'a/test_a.js': '' });
@@ -117,6 +134,28 @@ describe('staleTestManifests', () => {
     expect(await staleTestManifests(engineDir, objDir, [`${suite}/browser_one.js`])).toEqual([
       `${suite}/browser.toml`,
     ]);
+  });
+
+  it('looks for the file of a rooted support-files entry beside the manifest', async () => {
+    const engineDir = join(dir(), 'engine-rooted');
+    const objDir = join(engineDir, 'obj-fireforge');
+    const suite = 'browser/test/own';
+    await writeTree(engineDir, {
+      [`${suite}/browser.toml`]:
+        '[DEFAULT]\nsupport-files = ["/shared/rooted.js"]\n\n["browser_one.js"]\n',
+      [`${suite}/browser_one.js`]: '',
+      'shared/rooted.js': '// a file of the same name, which the entry does not mean\n',
+    });
+    await writeTree(objDir, {
+      '_build_manifests/install/_test_files': '5\n',
+      'backend.TestManifestBackend': 'ok\n',
+    });
+    const old = new Date(Date.now() - 60_000);
+    await utimes(join(engineDir, suite, 'browser.toml'), old, old);
+    const tests = [`${suite}/browser_one.js`];
+    expect(await staleTestManifests(engineDir, objDir, tests)).toEqual([]);
+    await writeTree(engineDir, { [`${suite}/rooted.js`]: '' });
+    expect(await staleTestManifests(engineDir, objDir, tests)).toEqual([`${suite}/browser.toml`]);
   });
 
   it('ignores non-test manifests, head/tail keys, deferred ! entries, and directories in support-files', async () => {
@@ -248,6 +287,24 @@ describe('installTestSymlinks', () => {
         'utf8'
       )
     ).toBe('<p>ok</p>\n');
+
+    // A pattern of copies that matches no file has nothing to install.
+    await writeTree(objDir, {
+      '_build_manifests/install/_test_files': [
+        '5',
+        [
+          '6',
+          `testing/mochitest/browser/${suite}/copies`,
+          join(engineDir, suite, 'data'),
+          '*.txt',
+          `testing/mochitest/browser/${suite}/copies`,
+        ].join(SEPARATOR),
+        '',
+      ].join('\n'),
+    });
+    expect(
+      await installTestSymlinks(engineDir, objDir, [`${suite}/browser_a.js`], 'mochitest')
+    ).toBe(true);
 
     // Repairs a dangling symlink in `_tests` pointing at a removed file.
     const { symlink, rm } = await import('node:fs/promises');

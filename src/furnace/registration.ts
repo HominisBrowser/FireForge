@@ -19,16 +19,10 @@ import type * as estree from 'estree';
 import MagicString from 'magic-string';
 
 import type { FireForgeError } from '../kernel/errors.js';
+import { lineIndent, lineStart } from '../kernel/text.js';
 import { insertJarEntry, parseJar, removeJarEntries } from '../mozbuild/jar.js';
 import { compareBytes } from '../mozbuild/text.js';
-import {
-  isStringLiteral,
-  lineIndent,
-  lineStart,
-  parseJs,
-  type Positioned,
-  walkJs,
-} from '../syntax/js.js';
+import { isStringLiteral, parseJs, type Positioned, walkJs } from '../syntax/js.js';
 import { CUSTOM_ELEMENTS_JS, ELEMENTS_URL, furnaceError } from './config.js';
 
 /** A jar.mn entry: the path in the jar and its source. */
@@ -42,7 +36,6 @@ export interface JarFile {
  * `toolkit/content/jar.mn` under `chrome://global/content/elements/`.
  *
  * @param sourceDir - The file's directory, relative to `toolkit/content`
- * @param file - The file name
  */
 export function elementJarEntry(sourceDir: string, file: string): JarFile {
   return { target: `content/global/elements/${file}`, source: `${sourceDir}/${file}` };
@@ -83,8 +76,6 @@ export function planJar(
 
 /**
  * The entries of a jar manifest that name their source.
- *
- * @param text - jar.mn text
  */
 export function jarFiles(text: string): JarFile[] {
   return parseJar(text).entries.flatMap(({ target, source }) =>
@@ -94,9 +85,6 @@ export function jarFiles(text: string): JarFile[] {
 
 /**
  * The jar lines of `wanted` that the manifest lacks.
- *
- * @param text - jar.mn text
- * @param wanted - Lines to look for
  */
 export function missingJarFiles(text: string, wanted: readonly JarFile[]): JarFile[] {
   const present = new Set(jarFiles(text).map(jarLine));
@@ -210,7 +198,6 @@ function parseElements(text: string): ParsedElements {
 /**
  * The entries of every registration list.
  *
- * @param text - customElements.js text
  * @throws `furnace-custom-elements-unreadable` when the file does not parse
  */
 export function elementEntries(text: string): ElementEntry[] {
@@ -237,6 +224,11 @@ function removalRange(text: string, start: number, end: number): [number, number
   let from = start;
   while (from > 0 && (text[from - 1] === ' ' || text[from - 1] === '\t')) from--;
   return [from, to];
+}
+
+/** Where the first entry of a list goes: on the line after its bracket, or behind the bracket. */
+function listTop(text: string, { start }: { start: number }): number {
+  return start + 1 + (/^[ \t]*\n/.exec(text.slice(start + 1))?.[0].length ?? 0);
 }
 
 /** The comma an entry that ends at `end` lacks before a next one: the last of a list may have none. */
@@ -272,10 +264,9 @@ export function unregisterElement(text: string, tag: string, beneath = ''): stri
       )
     );
     const previous = entries.findLast((entry) => entry.list === own.list && before.has(entry.tag));
-    const top = list.array.start + 1;
     const at =
       previous === undefined
-        ? top + (/^[ \t]*\n/.exec(text.slice(top))?.[0].length ?? 0)
+        ? listTop(text, list.array)
         : removalRange(text, previous.start, previous.end)[1];
     if (previous !== undefined) edit.appendLeft(previous.end, missingComma(text, previous.end));
     const [from, to] = removalRange(beneath, own.start, own.end);
@@ -345,9 +336,11 @@ export function registerElement(text: string, tag: string, marker: string): stri
   const line = entryText(text, previous ?? next, tag, marker);
   const edit = new MagicString(text);
   if (next !== undefined) {
-    edit.appendLeft(lineStart(text, next.start), `${line}\n`);
+    const start = lineStart(text, next.start);
+    const alone = text.slice(start, next.start).trim() === '';
+    edit.appendLeft(alone ? start : next.start, `${line}\n`);
   } else if (previous === undefined) {
-    edit.appendLeft(text.indexOf('\n', list.array.start) + 1, `${line}\n`);
+    edit.appendLeft(listTop(text, list.array), `${line}\n`);
   } else {
     edit.appendLeft(previous.end, missingComma(text, previous.end));
     edit.appendLeft(removalRange(text, previous.start, previous.end)[1], `${line}\n`);

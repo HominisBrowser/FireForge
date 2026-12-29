@@ -48,9 +48,12 @@ export function userExcludesFile(
         ['config', '--global', '--type=path', '--get', 'core.excludesFile'],
         { cwd, env: selectors }
       );
-      const named = configured.exitCode === 0 ? configured.stdout.toString('utf8').trim() : '';
-      const base = selectors.XDG_CONFIG_HOME ?? join(selectors.HOME ?? homedir(), '.config');
-      const file = named === '' ? join(base, 'git', 'ignore') : named;
+      // Set to nothing, the key switches the default place off. An empty XDG_CONFIG_HOME counts as unset.
+      const base = selectors.XDG_CONFIG_HOME || join(selectors.HOME ?? homedir(), '.config');
+      const file =
+        configured.exitCode === 0
+          ? configured.stdout.toString('utf8').trim()
+          : join(base, 'git', 'ignore');
       // Git prints a configured path with slashes on every host; callers compare it with native paths.
       return isAbsolute(file) && (await exists(file)) ? normalize(file) : undefined;
     } catch {
@@ -116,15 +119,12 @@ export async function listFiles(
  * The tracked files whose index entry has a flag, by which git was told not to
  * look at them (`skip-worktree`, `assume-unchanged`): {@link status} and every
  * diff with the working tree leave their edits out. Unmerged files are listed too.
+ * `skipped` says whether `skip-worktree` is among the flags: the mark of what a
+ * sparse checkout leaves out.
  *
  * @param cwd - The repository
  * @param index - The index to read instead of the repository's own
  */
-export async function flaggedFiles(cwd: string, index?: string): Promise<string[]> {
-  return (await flaggedEntries(cwd, index)).map((entry) => entry.path);
-}
-
-/** {@link flaggedFiles}, each with whether `skip-worktree` is among its flags: the mark of what a sparse checkout leaves out. */
 export async function flaggedEntries(
   cwd: string,
   index?: string
@@ -137,10 +137,8 @@ export async function flaggedEntries(
   for (let end = entries.indexOf(0); end !== -1; end = entries.indexOf(0, at)) {
     const letter = entries.toString('latin1', at, at + 1);
     if (letter !== 'H') {
-      flagged.push({
-        path: entries.toString('utf8', at + 2, end),
-        skipped: letter.toUpperCase() === 'S',
-      });
+      const [path = ''] = nulFields(entries.subarray(at + 2, end));
+      flagged.push({ path, skipped: letter.toUpperCase() === 'S' });
     }
     at = end + 1;
   }

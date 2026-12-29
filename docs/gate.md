@@ -171,7 +171,7 @@ A **lane** is a group of tests run the way it declares. `files` selects them, an
 
 A **stress run** is a lane with `repeat`: it runs that many times and every repetition must pass.
 
-A **native test entry** (`gtest`) runs googletest cases of the engine, as `fireforge test --gtest` does ([testing.md](testing.md#native-tests)). It compiles the test variant of the engine library first.
+A **native test entry** (`gtest`) runs googletest cases of the engine, as `fireforge test --gtest` does ([testing.md](testing.md#native-tests)). The test variant of the engine library is compiled with the build, before any lane starts. When it does not compile, the native test entries are red and the lanes run.
 
 **Environment.** `env` sets variables for the harness. Names that FireForge, the build or the toolchain owns are refused, such as `PATH`, `HOME` or anything that starts with `MOZ_`. A value is one line, and a path in it stays inside the project or starts with a placeholder. `{artifacts}` stands for the output directory of the entry.
 
@@ -303,14 +303,15 @@ Three commands make proofs: a deep run, `npx fireforge gate --lane control:owed`
 
 #### The baseline of a control
 
-A control means something only when its test is green without the mutation. That green run is its **baseline**. A deep run takes it from a lane or a stress run of the same gate when it can, and otherwise runs the test itself. The control's line says which: `baseline=lane:<id>`, `baseline=stress:<id>`, `baseline=run`, or `baseline=recorded` for a green run the workspace had on record.
+A control means something only when its test is green without the mutation. That green run is its **baseline**. A control of a gate takes it from a lane or a stress run when it can, and otherwise runs the test itself. The lane can be one of the same gate. In a deep run or a feedback run of a clean commit it can also be one of the commit's last full gate in this checkout, unless it was red since or `--fresh` is given. The control's line says which: `baseline=lane:<id>`, `baseline=stress:<id>`, `baseline=run`, or `baseline=recorded` for a green run the workspace had on record. `--fresh` takes none of those either.
 
 A lane gives a baseline when all of this holds:
 
 - It passed as a whole, and it ran the control's test in an invocation of its own, once per repetition, with nothing skipped. For browser tests that is the `shards` dispatch.
 - It had a window exactly when the control has one.
 - It set no `machArgs`, `shuffle`, `env` or `uploadDir`, but for what it declares `neutral`. The control takes none of these from its own `lane` either.
-- It tested the same engine tree. A lane of this gate counts in every workspace. A lane [reused](#resuming) from an earlier run counts only in the workspace it ran in, while that still holds the same build.
+- It tested the same engine tree. A lane of this gate counts in every workspace. A lane of an earlier run, also one that this gate [reused](#resuming), counts only in the workspace it ran in, while that still holds the same build.
+- A lane of an earlier run ran in the same kind of login session. On macOS a lane that passed on the desktop gives no baseline over SSH, where the login keychain is out of reach.
 
 `neutral` names variables that do not change what a test does, such as the path of a report:
 
@@ -323,9 +324,9 @@ A lane gives a baseline when all of this holds:
 }
 ```
 
-`gate.controlBaseline` changes the first rule. `file` also takes a test that passed among others in one browser. That is weaker: a test that needs the files before it is green in the lane and red alone. `run` takes no lane, so every control runs its test unmutated.
+`gate.controlBaseline` changes the first rule. `file` also takes a test that passed among others in one browser. That is weaker: a test that needs the files before it is green in the lane and red alone. `run` takes no lane and no recorded green run, so every control runs its test unmutated. Controls on the same test share that run.
 
-In a feedback run and in `fireforge test --control` no lane stands behind a control. A control on a native test always runs its test without the mutation first, and its line names no baseline.
+`fireforge test --control` takes no lane. A control on a native test always runs its test without the mutation first, and its line names no baseline.
 
 #### Controls over a clone of the application
 
@@ -481,13 +482,13 @@ The entry that took longest last time starts first. The output of each entry is 
 
 ### Controls in several workspaces
 
-`gate.controlWorkers` (2 by default) does the same for the controls. Controls that share a test stay together in one workspace. Every workspace has its engine put back and built before the gate gives it back. When a gate is killed, the next command that takes the workspace undoes the mutation.
+`gate.controlWorkers` (2 by default) does the same for the controls. Controls that share a test stay together in one workspace. With `"controlOverlay": "on"` the gate takes no more workspaces than it needs to fill the [browser slots of the host](workspaces.md#host-locks). Every workspace has its engine put back and built before the gate gives it back. When a gate is killed, the next command that takes the workspace undoes the mutation.
 
 ## The deep run
 
 Some tests are too slow for every landing. Mark such a lane, stress run or native test `"deep": true`. A landing gate then leaves it out and says so, and only `fireforge gate --deep` runs it, with the controls that are owed.
 
-A deep run that ends verified moves `refs/fireforge/deep` as well. One that starts at a commit that is not verified is also its landing gate. A deep run that is red moves no ref; a verified commit stays verified.
+A deep run that ends verified moves `refs/fireforge/deep` as well. One that starts at a commit that is not verified is also its landing gate. A deep run that is red moves no ref; a verified commit stays verified. A landing gate that takes the recorded pass of a deep run moves both refs as well, unless a deep run or something it ran was red since: then it moves `verified` alone.
 
 `gate.deep` says when a deep run is owed. `gate status` shows whether it is and why:
 
@@ -537,7 +538,7 @@ npx fireforge gate --lane 'control:sidebar-*'
 
 ### A gate that outlives its session
 
-`--detach` starts the gate as a process of its own, which the end of the shell or the session does not end:
+`--detach` starts the gate as a process of its own, which the end of the shell does not end:
 
 ```sh
 npx fireforge gate --detach
@@ -546,7 +547,9 @@ npx fireforge gate status --wait
 
 The first command prints the PID and returns. The output goes to `.fireforge/gate/detached.log`; that of the gate before it is in `detached.prev.log`.
 
-`gate status --wait` waits for the gate of HEAD and for feedback runs in this checkout, and then reports. It ends early at the first red entry. It never starts a gate, so it is the way to wait for one. With `--wait-lock` it ends after that time with exit 15. When a gate died without a verdict, the status says so, and `npx fireforge gate --resume` runs what did not pass.
+`gate status --wait` waits for the gate of HEAD and for feedback runs in this checkout, and then reports. It ends early at the first red entry. It never starts a gate, so it is the way to wait for one. With `--until-end` it waits for the end of a red gate, too. With `--wait-lock` it ends after that time with exit 15. When a gate died without a verdict, the status says so, and `npx fireforge gate --resume` runs what did not pass.
+
+Some programs that run agents end every process a session has started once the session is idle, a detached gate included. In such a program keep the session at work until the gate has ended, for example with `gate status --until-end` in the background, or start the gate from a terminal.
 
 ```sh
 npx fireforge gate stop
@@ -641,7 +644,14 @@ A pixel differs when one of its channels is off by more than `tolerance.channel`
 
 A file that cannot be decoded is compared byte for byte.
 
-With `recheckChanged`, a lane whose scenes only `changed` runs once more, and the second set of pictures counts ([configuration.md](configuration.md#gate)). The first set is kept in a directory whose name ends in `recheck-first`.
+With `recheckChanged`, the test files that wrote the changed scenes run once more when a few scenes `changed` and nothing else differs ([configuration.md](configuration.md#gate)):
+
+- They run by themselves and write into `recheck/`. The validator does not judge that run.
+- A scene that now matches the baseline no longer counts as changed. The second picture takes its place, the first is kept in `recheck-first/`, and the line of the lane names the scene: `scenes-unsteady=1 (menu: ...)`.
+- A scene that differs again stays changed, with its first picture.
+- When the second run is red, so is the lane.
+
+Which file wrote a scene follows from the time of the picture. When no file ran at that time, nothing runs again and the change stands.
 
 #### Renamed scenes
 

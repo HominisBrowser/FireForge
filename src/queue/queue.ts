@@ -12,7 +12,6 @@ import { hash } from '../kernel/hash.js';
 import { parseJson } from '../kernel/json.js';
 import type { PatchProject, Project } from '../project/project.js';
 import {
-  categoryOf,
   formatManifest,
   type Manifest,
   MANIFEST_FILE,
@@ -27,10 +26,6 @@ import {
 export interface QueuePatch extends PatchEntry {
   /** `<order>-<name>.patch`. */
   readonly filename: string;
-  /** The first word of the name. */
-  readonly category: string;
-  /** Position in apply order, from 0. */
-  readonly index: number;
   /** Absolute path of the file holding the body. */
   readonly path: string;
   /** The body's bytes. */
@@ -72,8 +67,6 @@ export function queueError(
 
 /**
  * Every engine path some of `patches` touch, sorted and unique.
- *
- * @param patches - Patches with their touched files
  */
 export function pathsOf(patches: readonly { readonly files: readonly string[] }[]): string[] {
   return [...new Set(patches.flatMap((patch) => patch.files))].sort();
@@ -86,7 +79,7 @@ function digestOf(manifest: Manifest, patches: readonly QueuePatch[]): string {
 }
 
 /** The `.patch` files in a queue directory. */
-async function patchFiles(dir: string): Promise<string[]> {
+export async function patchFiles(dir: string): Promise<string[]> {
   return (await listDir(dir))
     .filter((entry) => entry.kind === 'file' && entry.name.endsWith('.patch'))
     .map((entry) => entry.name);
@@ -94,24 +87,14 @@ async function patchFiles(dir: string): Promise<string[]> {
 
 /**
  * Builds the in-memory patch for a manifest row and its body.
- *
- * @param entry - The row
- * @param body - The body's bytes
- * @param where - The queue directory and the row's position
  */
-function toQueuePatch(
-  entry: PatchEntry,
-  body: Buffer,
-  where: { dir: string; index: number }
-): QueuePatch {
+function toQueuePatch(entry: PatchEntry, body: Buffer, dir: string): QueuePatch {
   const diff = parsePatch(body);
   const filename = patchFilename(entry);
   return {
     ...entry,
     filename,
-    category: categoryOf(entry.name),
-    index: where.index,
-    path: join(where.dir, filename),
+    path: join(dir, filename),
     body,
     diff,
     files: affectedPaths(diff),
@@ -122,7 +105,6 @@ function toQueuePatch(
  * Reads a queue directory. A directory without a manifest and without patch
  * files is an empty queue.
  *
- * @param dir - The queue directory
  * @throws `queue-manifest-missing`, `queue-manifest-invalid` or `queue-patch-missing` (exit code 6)
  */
 export async function readQueue(dir: string): Promise<Queue> {
@@ -149,11 +131,11 @@ export async function readQueue(dir: string): Promise<Queue> {
   const manifest = parseManifest(raw, manifestPath);
   const patches: QueuePatch[] = [];
   const missing: string[] = [];
-  for (const [index, entry] of manifest.patches.entries()) {
+  for (const entry of manifest.patches) {
     const file = patchFilename(entry);
     const body = await readBytesIfExists(join(dir, file));
     if (body === undefined) missing.push(file);
-    else patches.push(toQueuePatch(entry, body, { dir, index }));
+    else patches.push(toQueuePatch(entry, body, dir));
   }
   if (missing.length > 0) {
     throw queueError(
@@ -170,30 +152,6 @@ export async function readQueue(dir: string): Promise<Queue> {
   };
 }
 
-/**
- * Reads the project's patch queue (`patches/`).
- *
- * @param project - A patch-mode project
- */
-export function loadQueue(project: PatchProject): Promise<Queue> {
-  return readQueue(project.paths.patches);
-}
-
-/** The manifest row of a loaded patch. */
-function entryOf(patch: PatchEntry): PatchEntry {
-  return {
-    order: patch.order,
-    name: patch.name,
-    description: patch.description,
-    firefox: patch.firefox,
-    ...(patch.tier === undefined ? {} : { tier: patch.tier }),
-    ...(patch.lintIgnore === undefined ? {} : { lintIgnore: patch.lintIgnore }),
-    ...(patch.stagedDependencies === undefined
-      ? {}
-      : { stagedDependencies: patch.stagedDependencies }),
-  };
-}
-
 /** One patch of a {@link QueuePlan}: its manifest row and its body. */
 export interface DraftPatch extends PatchEntry {
   body: Uint8Array;
@@ -203,7 +161,7 @@ export interface DraftPatch extends PatchEntry {
 function manifestOf(plan: QueuePlan): Manifest {
   const manifest: Manifest = {
     ...(plan.source === undefined ? {} : { source: plan.source }),
-    patches: plan.patches.map(entryOf).sort((a, b) => a.order - b.order),
+    patches: [...plan.patches].sort((a, b) => a.order - b.order),
     retired: [],
   };
   const problems = manifestProblems(manifest);
@@ -263,9 +221,6 @@ export async function writeQueue(dir: string, plan: QueuePlan): Promise<Queue> {
 
 /**
  * The sections of a patch that change one path.
- *
- * @param patch - The patch
- * @param path - Engine path
  */
 export function sectionsFor(patch: QueuePatch, path: string): FileDiff[] {
   return patch.diff.files.filter((file) => file.path === path || file.oldPath === path);

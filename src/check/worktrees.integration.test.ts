@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
@@ -53,11 +53,9 @@ describe('listProjectWorktrees', () => {
     const { main, landed, sidebar, env, heads } = await repository();
     const listing = await listProjectWorktrees(await loadProject(sidebar, env), env);
     expect(listing.verified).toBe(heads.main);
-    expect(
-      listing.worktrees.map((row) => ({ ...row, path: row.path.slice(row.path.lastIndexOf('/')) }))
-    ).toEqual([
+    expect(listing.worktrees.map((row) => ({ ...row, path: basename(row.path) }))).toEqual([
       {
-        path: main.slice(main.lastIndexOf('/')),
+        path: basename(main),
         branch: expect.stringMatching(/^(main|master)$/) as unknown,
         head: heads.main,
         main: true,
@@ -70,7 +68,7 @@ describe('listProjectWorktrees', () => {
         running: [],
       },
       {
-        path: landed.slice(landed.lastIndexOf('/')),
+        path: basename(landed),
         branch: 'landed',
         head: heads.landed,
         main: false,
@@ -83,7 +81,7 @@ describe('listProjectWorktrees', () => {
         running: [],
       },
       {
-        path: sidebar.slice(sidebar.lastIndexOf('/')),
+        path: basename(sidebar),
         branch: 'sidebar',
         head: heads.sidebar,
         main: false,
@@ -175,7 +173,6 @@ describe('fireforge worktree list', () => {
         landed: boolean;
         ahead: number;
         clean: boolean;
-        gate?: unknown;
       }[];
     };
     expect(document.verified).toBe(heads.main);

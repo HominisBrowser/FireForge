@@ -3,15 +3,12 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { encodePng, paintPng } from '../testing/png.js';
+import { encodePng, GREY, paintPng, type Pixel, shot } from '../testing/png.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { compareScenes, describeCounts, diffPixels, sceneNames } from './compare.js';
 import type { PngImage } from './png.js';
 
 const dir = useTempDir();
-
-type Pixel = readonly [number, number, number, number];
-const GREY: Pixel = [100, 100, 100, 255];
 
 /** A picture of one colour, with other colours at the places named `x,y`. */
 const picture = (
@@ -26,10 +23,6 @@ const picture = (
   }
   return { width, height, channels: 4, data };
 };
-
-/** The file of a 20x10 grey picture with other colours at the places named `x,y`. */
-const shot = (spots: Readonly<Record<string, Pixel>> = {}, text?: string): Buffer =>
-  paintPng(20, 10, (x, y) => spots[`${x},${y}`] ?? GREY, text === undefined ? {} : { text });
 
 const TOLERANCE = { channel: 24, ratio: 0.0005 };
 
@@ -108,7 +101,7 @@ describe('compareScenes', () => {
     const result = await compare(
       {
         'same.png': shot(),
-        'retold.png': shot({}, 'written at noon'),
+        'retold.png': shot({}, { text: 'written at noon' }),
         'changed.png': shot(),
         'resized.png': shot(),
         'removed.png': shot(),
@@ -118,7 +111,7 @@ describe('compareScenes', () => {
       },
       {
         'same.png': shot(),
-        'retold.png': shot({}, 'written at night'),
+        'retold.png': shot({}, { text: 'written at night' }),
         'changed.png': shot({ '3,2': red, '5,6': red }),
         'resized.png': paintPng(21, 10, () => GREY),
         'added.png': shot({ '0,0': red }),
@@ -224,6 +217,16 @@ describe('compareScenes', () => {
       );
       expect(result.counts).toMatchObject({ same: 1, small: 0, volatile: 0 });
       expect(result.volatile).toEqual([]);
+    });
+
+    it('lists a volatile scene that was renamed and differs by a small amount as renamed', async () => {
+      const renamed = await compare(
+        { 'about-old.png': plain },
+        { 'about-1.png': wide((x, y) => x < 3 && y < 3) },
+        { volatile: ['about-*'], renames: { 'about-old': 'about-1' } }
+      );
+      expect(renamed.renamed).toEqual([{ from: 'about-old', to: 'about-1' }]);
+      expect(renamed.counts).toMatchObject({ same: 0, small: 0, renamed: 1 });
     });
 
     it('never counts a pixel inside a mask toward a small difference', async () => {
@@ -345,7 +348,7 @@ describe('compareScenes', () => {
     it('counts a renamed scene whose picture did not change as renamed, whatever its bytes', async () => {
       const result = await compare(
         { 'menu-old.png': shot() },
-        { 'menu.png': shot({}, 'another encoding of the same picture') },
+        { 'menu.png': shot({}, { text: 'another encoding of the same picture' }) },
         { renames }
       );
       expect(result.renamed).toEqual([{ from: 'menu-old', to: 'menu' }]);

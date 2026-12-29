@@ -8,11 +8,12 @@ import { exists } from '../kernel/fs.js';
 import { transaction } from '../kernel/journal.js';
 import { acquireLock } from '../kernel/lock.js';
 import { JOURNALS, type SourceProject } from '../project/project.js';
+import { failureCode } from '../testing/failure.js';
 import { git } from '../testing/git.js';
 import { createSourceFixture, leaveHalfDone, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import { verifySource } from './changes.js';
-import { override, readSourceFile, restore, updateOverride, writeSourceFile } from './edit.js';
+import { override, readSourceFiles, restore, updateOverride, writeSourceFile } from './edit.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';
@@ -20,13 +21,6 @@ const RECORD = `.fireforge-sources/overrides/${MANIFEST}.json`;
 
 async function fixture(): Promise<SourceFixture> {
   return createSourceFixture(dir());
-}
-
-async function failureCode(promise: Promise<unknown>): Promise<string> {
-  return promise.then(
-    () => 'none',
-    (error: unknown) => (error as { code: string }).code
-  );
 }
 
 describe('override', () => {
@@ -114,7 +108,32 @@ describe('override', () => {
     });
     expect(record.kind).toBe('delete');
     await expect(readFile(join(value.root, 'src', MANIFEST))).rejects.toThrow();
-    expect(await readSourceFile(project, value.pristine, MANIFEST)).toBeUndefined();
+    expect((await readSourceFiles(project, value.pristine, [MANIFEST])).size).toBe(0);
+  });
+
+  it('declares and takes back the deletion of a file whose path holds created files', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    const inner = join(value.root, 'src', MANIFEST, 'inner.js');
+    await value.write({ [`src/${MANIFEST}/inner.js`]: 'export {};\n' });
+    expect(await failureCode(override(project, value.pristine, MANIFEST))).toBe(
+      'source-undeclared-edit'
+    );
+    await override(project, value.pristine, MANIFEST, { delete: true });
+    expect(await verifySource(project, value.pristine)).toEqual([]);
+    expect((await readSourceFiles(project, value.pristine, [MANIFEST])).size).toBe(0);
+    expect(await restore(project, MANIFEST)).toEqual({
+      path: MANIFEST,
+      wasDeletion: true,
+      removedFile: false,
+    });
+    expect(await readFile(inner, 'utf8')).toBe('export {};\n');
+  });
+
+  it('names the default component after the top directory, spelled as a component name', async () => {
+    const value = await createSourceFixture(dir(), { pristine: { '.c++ tools/a.js': 'a\n' } });
+    const { record } = await override(await value.load(), value.pristine, '.c++ tools/a.js');
+    expect(record.component).toBe('c-tools');
   });
 });
 
@@ -312,8 +331,8 @@ describe('writeSourceFile', () => {
     await write(jar, next);
     expect(await readFile(join(value.root, 'src', jar), 'utf8')).toBe(next);
     await write('browser/new.js', 'new\n');
-    expect(await readSourceFile(project, value.pristine, 'browser/new.js')).toEqual(
-      Buffer.from('new\n')
+    expect(await readSourceFiles(project, value.pristine, ['browser/new.js'])).toEqual(
+      new Map([['browser/new.js', Buffer.from('new\n')]])
     );
   });
 

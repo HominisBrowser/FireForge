@@ -1,46 +1,45 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-/**
- * Escapes every regular-expression metacharacter in `text`.
- *
- * @param text - Literal text to match
- */
+/** Escapes every regular-expression metacharacter in `text`. */
 // eslint-disable-next-line no-restricted-syntax -- the one place that escapes
 export function escapeRegExp(text: string): string {
   // eslint-disable-next-line no-restricted-syntax -- as above
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * A path folded as a case-insensitive file system compares it.
- *
- * @param path - Any path
- */
+/** A path folded as a case-insensitive file system compares it. */
 export function foldCase(path: string): string {
   return path.normalize('NFC').toLocaleLowerCase('en-US');
 }
 
-/**
- * Splits text into lines on `\n` or `\r\n`, without a trailing empty line.
- *
- * @param text - The text
- */
+/** Splits text into lines on `\n` or `\r\n`, without a trailing empty line. */
 export function splitLines(text: string): string[] {
   const lines = text.split(/\r?\n/);
   if (lines.at(-1) === '') lines.pop();
   return lines;
 }
 
-/**
- * The last `count` non-empty lines of `text`.
- *
- * @param text - The text
- * @param count - How many lines to keep
- */
+/** The offset of the start of the line holding `offset`. */
+export function lineStart(text: string, offset: number): number {
+  return text.slice(0, offset).lastIndexOf('\n') + 1;
+}
+
+/** The leading blanks and tabs of the line holding `offset`. */
+export function lineIndent(text: string, offset: number): string {
+  return /^[ \t]*/.exec(text.slice(lineStart(text, offset)))?.[0] ?? '';
+}
+
+/** The last `count` non-empty lines of `text`. */
 export function tailLines(text: string, count: number): string[] {
   return splitLines(text)
     .filter((line) => line.trim().length > 0)
     .slice(-count);
+}
+
+/** The first `limit` of `items`, joined, and how many more there are: "a, b, c and 4 more". */
+export function firstFew(items: readonly string[], limit: number, separator = ', '): string {
+  const rest = items.length - limit;
+  return items.slice(0, limit).join(separator) + (rest > 0 ? ` and ${rest} more` : '');
 }
 
 const C_ESCAPES: Readonly<Record<string, number>> = {
@@ -152,9 +151,6 @@ function editDistance(a: string, b: string): number {
 /**
  * The candidate most likely meant by a mistyped `input`, or undefined when
  * none is close enough to suggest.
- *
- * @param input - What was typed
- * @param candidates - The valid names
  */
 export function nearest(input: string, candidates: readonly string[]): string | undefined {
   const limit = Math.max(2, Math.floor(input.length / 3));

@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { escapeRegExp } from '../kernel/text.js';
 import { REPO_ROOT } from '../testing/script.js';
 
 const exec = promisify(execFile);
@@ -78,7 +79,7 @@ describe('the packed package', () => {
     const allowed =
       /^(?:dist|templates|skills|docs)\/|^(?:package\.json|README\.md|CHANGELOG\.md|LICENSE\.md|src\/git\/scan\.c)$/;
     expect(files.filter((path) => !allowed.test(path))).toEqual([]);
-    const unwanted = /\.test\.|^dist\/src\/testing\/|\.d\.ts$|\.map$|\.ts$|(?:^|\/)legacy\//;
+    const unwanted = /\.test\.|^dist\/src\/testing\/|\.map$|\.ts$/;
     expect(files.filter((path) => unwanted.test(path))).toEqual([]);
   });
 
@@ -105,7 +106,7 @@ describe('the packed package', () => {
 
     // The tarball carries the identity of the checkout it was packed from.
     const identity = new RegExp(
-      `^${version.replaceAll('.', '\\.')}\\+g[0-9a-f]{7,40}(?:\\.dirty(?:\\.[0-9a-f]{8})?)?$`
+      `^${escapeRegExp(version)}\\+g[0-9a-f]{7,40}(?:\\.dirty(?:\\.[0-9a-f]{8})?)?$`
     );
     expect((await fireforge('--version')).trim()).toMatch(identity);
 

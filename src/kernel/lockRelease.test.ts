@@ -59,7 +59,7 @@ vi.mock('node:fs/promises', async (original) => {
 
 // The shared test setup loads the lock module before this file's mock exists.
 vi.resetModules();
-const { acquireLock, readLockStatus, tryAcquireLock } = await import('./lock.js');
+const { acquireLock, readLockStatus, tryAcquireLock, withLockPriority } = await import('./lock.js');
 const log = await import('./log.js');
 
 const dir = useTempDir();
@@ -115,7 +115,7 @@ describe('releasing a lock on a full disk', () => {
     full.link = false;
     let exclusive: HeldLock | undefined;
     inGate.hook = async () => {
-      exclusive = await tryAcquireLock(lockPath(), { priority: 'high' });
+      exclusive = await withLockPriority('high', () => tryAcquireLock(lockPath()));
     };
     await first.release();
     const second = await waiting;
@@ -163,7 +163,7 @@ describe('releasing a lock on a full disk', () => {
     full.utimes = true;
     const waiting = acquireLock(lockPath(), limited);
     await waitUntil(() => full.refused > 2, 'the waiter to try again');
-    const landing = acquireLock(lockPath(), { ...limited, priority: 'high' });
+    const landing = withLockPriority('high', () => acquireLock(lockPath(), limited));
     await waitUntil(
       async () => (await readLockStatus(lockPath())).waiting === 2,
       'the landing gate to line up'
@@ -186,6 +186,21 @@ describe('releasing a lock on a full disk', () => {
     const exclusive = await tryAcquireLock(lockPath());
     expect(exclusive).toBeDefined();
     await exclusive?.release();
+  });
+
+  it('gives that gate back also when the record of the holder cannot be removed, which its next release does', async () => {
+    full.link = true;
+    full.utimes = true;
+    const shared = await acquireLock(lockPath(), { mode: 'shared' });
+    full.link = false;
+    full.utimes = false;
+    next.failing.add('rm');
+    await expect(shared.release()).rejects.toThrow('EMFILE');
+    const another = await tryAcquireLock(lockPath(), { mode: 'shared' });
+    expect(another).toBeDefined();
+    await another?.release();
+    await shared.release();
+    expect((await readLockStatus(lockPath())).holders).toEqual([]);
   });
 
   it('gives back the gate of a taker whose record found no room', async () => {

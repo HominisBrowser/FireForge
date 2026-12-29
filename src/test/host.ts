@@ -26,13 +26,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 
 import type { Workspace } from '../engine/workspace.js';
-import {
-  acquireLock,
-  type HeldLock,
-  PROGRESS_EVERY_MS,
-  PROGRESS_FIRST_MS,
-  tryAcquireLock,
-} from '../kernel/lock.js';
+import { acquireLock, type HeldLock, progressDue, tryAcquireLock } from '../kernel/lock.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import {
   listProcesses,
@@ -42,6 +36,7 @@ import {
 } from '../kernel/process/identity.js';
 import { commandNamesRoot } from '../kernel/process/listing.js';
 import { run } from '../kernel/process/spawn.js';
+import { isShuttingDown } from '../kernel/signals.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import type { InTurn } from '../kernel/turns.js';
 import { refusal, type Validator } from './plan.js';
@@ -64,7 +59,6 @@ export interface HostWorkspace {
 
 /** A process as a decision about it saw it. */
 export interface HostProcess extends ProcessIdentity {
-  parent: number;
   command: string;
 }
 
@@ -168,7 +162,7 @@ async function selectProcesses(
     const command = commands.get(pid);
     if (entry === undefined || command === undefined) continue;
     if (select({ parent: entry.parent, command, environment: environments.get(pid) ?? '' })) {
-      selected.push({ pid, start: entry.start, parent: entry.parent, command });
+      selected.push({ pid, start: entry.start, command });
     }
   }
   return selected;
@@ -318,7 +312,7 @@ export function parseLsofPids(output: string): number[] {
   ];
 }
 
-/** The process listening on a loopback TCP port, or undefined when none is (or lsof is missing). */
+/** The process listening on a loopback TCP port, or undefined when none is, or lsof is missing or fails. */
 async function portHolder(port: number): Promise<HostProcess | undefined> {
   let pids: number[];
   try {
@@ -326,16 +320,17 @@ async function portHolder(port: number): Promise<HostProcess | undefined> {
       timeoutMs: 10_000,
     });
     pids = parseLsofPids(result.stdout);
-  } catch {
+  } catch (error: unknown) {
+    if (isShuttingDown()) throw error;
     return undefined;
   }
   const pid = pids[0];
   if (pid === undefined) return undefined;
   const snapshot = await snapshotProcesses();
-  const [row] = await listProcesses(['pid', 'ppid', 'command'], { pids: [pid] });
+  const [row] = await listProcesses(['pid', 'command'], { pids: [pid] });
   const start = snapshot?.get(pid)?.start;
   if (row === undefined || start === undefined) return undefined;
-  return { pid, start, parent: row.ppid, command: row.command };
+  return { pid, start, command: row.command };
 }
 
 /** Whether the engine's mochitest harness moves a busy server port to a free one by itself. */
@@ -402,7 +397,7 @@ export async function preparePorts(
 ): Promise<void> {
   const startedAt = Date.now();
   const deadline = startedAt + options.waitMs;
-  let lastProgress = startedAt;
+  const dueProgress = progressDue(startedAt);
   for (const port of ports) {
     let terminations = 0;
     for (;;) {
@@ -431,11 +426,7 @@ export async function preparePorts(
             : 'Stop it, allow a longer wait with --wait-lock <seconds>, or set test.mochitestPorts to "auto".'
         );
       }
-      if (
-        Date.now() - lastProgress >=
-        (lastProgress === startedAt ? PROGRESS_FIRST_MS : PROGRESS_EVERY_MS)
-      ) {
-        lastProgress = Date.now();
+      if (dueProgress()) {
         info(
           `Waiting for port ${port}, held by PID ${holder.pid} (${holder.command.slice(0, 120)}): ` +
             `${formatDuration(Date.now() - startedAt)} of up to ${formatDuration(options.waitMs)}.`

@@ -33,7 +33,7 @@ const echo = defineCommand({
     mode: opt.enum(['a', 'b'], 'Mode'),
     out: opt.path('Output file'),
     tag: opt.list('Tags', { short: 't' }),
-    secret: opt.string('Not shown', { hidden: true }),
+    secret: opt.string('A secret'),
     version: opt.string('A version of its own'),
     ...lockOptions,
   },
@@ -53,7 +53,7 @@ const fail = defineCommand({
   summary: 'Fail in a chosen way',
   group: 'Diagnostics',
   json: true,
-  args: { how: arg.enum(['known', 'internal', 'unexpected', 'after-json'], 'Kind of failure') },
+  args: { how: arg.string('Kind of failure: known, internal, unexpected or after-json') },
   run: (ctx, args) => {
     if (args.how === 'known') {
       throw new FireForgeError('engine-missing', 'There is no engine here.', {
@@ -209,8 +209,12 @@ describe('parsing', () => {
   });
 
   it('reads --json and --verbose given as an option value as that value', async () => {
-    const result = await cli(['echo', 'hi', '--secret', '--json', '--version', '-v']);
-    expect(result.stdout).toBe('first=hi\n');
+    const args = ['echo', 'hi', '--secret', '--json', '--version', '-v'];
+    expect((await cli(args)).stdout).toBe('first=hi\n');
+    expect(received(await cli([...args, '--json']))).toMatchObject({
+      opts: { secret: '--json', version: '-v' },
+      verbose: false,
+    });
   });
 
   it('writes human lines without --json', async () => {
@@ -287,6 +291,17 @@ describe('help and version', () => {
     expect(result.stdout).toBe('');
   });
 
+  it('refuses --version beside a command instead of running it', async () => {
+    for (const args of [
+      ['--version', 'echo', '--json'],
+      ['--version', '--', '--bogus'],
+    ]) {
+      const result = await cli(args);
+      expect(result.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+      expect(result.stdout).not.toContain('first');
+    }
+  });
+
   it('groups the root help by heading, in declaration order, without hidden commands', async () => {
     const result = await cli(['--help']);
     expect(result.exitCode).toBe(0);
@@ -296,7 +311,7 @@ describe('help and version', () => {
       /Diagnostics:\n\s+echo \[options\] \[first\] \[rest\.\.\.\]\s+Print what was parsed\n\s+fail/
     );
     expect(help).toMatch(
-      /Engine:\n\s+judge \[options\]\s+End with a verdict\n\s+patch\s+Work with patches/
+      /Engine:\n\s+judge \[options\]\s+End with a verdict\n\s+patch \[options\]\s+Work with patches/
     );
     expect(help.indexOf('Diagnostics:')).toBeLessThan(help.indexOf('Engine:'));
     expect(help).not.toContain('internal-thing');
@@ -316,7 +331,6 @@ describe('help and version', () => {
     );
     expect(help).toMatch(/--json\s+Write the result as one JSON document/);
     expect(help).toMatch(/first\s+First word/);
-    expect(help).not.toContain('--secret');
   });
 
   it('shows help, successfully, for the bare program and for a command group', async () => {
@@ -431,6 +445,29 @@ describe('verdict commands', () => {
 });
 
 describe('a command with a subcommand', () => {
+  it('takes --json and --verbose before the subcommand when it does nothing by itself', async () => {
+    const group = defineCommand({
+      name: 'group',
+      summary: 'Holds commands',
+      subcommands: [
+        echo,
+        defineCommand({ name: 'plain', summary: 'Has no JSON', run: () => undefined }),
+      ],
+    });
+    const run = (args: string[]): Promise<CliResult> =>
+      runCli(args, { cwd: '/work', commands: [group] });
+    expect(received(await run(['group', '--json', '--verbose', 'echo']))).toMatchObject({
+      verbose: true,
+    });
+    expect(received(await run(['group', '--json', 'plain']))).toMatchObject({
+      code: 'invalid-argument',
+      error: "unknown option '--json'",
+    });
+    const alone = await run(['group', '--json']);
+    expect(alone.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+    expect(received(alone)).toMatchObject({ error: '--json needs a subcommand' });
+  });
+
   it('gives --json written before the subcommand name to the subcommand', async () => {
     const result = await cli(['outer', '--json', 'inner']);
     expect(result.stdout).toBe('{"schemaVersion":1,"ran":"inner"}\n');

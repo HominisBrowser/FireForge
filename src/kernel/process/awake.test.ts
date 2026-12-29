@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { sleep } from '../time.js';
+import { waitUntil } from '../../testing/wait.js';
 import { awakeCommand, holdAwake, wakeDisplay } from './awake.js';
 import { isProcessAlive } from './identity.js';
 
@@ -38,7 +38,6 @@ describe('holdAwake', () => {
     hold.release();
     hold.release();
     expect(wakeDisplay()).toBe(false);
-    for (let waited = 0; waited < 50 && isProcessAlive(pid); waited += 1) await sleep(100);
-    expect(isProcessAlive(pid)).toBe(false);
+    await waitUntil(() => !isProcessAlive(pid), 'the helper to end');
   });
 });

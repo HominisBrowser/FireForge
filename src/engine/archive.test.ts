@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { FirefoxConfig } from '../config/schema/sections.js';
 import { hash } from '../kernel/hash.js';
 import { makeSyntheticFirefoxArchive } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -18,12 +19,11 @@ import {
   sourceArchive,
   unsafeArchiveLine,
 } from './archive.js';
-import type { FirefoxPin } from './pin.js';
 
 const run = promisify(execFile);
 const dir = useTempDir();
 
-const pin: FirefoxPin = {
+const pin: FirefoxConfig = {
   version: '140.9.0esr',
   product: 'firefox-esr',
   allowUnverifiedDownload: false,
@@ -53,6 +53,10 @@ async function record(cache: string): Promise<Record<string, unknown>> {
   const text = await readFile(join(cache, `${archive.filename}.json`), 'utf8');
   return JSON.parse(text) as Record<string, unknown>;
 }
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe('sourceArchive', () => {
   it.each([
@@ -264,18 +268,14 @@ describe('ensureArchive', () => {
       vi.stubEnv(name, '');
     }
     vi.stubEnv('NODE_USE_ENV_PROXY', '');
-    try {
-      expect(await attempt()).toMatchObject({
-        message: expect.stringContaining('fetch failed (connect ECONNREFUSED') as string,
-        hint: 'Check the network connection and retry.',
-      });
-      vi.stubEnv('HTTPS_PROXY', 'http://proxy.invalid:3128');
-      expect(await attempt()).toMatchObject({
-        hint: expect.stringContaining('NODE_USE_ENV_PROXY=1') as string,
-      });
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    expect(await attempt()).toMatchObject({
+      message: expect.stringContaining('fetch failed (connect ECONNREFUSED') as string,
+      hint: 'Check the network connection and retry.',
+    });
+    vi.stubEnv('HTTPS_PROXY', 'http://proxy.invalid:3128');
+    expect(await attempt()).toMatchObject({
+      hint: expect.stringContaining('NODE_USE_ENV_PROXY=1') as string,
+    });
   });
 
   it('reports a release Mozilla does not publish', async () => {
@@ -370,7 +370,7 @@ async function serveArchive(
 describe('a download that stalls', () => {
   const host = (): { cache: string } => ({ cache: join(dir(), 'cache') });
   const content = Buffer.from(Array.from({ length: 100_000 }, (_, at) => (at * 31 + 7) % 251));
-  const pinned: FirefoxPin = { ...pin, sha256: hash(content) };
+  const pinned: FirefoxConfig = { ...pin, sha256: hash(content) };
   const tuning = { retryDelayMs: 1, stallMs: 200 };
   const cacheFiles = async (): Promise<string[]> => (await readdir(host().cache)).sort();
   let served: Served | undefined;
@@ -448,6 +448,23 @@ describe('a download that stalls', () => {
     });
     expect(Buffer.compare(await readFile(again), content)).toBe(0);
     expect(served.requests[1]?.range).toBe('bytes=40000-');
+  });
+
+  it('continues the transfer that started over because the server refused the bytes of an earlier command', async () => {
+    await writeTree(host().cache, {
+      [`${archive.filename}.part`]: 'stale',
+      [`${archive.filename}.part.json`]: JSON.stringify({ url: archive.url, validator: '"v0"' }),
+    });
+    served = await serveArchive(content, [{ refuseRange: true }, { stallAfter: 40_000 }], {
+      validator: '"v1"',
+    });
+    const { path } = await ensureArchive(host(), pinned, { fetch: served.fetch, ...tuning });
+    expect(Buffer.compare(await readFile(path), content)).toBe(0);
+    expect(served.requests.map((request) => request.range)).toEqual([
+      'bytes=5-',
+      undefined,
+      'bytes=40000-',
+    ]);
   });
 
   it('starts over when the server refuses the range, and keeps nothing of the old bytes', async () => {

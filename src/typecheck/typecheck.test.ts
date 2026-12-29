@@ -102,19 +102,32 @@ describe('runTypecheck', () => {
       'project/b/jsconfig.json': JSCONFIG,
       'project/b/b.js': 'const y = gMine;\n',
     });
-    const report = await runTypecheck(
-      request({
-        typecheck: {
-          projects: ['a/jsconfig.json', 'b/jsconfig.json'],
-          extraShim: 'types/shim.d.ts',
-          projectOverrides: { 'b/jsconfig.json': null },
-          undefinedIdentifiers: 'error',
-        },
-      })
-    );
-    expect(issues(report)).toEqual([
+    const run = request({
+      typecheck: {
+        projects: ['a/jsconfig.json', 'b/jsconfig.json'],
+        extraShim: 'types/shim.d.ts',
+        projectOverrides: { 'b/jsconfig.json': null },
+        undefinedIdentifiers: 'error',
+      },
+    });
+    expect(issues(await runTypecheck(run))).toEqual([
       ['b/jsconfig.json', 'b/b.js', '1', 'error', "Cannot find name 'gMine'."],
     ]);
+    // The override holds however `--project` writes the path.
+    for (const path of ['./a/../b/jsconfig.json', join(run.projectRoot, 'b/jsconfig.json')]) {
+      expect(issues(await runTypecheck({ ...run, projects: [path] }))).toEqual([
+        [path, 'b/b.js', '1', 'error', "Cannot find name 'gMine'."],
+      ]);
+    }
+  });
+
+  it('checks the TypeScript files of a project that sets allowJs to false', async () => {
+    await writeTree(dir(), {
+      'project/t/tsconfig.json': JSON.stringify({ compilerOptions: { allowJs: false } }),
+      'project/t/a.ts': 'export const n: number = "a";\n',
+    });
+    const report = await runTypecheck(request({ typecheck: { projects: ['t/tsconfig.json'] } }));
+    expect(issues(report).map((issue) => issue.slice(1, 4))).toEqual([['t/a.ts', '1', 'error']]);
   });
 
   it('reports a missing project, a missing shim, and a project that opts out', async () => {
@@ -126,7 +139,6 @@ describe('runTypecheck', () => {
       request({
         typecheck: {
           projects: ['gone/jsconfig.json', 'off/jsconfig.json'],
-          projectOverrides: { 'off/jsconfig.json': null },
         },
       })
     );

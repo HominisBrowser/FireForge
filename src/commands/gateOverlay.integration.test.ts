@@ -12,16 +12,14 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { cliJson as json } from '../testing/cli.js';
-import { makeEngineProject, seedPristine } from '../testing/engine.js';
 import { installFile, type MachScript, readMachLog } from '../testing/firefox.js';
-import { entry, useGateHost } from '../testing/gate.js';
-import { git, initRepo } from '../testing/git.js';
-import { TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
+import { entry, type GateProject, useGateHost, verdict } from '../testing/gate.js';
+import { git, lineDiff } from '../testing/git.js';
+import { TEST_PATHS } from '../testing/harness.js';
 
-const { dir, host, cli } = useGateHost();
+const { dir, cli, patchProject } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
-const SCRIPT = '.mach-state/script-mochitest.json';
 const BROWSER_JS = 'browser/base/content/browser.js';
 const SERVICE = 'toolkit/components/example/service.sys.mjs';
 const PANEL = 'browser/base/content/panel.inc.xhtml';
@@ -42,27 +40,14 @@ const HARNESS: MachScript = {
 };
 
 const ENGINE = {
-  ...TEST_ENGINE_FILES,
   [PANEL]: '<panel title="baseline"/>\n',
   [FIRST]: 'first=1\n',
   [SECOND]: 'second=1\n',
-  [SCRIPT]: JSON.stringify(HARNESS),
   ...installFile({
     links: { 'chrome/browser.js': BROWSER_JS, 'modules/service.sys.mjs': SERVICE },
     copies: { 'chrome/panel.xhtml': PANEL, 'chrome/first.ini': FIRST, 'chrome/second.ini': SECOND },
   }),
 };
-
-const lineDiff = (path: string, before: string, after: string): string =>
-  [
-    `diff --git a/${path} b/${path}`,
-    `--- a/${path}`,
-    `+++ b/${path}`,
-    '@@ -1 +1 @@',
-    `-${before}`,
-    `+${after}`,
-    '',
-  ].join('\n');
 
 const DIFFS = {
   'tools/title.diff': lineDiff(
@@ -83,16 +68,8 @@ const CONTROLS = [
 ];
 
 /** A committed patch-mode project with the diffs of its controls, and its engine. */
-async function project(gate: Record<string, unknown>): Promise<{ root: string; engine: string }> {
-  await seedPristine(host(), ENGINE);
-  const made = await makeEngineProject(dir(), {
-    config: { test: { mochitestPorts: 'auto' }, gate },
-    files: { '.gitignore': 'engine/\n.fireforge/\n', ...DIFFS },
-  });
-  expect((await cli(made, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-  await initRepo(made.root);
-  return { root: made.root, engine: join(made.root, 'engine') };
-}
+const project = (gate: Record<string, unknown>): Promise<GateProject> =>
+  patchProject(gate, { script: HARNESS, engine: ENGINE, files: DIFFS });
 
 /** The applications the harnesses were pointed at: one per run over a clone. */
 const pointedAt = async (engine: string): Promise<string[]> =>
@@ -187,8 +164,6 @@ describe.skipIf(process.platform !== 'darwin')('fireforge gate with gate.control
 });
 
 describe.skipIf(process.platform !== 'darwin')('fireforge test --control --overlay', () => {
-  const verdictLine = (stdout: string): string => stdout.trimEnd().split('\n').at(-1) ?? '';
-
   it('takes the way from the flag, else from gate.controlOverlay, and names it on the verdict line and in the results document', async () => {
     const made = await project({ controlOverlay: 'on' });
     expect((await cli(made, 'build')).exitCode).toBe(ExitCode.SUCCESS);
@@ -199,9 +174,7 @@ describe.skipIf(process.platform !== 'darwin')('fireforge test --control --overl
 
     const configured = await cli(made, ...control, '--results', results);
     expect(configured.exitCode).toBe(ExitCode.SUCCESS);
-    expect(verdictLine(configured.stdout)).toMatch(
-      /^FIREFORGE-VERDICT: PASS .*control=caught via=overlay$/
-    );
+    expect(verdict(configured)).toMatch(/^FIREFORGE-VERDICT: PASS .*control=caught via=overlay$/);
     expect(configured.stdout).toContain('With the mutation, over a clone of the application:');
     expect(JSON.parse(await readFile(results, 'utf8'))).toMatchObject({
       control: 'caught',
@@ -211,8 +184,8 @@ describe.skipIf(process.platform !== 'darwin')('fireforge test --control --overl
 
     const off = await cli(made, ...control, '--overlay', 'off');
     expect(off.exitCode).toBe(ExitCode.SUCCESS);
-    expect(verdictLine(off.stdout)).toMatch(/control=caught$/);
-    expect(verdictLine(off.stdout)).not.toContain('via=');
+    expect(verdict(off)).toMatch(/control=caught$/);
+    expect(verdict(off)).not.toContain('via=');
     expect(await pointedAt(made.engine)).toHaveLength(1);
 
     // A mutation that cannot travel over a clone says so, and why.
@@ -220,7 +193,7 @@ describe.skipIf(process.platform !== 'darwin')('fireforge test --control --overl
     await writeFile(panel, DIFFS['tools/panel.diff']);
     const engine = await cli(made, 'test', B, '--control', panel, '--expect', 'the panel holds');
     expect(engine.exitCode).toBe(ExitCode.SUCCESS);
-    expect(verdictLine(engine.stdout)).toMatch(/control=caught via=engine( |$)/);
+    expect(verdict(engine)).toMatch(/control=caught via=engine( |$)/);
     expect(engine.stdout).toContain(
       `The control ran in the engine: not laid over a clone of the application: the build copies or preprocesses ${PANEL}`
     );

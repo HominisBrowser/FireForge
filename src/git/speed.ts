@@ -24,13 +24,16 @@ const SPEED_BOUND_MS = 10_000;
 /** How long a git call that outlives its deadline gets between SIGTERM and SIGKILL, in milliseconds. */
 const KILL_GRACE_MS = 500;
 
+/** How a call ended: with exit code 0, cut off at its deadline, or any other way. */
+type GitEnd = 'done' | 'late' | 'failed';
+
 /**
- * Runs `git` with `args` in `cwd` for at most `timeoutMs`; true when it exited 0.
+ * Runs `git` with `args` in `cwd` for at most `timeoutMs`, and says how it ended.
  * The call runs under the project's git isolation, so an exported `GIT_DIR` or
  * the user's git configuration reaches neither `init` nor `status`, and a
  * process that ignores SIGTERM is killed after a short grace.
  */
-export type GitCall = (args: string[], cwd: string, timeoutMs: number) => Promise<boolean>;
+export type GitCall = (args: string[], cwd: string, timeoutMs: number) => Promise<GitEnd>;
 
 const runGit: GitCall = async (args, cwd, timeoutMs) => {
   try {
@@ -41,9 +44,10 @@ const runGit: GitCall = async (args, cwd, timeoutMs) => {
       timeoutIsResult: true,
       graceMs: KILL_GRACE_MS,
     });
-    return result.exitCode === 0 && !result.timedOut;
+    if (result.timedOut) return 'late';
+    return result.exitCode === 0 ? 'done' : 'failed';
   } catch {
-    return false;
+    return 'failed';
   }
 };
 
@@ -81,16 +85,15 @@ export async function measureCallMs(
   try {
     const started = now();
     const left = (): number => Math.max(1, Math.ceil(boundMs - (now() - started)));
-    const bounded = (): boolean => now() - started >= boundMs;
-    if (!(await git(['init', '--quiet'], dir, left()))) return bounded() ? boundMs : undefined;
+    const init = await git(['init', '--quiet'], dir, left());
+    if (init !== 'done') return init === 'late' ? boundMs : undefined;
     const times: number[] = [];
     const firstCall = now();
-    for (let call = 0; call < CALLS && !bounded(); call += 1) {
+    for (let call = 0; call < CALLS && now() - started < boundMs; call += 1) {
       const began = now();
-      if (!(await git(['status', '--porcelain'], dir, left()))) {
-        if (!bounded()) return undefined;
-        break;
-      }
+      const ended = await git(['status', '--porcelain'], dir, left());
+      if (ended === 'failed') return undefined;
+      if (ended === 'late') break;
       times.push(now() - began);
     }
     if (times.length < CALLS) {

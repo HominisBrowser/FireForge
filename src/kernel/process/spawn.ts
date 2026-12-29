@@ -20,7 +20,7 @@ import { errnoCode, ExitCode, FireForgeError, toError } from '../errors.js';
 import { verbose, warn } from '../log.js';
 import { interruptedError, isShuttingDown, onForceExit, onShutdown } from '../signals.js';
 import { lineSplitter, tailLines } from '../text.js';
-import { settlesWithin } from '../time.js';
+import { formatDuration, settlesWithin } from '../time.js';
 import { listProcesses } from './identity.js';
 import {
   ownProcessTree,
@@ -234,8 +234,6 @@ const groupListeners = new Set<ProcessGroupListener>();
  * Subscribes to the process groups this process starts. A group whose
  * teardown stayed inconclusive is never reported as ended, so a subscriber
  * errs toward treating it as alive.
- *
- * @param listener - See {@link ProcessGroupListener}
  */
 export function onProcessGroup(listener: ProcessGroupListener): void {
   groupListeners.add(listener);
@@ -383,7 +381,7 @@ function timeoutError(
     tail.length === 0 ? '' : `\nLast output (${stream}):\n${tail.map((l) => `  ${l}`).join('\n')}`;
   return new FireForgeError(
     'command-timeout',
-    `Command timed out after ${Math.round(timeoutMs / 1000)}s: ${[command, ...args].join(' ')}${output}`,
+    `Command timed out after ${formatDuration(timeoutMs)}: ${[command, ...args].join(' ')}${output}`,
     {
       hint: 'It was stopped for exceeding its time budget. On a loaded host, retrying may succeed.',
     }
@@ -532,10 +530,6 @@ export async function run(
  * Runs a program and returns stdout as raw, uncapped bytes. For protocols
  * whose framing counts bytes (`git cat-file --batch`), where decoding or
  * truncating would corrupt the stream. The caller bounds the output.
- *
- * @param command - The executable
- * @param args - Its arguments
- * @param options - Working directory, environment overrides, and stdin content
  */
 export async function runBytes(
   command: string,
@@ -658,7 +652,6 @@ export function converse(
 /**
  * Finds an executable on PATH without running anything.
  *
- * @param name - The program name
  * @returns Its full path, or undefined when it is not installed
  */
 export async function findExecutable(name: string): Promise<string | undefined> {

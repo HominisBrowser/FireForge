@@ -12,6 +12,8 @@ import { join } from 'node:path';
 import { exists } from '../kernel/fs.js';
 import { captureWorktree } from './capture.js';
 import { changedPaths } from './diff.js';
+import { emptyTree } from './objects.js';
+import { resolveRevision } from './repo.js';
 import { gitResult } from './run.js';
 import { flaggedEntries, status, userExcludesFile } from './status.js';
 
@@ -28,10 +30,16 @@ async function unreportedEdits(repository: string): Promise<string[]> {
     const absent = entry.skipped ? skipped : gone;
     ((await exists(join(repository, entry.path))) ? there : absent).push(entry.path);
   }
-  const edited =
-    there.length === 0
-      ? []
-      : await changedPaths(repository, 'HEAD', await captureWorktree(repository, { paths: there }));
+  let edited: string[] = [];
+  if (there.length > 0) {
+    const base =
+      (await resolveRevision(repository, 'HEAD', 'tree')) ?? (await emptyTree(repository));
+    edited = await changedPaths(
+      repository,
+      base,
+      await captureWorktree(repository, { base, paths: there })
+    );
+  }
   if (skipped.length === 0) return [...edited, ...gone];
   const asked = ['config', '--type=bool', '--get', 'core.sparseCheckout'];
   const sparse = (await gitResult(asked, { cwd: repository })).stdout.toString('utf8').trim();

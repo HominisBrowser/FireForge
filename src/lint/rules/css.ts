@@ -16,14 +16,8 @@
 import { matchesPropertyName, type PatchLintConfig } from '../../config/schema/lint.js';
 import { matchesAnyGlob } from '../../kernel/glob.js';
 import { escapeRegExp } from '../../kernel/text.js';
-import {
-  balanced,
-  type CssBlock,
-  foreignVariables,
-  parseCss,
-  rawColors,
-} from '../../syntax/css.js';
-import { fragmentExpansions } from '../../syntax/fragments.js';
+import { type CssBlock, foreignVariables, parseCss, rawColors } from '../../syntax/css.js';
+import { inFragment } from '../../syntax/fragments.js';
 import type { OwnedFile } from '../input.js';
 import type { Draft, Rule, RuleContext } from '../rule.js';
 
@@ -36,23 +30,10 @@ function cssFiles(context: RuleContext, accept: (file: OwnedFile) => boolean): O
 }
 
 /**
- * Returns true for 1-based lines lying inside a fenced `@fireforge-include`
- * fragment expansion (so secondary component stylesheets match `furnace
- * validate`'s unexpanded check on host component stylesheets).
- */
-function inFragment(css: string): (line: number) => boolean {
-  const lines = css.split('\n');
-  const expansions = fragmentExpansions(lines);
-  if (expansions.length === 0) return () => false;
-  const mask = new Array<boolean>(lines.length).fill(false);
-  for (const [start, end] of expansions) mask.fill(true, start, end + 1);
-  return (line) => mask[line - 1] === true;
-}
-
-/**
  * The 1-based lines of a stylesheet the content rules judge: every line of
  * a created file, the added lines of a modified one, excluding lines inside
- * fenced `@fireforge-include` fragment expansions. The file is parsed whole,
+ * fenced `@fireforge-include` fragment expansions, which `furnace validate`
+ * does not judge in a component's own stylesheet either. The file is parsed whole,
  * so a comment opened on an unchanged line still hides what it covers.
  */
 async function scannedLines(
@@ -178,15 +159,17 @@ function valueAtoms(value: string): { text: string; inMath: boolean }[] {
   return atoms;
 }
 
+/** A pattern for text whose parentheses balance, nested at most `depth` deep. */
+function balanced(depth: number): string {
+  return depth === 0 ? '[^()]*' : `(?:[^()]|\\(${balanced(depth - 1)}\\))*`;
+}
+
 /** A `var()` reference and its fallback. */
 const VARIABLE = new RegExp(`var\\(\\s*(--[\\w-]+)\\s*(?:,(${balanced(3)}))?\\)`);
 
 /**
  * The first atom of a value that is off a scale, or undefined when every
  * atom resolves to it.
- *
- * @param value - The declaration value
- * @param scale - The scale
  */
 export function offScaleAtom(value: string, scale: TokenScale): string | undefined {
   let rest = value.replace(/!\s*important\s*$/i, '');
@@ -245,8 +228,6 @@ function inDescriptor(block: CssBlock | undefined): boolean {
  * Every property declaration of a stylesheet outside descriptor blocks,
  * the property lower-cased, with its 1-based line. Custom properties are
  * not properties a scale governs.
- *
- * @param css - Stylesheet text
  */
 export function cssDeclarations(css: string): { property: string; value: string; line: number }[] {
   return parseCss(css)
@@ -342,7 +323,7 @@ const staleExclude: Rule = {
   id: 'stale-token-scale-exclude',
   severity: 'warning',
   check(context) {
-    const owned = context.changes.net().map((change) => change.path);
+    const owned = context.owned.all().map((file) => file.path);
     return (context.config.patchLint.tokenScales ?? []).flatMap((scale, index) =>
       (scale.exclude ?? [])
         .filter((glob) => !owned.some((path) => matchesAnyGlob(path, [glob])))
@@ -353,7 +334,6 @@ const staleExclude: Rule = {
   },
 };
 
-/** The stylesheet rules. */
 export const cssRules: readonly Rule[] = [
   rawColor,
   tokenPrefix,

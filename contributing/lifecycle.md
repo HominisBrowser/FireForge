@@ -11,7 +11,7 @@ This page describes a running FireForge process: how it exits, what a signal doe
 - Before the process exits it waits up to 5 seconds for stdout and stderr to be written (`cli/stdio.ts`). `process.exit` would discard what a pipe still has queued. Only a forced exit does not wait.
 - A reader that closes the pipe early (`| head`) causes no error.
 - An unhandled rejection is printed and exits 1. It is a bug: code awaits or handles every promise.
-- When a command returns while an interrupt is being handled, the interrupt handling makes the exit.
+- When a command returns or fails, or a rejection goes unhandled, while an interrupt is being handled, the interrupt handling makes the exit.
 
 ## Signals
 
@@ -67,7 +67,9 @@ All locks go through `kernel/lock.ts`. A lock is exclusive, shared, or shared by
 
 ### The order of the locks
 
-A command takes the locks it needs in the order of this table, so two commands never wait for each other. Out of that order a lock is only tried, never waited for. That is the case for the lease of a workspace that is copied or removed, the pool lock for a static clone, and the lease a compile takes back.
+A command takes the locks it needs in the order of this table, so two commands never wait for each other. Out of that order a lock is only tried, never waited for. That is the case for the lease of a workspace that is removed or that a static clone is made of, the pool lock for a static clone, and the lease a compile takes back.
+
+One command goes against the table: `workspace add --from` holds the lease of the workspace it copies while it waits for `pool`, so that its wait for the lease holds up nobody who creates a workspace. Therefore a holder of `pool` never waits for a lease.
 
 | Lock                                        | Held for                                | Mode                                    |
 | ------------------------------------------- | --------------------------------------- | --------------------------------------- |
@@ -79,7 +81,7 @@ A command takes the locks it needs in the order of this table, so two commands n
 | `pool`                                      | creating a workspace                    | exclusive                               |
 | `pool-turn-<pin>`                           | one look at the line for a workspace    | exclusive                               |
 | `workspace-<name>`, the lease               | work in a pool workspace                | exclusive                               |
-| `.fireforge/locks/engine`                   | work in the engine of a patch project   | exclusive; shared for `check`, dry runs |
+| `.fireforge/locks/engine`                   | work in the engine of a patch project   | exclusive; shared by who only reads it  |
 | `workspace-<name>` of a spare               | the lanes and controls of a gate        | exclusive                               |
 | `copy-<n>`                                  | a test copy, from its making to its end | exclusive, only tried                   |
 | `locks/setup`                               | the setup steps of a workspace          | exclusive                               |
@@ -127,7 +129,7 @@ How a transaction works:
 - When the body throws, the copies are put back and the error is thrown on. A signal does the same, after the children have stopped.
 - After a crash the journal is still there. The next transaction on the same journal path undoes it first.
 - One journal path serves one transaction at a time. The caller holds the lock that makes that true.
-- Commands that change the same files share the journal path, so each undoes what another left. For the owned files of a source-mode project that is `changeSource` (`source/edit.ts`). In patch mode `import` and `furnace types` share the engine journal (`queue/baseline.ts`), and `import` and a component deployment undo each other's.
+- Commands that change the same files share the journal path, so each undoes what another left. For the owned files of a source-mode project that is `changeSource` (`source/edit.ts`). In patch mode `import` and `furnace types` share the engine journal (`queue/baseline.ts`), and `import` first undoes every journal of the engine (`recoverInterrupted` in `engine/pool.ts`), as a command that takes the workspace to write does.
 - Every path is absolute.
 
 A journal is a `*.journal` file, or lies under `journals/`, in the project's `.fireforge/` or in the directory of a pool workspace. `fireforge doctor --recover` looks there. It undoes each journal while it holds the lock that covers it. It lists and leaves a journal whose lock is held, or that no known lock covers.

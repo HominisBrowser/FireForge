@@ -14,20 +14,11 @@
 import { ensureBuilt } from '../engine/build.js';
 import { buildStaleness } from '../engine/staleness.js';
 import type { Workspace } from '../engine/workspace.js';
-import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
+import { toError } from '../kernel/errors.js';
 import { info, verbose } from '../kernel/log.js';
+import { isInterrupt } from '../kernel/signals.js';
 import { withSpareWorkspace } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
-
-/**
- * Whether an error is an interrupt, which ends the gate instead of being an
- * entry's result.
- *
- * @param error - What was thrown
- */
-export const isInterrupt = (error: unknown): boolean =>
-  error instanceof FireForgeError &&
-  (error.exitCode === ExitCode.USER_CANCELLED || error.exitCode === ExitCode.TERMINATED);
 
 /** Channel through which spares that become ready while `body` runs join the work. */
 export interface LateSpares {
@@ -45,7 +36,7 @@ export interface SparePool {
     what: string,
     body: (spares: Workspace[], late: LateSpares) => Promise<T>
   ): Promise<T>;
-  /** Releases held spares above `keep` and lowers the acquisition cap for subsequent phases. */
+  /** Releases the spares above `keep`, those on their way included; with none kept, once all are free. */
   trimTo(keep: number): Promise<void>;
 }
 
@@ -230,6 +221,26 @@ function flushPendingShortfall(ctx: PoolContext): void {
   ctx.pendingShortfall = undefined;
 }
 
+/** Once no spare is on its way and none is to be tried: says what is missing, and ends the wait for more. */
+function settleWhenIdle(ctx: PoolContext): void {
+  if (ctx.preparing > 0 || !(ctx.exhausted || ctx.held.length >= ctx.cap || ctx.closed)) return;
+  flushPendingShortfall(ctx);
+  ctx.waiting = false;
+  ctx.probe.resolve();
+}
+
+/** Lets go of every held spare past the first `keep`, and of those on their way once none is wanted. */
+async function trimHeld(ctx: PoolContext, keep: number): Promise<void> {
+  ctx.cap = Math.min(ctx.cap, Math.max(0, keep));
+  const excess = ctx.held.splice(ctx.cap);
+  for (const item of excess) item.release();
+  if (ctx.held.length === ctx.cap) {
+    ctx.closed = true;
+    ctx.controller.abort();
+  }
+  await Promise.allSettled(ctx.cap === 0 ? ctx.slotTasks : excess.map((item) => item.finished));
+}
+
 /** Records a rejected spare or shortfall once an attempt finishes without holding a workspace. */
 function noteSpareOutcome(
   ctx: PoolContext,
@@ -313,18 +324,19 @@ function launchAttempt(ctx: PoolContext, onClaimed: () => void): Promise<void> {
     async (workspace) => {
       ({ name } = workspace);
       ctx.except.add(name);
-      const isClosed = (): boolean => ctx.closed;
-      if (isClosed() || ctx.held.length >= ctx.cap) return { done: true as const };
-      const why = await unready(workspace, options, what, isClosed, () => {
+      const unwanted = (): boolean => ctx.closed || ctx.held.length >= ctx.cap;
+      if (unwanted()) return { done: true as const };
+      const why = await unready(workspace, options, what, unwanted, () => {
         markSlow();
         claim();
       });
       if (why !== undefined) return { why };
-      if (isClosed() || ctx.held.length >= ctx.cap) return { done: true as const };
+      if (unwanted()) return { done: true as const };
       finishPreparing();
       ctx.held.push({ workspace, release: release.resolve, finished: slotDone.promise });
       claim();
       deliverToPhase(ctx, workspace);
+      settleWhenIdle(ctx);
       await release.promise;
       return { done: true as const };
     }
@@ -350,11 +362,7 @@ function launchAttempt(ctx: PoolContext, onClaimed: () => void): Promise<void> {
       slotDone.resolve();
       claim();
       if (!ctx.closed && !ctx.exhausted) ctx.kick();
-      if (ctx.preparing === 0 && (ctx.exhausted || ctx.held.length >= ctx.cap || ctx.closed)) {
-        flushPendingShortfall(ctx);
-        ctx.waiting = false;
-        ctx.probe.resolve();
-      }
+      settleWhenIdle(ctx);
     });
   ctx.slotTasks.add(task);
   return task;
@@ -432,10 +440,7 @@ export async function withSparePool<T>(
       }
     } finally {
       pumping = false;
-      if (ctx.preparing === 0 && (ctx.exhausted || ctx.held.length >= ctx.cap || ctx.closed)) {
-        flushPendingShortfall(ctx);
-        ctx.waiting = false;
-      }
+      settleWhenIdle(ctx);
       ctx.probe.resolve();
     }
   };
@@ -488,14 +493,7 @@ export async function withSparePool<T>(
         await Promise.allSettled([...phase.tasks]);
       }
     },
-    async trimTo(keep: number): Promise<void> {
-      const target = Math.max(0, keep);
-      ctx.cap = Math.min(ctx.cap, target);
-      if (ctx.held.length <= target) return;
-      const excess = ctx.held.splice(target);
-      for (const item of excess) item.release();
-      await Promise.allSettled(excess.map((item) => item.finished));
-    },
+    trimTo: (keep) => trimHeld(ctx, keep),
   };
   let bodyError: unknown;
   let hasBodyError = false;
@@ -506,10 +504,8 @@ export async function withSparePool<T>(
     bodyError = error;
     hasBodyError = true;
   } finally {
-    ctx.closed = true;
-    ctx.controller.abort();
-    for (const item of ctx.held) item.release();
-    await Promise.allSettled([pumpingTask, ...ctx.slotTasks]);
+    await trimHeld(ctx, 0);
+    await pumpingTask;
   }
   if (hasBodyError) throw bodyError;
   if (ctx.failure !== undefined) throw toError(ctx.failure);

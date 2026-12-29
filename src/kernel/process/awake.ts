@@ -48,8 +48,6 @@ let holds = 0;
 /**
  * Holds the host awake until the returned hold is released or this process
  * ends. It never throws: a host that cannot be held awake is not held.
- *
- * @param platform - The platform to hold (default this one)
  */
 export function holdAwake(platform: NodeJS.Platform = process.platform): AwakeHold {
   const helper = awakeCommand(platform, process.pid);
@@ -79,7 +77,6 @@ export function holdAwake(platform: NodeJS.Platform = process.platform): AwakeHo
  * Wakes a sleeping display, while this process holds the host awake. It
  * never throws.
  *
- * @param platform - The platform (default this one)
  * @returns Whether a helper was started
  */
 export function wakeDisplay(platform: NodeJS.Platform = process.platform): boolean {

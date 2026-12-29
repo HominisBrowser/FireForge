@@ -28,8 +28,7 @@ function severityOf(policy: PatchPolicyConfig): Severity {
   return policy.mutationMode === 'warn' ? 'warning' : 'error';
 }
 
-function exceptionFor(policy: PatchPolicyConfig, group: string | undefined): Exception | undefined {
-  if (group === undefined) return undefined;
+function exceptionFor(policy: PatchPolicyConfig, group: string): Exception | undefined {
   return (policy.reservedRanges ?? [])
     .flatMap((range) => range.allowed)
     .find((entry) => entry.filename === group);
@@ -224,5 +223,4 @@ const documents: Rule = {
   },
 };
 
-/** The policy rules. */
 export const policyRules: readonly Rule[] = [upstreamAllowlist, addOnly, scope, documents];

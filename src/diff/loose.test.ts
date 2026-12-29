@@ -148,6 +148,7 @@ describe('parseLoosePatch', () => {
   it('reads CRLF patch files and bytes that are not UTF-8', () => {
     const crlf = ['--- a/f.txt', '+++ b/f.txt', ...HUNK].join('\r\n');
     expect(applied(crlf)).toBe('one\nTWO\nthree\n');
+    expect(applied(crlf.slice(0, -2))).toBe('one\nTWO\nthree\n');
     const latin = Buffer.concat([
       Buffer.from('--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-caf'),
       Buffer.from([0xe9]),

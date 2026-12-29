@@ -23,12 +23,13 @@ import { pathInfo, toPosixPath } from '../kernel/fs.js';
 import { readJsonIfExists } from '../kernel/json.js';
 import { foldCase } from '../kernel/text.js';
 import { mapLimit } from '../kernel/time.js';
+import { enginePathProblem } from '../project/changes.js';
 import type { SourceProject } from '../project/project.js';
 import {
   ancestorsOf,
   compareText,
   defaultComponent,
-  enginePathProblem,
+  GIT_CONTROL_NAMES,
   type OverrideRecord,
   overrideRecordSchema,
   type RegularMode,
@@ -126,9 +127,6 @@ const DISPOSABLE = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini|\._.*|\..*\.swp|.*~)$
 
 /** Attributes that make git commit other bytes than the working tree holds. */
 const FILTERING_ATTRIBUTES = ['text', 'eol', 'filter', 'ident', 'working-tree-encoding'];
-
-/** Files at the top of the source root that configure git for it, not the engine. */
-export const SOURCE_CONTROL_FILES = new Set(['.gitattributes', '.gitignore']);
 
 function problem(
   kind: SourceProblemKind,
@@ -233,7 +231,7 @@ async function listRoots(
   for (const file of [...files].sort(compareText)) {
     if (file.startsWith(sourcePrefix)) {
       const path = file.slice(sourcePrefix.length);
-      if (!SOURCE_CONTROL_FILES.has(path)) sources.set(path, file);
+      if (!GIT_CONTROL_NAMES.has(path)) sources.set(path, file);
     } else if (file.startsWith(overridesPrefix)) {
       const name = file.slice(overridesPrefix.length);
       if (name.endsWith('.json')) records.set(name.slice(0, -'.json'.length), file);
@@ -346,7 +344,7 @@ async function readInventory(
 }
 
 /** The pristine entries of the given paths and their ancestors. */
-async function pristineEntries(
+export async function pristineEntries(
   pristine: Pristine,
   paths: readonly string[]
 ): Promise<Map<string, TreeEntry>> {
@@ -399,6 +397,26 @@ function judgePath(
       ],
     };
   }
+  const created = (at: OwnedFile, problems: SourceProblem[]): Judged => {
+    const blocker = ancestorsOf(path).find(
+      (ancestor) =>
+        upstreamOf(ancestor)?.type === 'blob' && inventory.records.get(ancestor)?.kind !== 'delete'
+    );
+    if (blocker === undefined) {
+      return { entry: { path, kind: 'create', component, file: at }, problems };
+    }
+    return {
+      problems: [
+        ...problems,
+        problem(
+          'path-conflict',
+          path,
+          `cannot be created: upstream has a file at ${blocker}`,
+          `Move the file, or delete ${blocker} with "fireforge override --delete ${blocker}".`
+        ),
+      ],
+    };
+  };
   if (record === undefined) {
     if (file === undefined) return { problems: [] };
     if (upstream !== undefined) {
@@ -414,23 +432,7 @@ function judgePath(
         ],
       };
     }
-    const blocker = ancestorsOf(path).find(
-      (ancestor) =>
-        upstreamOf(ancestor)?.type === 'blob' && inventory.records.get(ancestor)?.kind !== 'delete'
-    );
-    if (blocker !== undefined) {
-      return {
-        problems: [
-          problem(
-            'path-conflict',
-            path,
-            `cannot be created: upstream has a file at ${blocker}`,
-            `Move the file, or delete ${blocker} with "fireforge override --delete ${blocker}".`
-          ),
-        ],
-      };
-    }
-    return { entry: { path, kind: 'create', component, file }, problems: [] };
+    return created(file, []);
   }
   const problems: SourceProblem[] = [];
   if (upstream === undefined) {
@@ -444,9 +446,7 @@ function judgePath(
           : `Delete its override record to keep the owned file as a created file, or drop both with "fireforge restore ${path}".`
       )
     );
-    return file === undefined
-      ? { problems }
-      : { entry: { path, kind: 'create', component, file }, problems };
+    return file === undefined ? { problems } : created(file, problems);
   }
   if (
     record.base.commit !== pristine.commit ||

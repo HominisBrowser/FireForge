@@ -6,8 +6,9 @@
  *
  * Within a wave a workspace takes the first entry that fits its free browsers (`gate.browsers`).
  * The entries that took longest when they last ran come first; where one runs at a time, the
- * declared order stands. An entry that needs the whole workspace is not overtaken: a workspace that
- * passes it over starts nothing more until it is idle. A red entry stops nothing. An interrupt
+ * declared order stands. While others are at work, entries that fit go ahead of one that needs the
+ * whole workspace, so that no browser idles. They do so only until none fits: the workspace then
+ * starts nothing more until it is idle, and runs that entry next. A red entry stops nothing. An interrupt
  * keeps every workspace from taking another entry. The output of entries that run side by side is
  * held and printed whole, up to a limit.
  */
@@ -16,7 +17,7 @@ import { toError } from '../kernel/errors.js';
 import { info, logWhole } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import type { Project } from '../project/project.js';
-import type { ChunkWorkspacePool } from '../test/run.js';
+import type { ChunkWorkspacePool } from '../test/chunkWorkspaces.js';
 import type { Declared } from './gateEntries.js';
 import { type SpareRun, withSpares } from './gateSpares.js';
 import { interrupted } from './hostWatch.js';
@@ -64,8 +65,6 @@ function longestFirst(entries: readonly Declared[], times: QueueRun['durations']
 /**
  * Whether further workspaces are no use to the lanes: the gate builds in
  * full, and a spare is not given the full build the gate's own workspace gets.
- *
- * @param project - The project
  */
 export const buildsInFull = (project: Project): boolean =>
   project.config.gate?.build === 'full' && project.mode === 'source';
@@ -73,11 +72,8 @@ export const buildsInFull = (project: Project): boolean =>
 /**
  * How many workspaces the entries ask for, up to `gate.laneWorkers`. A lane
  * that requests more browsers than one workspace's `gate.browsers` asks for
- * several even when alone.
- *
- * @param project - The project
- * @param entries - The entries to run
- * @param browserSlots - The browser slots of the host, when it sets them
+ * several even when alone. `browserSlots` are those of the host, when it sets
+ * them.
  */
 export function laneWorkers(
   project: Project,
@@ -124,8 +120,6 @@ interface ChunkWaiter {
 /** Coordinates dynamic chunk stealing across workspaces within a single wave. */
 interface ChunkStealer {
   activeSpread: number;
-  /** Whether `workspace` can currently steal a waiting chunk. */
-  canSteal: (workspace: Workspace) => boolean;
   /** Whether `workspace` was quarantined from stealing further chunks in this wave. */
   isQuarantined: (workspace: Workspace) => boolean;
   /** Creates a chunk pool for one multi-browser entry running on `owner` with `ownerSlots` reserved slots. */
@@ -337,8 +331,6 @@ function createChunkStealer(
     get activeSpread() {
       return activeSpread;
     },
-    canSteal: (workspace) =>
-      !halted() && !quarantined.has(workspace.engineDir) && waiters.length > 0 && hasSlot(),
     isQuarantined: (workspace) => quarantined.has(workspace.engineDir),
     poolFor,
     stealOne,
@@ -411,7 +403,7 @@ async function workWaveWorkspace(params: {
   };
   const stealChunks = (): boolean => {
     let stole = false;
-    while (free > 0 && waiting === undefined && !state.stopped && stealer.canSteal(workspace)) {
+    while (free > 0 && waiting === undefined && !state.stopped) {
       free -= 1;
       const box: { held?: Promise<void> } = {};
       const claimed = stealer.stealOne(workspace, () => {
@@ -528,9 +520,6 @@ async function executeWave(params: {
  * allows and are free. A red entry does not stop the others. It returns once
  * every entry has ended in every workspace.
  *
- * @param entries - The declared entries to run, in the order declared
- * @param options - See {@link QueueRun}
- * @returns The entry of each, by ID
  * @throws The interrupt that ended an entry
  */
 export async function runQueue(

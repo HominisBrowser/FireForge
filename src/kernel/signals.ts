@@ -112,13 +112,17 @@ export function isShuttingDown(): boolean {
   return running !== undefined;
 }
 
-/**
- * The error of work an interrupt ended or kept from starting.
- *
- * @param message - What did not happen
- */
+/** The error of work an interrupt ended or kept from starting. */
 export function interruptedError(message: string): FireForgeError {
   return new FireForgeError('interrupted', message, { exitCode: ExitCode.TERMINATED });
+}
+
+/** Whether an error is an interrupt: it ends the command and says nothing about the work it ended. */
+export function isInterrupt(error: unknown): boolean {
+  return (
+    error instanceof FireForgeError &&
+    (error.exitCode === ExitCode.USER_CANCELLED || error.exitCode === ExitCode.TERMINATED)
+  );
 }
 
 /** Runs one handler within its bound. Returns false when it did not finish in time. */
@@ -166,11 +170,7 @@ async function pipeline(signal: ShutdownSignal): Promise<void> {
   }
 }
 
-/**
- * Runs the interrupt pipeline. Never rejects. A second call joins the first.
- *
- * @param signal - The signal that arrived
- */
+/** Runs the interrupt pipeline. Never rejects. A second call joins the first. */
 export function runShutdown(signal: ShutdownSignal): Promise<void> {
   running ??= pipeline(signal);
   return running;
@@ -207,7 +207,6 @@ const EXIT_CODES: Record<ShutdownSignal, number> = {
  * pipeline is running runs the force handlers and exits at once; only the
  * first signal arriving again within {@link REPEAT_MS} changes nothing.
  *
- * @param hooks - See {@link ExitHooks}
  * @returns A function that removes the listeners
  */
 export function installSignalHandlers(hooks: ExitHooks): () => void {

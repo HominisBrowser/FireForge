@@ -27,7 +27,7 @@ import {
 import { git } from '../git/run.js';
 import { userExcludesFile } from '../git/status.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { exists, isInside, listDir, pathInfo, realPath } from '../kernel/fs.js';
+import { exists, isInside, listDir, pathInfo } from '../kernel/fs.js';
 import type { JsonObject } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
 import { listProcesses } from '../kernel/process/identity.js';
@@ -38,7 +38,8 @@ import {
   type ListedWorktree,
   listProjectWorktrees,
   rereadWorktree,
-  type WorktreeRow,
+  worktreeOf,
+  type WorktreeState,
 } from './worktrees.js';
 
 /** How long a worktree must have been unused before it is removed, unless the command says. */
@@ -126,7 +127,7 @@ function formatAge(ms: number): string {
 async function newest(paths: readonly string[]): Promise<number | undefined> {
   let latest: number | undefined;
   for (const path of paths) {
-    const modified = (await pathInfo(path).catch(() => undefined))?.mtimeMs;
+    const modified = (await pathInfo(path))?.mtimeMs;
     if (modified !== undefined && (latest === undefined || modified > latest)) latest = modified;
   }
   return latest;
@@ -136,11 +137,11 @@ async function newest(paths: readonly string[]): Promise<number | undefined> {
 async function stateRecords(projectDir: string): Promise<string[]> {
   const stateDir = join(projectDir, '.fireforge');
   const paths = [stateDir];
-  for (const entry of await listDir(stateDir).catch(() => [])) {
+  for (const entry of await listDir(stateDir)) {
     const path = join(stateDir, entry.name);
     paths.push(path);
     if (entry.kind !== 'directory') continue;
-    for (const inner of await listDir(path).catch(() => [])) paths.push(join(path, inner.name));
+    for (const inner of await listDir(path)) paths.push(join(path, inner.name));
   }
   return paths;
 }
@@ -149,14 +150,16 @@ async function stateRecords(projectDir: string): Promise<string[]> {
  * When a worktree was last used, in epoch milliseconds: the newest of its
  * `.fireforge/` records, the pool's last lease by it, and the files git keeps
  * for it, which change with a commit, a checkout, a staging or a `git status`
- * there. Undefined when no record can be read.
+ * there. Undefined when there is no record.
+ *
+ * @throws When a record cannot be read: an older one does not speak for it
  */
 async function lastUsed(
   worktree: string,
   projectDir: string,
   leases: readonly { root: string; at: string }[]
 ): Promise<number | undefined> {
-  const gitDir = (await readCheckout(worktree).catch(() => undefined))?.gitDir;
+  const gitDir = (await readCheckout(worktree)).gitDir;
   const records = [
     ...(await stateRecords(projectDir)),
     ...(gitDir === undefined
@@ -198,7 +201,7 @@ interface Usage {
 
 /** Everything that keeps a worktree, or nothing when it may be removed. */
 async function keepers(
-  row: WorktreeRow,
+  row: WorktreeState,
   judged: Judged,
   usage: Usage
 ): Promise<{ reason: WorktreeKeeper; detail: string }[]> {
@@ -249,7 +252,10 @@ async function keepers(
     });
   }
   if (used === undefined) {
-    kept.push({ reason: 'no-record', detail: 'no record says when it was last used' });
+    kept.push({
+      reason: 'no-record',
+      detail: 'no record that can be read says when it was last used',
+    });
   } else if (judged.now - used < judged.idleForMs) {
     kept.push({ reason: 'recent', detail: `used ${formatAge(judged.now - used)} ago` });
   }
@@ -258,16 +264,20 @@ async function keepers(
 
 /** What is known about a worktree besides its row, from the records and processes as they are now. */
 async function usageOf(
-  row: WorktreeRow,
+  row: WorktreeState,
   rows: readonly ListedWorktree[],
   offset: string,
-  leases: readonly { root: string; at: string }[],
+  leases: readonly { root: string; at: string }[] | undefined,
   processes: readonly { pid: number; command: string }[]
 ): Promise<Usage> {
   const judgedAlone = row.main || row.current || row.prunable;
   const projectDir = join(row.path, offset);
   return {
-    used: judgedAlone ? undefined : await lastUsed(row.path, projectDir, leases),
+    // A record that cannot be read could be the newest.
+    used:
+      judgedAlone || leases === undefined
+        ? undefined
+        : await lastUsed(row.path, projectDir, leases).catch(() => undefined),
     processes: judgedAlone
       ? []
       : processes
@@ -303,7 +313,7 @@ async function keepersNow(
   project: Project,
   env: Readonly<Record<string, string | undefined>>,
   judged: Judged,
-  row: WorktreeRow,
+  row: { path: string; branch: string; head: string },
   offset: string
 ): Promise<{ reason: WorktreeKeeper; detail: string }[]> {
   const current = await readDefault(judged.repository);
@@ -333,7 +343,7 @@ async function keepersNow(
   if (kept.length === 0 && (fresh.branch !== row.branch || fresh.head !== row.head)) {
     kept.push({
       reason: 'changed',
-      detail: `it moved from ${row.branch ?? 'a detached HEAD'} at ${(row.head ?? '').slice(0, 12)} to ${fresh.branch ?? 'a detached HEAD'} at ${(fresh.head ?? '').slice(0, 12)} while the command ran`,
+      detail: `it moved from ${row.branch} at ${row.head.slice(0, 12)} to ${fresh.branch ?? 'a detached HEAD'} at ${(fresh.head ?? '').slice(0, 12)} while the command ran`,
     });
   }
   return kept;
@@ -351,20 +361,18 @@ function failureDetail(error: unknown): string {
     .replace(/, use --force to delete it$/, '');
 }
 
-/** The checkouts' last leases as the pool records them, each by the worktree that holds the lessee. */
+/** The checkouts' last leases as the pool records them, each by the worktree that holds the lessee; undefined when the pool cannot be read. */
 async function poolLeases(
   project: Project,
   paths: readonly string[]
-): Promise<{ root: string; at: string }[]> {
+): Promise<{ root: string; at: string }[] | undefined> {
+  const workspaces = await listWorkspaces(project.host).catch(() => undefined);
+  if (workspaces === undefined) return undefined;
   const leases: { root: string; at: string }[] = [];
-  for (const workspace of await listWorkspaces(project.host).catch(() => [])) {
-    if (workspace.lessee === undefined) continue;
-    const root = await realPath(workspace.lessee.root).catch(() => workspace.lessee?.root ?? '');
-    // Worktrees nest: the deepest one holding the lessee is the one that leased.
-    const owner = paths
-      .filter((path) => isInside(path, root))
-      .sort((a, b) => b.length - a.length)[0];
-    if (owner !== undefined) leases.push({ root: owner, at: workspace.lessee.at });
+  for (const { lessee } of workspaces) {
+    if (lessee === undefined) continue;
+    const root = await worktreeOf(paths, lessee.root);
+    if (root !== undefined) leases.push({ root, at: lessee.at });
   }
   return leases;
 }
@@ -544,7 +552,9 @@ export async function clearWorktrees(
     if (kept.length === 0 && branch !== undefined && head !== undefined) {
       try {
         if (!dryRun) await options.beforeRemoval?.(row.path);
-        const now = dryRun ? [] : await keepersNow(project, env, judged, row, offset);
+        const now = dryRun
+          ? []
+          : await keepersNow(project, env, judged, { path: row.path, branch, head }, offset);
         kept.push(...now);
         if (now.length === 0) {
           if (!dryRun) await removeWorktree(repository, row.path, { excludesFile });

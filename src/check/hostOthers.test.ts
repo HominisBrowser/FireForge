@@ -67,7 +67,10 @@ describe('otherRuns', () => {
       acquireLock(workspaceLockPath(project.host, name), {
         info: { checkout: '/work/other', command },
       });
+    // One process is one command, so the two follow each other here.
     const gate = await lease('w2', 'gate');
+    expect(await runningTests(project.host, 1)).toEqual([]);
+    await gate.release();
     const test = await lease('w3', 'test');
     try {
       expect(await runningTests(project.host)).toEqual([]);
@@ -75,7 +78,6 @@ describe('otherRuns', () => {
         { pid: process.pid, command: 'test', workspace: 'w3', checkout: '/work/other' },
       ]);
     } finally {
-      await gate.release();
       await test.release();
     }
   });

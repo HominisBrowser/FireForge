@@ -6,11 +6,12 @@
  * commands operate strictly on the worktree's own source root and never touch
  * the main checkout's.
  */
-import { readFile, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { exists } from '../kernel/fs.js';
 import { hostPaths } from '../project/project.js';
 import { runCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
@@ -82,13 +83,6 @@ const cli = (
 const read = (root: string, path: string): Promise<string> =>
   readFile(join(root, 'src', path), 'utf8');
 
-async function present(path: string): Promise<boolean> {
-  return stat(path).then(
-    () => true,
-    () => false
-  );
-}
-
 /** Runs worktree-local commands and confirms nothing leaks to the main checkout. */
 async function editFromWorktree({ main, worktree, env }: Scenario): Promise<void> {
   const mainTokens = await read(main, TOKEN_FILE);
@@ -102,13 +96,13 @@ async function editFromWorktree({ main, worktree, env }: Scenario): Promise<void
 
   // The uncommitted edits are still there, and the override record was written in the worktree.
   expect(await read(worktree, PANEL)).toBe('// panel, edited in the worktree\n');
-  expect(await present(join(worktree, 'src', MAIN_JS))).toBe(true);
-  expect(await present(join(worktree, 'upstream/overrides', `${MAIN_JS}.json`))).toBe(true);
+  expect(await exists(join(worktree, 'src', MAIN_JS))).toBe(true);
+  expect(await exists(join(worktree, 'upstream/overrides', `${MAIN_JS}.json`))).toBe(true);
 
   // Nothing reached the main checkout.
   expect(await read(main, TOKEN_FILE)).toBe(mainTokens);
-  expect(await present(join(main, 'src', MAIN_JS))).toBe(false);
-  expect(await present(join(main, 'upstream/overrides'))).toBe(false);
+  expect(await exists(join(main, 'src', MAIN_JS))).toBe(false);
+  expect(await exists(join(main, 'upstream/overrides'))).toBe(false);
   expect(await git(main, ['status', '--porcelain'])).toBe('');
 }
 
@@ -131,9 +125,6 @@ describe('source-mode commands in a linked git worktree', () => {
     const inMain = await cli(main, env, 'status', '--json');
     for (const result of [inWorktree, inMain]) {
       expect(result.stderr).not.toContain('ls-tree');
-      expect(() => {
-        JSON.parse(result.stdout);
-      }).not.toThrow();
     }
     const paths = (result: { stdout: string }): string[] =>
       (JSON.parse(result.stdout) as { owned: { path: string }[] }).owned.map((entry) => entry.path);

@@ -174,11 +174,13 @@ describe('the smoke judgement', () => {
     expect(flood?.exitCode).toBe(12);
   });
 
-  it('fails with exit code 13 when the browser left early: crashed, or silently', () => {
-    expect(smokeFailure(report({}), { timedOut: false, exitCode: 1 })).toMatchObject({
-      code: 'smoke-launch-failed',
-      exitCode: ExitCode.SMOKE_LAUNCH_FAILURE,
-    });
+  it('fails with exit code 13 when the browser left early: crashed, ended by a signal, or silently', () => {
+    for (const exitCode of [1, 130, 143]) {
+      expect(smokeFailure(report({}), { timedOut: false, exitCode })).toMatchObject({
+        code: 'smoke-launch-failed',
+        exitCode: ExitCode.SMOKE_LAUNCH_FAILURE,
+      });
+    }
     expect(
       smokeFailure(report({ browserLines: 0 }), { timedOut: false, exitCode: 0 })?.message
     ).toMatch(/without printing anything/);

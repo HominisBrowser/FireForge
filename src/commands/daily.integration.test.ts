@@ -14,22 +14,16 @@ import { DEFAULT_LICENSE } from '../config/schema/sections.js';
 import { writeTree as writeGitTree } from '../git/objects.js';
 import { ExitCode } from '../kernel/errors.js';
 import { licenseHeader } from '../project/license.js';
-import { type HostPaths, hostPaths, type Project } from '../project/project.js';
 import { replayQueue } from '../queue/apply.js';
-import { cliJson as json, type CliResult, runCli, spawnCli } from '../testing/cli.js';
+import { cliJson as json, type CliResult, spawnCli } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
-import {
-  makeEngineProject,
-  makeSourceProject,
-  seedPristine,
-  useMachSandbox,
-} from '../testing/engine.js';
+import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
 import { readMachLog, scriptMach } from '../testing/firefox.js';
+import { useGateHost } from '../testing/gate.js';
 import { git } from '../testing/git.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { writeTree } from '../testing/temp.js';
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli } = useGateHost();
 
 const HEADER = `${licenseHeader(DEFAULT_LICENSE, 'js')}\n`;
 const PANEL = 'browser/base/content/panel.mjs';
@@ -37,11 +31,6 @@ const PANEL = 'browser/base/content/panel.mjs';
 const RUNNING = JSON.stringify({
   stdout: [' 0:00.10 /obj/dist/bin/testbrowser -profile /tmp/p', 'console.log: started'],
 });
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (project: Pick<Project, 'root'>, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: project.root, env: { FIREFORGE_HOME: host().root } });
 
 describe('the daily loop in patch mode', () => {
   // A smoke start ends the browser through its process group, which Windows does not have.
@@ -80,6 +69,10 @@ describe('the daily loop in patch mode', () => {
       expect((await cli(project, 'lint', PANEL)).exitCode).toBe(ExitCode.SUCCESS);
       expect((await cli(project, 'verify')).stdout).toBe('The patch queue is sound.\n');
 
+      for (const allow of ['--console-allow', '--console-allow-file']) {
+        const ignored = await cli(project, 'run', allow, 'noise');
+        expect(ignored.stderr).toContain(`${allow} requires --smoke-exit`);
+      }
       const stale = await cli(project, 'run', '--smoke-exit', '60', '--headless');
       expect(stale.exitCode).toBe(ExitCode.GENERAL_ERROR);
       expect(stale.stderr).toContain('is older than its engine');

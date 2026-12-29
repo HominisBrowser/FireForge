@@ -25,7 +25,7 @@ describe('upstream', () => {
     const file = await runCli(['upstream', MANIFEST], options);
     expect(file.exitCode).toBe(ExitCode.SUCCESS);
     expect(file.stdout).toBe('first\nsecond\nthird\nfourth\nfifth\n');
-    const described = await runCli(['upstream', 'browser/run.sh', '--json'], options);
+    const described = await runCli(['upstream', './browser/../browser/run.sh', '--json'], options);
     expect(JSON.parse(described.stdout)).toEqual({
       schemaVersion: 1,
       path: 'browser/run.sh',
@@ -56,13 +56,22 @@ describe('upstream', () => {
   it('refuses a path the pinned tree does not hold, and a pin that was never downloaded', async () => {
     const value = await createSourceFixture(dir());
     const options = { cwd: value.root, env: await value.hostEnv() };
-    for (const args of [['browser/nothing.txt'], ['browser'], ['.'], ['--list', MANIFEST]]) {
+    for (const args of [
+      ['browser/nothing.txt'],
+      ['browser'],
+      ['.'],
+      ['..'],
+      ['--list', '../x'],
+      ['--list', MANIFEST],
+    ]) {
       const refused = await runCli(['upstream', ...args], options);
       expect(refused.exitCode, args.join(' ')).toBe(ExitCode.INVALID_ARGUMENT);
       expect(refused.stderr, args.join(' ')).toContain('source-not-upstream');
       expect(refused.stdout).toBe('');
     }
-    expect((await runCli(['upstream', 'browser'], options)).stderr).toContain('--list');
+    for (const directory of ['browser', '.']) {
+      expect((await runCli(['upstream', directory], options)).stderr).toContain('--list');
+    }
 
     const elsewhere = { cwd: value.root, env: { FIREFORGE_HOME: join(dir(), 'empty') } };
     const missing = await runCli(['upstream', MANIFEST], elsewhere);
@@ -73,8 +82,11 @@ describe('upstream', () => {
   it('reads the pin of a patch-mode project the same way', async () => {
     const project = await makeEngineProject(dir());
     const env = { FIREFORGE_HOME: join(dir(), 'home') };
-    await seedPristine(hostPaths(env), { 'browser/notes.txt': 'upstream\n' });
+    await seedPristine(hostPaths(env), { AUTHORS: 'us\n', 'browser/notes.txt': 'upstream\n' });
     const file = await runCli(['upstream', 'browser/notes.txt'], { cwd: project.root, env });
     expect(file.stdout).toBe('upstream\n');
+    // A file at the top sorts before every directory.
+    const top = await runCli(['upstream', '.'], { cwd: project.root, env });
+    expect(top.stderr).toContain('--list');
   });
 });

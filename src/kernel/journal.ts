@@ -15,10 +15,10 @@
  */
 import { constants as fsConstants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
-import { chmod, copyFile as copyFileRaw, mkdir, open, readlink, rm, rmdir } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { chmod, copyFile as copyFileRaw, mkdir, open, readlink, rm } from 'node:fs/promises';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 
-import { errnoCode, FireForgeError, invariant, toError } from './errors.js';
+import { FireForgeError, invariant, toError } from './errors.js';
 import {
   copyFile,
   type FileWrite,
@@ -26,6 +26,7 @@ import {
   pathInfo,
   readTextIfExists,
   remove,
+  removeIfEmpty,
   syncToDisk,
   tempTargetOf,
   walkFiles,
@@ -72,6 +73,29 @@ export interface Transaction {
    * listed directory is never compared at all.
    */
   change(paths: readonly string[], mutate: () => Promise<void>): Promise<void>;
+}
+
+/**
+ * Removes, inside a transaction, the directories that removals left empty, up to `root`.
+ *
+ * @param tx - The transaction that made the removals
+ * @param root - The directory that stays, whatever it holds
+ * @param removed - What was removed, relative to `root`
+ */
+export async function removeEmptied(
+  tx: Transaction,
+  root: string,
+  removed: readonly string[]
+): Promise<void> {
+  const gone = new Set<string>();
+  for (const path of removed) {
+    for (let parent = dirname(path); parent !== '.'; parent = dirname(parent)) {
+      if (gone.has(parent)) continue;
+      if ((await listDir(join(root, parent))).length > 0) break;
+      await tx.remove(join(root, parent));
+      gone.add(parent);
+    }
+  }
 }
 
 /**
@@ -220,9 +244,7 @@ async function restore(
 ): Promise<void> {
   if (entry.op === 'expect' || entry.op === 'unsettled') return;
   if (entry.op === 'mkdir') {
-    await rmdir(entry.path).catch((error: unknown) => {
-      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errnoCode(error) ?? '')) throw error;
-    });
+    await removeIfEmpty(entry.path);
     context.touched.directories.add(dirname(entry.path));
     return;
   }
@@ -439,6 +461,16 @@ class Journal implements Transaction {
         }
         if (result !== undefined) fresh.push({ op: 'expect', path, hash: result });
         else if (this.expected.has(path)) fresh.push({ op: 'unsettled', path });
+        if (typeof result === 'string') continue;
+        // What was written under a directory goes, or changes, with it.
+        for (const below of this.expected) {
+          if (!below.startsWith(path + sep)) continue;
+          fresh.push(
+            result === null
+              ? { op: 'expect', path: below, hash: null }
+              : { op: 'unsettled', path: below }
+          );
+        }
       }
       if (fresh.length > 0) await this.record(fresh);
       for (const path of reclaimed) this.created.delete(path);
@@ -501,7 +533,6 @@ export interface PendingJournal {
   /** What the interrupted transaction was doing. */
   label: string;
   pid: number;
-  startedAt: string;
   /** Whether the process that wrote it is still running. */
   ownerAlive: boolean;
   /** The paths it had recorded before-images for. */
@@ -513,11 +544,11 @@ interface Parsed {
   entries: Entry[];
 }
 
-/** Reads a journal. A torn final line is the write the crash interrupted, made before its change. */
+/** Reads a journal. A final line without its newline is the write the crash interrupted, made before its change. */
 async function parse(journalPath: string): Promise<Parsed | undefined> {
   const text = await readTextIfExists(journalPath);
   if (text === undefined) return undefined;
-  const lines = text.split('\n').filter((line) => line.length > 0);
+  const lines = text.split('\n');
   const damaged = (index: number, cause?: unknown): FireForgeError =>
     new FireForgeError('journal-corrupt', `${journalPath} is damaged at line ${index + 1}`, {
       hint: 'Inspect that file and the paths it names, then delete it to continue.',
@@ -526,6 +557,7 @@ async function parse(journalPath: string): Promise<Parsed | undefined> {
   let header: Header | undefined;
   const entries: Entry[] = [];
   for (const [index, line] of lines.entries()) {
+    if (line === '') continue;
     let record: unknown;
     try {
       record = parseJson(line, { source: journalPath });
@@ -569,7 +601,6 @@ export async function inspectJournal(journalPath: string): Promise<PendingJourna
   return {
     label: header.label,
     pid: header.pid,
-    startedAt: header.startedAt,
     ownerAlive: await ownerAlive(header),
     paths: entries.flatMap((entry) => (entry.op === 'save' ? [entry.path] : [])),
   };
@@ -748,15 +779,17 @@ async function journaled<T>(
   };
   await mkdir(dirname(journalPath), { recursive: true });
   const handle = await open(journalPath, 'wx');
-  await handle.appendFile(`${JSON.stringify(header)}\n`);
-  await handle.sync();
-  await syncToDisk([], [dirname(journalPath)]);
   const journal = new Journal(journalPath, label, handle);
-  active.add(journal);
   let result: T;
   try {
+    await handle.appendFile(`${JSON.stringify(header)}\n`);
+    await handle.sync();
+    await syncToDisk([], [dirname(journalPath)]);
+    active.add(journal);
     result = await body(journal);
     if (keep) await journal.commit();
+    // The interrupt may have undone the changes under the body, as it does before a commit.
+    else if (isShuttingDown()) throw interruptedError(`${label} was interrupted and rolled back.`);
   } catch (error: unknown) {
     try {
       await journal.rollback();

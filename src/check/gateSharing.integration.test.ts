@@ -11,26 +11,20 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { diskReader } from '../kernel/disk.js';
+import { diskReader, GIB } from '../kernel/disk.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
 import { processIdentity } from '../kernel/process/identity.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeEngineProject, seedPristine } from '../testing/engine.js';
-import { type MachScript, readMachLog } from '../testing/firefox.js';
-import { harness, head, refAt, tests, useGateHost, verdict } from '../testing/gate.js';
-import { commitAll, git, initRepo } from '../testing/git.js';
-import { TEST_ENGINE_FILES, TEST_PATHS, writeScriptMutation } from '../testing/harness.js';
+import { readMachLog } from '../testing/firefox.js';
+import { harness, head, HOLD, refAt, tests, useGateHost, verdict } from '../testing/gate.js';
+import { commitAll, git } from '../testing/git.js';
+import { TEST_PATHS, writeScriptMutation } from '../testing/harness.js';
 import { writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 
-vi.mock('./hostLoad.js', () => ({
-  sampleLoad: () => ({ load: 1, cpus: 4 }),
-  busiestOutsider: () => Promise.resolve(undefined),
-}));
-
-const { dir, host, cli } = useGateHost();
+const { dir, host, cli, patchProject } = useGateHost();
 afterEach(() => {
   vi.unstubAllEnvs();
 });
@@ -38,33 +32,12 @@ afterEach(() => {
 const { browserA: A, browserB: B } = TEST_PATHS;
 const LANE_A = { id: 'a', files: [A] };
 const LANE_B = { id: 'b', files: [B] };
-const GIGABYTE = 1024 ** 3;
 
-/** A committed patch-mode project on the downloaded pin. */
-async function patchProject(
-  gate: Record<string, unknown>,
-  script: MachScript = harness(),
-  files: Readonly<Record<string, string>> = {}
-): Promise<{ root: string; engine: string }> {
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify(script),
-  });
-  const project = await makeEngineProject(dir(), {
-    config: { test: { mochitestPorts: 'auto' }, gate },
-    files: { '.gitignore': 'engine/\n.fireforge/\n', ...files },
-  });
-  expect((await cli(project, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-  await initRepo(project.root);
-  return { root: project.root, engine: join(project.root, 'engine') };
-}
-
-const HOLD =
-  'import { existsSync, writeFileSync } from "node:fs";\n' +
-  'const [, , ready, go] = process.argv;\n' +
-  'writeFileSync(ready, "ready");\n' +
-  'const until = Date.now() + 90000;\n' +
-  'while (!existsSync(go) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));\n';
+/** A validator that makes the disk read as full. */
+const FILL = {
+  'tools/fill.mjs':
+    'import { writeFileSync } from "node:fs";\nwriteFileSync(".fireforge/full", "");\n',
+};
 
 const until = (done: () => Promise<boolean>): Promise<void> => waitUntil(done, 'the state');
 
@@ -79,9 +52,12 @@ const queued = (project: { root: string }, count: number): Promise<void> =>
   );
 
 /** Starts a `gate status --wait` and gives its result, once it has said that it waits. */
-async function waiting(project: { root: string }): Promise<{ ended: Promise<CliResult> }> {
+async function waiting(
+  project: { root: string },
+  how: '--wait' | '--until-end' = '--wait'
+): Promise<{ ended: Promise<CliResult> }> {
   let said = '';
-  const ended = runCli(['gate', 'status', '--wait', '--json'], {
+  const ended = runCli(['gate', 'status', how, '--json'], {
     cwd: project.root,
     env: { FIREFORGE_HOME: host().root },
     onStderr: (text) => (said += text),
@@ -133,14 +109,14 @@ describe('fireforge gate status beside a detached gate that has yet to start', (
 });
 
 describe('fireforge gate beside a running gate of its commit', () => {
+  const hold = {
+    ...LANE_A,
+    validate: { command: ['node', 'tools/hold.mjs', '{artifacts}/ready', '{artifacts}/go'] },
+  };
+  const redBeside = { script: harness({ [B]: 'boom' }), files: { 'tools/hold.mjs': HOLD } };
+
   it('waits without starting anything, and reports the red the other gate recorded instead of repeating it', async () => {
-    const hold = {
-      ...LANE_A,
-      validate: { command: ['node', 'tools/hold.mjs', '{artifacts}/ready', '{artifacts}/go'] },
-    };
-    const project = await patchProject({ lanes: [hold, LANE_B] }, harness({ [B]: 'boom' }), {
-      'tools/hold.mjs': HOLD,
-    });
+    const project = await patchProject({ lanes: [hold, LANE_B] }, redBeside);
     const commit = await head(project);
     const lane = join(project.root, '.fireforge', 'gate', commit, 'lane-a');
 
@@ -201,6 +177,20 @@ describe('fireforge gate beside a running gate of its commit', () => {
     expect(await refAt(project)).toBe('');
   }, 180_000);
 
+  it('ends the wait at a red entry, and with --until-end only once the red gate has ended', async () => {
+    const project = await patchProject({ lanes: [LANE_B, hold] }, redBeside);
+    const lane = join(project.root, '.fireforge', 'gate', await head(project), 'lane-a');
+    const gate = cli(project, 'gate', '--json');
+    await until(() => exists(join(lane, 'ready')));
+
+    const early = await cli(project, 'gate', 'status', '--wait', '--json');
+    expect(json(early)).toMatchObject({ running: [{ onHead: true }], result: null });
+    const waiter = await waiting(project, '--until-end');
+    await writeFile(join(lane, 'go'), '');
+    expect((await gate).exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(json(await waiter.ended)).toMatchObject({ running: [], result: { pass: false } });
+  }, 180_000);
+
   it('waits for a gate of its commit that waits in line for the run slot', async () => {
     const project = await patchProject({ lanes: [LANE_A] });
     const commit = await head(project);
@@ -235,13 +225,7 @@ describe('fireforge gate beside a running gate of its commit', () => {
   }, 180_000);
 
   it('says in the report that it ran nothing', async () => {
-    const hold = {
-      ...LANE_A,
-      validate: { command: ['node', 'tools/hold.mjs', '{artifacts}/ready', '{artifacts}/go'] },
-    };
-    const project = await patchProject({ lanes: [hold, LANE_B] }, harness({ [B]: 'boom' }), {
-      'tools/hold.mjs': HOLD,
-    });
+    const project = await patchProject({ lanes: [hold, LANE_B] }, redBeside);
     const commit = await head(project);
     const lane = join(project.root, '.fireforge', 'gate', commit, 'lane-a');
     const first = cli(project, 'gate');
@@ -323,7 +307,7 @@ describe('fireforge gate and a quiet lane', () => {
 describe('fireforge gate and a disk that fills up', () => {
   it('starts nothing below the floor of the host', async () => {
     const project = await patchProject({ lanes: [LANE_A] });
-    diskReader.free = () => Promise.resolve(3 * GIGABYTE);
+    diskReader.free = () => Promise.resolve(3 * GIB);
     const refused = await cli(project, 'gate');
     expect(refused.exitCode).toBe(ExitCode.INCONCLUSIVE);
     expect(refused.stderr).toContain('error[disk-low]');
@@ -343,12 +327,9 @@ describe('fireforge gate and a disk that fills up', () => {
       ...LANE_A,
       validate: { command: ['node', 'tools/fill.mjs'] },
     };
-    const project = await patchProject({ lanes: [fills, LANE_B] }, harness(), {
-      'tools/fill.mjs':
-        'import { writeFileSync } from "node:fs";\nwriteFileSync(".fireforge/full", "");\n',
-    });
+    const project = await patchProject({ lanes: [fills, LANE_B] }, { files: FILL });
     const full = join(project.root, '.fireforge', 'full');
-    diskReader.free = async () => ((await exists(full)) ? GIGABYTE : 500 * GIGABYTE);
+    diskReader.free = async () => ((await exists(full)) ? GIB : 500 * GIB);
 
     const blocked = await cli(project, 'gate');
     expect(blocked.exitCode).toBe(ExitCode.INCONCLUSIVE);
@@ -382,11 +363,7 @@ describe('fireforge gate and a disk that fills up', () => {
     });
     const project = await patchProject(
       { lanes: [fills], controls: [control('one'), control('two')] },
-      harness(),
-      {
-        'tools/fill.mjs':
-          'import { writeFileSync } from "node:fs";\nwriteFileSync(".fireforge/full", "");\n',
-      }
+      { files: FILL }
     );
     for (const id of ['one', 'two']) {
       await writeScriptMutation(
@@ -398,7 +375,7 @@ describe('fireforge gate and a disk that fills up', () => {
     }
     await commitAll(project.root, 'two controls');
     const full = join(project.root, '.fireforge', 'full');
-    diskReader.free = async () => ((await exists(full)) ? GIGABYTE : 500 * GIGABYTE);
+    diskReader.free = async () => ((await exists(full)) ? GIB : 500 * GIB);
 
     const blocked = await cli(project, 'gate', '--deep');
     expect(blocked.exitCode).toBe(ExitCode.INCONCLUSIVE);
@@ -448,7 +425,7 @@ describe('fireforge gate and an acceptance owed by path', () => {
   it('records a decision on a red run without calling the commit ready', async () => {
     const project = await patchProject(
       { lanes: [LANE_A], acceptance: [{ id: 'visual', reason: 'A person looks.' }] },
-      harness({ [A]: 'boom' })
+      { script: harness({ [A]: 'boom' }) }
     );
     expect((await cli(project, 'gate')).exitCode).toBe(ExitCode.BUILD_ERROR);
     const accepted = await cli(project, 'gate', 'accept', 'visual', '--note', 'looked');

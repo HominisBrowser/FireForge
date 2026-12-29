@@ -6,72 +6,33 @@
 //
 // `--loud` (used by prepack) additionally prints a prominent stderr banner
 // when the tree is dirty. FIREFORGE_PACK_STRICT=1 turns that banner into a
-// refusal for consumers that want the hard gate. Plain builds stay quiet
-// and never fail on git problems, because a git-less staging directory must
-// still build.
-import { Buffer } from 'node:buffer';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+// refusal for consumers that want the hard gate, and refuses a tree whose
+// state cannot be read. Plain builds stay quiet and never fail on git
+// problems, because a git-less staging directory must still build.
+import { existsSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 const rootUrl = new URL('../', import.meta.url);
-const distUrl = new URL('./dist/', rootUrl);
-
-function git(args) {
-  return execFileSync('git', args, {
-    cwd: rootUrl,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    // `git diff HEAD` over a large uncommitted wave exceeds the 1 MB
-    // default and would silently null out the whole identity (ENOBUFS).
-    maxBuffer: 512 * 1024 * 1024,
-  });
-}
-
+// Compiled just before, so a checkout and a package name the same content the same way.
+const { checkoutIdentity } = await import(new URL('./dist/src/cli/version.js', rootUrl));
+const loud = process.argv.includes('--loud');
+const strict = loud && ['1', 'true'].includes(process.env.FIREFORGE_PACK_STRICT);
 const { version } = JSON.parse(await readFile(new URL('./package.json', rootUrl), 'utf8'));
 
-async function readGitIdentity() {
+let commit = null;
+let dirty = null;
+let dirtyHash = null;
+if (existsSync(new URL('./.git', rootUrl))) {
   try {
-    const commit = git(['rev-parse', 'HEAD']).trim();
-    const status = git(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
-    const dirty = status.length > 0;
-    // Distinguishes two dirty packs from the same HEAD: same uncommitted
-    // content -> same hash, different content -> different identity.
-    let dirtyHash = null;
-    if (dirty) {
-      // Binary patches include object bytes, and mode/link changes are part
-      // of the tracked diff. Ignored generated outputs never enter this set.
-      const hash = createHash('sha256')
-        .update(status)
-        .update(git(['diff', '--binary', '--full-index', 'HEAD']));
-      const untracked = git(['ls-files', '-z', '--others', '--exclude-standard'])
-        .split('\0')
-        .filter(Boolean)
-        .sort();
-      for (const path of untracked) {
-        const absolute = join(fileURLToPath(rootUrl), path);
-        const stat = await lstat(absolute);
-        hash.update(
-          JSON.stringify([path, stat.mode & 0o777, stat.isSymbolicLink() ? 'link' : 'file'])
-        );
-        const content = stat.isSymbolicLink()
-          ? Buffer.from(await readlink(absolute))
-          : await readFile(absolute);
-        hash.update(JSON.stringify(content.length)).update(content);
-      }
-      dirtyHash = hash.digest('hex').slice(0, 8);
-    }
-    return { commit, dirty, dirtyHash };
-  } catch {
-    // Not a git checkout (staging dir, tarball rebuild): identity fields
-    // stay null and --version falls back to the plain semver.
-    return { commit: null, dirty: null, dirtyHash: null };
+    const identity = await checkoutIdentity(fileURLToPath(rootUrl));
+    commit = identity.commit;
+    dirty = identity.dirtyHash !== undefined;
+    dirtyHash = identity.dirtyHash ?? null;
+  } catch (error) {
+    if (strict) throw error;
   }
 }
-
-const { commit, dirty, dirtyHash } = await readGitIdentity();
 const shortCommit = commit === null ? null : commit.slice(0, 12);
 const buildInfo = {
   schemaVersion: 1,
@@ -83,13 +44,13 @@ const buildInfo = {
   buildTime: new Date().toISOString(),
 };
 
-await mkdir(distUrl, { recursive: true });
-await writeFile(new URL('./build-info.json', distUrl), `${JSON.stringify(buildInfo, null, 2)}\n`);
+await writeFile(
+  new URL('./dist/build-info.json', rootUrl),
+  `${JSON.stringify(buildInfo, null, 2)}\n`
+);
 
-if (process.argv.includes('--loud') && dirty === true) {
+if (loud && dirty === true) {
   const identity = `${version}+g${shortCommit}.dirty`;
-  const strict =
-    process.env.FIREFORGE_PACK_STRICT === '1' || process.env.FIREFORGE_PACK_STRICT === 'true';
   const banner = [
     '='.repeat(72),
     `  Packing from a DIRTY working tree: this build is ${identity}`,

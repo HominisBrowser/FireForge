@@ -11,24 +11,26 @@
  * records no project, so one that served no removed workspace is only named unless `pruneOrphans`
  * is set.
  */
-import { join, relative, sep } from 'node:path';
+import { join, relative } from 'node:path';
 
 import { readFirefoxPin } from '../config/load.js';
+import type { FirefoxConfig } from '../config/schema/sections.js';
 import { listRefs } from '../git/refs.js';
 import { gitDir, listWorktrees, resolveRevision, stagedAgainst } from '../git/repo.js';
-import { flaggedFiles, status } from '../git/status.js';
+import { flaggedEntries, status } from '../git/status.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
-import { exists, realPath } from '../kernel/fs.js';
+import { exists, realPathIfExists } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
-import { listProcesses } from '../kernel/process/identity.js';
+import { firstFew } from '../kernel/text.js';
 import type { Project } from '../project/project.js';
-import { type FirefoxPin, pinKey } from './pin.js';
+import { pinKey } from './pin.js';
 import {
   describe,
   pendingJournals,
   type PoolWorkspace,
   readPool,
   removeWorkspace,
+  runningIn,
   type UnreadableWorkspace,
   withPoolLock,
 } from './pool.js';
@@ -82,12 +84,10 @@ interface PoolReading {
 /** What the checkouts of the project's repository build on. */
 interface Checkouts {
   /** The pin of every checkout whose `fireforge.json` says it, with the checkout. */
-  pins: { path: string; pin: FirefoxPin }[];
+  pins: { path: string; pin: FirefoxConfig }[];
   /** Checkouts whose pin could not be read. */
   unread: string[];
 }
-
-const real = (path: string): Promise<string> => realPath(path).catch(() => path);
 
 /**
  * The checkouts of the project's repository and the Firefox each builds on:
@@ -99,7 +99,7 @@ const real = (path: string): Promise<string> => realPath(path).catch(() => path)
  * file may have returned to a Firefox the command had left.
  */
 async function readCheckouts(project: Project, options: { reread: boolean }): Promise<Checkouts> {
-  const ownPath = await real(project.root);
+  const ownPath = await realPathIfExists(project.root);
   const ownPin = options.reread ? await readFirefoxPin(project.root) : project.config.firefox;
   const top = project.checkout.worktree;
   if (top === undefined) {
@@ -107,12 +107,12 @@ async function readCheckouts(project: Project, options: { reread: boolean }): Pr
       ? { pins: [], unread: [ownPath] }
       : { pins: [{ path: ownPath, pin: ownPin }], unread: [] };
   }
-  const here = await real(top);
+  const here = await realPathIfExists(top);
   const offset = relative(top, project.root);
   const checkouts: Checkouts = { pins: [], unread: [] };
   for (const entry of await listWorktrees(top)) {
     if (entry.bare || entry.prunable || !(await exists(entry.path))) continue;
-    const path = await real(entry.path);
+    const path = await realPathIfExists(entry.path);
     if (path === here) {
       if (ownPin === undefined) checkouts.unread.push(path);
       else checkouts.pins.push({ path, pin: ownPin });
@@ -140,8 +140,8 @@ async function servedThisRepository(
   if (workspace.repository !== undefined) return workspace.repository === repository ? 'yes' : 'no';
   if (workspace.lessee === undefined) return 'unknown';
   try {
-    const common = await real(await gitDir(workspace.lessee.root, { common: true }));
-    return common === (await real(repository)) ? 'yes' : 'no';
+    const common = await realPathIfExists(await gitDir(workspace.lessee.root, { common: true }));
+    return common === (await realPathIfExists(repository)) ? 'yes' : 'no';
   } catch {
     return 'unknown';
   }
@@ -229,18 +229,21 @@ async function hiddenWork(
   }
   const staged = await stagedAgainst(engineDir, commit);
   if (staged.length > 0) {
-    return `its engine has changes staged against the pristine commit (${named(staged)})`;
+    return `its engine has changes staged against the pristine commit (${firstFew(staged, NAMED_PATHS)})`;
   }
-  const flagged = await flaggedFiles(engineDir);
+  const flagged = (await flaggedEntries(engineDir)).map(({ path }) => path);
   if (flagged.length > 0) {
-    return `its engine holds files whose edits git was told not to report (skip-worktree or assume-unchanged: ${named(flagged)})`;
+    return `its engine holds files whose edits git was told not to report (skip-worktree or assume-unchanged: ${firstFew(flagged, NAMED_PATHS)})`;
   }
   if ((await resolveRevision(engineDir, 'refs/stash')) !== undefined) {
     return 'its engine holds a stash';
   }
   const [, ...linked] = await listWorktrees(engineDir);
   if (linked.length > 0) {
-    return `its engine's repository has another worktree (${named(linked.map(({ path }) => path))})`;
+    return `its engine's repository has another worktree (${firstFew(
+      linked.map(({ path }) => path),
+      NAMED_PATHS
+    )})`;
   }
   const given = new Map(
     (await listRefs(engineDir, 'refs/remotes/origin/')).map((entry) => [
@@ -252,15 +255,9 @@ async function hiddenWork(
     .filter((entry) => given.get(entry.ref.slice('refs/heads/'.length)) !== entry.oid)
     .map((entry) => entry.ref.slice('refs/heads/'.length));
   if (added.length > 0) {
-    return `its engine holds branches the pristine repository did not give it, or moved (${named(added)})`;
+    return `its engine holds branches the pristine repository did not give it, or moved (${firstFew(added, NAMED_PATHS)})`;
   }
   return undefined;
-}
-
-/** Up to {@link NAMED_PATHS} of `items`, comma-separated, with how many more there are. */
-function named(items: readonly string[]): string {
-  const first = items.slice(0, NAMED_PATHS).join(', ');
-  return items.length > NAMED_PATHS ? `${first} and ${items.length - NAMED_PATHS} more` : first;
 }
 
 /**
@@ -302,7 +299,7 @@ async function unsavedWork(
   if (unexplained.length === 0) return undefined;
   return {
     standing: 'edited',
-    reason: `its engine holds files changed outside FireForge (${named(unexplained)}); save them, then remove it with "fireforge workspace remove ${workspace.name}"`,
+    reason: `its engine holds files changed outside FireForge (${firstFew(unexplained, NAMED_PATHS)}); save them, then remove it with "fireforge workspace remove ${workspace.name}"`,
   };
 }
 
@@ -324,7 +321,6 @@ export async function oldWorkspaces(
   );
   if (others.length === 0) return [];
   const checkouts = await readCheckouts(project, { reread: false });
-  let processes: { pid: number; command: string }[] | undefined;
   const old: OldWorkspace[] = [];
   for (const workspace of others) {
     const served = await servedThisRepository(project, workspace);
@@ -342,11 +338,7 @@ export async function oldWorkspaces(
       });
       continue;
     }
-    processes ??= await listProcesses(['pid', 'command']);
-    const running = processes
-      .filter((row) => row.command.includes(workspace.dir + sep))
-      .map((row) => row.pid);
-    const standing = standingOf(workspace, checkouts, running);
+    const standing = standingOf(workspace, checkouts, await runningIn(workspace.dir));
     old.push({ workspace, renewable: standing.standing === 'renewable', ...standing });
   }
   return old;
@@ -417,18 +409,12 @@ async function judgeUnderLease(
       'it is another workspace than the one judged: it was replaced while the renewal ran'
     );
   }
-  if (current.pin === pinKey(project.config.firefox)) {
-    return other("it holds the project's Firefox");
-  }
   if ((await servedThisRepository(project, current)) !== 'yes') {
     return other(
       "it is no longer recorded as this repository's: another project used it while the renewal ran"
     );
   }
-  const processes = await listProcesses(['pid', 'command']);
-  const running = processes
-    .filter((row) => row.command.includes(current.dir + sep))
-    .map((row) => row.pid);
+  const running = await runningIn(current.dir);
   // The renewal's own lease is the one holder this reading sees.
   const standing = standingOf(
     { ...current, holders: [], unidentified: 0 },

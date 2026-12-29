@@ -19,12 +19,13 @@ import { readTextIfExists, resolveContained } from '../kernel/fs.js';
 import { transaction } from '../kernel/journal.js';
 import type { Project, SourceProject, TrackedFiles } from '../project/project.js';
 import { engineJournal } from '../queue/baseline.js';
-import { changeSource, override, readSourceFile, writeSourceFile } from '../source/edit.js';
+import { changeSource, override, readSourceFiles, writeSourceFile } from '../source/edit.js';
 import { pinnedPristine } from './pristine.js';
 
 function sourceFiles(project: SourceProject, pristine: Pristine): TrackedFiles {
   return {
-    read: async (path) => (await readSourceFile(project, pristine, path))?.toString('utf8'),
+    read: async (path) =>
+      (await readSourceFiles(project, pristine, [path])).get(path)?.toString('utf8'),
     change: (change, body) => changeSource(project, change, body),
     async write(tx, path, content) {
       const write = (): Promise<void> =>
@@ -46,7 +47,6 @@ function sourceFiles(project: SourceProject, pristine: Pristine): TrackedFiles {
 /**
  * The reader and writer for the engine files the project tracks.
  *
- * @param project - The project
  * @throws `pristine-missing` in source mode before `download`
  */
 export async function trackedFiles(project: Project): Promise<TrackedFiles> {

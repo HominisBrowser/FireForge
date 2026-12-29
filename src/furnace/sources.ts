@@ -110,8 +110,6 @@ async function includers(
  * files deploy: the custom components, the overrides, and the shared
  * fragments.
  *
- * @param project - The project
- * @param config - Its component configuration
  */
 export function componentSources(
   project: FurnaceProject,

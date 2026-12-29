@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { appendFile, chmod, cp, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -8,17 +8,6 @@ import { gitProgram } from '../git/run.js';
 import { type FileTree, makeTemplateDir, writeTree } from './temp.js';
 
 const execFileAsync = promisify(execFile);
-
-/**
- * Whether the git on PATH is 2.44 or later, the first to pass the ancestor
- * label to a merge driver. First-touch merges need it; an older git gets the
- * documented add/add conflict instead.
- */
-export const GIT_PASSES_ANCESTOR_LABEL: boolean = (() => {
-  const version = /(\d+)\.(\d+)/.exec(execFileSync('git', ['--version'], { encoding: 'utf8' }));
-  const [major, minor] = [Number(version?.[1] ?? 0), Number(version?.[2] ?? 0)];
-  return major > 2 || (major === 2 && minor >= 44);
-})();
 
 /**
  * Runs git in a repository and returns its stdout. A non-zero exit rejects.
@@ -160,3 +149,21 @@ export async function damageObject(cwd: string, revision: string): Promise<() =>
   await writeFile(file, 'damaged');
   return () => writeFile(file, content);
 }
+
+/** The commit a repository stands at, and its tree. */
+export const headOf = async (cwd: string): Promise<{ commit: string; tree: string }> => ({
+  commit: (await git(cwd, ['rev-parse', 'HEAD'])).trim(),
+  tree: (await git(cwd, ['rev-parse', 'HEAD^{tree}'])).trim(),
+});
+
+/** A diff that changes the one line of a file. */
+export const lineDiff = (path: string, before: string, after: string): string =>
+  [
+    `diff --git a/${path} b/${path}`,
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    '@@ -1 +1 @@',
+    `-${before}`,
+    `+${after}`,
+    '',
+  ].join('\n');

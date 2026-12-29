@@ -12,6 +12,7 @@ import { hostPaths } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli, startCli } from '../testing/cli.js';
 import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog } from '../testing/firefox.js';
+import { verdict } from '../testing/gate.js';
 import {
   DIRECT_ENGINE_FILES,
   directScript,
@@ -74,10 +75,10 @@ describe.skipIf(process.platform !== 'darwin')('fireforge test from a copy', () 
     expect(run.stderr).toContain(
       'The tests run from a copy of the build; workspace "w1" is free again.'
     );
-    const verdict = run.stdout.trimEnd().split('\n').at(-1) ?? '';
-    expect(verdict).toMatch(/^FIREFORGE-VERDICT: PASS .*\bcopy=yes\b/);
-    expect(verdict).toContain('foreign-files=1');
-    const log = /\blog=(\S+)/.exec(verdict)?.[1] ?? '';
+    const line = verdict(run);
+    expect(line).toMatch(/^FIREFORGE-VERDICT: PASS .*\bcopy=yes\b/);
+    expect(line).toContain('foreign-files=1');
+    const log = /\blog=(\S+)/.exec(line)?.[1] ?? '';
     expect(log).toContain(join(project.root, '.fireforge/test-runs'));
     expect(await readFile(log, 'utf8')).toContain(`TEST_START: ${X}`);
     expect((await readMachLog(engine)).map((call) => call.args[0])).not.toContain('xpcshell-test');

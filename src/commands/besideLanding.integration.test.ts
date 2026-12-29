@@ -39,8 +39,8 @@ async function invoke(
     script,
     `import { writeFileSync } from 'node:fs';
 import { getPriority } from 'node:os';
-const { FIREFORGE_LOWERED: lowered } = process.env;
-writeFileSync(${JSON.stringify(started())}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), lowered, nice: getPriority() }));
+const { FIREFORGE_LOWERED: lowered, FIREFORGE_HOME: home } = process.env;
+writeFileSync(${JSON.stringify(started())}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), lowered, home, nice: getPriority() }));
 process.exit(7);
 `
   );
@@ -81,7 +81,11 @@ describe('runBesideLanding', () => {
     await yielding(true);
     const { code, saw } = await besideLanding(() => invoke(root, ['lint', '--json', 'browser']));
     expect(code).toBe(7);
-    expect(saw).toMatchObject({ argv: ['lint', '--json', 'browser'], lowered: '1' });
+    expect(saw).toMatchObject({
+      argv: ['lint', '--json', 'browser'],
+      lowered: '1',
+      home: home(),
+    });
     // Where the priority shows as a nice value. macOS keeps it apart from that one.
     if (process.platform === 'linux') expect(saw?.['nice']).toBeGreaterThan(getPriority());
   });

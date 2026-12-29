@@ -611,7 +611,9 @@ describe('server-startup failures', () => {
     rawOf(OPEN, ...files.flatMap((file) => [started(file), red(file), ended(file)]), CLOSE);
 
   it('reads a server that never came up as infrastructure, not no-tests', () => {
-    for (const raw of [undefined, rawOf(OPEN, CLOSE)]) {
+    // What the harness records under its own name is no test that ran.
+    const own = rawOf(OPEN, ended('automation.py', 'ERROR', 'PASS'), CLOSE);
+    for (const raw of [undefined, rawOf(OPEN, CLOSE), own]) {
       expect(judged(SERVER_STARTUP, [A], raw, { exitCode: 1 })).toMatchObject({
         kind: 'crash',
         signature: {
@@ -641,14 +643,16 @@ describe('server-startup failures', () => {
 
   it('keeps the red of a file from before the server of a later manifest failed', () => {
     // The harness exits at once: it neither ends its suite nor prints a summary.
-    const output = [` 0:02.43 TEST_START: ${A}`, ' 0:05.48 FAIL boom', SERVER_TIMEOUT].join('\n');
     const raw = rawOf(OPEN, started(A), red(A), ended(A));
-    expect(judged(output, [A, C], raw, { exitCode: 1 })).toMatchObject({
-      kind: 'test-failures',
-      unexpected: 1,
-      signature: { verdictReason: 'server-startup' },
-      incomplete: { firstUnstarted: C },
-    });
+    for (const boom of [' 0:05.48 FAIL boom', FAILURE]) {
+      const output = [` 0:02.43 TEST_START: ${A}`, boom, SERVER_TIMEOUT].join('\n');
+      expect(judged(output, [A, C], raw, { exitCode: 1 })).toMatchObject({
+        kind: 'test-failures',
+        unexpected: 1,
+        signature: { verdictReason: 'server-startup' },
+        incomplete: { firstUnstarted: C },
+      });
+    }
   });
 
   it('reads an ssltunnel refusal inside a test that timed out as server-startup', () => {

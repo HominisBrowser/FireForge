@@ -9,9 +9,11 @@ import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
+import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing/engine.js';
 import { HOST_PYTHON, readMachLog, scriptMach } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { runBrowser } from './run.js';
 import type { Workspace } from './workspace.js';
 
@@ -113,6 +115,14 @@ describe('runBrowser', () => {
       '800,600',
       'https://example.org/',
     ]);
+    // The value of an option is no page.
+    await runBrowser(workspace, { screenshot: shot, args: ['--window-size', '800,600'] });
+    expect((await lastRun(workspace)).slice(4)).toEqual([
+      `--screenshot=${shot}`,
+      'about:blank',
+      '--window-size',
+      '800,600',
+    ]);
   });
 
   it('fails when the browser ends without writing the screenshot, and never takes an earlier file for it', async () => {
@@ -197,6 +207,17 @@ describe.skipIf(process.platform === 'win32')('a smoke start', () => {
     await expect(
       runBrowser(workspace, { smokeExit: 20, headless: true, consoleAllow: ['('] })
     ).rejects.toMatchObject({ code: 'invalid-argument' });
+  });
+
+  it('is no failed launch when an interrupt ended it', async () => {
+    const workspace = await builtWorkspace();
+    await scriptMach(workspace.engineDir, 'run', { stdout: [LAUNCH], sleep: 60 });
+    const smoke = expect(
+      runBrowser(workspace, { smokeExit: 50, headless: true })
+    ).rejects.toMatchObject({ code: 'interrupted' });
+    await waitUntil(async () => (await lastRun(workspace)).length > 0, 'the browser start');
+    await runShutdown('SIGTERM').finally(resetShutdown);
+    await smoke;
   });
 
   it('exits 13 when the browser leaves early, crashed or silent', async () => {

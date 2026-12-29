@@ -16,17 +16,15 @@
  * other.
  */
 import { readHostConfig, readHostLocks } from '../engine/hostLocks.js';
-import { listWorkspaces } from '../engine/pool.js';
 import { CancelledError, ExitCode, FireForgeError } from '../kernel/errors.js';
 import { COMMAND_WAIT_MS, type LockHolder, PROGRESS_EVERY_MS } from '../kernel/lock.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import type { HostPaths, Project } from '../project/project.js';
-import { listTestCopies } from '../test/testCopy.js';
 import { describeGate, hasActiveFullGate, landingGates } from './gateTurn.js';
-import { type LoadSample, sampleLoad } from './hostLoad.js';
-import { type OtherRun, renderOther } from './load.js';
+import { loadReader, type LoadSample } from './hostLoad.js';
+import { type OtherRun, renderOther, workspaceRuns } from './load.js';
 import { VERIFIED_REF } from './record.js';
 
 /** Default polling interval while waiting on host backpressure. */
@@ -49,8 +47,6 @@ export interface HostBackpressureOptions {
   pollMs?: number | undefined;
   /** Load sampler override for tests. */
   load?: () => LoadSample | undefined;
-  /** Active-gate check override for tests. */
-  activeGate?: () => Promise<boolean>;
   /** How often a wait for a gate says again where that gate is, for tests. */
   repeatMs?: number | undefined;
 }
@@ -99,8 +95,7 @@ export async function waitForHostCapacity(
   if (!yieldToGate && maxLoadFactor === undefined) return;
   const waitMs = options.waitMs ?? COMMAND_WAIT_MS;
   const pollMs = Math.max(10, options.pollMs ?? DEFAULT_POLL_MS);
-  const sample = options.load ?? sampleLoad;
-  const checkGate = options.activeGate ?? (() => hasActiveFullGate(project, [VERIFIED_REF]));
+  const sample = options.load ?? loadReader.sample;
   const started = Date.now();
   const gateDeadline = started + waitMs;
   let loadWaitStarted: number | undefined;
@@ -109,7 +104,7 @@ export async function waitForHostCapacity(
   const say = repeating(options.repeatMs);
 
   while (!isShuttingDown()) {
-    const gateActive = yieldToGate && (await checkGate());
+    const gateActive = yieldToGate && (await hasActiveFullGate(project, [VERIFIED_REF]));
     if (gateActive) {
       loadWaitStarted = undefined;
       loggedGate = true;
@@ -142,7 +137,7 @@ export async function waitForHostCapacity(
         warn(
           `Host backpressure: load average ${current.load.toFixed(1)} stayed above ${maxLoadFactor}x ${current.cpus} CPUs after ${Math.round((Date.now() - loadWaitStarted) / 1000)}s; proceeding with ${options.label}.`
         );
-        break;
+        return;
       }
       await sleep(Math.min(pollMs, loadRemaining));
       continue;
@@ -185,11 +180,10 @@ async function quietLandings(project: Project): Promise<LockHolder[]> {
  */
 export async function waitForQuietLanes(
   project: Project,
-  options: Pick<HostBackpressureOptions, 'waitMs' | 'label' | 'pollMs'>
+  options: Pick<HostBackpressureOptions, 'waitMs' | 'label'>
 ): Promise<void> {
   if (!(await readHostConfig(project.host)).yieldToGate) return;
   const waitMs = options.waitMs ?? COMMAND_WAIT_MS;
-  const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const started = Date.now();
   const say = repeating();
   for (;;) {
@@ -204,7 +198,7 @@ export async function waitForQuietLanes(
     );
     const remaining = started + waitMs - Date.now();
     if (remaining <= 0) throw waitedOut('the quiet lanes of a landing gate', options.label);
-    await sleep(Math.min(pollMs, remaining));
+    await sleep(Math.min(DEFAULT_POLL_MS, remaining));
   }
 }
 
@@ -218,20 +212,7 @@ export async function runningTests(
   host: HostPaths,
   own: number = process.pid
 ): Promise<OtherRun[]> {
-  const found = new Map<number, OtherRun>();
-  for (const workspace of [...(await listWorkspaces(host)), ...(await listTestCopies(host))]) {
-    for (const { pid, info: lease } of workspace.holders) {
-      if (pid === own || lease['command'] !== 'test' || found.has(pid)) continue;
-      const checkout = lease['checkout'];
-      found.set(pid, {
-        pid,
-        command: 'test',
-        workspace: workspace.name,
-        ...(checkout === undefined ? {} : { checkout }),
-      });
-    }
-  }
-  return [...found.values()];
+  return [...(await workspaceRuns(host, own)).values()].filter(({ command }) => command === 'test');
 }
 
 /** Options of {@link waitForRunningTests}. */
@@ -240,8 +221,6 @@ export interface RunningTestsOptions {
   waitMs?: number | undefined;
   /** Poll interval override for tests. */
   pollMs?: number | undefined;
-  /** Running-tests check override for tests. */
-  tests?: () => Promise<OtherRun[]>;
 }
 
 /**
@@ -261,15 +240,13 @@ export async function waitForRunningTests(
   options: RunningTestsOptions = {}
 ): Promise<void> {
   if (!(await readHostConfig(project.host)).yieldToGate) return;
-  // A pool that cannot be read holds nothing up: the lease that follows reports it.
-  const running = (): Promise<OtherRun[]> =>
-    (options.tests ?? (() => runningTests(project.host)))().catch(() => []);
   const cap = Math.min(options.waitMs ?? MAX_TESTS_WAIT_MS, MAX_TESTS_WAIT_MS);
   const pollMs = Math.max(10, options.pollMs ?? DEFAULT_POLL_MS);
   const started = Date.now();
   let announced = false;
   for (;;) {
-    const tests = await running();
+    // A pool that cannot be read holds nothing up: the lease that follows reports it.
+    const tests = await runningTests(project.host).catch(() => []);
     const waited = Date.now() - started;
     if (isShuttingDown()) {
       throw new CancelledError('Interrupted while waiting for running tests to finish.');

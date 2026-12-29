@@ -149,6 +149,23 @@ describe('parseRawTestLog', () => {
     ]);
   });
 
+  it('puts an error thrown before any task was announced on no file that ended, nor on an earlier run of its own', () => {
+    const head = (message: string, level = 'INFO'): string =>
+      line({ action: 'log', source: 'xpcshell/head.js', level, message });
+    const start = line({ action: 'test_start', test: 'u/test_a.js' });
+    const thrown = head('Unexpected exception Error: no such module at /e/test.js:1', 'ERROR');
+    const passed = [
+      start,
+      head('u/test_a.js | Starting test_a'),
+      line({ action: 'test_end', test: 'u/test_a.js', status: 'PASS' }),
+    ];
+    for (const next of [line({ action: 'test_start', test: 'u/test_b.js' }), start]) {
+      const { results, openFailures } = parseRawTestLog([...passed, next, thrown].join('\n'));
+      expect(results).toMatchObject([{ unexpected: false, failures: [] }]);
+      expect([...openFailures.values()]).toEqual([[]]);
+    }
+  });
+
   it("keeps an xpcshell red's assertion text beside its task label, and a mochitest's message whole", () => {
     const parsed = parseRawTestLog(
       [

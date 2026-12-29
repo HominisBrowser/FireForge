@@ -25,7 +25,13 @@ import {
 } from '../kernel/json.js';
 import { editJsonText } from '../kernel/json-edit.js';
 import { withLock } from '../kernel/lock.js';
-import { describeKeys, type Schema, schemaAt, type SchemaIssue } from '../kernel/schema.js';
+import {
+  describeIssue,
+  describeKeys,
+  type Schema,
+  schemaAt,
+  type SchemaIssue,
+} from '../kernel/schema.js';
 import { nearest } from '../kernel/text.js';
 import { CONFIG_FILE, readConfigDocument, withControlsDir } from './load.js';
 import { configSchema } from './schema/index.js';
@@ -147,7 +153,7 @@ function issueLines(prefix: string, issues: readonly SchemaIssue[]): string {
           : issue.path.startsWith('[') || prefix === ''
             ? `${prefix}${issue.path}`
             : `${prefix}.${issue.path}`;
-      return `"${path}" ${issue.message}`;
+      return describeIssue({ ...issue, path });
     })
     .join('\n  ');
 }
@@ -186,7 +192,7 @@ export function coerceConfigValue(key: string, text: string): JsonValue {
   throw invalidValue(key, issues);
 }
 
-/** A copy of `document` with `value` at the key path, creating missing objects on the way. */
+/** A copy of `document` with `value` at the key path, creating missing objects and lists on the way. */
 function withValue(
   document: JsonObject,
   key: string,
@@ -197,17 +203,19 @@ function withValue(
   let parent: JsonValue = next;
   for (const [index, segment] of segments.entries()) {
     const last = index === segments.length - 1;
+    const container = (): JsonValue =>
+      schemaAt(configSchema, segments.slice(0, index + 1))?.structure.item === undefined ? {} : [];
     if (Array.isArray(parent)) {
       const position = /^\d+$/.test(segment) ? Number(segment) : Number.NaN;
       if (!(position <= parent.length)) {
         throw unknownKey(key, `names index ${segment} of a list of ${parent.length}`);
       }
       if (last) parent[position] = value;
-      else parent = parent[position] ??= {};
+      else parent = parent[position] ??= container();
     } else if (isRecord(parent)) {
       const object: JsonObject = parent;
       if (last) object[segment] = value;
-      else parent = object[segment] ??= {};
+      else parent = object[segment] ??= container();
     } else {
       throw unknownKey(key, 'reaches inside a value that is not an object or a list');
     }
@@ -286,10 +294,10 @@ export async function setConfigValues(
     const current = await readConfigDocument(projectRoot);
     let next = current.document;
     for (const [key, value] of Object.entries(values)) {
-      if (key === 'mode' && value !== (next['mode'] ?? modeKey.fallback?.value)) {
-        throw modeSwitch(value);
-      }
-      next = withValue(next, key, segmentsOf(key), value);
+      const segments = segmentsOf(key);
+      const isMode = segments.length === 1 && segments[0] === 'mode';
+      if (isMode && value !== (next['mode'] ?? modeKey.fallback?.value)) throw modeSwitch(value);
+      next = withValue(next, key, segments, value);
     }
     const result = configSchema.validate(await withControlsDir(projectRoot, next));
     if (!result.ok) throw invalidValue('', result.issues);

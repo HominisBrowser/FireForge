@@ -14,27 +14,31 @@ import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock } from '../kernel/lock.js';
 import { cliJson as json, type CliResult, startCli } from '../testing/cli.js';
-import { makeSourceProject, seedPristine } from '../testing/engine.js';
 import { type MachScript, readMachLog } from '../testing/firefox.js';
-import { entries, type Entry, entry, head, useGateHost } from '../testing/gate.js';
-import { commitAll, git } from '../testing/git.js';
 import {
-  harnessScript,
-  scratchMutation,
-  TEST_ENGINE_FILES,
-  TEST_PATHS,
-} from '../testing/harness.js';
+  entries,
+  type Entry,
+  entry,
+  guard,
+  head,
+  JUDGE,
+  refAt,
+  tests as engineTests,
+  useGateHost,
+  verdict,
+} from '../testing/gate.js';
+import { commitAll, git } from '../testing/git.js';
+import { harnessScript, scratchMutation, TEST_PATHS } from '../testing/harness.js';
 import { paintPng } from '../testing/png.js';
 import type { StartedProcess } from '../testing/script.js';
 import { writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 
-const { dir, host, cli } = useGateHost();
+const { dir, host, cli, ...made } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const LANE_A = { id: 'a', files: [A] };
 const LANE_B = { id: 'b', files: [B] };
-const SCRIPT = '.mach-state/script-mochitest.json';
 /** The header the check asks of a file the project adds. */
 const HEADER = '/* SPDX-License-Identifier: EUPL-1.2 */\n';
 
@@ -94,10 +98,7 @@ async function calls(): Promise<Call[]> {
 }
 
 /** The test files a workspace's harness was started for, in order. */
-const tests = async (name: string): Promise<string[]> =>
-  (await readMachLog(engineOf(name))).flatMap((call) =>
-    (call.args[0] === 'mochitest' ? [A, B] : []).filter((file) => call.args.includes(file))
-  );
+const tests = (name: string): Promise<string[]> => engineTests(engineOf(name));
 
 /** Waits until the harness was started for each of `files` once more than `before` says. */
 const atWork = (files: readonly string[], before = 0): Promise<void> =>
@@ -110,20 +111,11 @@ const atWork = (files: readonly string[], before = 0): Promise<void> =>
   );
 
 /** A committed source-mode project with the scripted harness, built in `w1` and `w2`. */
-async function sourceProject(
+const sourceProject = (
   gate: Record<string, unknown>,
   script: MachScript = harness(),
   more: { files?: Record<string, string | Uint8Array>; config?: Record<string, unknown> } = {}
-): Promise<{ root: string }> {
-  await seedPristine(host(), { ...TEST_ENGINE_FILES, [SCRIPT]: JSON.stringify(script) });
-  const project = await makeSourceProject(dir(), {
-    files: more.files ?? {},
-    config: { test: { mochitestPorts: 'auto' }, gate, ...more.config },
-  });
-  expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
-  expect((await cli(project, 'workspace', 'add', 'w2', '--build')).exitCode).toBe(ExitCode.SUCCESS);
-  return project;
-}
+): Promise<{ root: string }> => made.sourceProject(gate, 2, { script, ...more });
 
 /** Sets keys of the `gate` section in the working tree. */
 async function setGate(project: { root: string }, keys: Record<string, unknown>): Promise<void> {
@@ -678,13 +670,13 @@ describe('fireforge gate and lanes in several workspaces', () => {
         'the red file to run by itself'
       );
       expect(await recorded(project, commit)).not.toContain('lane:both');
-      await release(B);
     } finally {
+      await release(B);
       done = await running;
     }
     expect(done.exitCode).toBe(ExitCode.SUCCESS);
     expect(done.stdout).toContain(`flaky: ${B} (red once`);
-    expect(done.stdout.trimEnd().split('\n').at(-1)).toBe(
+    expect(verdict(done)).toBe(
       `FIREFORGE-VERDICT: PASS result=verified commit=${commit} flaky=${B}`
     );
     const result = JSON.parse(
@@ -694,7 +686,7 @@ describe('fireforge gate and lanes in several workspaces', () => {
       status: 'pass',
       flaky: [B],
     });
-    expect((await git(project.root, ['rev-parse', 'refs/fireforge/verified'])).trim()).toBe(commit);
+    expect(await refAt(project)).toBe(commit);
   });
 
   it('takes a pass made in the spare workspace when it is resumed', async () => {
@@ -703,10 +695,7 @@ describe('fireforge gate and lanes in several workspaces', () => {
       validate: { command: ['node', 'tools/judge.mjs', '.fireforge/flaky-a'] },
     };
     const project = await sourceProject({ laneWorkers: 2, lanes: [flaky, LANE_B] }, harness(), {
-      files: {
-        'tools/judge.mjs':
-          'import { existsSync } from "node:fs";\nprocess.exit(existsSync(process.argv[2]) ? 1 : 0);\n',
-      },
+      files: JUDGE,
     });
     await writeTree(project.root, { '.fireforge/flaky-a': '' });
     const red = await cli(project, 'gate', '--json');
@@ -729,12 +718,6 @@ describe('fireforge gate and lanes in several workspaces', () => {
 });
 
 describe('fireforge gate, lanes in several workspaces and what follows them', () => {
-  const guard = (id: string, test: string, assertion: string): Record<string, unknown> => ({
-    id,
-    diff: `tools/${id}.diff`,
-    test,
-    assertions: [assertion],
-  });
   const ONE = guard('one', A, 'one holds');
   const TWO = guard('two', B, 'two holds');
 
@@ -821,9 +804,7 @@ describe('fireforge gate, lanes in several workspaces and what follows them', ()
     // Lane a ran in the gate's own workspace and lane b in the spare: each control runs where its lane ran.
     expect(entry(full, 'control:one')).toMatchObject({ control: 'caught', baseline: 'lane:a' });
     expect(entry(full, 'control:two')).toMatchObject({ control: 'caught', baseline: 'lane:b' });
-    expect(full.stderr).toContain(
-      '2 control(s) take the result of a lane of this gate as their baseline'
-    );
+    expect(full.stderr).toContain('2 control(s) take the result of a lane as their baseline');
     // In each workspace: the lane, then the mutated run of its control, and no unmutated run between.
     expect(await tests('w1')).toEqual([A, A]);
     expect(await tests('w2')).toEqual([B, B]);

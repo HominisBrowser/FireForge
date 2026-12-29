@@ -16,30 +16,20 @@ import { listWorkspaces } from '../engine/pool.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { cliJson as json, type CliResult } from '../testing/cli.js';
-import { makeSourceProject, seedPristine } from '../testing/engine.js';
 import type { MachScript } from '../testing/firefox.js';
 import { type Entry, entry, useGateHost } from '../testing/gate.js';
-import { TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
+import { TEST_PATHS } from '../testing/harness.js';
 
-const { dir, host, cli } = useGateHost();
+const { host, cli, ...made } = useGateHost();
 
 const { browserDir: FORK, browserA: A, browserB: B } = TEST_PATHS;
-const SCRIPT = '.mach-state/script-mochitest.json';
 
 /** A committed source-mode project with the scripted harness, built in its one workspace. */
-async function sourceProject(
+const sourceProject = (
   gate: Record<string, unknown>,
   script: MachScript,
   files: Record<string, string> = {}
-): Promise<{ root: string }> {
-  await seedPristine(host(), { ...TEST_ENGINE_FILES, [SCRIPT]: JSON.stringify(script) });
-  const project = await makeSourceProject(dir(), {
-    files,
-    config: { test: { mochitestPorts: 'auto' }, gate },
-  });
-  expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
-  return project;
-}
+): Promise<{ root: string }> => made.sourceProject(gate, 1, { script, files });
 
 const laneDir = (project: { root: string }, ran: CliResult, lane: string): string =>
   join(project.root, '.fireforge', 'gate', String(json(ran)['commit']), lane);

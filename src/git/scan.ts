@@ -15,7 +15,7 @@ import { constants } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { packageRoot } from '../cli/version.js';
-import { toError } from '../kernel/errors.js';
+import { FireForgeError, toError } from '../kernel/errors.js';
 import { ensureDir, exists, move, readText, remove, tempPathFor } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { hostRoot } from '../kernel/home.js';
@@ -43,15 +43,18 @@ export const scannerCache: { directory: () => string } = {
 export type Scanner = { program: string } | { reason: string };
 
 /**
- * The system's C compiler. Apple's `/usr/bin/cc` is a stand-in that opens an
- * installer window when no developer tools are there, so they are asked for
- * first.
+ * The system's C compiler. Those in `/usr/bin` are Apple's stand-ins, which
+ * open an installer window when no developer tools are there, so the tools are
+ * asked for first.
  */
 async function findCompiler(): Promise<string | undefined> {
-  const compiler = (await findExecutable('cc')) ?? (await findExecutable('clang'));
-  if (compiler === undefined || dirname(compiler) !== '/usr/bin') return compiler;
-  const tools = await run('/usr/bin/xcode-select', ['-p']);
-  return tools.exitCode === 0 ? compiler : undefined;
+  for (const name of ['cc', 'clang']) {
+    const compiler = await findExecutable(name);
+    if (compiler === undefined) continue;
+    if (dirname(compiler) !== '/usr/bin') return compiler;
+    if ((await run('/usr/bin/xcode-select', ['-p'])).exitCode === 0) return compiler;
+  }
+  return undefined;
 }
 
 /**
@@ -157,6 +160,8 @@ export async function scanWorktree(
     verbose(`The engine scanner could not say what changed in ${root}: ${stderr.trim()}`);
     if (SOUND_EXITS.has(exitCode)) return undefined;
   } catch (error: unknown) {
+    // The command is ending; that says nothing against the program.
+    if (error instanceof FireForgeError && error.code === 'interrupted') throw error;
     verbose(`The engine scanner did not run: ${toError(error).message}`);
   }
   // A damaged program: the next command compiles it again.

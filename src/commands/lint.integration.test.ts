@@ -108,6 +108,9 @@ describe('fireforge lint', () => {
     const missed = await cli(project.root, 'lint', 'src/', 'src/browser/gone.mjs');
     expect(missed.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(missed.stderr).toContain('No owned change is at browser/gone.mjs');
+    // An engine path named like the source root is not the source root.
+    const same = await cli(project.root, 'lint', 'src/src');
+    expect(same.stderr).toContain('No owned change is at src');
   });
 });
 

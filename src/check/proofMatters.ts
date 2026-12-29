@@ -11,18 +11,19 @@
 import { posix as posixPath } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
+import { engineDirectory } from '../furnace/config.js';
 import { isRecord, parseJson } from '../kernel/json.js';
 import { mozBuildEntryChanges } from '../mozbuild/mozbuild.js';
 import {
   asText,
   blobsAt,
   type CausedChange,
-  componentsDir,
   type Context,
   type Inputs,
   inRepository,
   under,
 } from './proofContext.js';
+import { componentsDir, DEPLOYS_TO } from './proofMapping.js';
 
 type Trees = { proof: string; head: string };
 
@@ -118,8 +119,8 @@ async function mozBuildMatters(
   const directory = posixPath.dirname(path);
   return changes.some((entry) => {
     if (PATTERN.test(entry.value) || /^[!/]/.test(entry.value)) return true;
-    const target = posixPath.normalize(posixPath.join(directory, entry.value));
-    if (target === '..' || target.startsWith('../')) return true;
+    if (/^\.\.(?:\/|$)/.test(posixPath.normalize(entry.value))) return true;
+    const target = posixPath.join(directory, entry.value);
     if (!entry.manifest) return inputs.files.get(target) === 'patched';
     const holder = posixPath.dirname(target);
     return inputs.places.some(
@@ -132,29 +133,22 @@ async function mozBuildMatters(
  * The keys of `furnace.json` that no deployment reads: they steer validation,
  * the token checks, how a component is named when it is created and the
  * typing files written into the checkout, not what is written into the
- * engine. `componentPrefix` and `tokenHostDocuments` are not in the schema,
- * and stay here because a stored proof may rest on a commit that sets them.
+ * engine.
  */
 const UNDEPLOYED: ReadonlySet<string> = new Set([
-  'componentPrefix',
   'minComponents',
   'optInChecks',
   'platformPrefixes',
   'runtimeVariables',
+  'stock',
   'tokenAllowlist',
   'tokenFile',
-  'tokenHostDocuments',
   'tokenPrefix',
+  'tokenSiblingSheets',
   'typecheckJsconfig',
   'typecheckTagMap',
   'validationExceptions',
 ]);
-
-/** Where a component entry deploys: `targetPath` of a custom one, `basePath` of an override. */
-const DEPLOYS_TO: Readonly<Record<string, string>> = {
-  custom: 'targetPath',
-  overrides: 'basePath',
-};
 
 /** Two `furnace.json` documents read as objects, and what differs between them. */
 interface FurnaceChange {
@@ -205,7 +199,7 @@ function deploysTo(change: FurnaceChange, component: string): string[] | undefin
     if (entry === undefined) continue;
     const place = isRecord(entry) ? entry[key] : undefined;
     if (typeof place !== 'string') return undefined;
-    places.push(posixPath.normalize(place).replace(/\/+$/, ''));
+    places.push(engineDirectory(place));
   }
   return places;
 }

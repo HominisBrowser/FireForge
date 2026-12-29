@@ -5,13 +5,32 @@ import { basename, join } from 'node:path';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { listDir, pathInfo, readTextIfExists, resolveContained } from '../kernel/fs.js';
 import { isRecord, type JsonObject, parseJson } from '../kernel/json.js';
-import type { SchemaIssue } from '../kernel/schema.js';
+import { describeIssue, type SchemaIssue } from '../kernel/schema.js';
 import { controlSchema } from './schema/gate.js';
 import { configSchema, type FireForgeConfig } from './schema/index.js';
 import { type FirefoxConfig, firefoxSection, projectPath } from './schema/sections.js';
 
 /** The configuration file's name at the project root. */
 export const CONFIG_FILE = 'fireforge.json';
+
+function parseObject(text: string, path: string, hint?: string): JsonObject {
+  let document;
+  try {
+    document = parseJson(text, { source: path });
+  } catch (error: unknown) {
+    throw new FireForgeError('config-invalid', toError(error).message, {
+      exitCode: ExitCode.CONFIG_ERROR,
+      cause: error,
+    });
+  }
+  if (!isRecord(document)) {
+    throw new FireForgeError('config-invalid', `${path} must hold a JSON object`, {
+      exitCode: ExitCode.CONFIG_ERROR,
+      ...(hint === undefined ? {} : { hint }),
+    });
+  }
+  return document;
+}
 
 /**
  * Reads `fireforge.json` as a JSON object without validating it, for editing.
@@ -31,22 +50,8 @@ export async function readConfigDocument(
       hint: 'Run "fireforge setup" to create a project.',
     });
   }
-  let document;
-  try {
-    document = parseJson(text, { source: path });
-  } catch (error: unknown) {
-    throw new FireForgeError('config-invalid', toError(error).message, {
-      exitCode: ExitCode.CONFIG_ERROR,
-      cause: error,
-    });
-  }
-  if (!isRecord(document)) {
-    throw new FireForgeError('config-invalid', `${path} must hold a JSON object`, {
-      exitCode: ExitCode.CONFIG_ERROR,
-      hint: 'Restore fireforge.json from version control.',
-    });
-  }
-  return { document, text };
+  const hint = 'Restore fireforge.json from version control.';
+  return { document: parseObject(text, path, hint), text };
 }
 
 /** How many sidecar files one refusal names before it counts the rest. */
@@ -56,10 +61,6 @@ const NAMED_SIDECARS = 5;
 const CONFIG_HINT =
   'Correct what is named, then run the command again. docs/configuration.md of FireForge describes every key; CHANGELOG.md names those an upgrade removed.';
 
-/** What is wrong at a key, in words. */
-const inWords = ({ path, message }: SchemaIssue): string =>
-  `${path === '' ? 'The document' : `"${path}"`} ${message}`;
-
 /**
  * One line per distinct problem of the sidecar files, with the files that
  * have it: a key an upgrade removed is wrong in every file that sets it.
@@ -67,7 +68,7 @@ const inWords = ({ path, message }: SchemaIssue): string =>
 function sidecarProblems(refused: ReadonlyMap<string, readonly SchemaIssue[]>): string[] {
   const files = new Map<string, string[]>();
   for (const [file, issues] of refused) {
-    for (const problem of new Set(issues.map(inWords))) {
+    for (const problem of new Set(issues.map(describeIssue))) {
       files.set(problem, [...(files.get(problem) ?? []), file]);
     }
   }
@@ -115,8 +116,7 @@ export async function withControlsDir(
   });
   const names = (await listDir(containedDir))
     .filter((entry) => entry.kind !== 'directory' && entry.name.endsWith('.json'))
-    .map((entry) => entry.name)
-    .sort();
+    .map((entry) => entry.name);
   if (names.length === 0) return document;
   const sidecars: JsonObject[] = [];
   const refused = new Map<string, SchemaIssue[]>();
@@ -135,20 +135,7 @@ export async function withControlsDir(
         exitCode: ExitCode.CONFIG_ERROR,
       });
     }
-    let parsed;
-    try {
-      parsed = parseJson(text, { source: filePath });
-    } catch (error: unknown) {
-      throw new FireForgeError('config-invalid', toError(error).message, {
-        exitCode: ExitCode.CONFIG_ERROR,
-        cause: error,
-      });
-    }
-    if (!isRecord(parsed)) {
-      throw new FireForgeError('config-invalid', `${filePath} must hold a JSON object`, {
-        exitCode: ExitCode.CONFIG_ERROR,
-      });
-    }
+    const parsed = parseObject(text, filePath);
     const candidate: JsonObject =
       parsed['id'] === undefined ? { id: basename(name, '.json'), ...parsed } : parsed;
     const checked = controlSchema.validate(candidate);
@@ -165,14 +152,14 @@ export async function withControlsDir(
     ...document,
     gate: {
       ...gate,
-      controls: [...(Array.isArray(inline) ? inline : []), ...sidecars],
+      controls: [...(inline ?? []), ...sidecars],
     },
   };
   if (refused.size > 0) {
     const own = configSchema.validate(merged);
     const lines = [
       ...sidecarProblems(refused),
-      ...(own.ok ? [] : own.issues.map((issue) => `${CONFIG_FILE}: ${inWords(issue)}`)),
+      ...(own.ok ? [] : own.issues.map((issue) => `${CONFIG_FILE}: ${describeIssue(issue)}`)),
     ];
     throw new FireForgeError(
       'config-invalid',

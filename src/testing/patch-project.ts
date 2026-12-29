@@ -22,7 +22,7 @@ import {
 import { MINIMAL_CONFIG } from './config.js';
 import { writeSyntheticFirefox } from './firefox.js';
 import { commitAll, git, initRepo } from './git.js';
-import { type FileTree, writeTree } from './temp.js';
+import { writeTree } from './temp.js';
 
 /** File edits by engine path: new content, or null to delete. */
 type FileChanges = Readonly<Record<string, string | Uint8Array | null>>;
@@ -32,8 +32,6 @@ export interface PatchFixture {
   readonly root: string;
   readonly engine: string;
   readonly patches: string;
-  /** The engine's baseline commit. */
-  readonly base: string;
   /** Loads the project as commands do. */
   project(): Promise<PatchProject>;
   /** Writes (or, for null, deletes) engine files. */
@@ -54,8 +52,6 @@ export interface PatchFixture {
   resetEngine(): Promise<void>;
   /** Commits changes on top of the engine's HEAD, as an upstream release would, and returns the commit. */
   upstream(changes: FileChanges): Promise<string>;
-  /** Rewrites `firefox.version` in `fireforge.json`. */
-  pin(version: string): Promise<void>;
 }
 
 async function applyChanges(engine: string, changes: FileChanges): Promise<void> {
@@ -71,25 +67,17 @@ async function applyChanges(engine: string, changes: FileChanges): Promise<void>
  * Creates a patch-mode project in `root`.
  *
  * @param root - An empty directory
- * @param options - `files` adds to (or replaces in) the synthetic Firefox tree
  */
-export async function createPatchProject(
-  root: string,
-  options: { files?: FileTree } = {}
-): Promise<PatchFixture> {
+export async function createPatchProject(root: string): Promise<PatchFixture> {
   const engine = join(root, 'engine');
-  let config: Record<string, unknown> = { ...MINIMAL_CONFIG };
-  const writeConfig = (): Promise<void> =>
-    writeTree(root, { 'fireforge.json': `${JSON.stringify(config, null, 2)}\n` });
-  await writeConfig();
-  await writeSyntheticFirefox(engine, options.files ?? {});
-  const base = await initRepo(engine);
+  await writeTree(root, { 'fireforge.json': `${JSON.stringify(MINIMAL_CONFIG, null, 2)}\n` });
+  await writeSyntheticFirefox(engine);
+  await initRepo(engine);
   const project = async (): Promise<PatchProject> => requirePatchMode(await loadProject(root, {}));
   const fixture: PatchFixture = {
     root,
     engine,
     patches: join(root, 'patches'),
-    base,
     project,
     edit: (changes) => applyChanges(engine, changes),
     read: (path) => readTextIfExists(join(engine, path)),
@@ -98,23 +86,11 @@ export async function createPatchProject(
       const before = await captureWorktree(engine, { paths });
       await applyChanges(engine, changes);
       const after = await captureWorktree(engine, { base: before, paths });
-      const body =
-        paths.length === 0 ? Buffer.alloc(0) : await diffTrees(engine, before, after, { paths });
+      const body = paths.length === 0 ? Buffer.alloc(0) : await diffTrees(engine, before, after);
       const loaded = await project();
       const { product, version } = loaded.config.firefox;
       const existing = await readQueue(loaded.paths.patches);
-      const patches: DraftPatch[] = existing.patches.map((patch) => ({
-        order: patch.order,
-        name: patch.name,
-        description: patch.description,
-        firefox: patch.firefox,
-        ...(patch.tier === undefined ? {} : { tier: patch.tier }),
-        ...(patch.lintIgnore === undefined ? {} : { lintIgnore: patch.lintIgnore }),
-        ...(patch.stagedDependencies === undefined
-          ? {}
-          : { stagedDependencies: patch.stagedDependencies }),
-        body: patch.body,
-      }));
+      const patches: DraftPatch[] = [...existing.patches];
       const order = entry.order ?? Math.max(0, ...patches.map((patch) => patch.order)) + 1;
       patches.push({
         description: '',
@@ -141,10 +117,6 @@ export async function createPatchProject(
       await fixture.resetEngine();
       await applyChanges(engine, changes);
       return commitAll(engine, 'upstream release');
-    },
-    async pin(version) {
-      config = { ...config, firefox: { ...MINIMAL_CONFIG.firefox, version } };
-      await writeConfig();
     },
   };
   return fixture;

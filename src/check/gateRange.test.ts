@@ -49,6 +49,22 @@ describe('rangeChange', () => {
     expect(added.wide).toBeUndefined();
   });
 
+  it('reads an absent gate section as an empty one', async () => {
+    const found = await change(
+      { 'fireforge.json': config({ gate: undefined }) },
+      { 'fireforge.json': config({ gate: { controls: [] } }) }
+    );
+    expect(found).toMatchObject({ paths: ['fireforge.json'], config: false });
+  });
+
+  it('counts a gate section that is no object as a change', async () => {
+    const found = await change(
+      { 'fireforge.json': config({ gate: {} }) },
+      { 'fireforge.json': config({ gate: 'none' }) }
+    );
+    expect(found).toMatchObject({ config: true });
+  });
+
   it.each([
     ['the gate section', { gate: { lanes: [{ id: 'a', files: ['x/browser_b.js'] }] } }],
     ['the patch policy', { patchPolicy: { maxPatches: 3 } }],
@@ -120,6 +136,20 @@ describe('rangeChange', () => {
     await commitAll(dir(), 'resolve another version');
     const moved = await rangeChange(dir(), join(dir(), 'fireforge.json'), from, 'HEAD');
     expect(moved.tool).toBe('package-lock.json');
+  });
+
+  it('leaves alone an added package file that does not name the package', async () => {
+    const found = await change(
+      { 'src/a.js': '1\n' },
+      {
+        'tools/bench/package.json': JSON.stringify({ dependencies: { prettier: '3.0.0' } }),
+        'tools/bench/package-lock.json': JSON.stringify({
+          lockfileVersion: 3,
+          packages: { 'node_modules/prettier': { version: '3.0.0' } },
+        }),
+      }
+    );
+    expect(found).toMatchObject({ tool: undefined, wide: undefined });
   });
 
   it('counts a lock file of another format whenever it changed and names the package', async () => {

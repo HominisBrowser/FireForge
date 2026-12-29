@@ -135,10 +135,18 @@ describe('editJsonText', () => {
     expect(rewrite('{}', (doc) => (doc['a'] = 1))).toBe('{ "a": 1 }');
   });
 
+  it('keeps an empty document that spans lines on several', () => {
+    expect(rewrite('{\n}\n', (doc) => (doc['a'] = 1))).toBe('{\n  "a": 1\n}\n');
+  });
+
   it('keeps keys named like Object.prototype members instead of duplicating them', () => {
     const text = '{\n  "constructor": 1,\n  "prototype": { "a": 1 },\n  "name": "x"\n}\n';
     expect(rewrite(text, (doc) => (doc['name'] = 'y'))).toBe(
       '{\n  "constructor": 1,\n  "prototype": { "a": 1 },\n  "name": "y"\n}\n'
     );
+    expect(editJsonText('{ "name": "x", "constructor": 1 }', { name: 'x' })).toBe(
+      '{ "name": "x" }'
+    );
+    expect(editJsonText('{ "__proto__": {} }', { other: 1 })).toBe('{ "other": 1 }');
   });
 });

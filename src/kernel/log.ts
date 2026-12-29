@@ -30,8 +30,6 @@ export interface LogConfig {
   write?: ((text: string) => void) | undefined;
   /** Show `verbose` lines. */
   verbose?: boolean;
-  /** Drop `info` and `step`; warnings and failures still print. */
-  quiet?: boolean;
 }
 
 let config: LogConfig = {};
@@ -39,8 +37,6 @@ let config: LogConfig = {};
 /**
  * Replaces the logging configuration and returns the previous one, so an
  * in-process CLI run can restore it.
- *
- * @param next - The configuration to install
  */
 export function configureLog(next: LogConfig): LogConfig {
   const previous = config;
@@ -95,10 +91,10 @@ function flushKept(keep: Keep): void {
   }
 }
 
-/** Adds a line that is let go to the file of the block, when it has one. */
+/** Adds a line that is let go to the file of the block, when it has one that takes them. */
 function keepLine(block: Block, text: string): void {
   const { keep } = block;
-  if (keep === undefined) return;
+  if (keep === undefined || keep.failed) return;
   keep.pending.push(text);
   keep.size += text.length;
   if (keep.size >= KEEP_CHUNK) flushKept(keep);
@@ -167,9 +163,6 @@ export interface WholeOptions {
  * through this, so the lines of two units never interleave: each block
  * appears whole, in the order the units ended. A block inside a block joins
  * the outer one. Lines held when the process is ended by a signal are lost.
- *
- * @param body - The work
- * @param options - See {@link WholeOptions}
  */
 export async function logWhole<T>(body: () => Promise<T>, options: WholeOptions = {}): Promise<T> {
   const block: Block = {
@@ -200,39 +193,25 @@ export async function logWhole<T>(body: () => Promise<T>, options: WholeOptions 
   }
 }
 
-/**
- * Logs progress or context the operator may want.
- *
- * @param message - The line
- */
+/** Logs progress or context the operator may want. */
 export function info(message: string): void {
-  if (config.quiet !== true) emit('', message);
+  emit('', message);
 }
 
 /**
  * Logs a line a child process printed, shown as {@link info} shows one. Work
  * held back by {@link logWhole} with a limit lets go of these lines first.
- *
- * @param message - The line
  */
 export function passthrough(message: string): void {
-  if (config.quiet !== true) emit('', message, true);
+  emit('', message, true);
 }
 
-/**
- * Logs the start of a unit of work.
- *
- * @param message - The line
- */
+/** Logs the start of a unit of work. */
 export function step(message: string): void {
-  if (config.quiet !== true) emit(pc.cyan('> '), message);
+  emit(pc.cyan('> '), message);
 }
 
-/**
- * Logs something the operator should look at that did not stop the command.
- *
- * @param message - The line
- */
+/** Logs something the operator should look at that did not stop the command. */
 export function warn(message: string): void {
   emit(pc.yellow('warning: '), message);
 }
@@ -241,21 +220,13 @@ export function warn(message: string): void {
  * Reports the failure a command ended with, the one form every failure takes
  * for a person: `error[<code>]: <message>`, then `hint: <hint>` when the
  * failure carries one.
- *
- * @param code - The failure's stable code
- * @param message - What failed
- * @param hint - What to do next
  */
 export function failure(code: string, message: string, hint?: string): void {
   emit(pc.red(`error[${code}]: `), message);
   if (hint !== undefined) emit(pc.cyan('hint: '), hint);
 }
 
-/**
- * Logs detail shown only under `--verbose`.
- *
- * @param message - The line
- */
+/** Logs detail shown only under `--verbose`. */
 export function verbose(message: string): void {
   if (config.verbose === true) emit(pc.dim('debug: '), message);
 }

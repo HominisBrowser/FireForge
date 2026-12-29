@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { setConfigValue } from '../config/edit.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
+import { failureCode } from '../testing/failure.js';
 import { git, gitBytes } from '../testing/git.js';
 import { sourceUrl, startScript } from '../testing/script.js';
 import { createSourceFixture, leaveHalfDone, type SourceFixture } from '../testing/source.js';
@@ -18,13 +19,6 @@ import { refreshPin } from './refresh.js';
 const dir = useTempDir();
 const TEXT = Array.from({ length: 15 }, (_, index) => `line ${index + 1}\n`).join('');
 const NEW_PIN = { version: '153.7.0esr', product: 'firefox-esr' } as const;
-
-async function failureCode(promise: Promise<unknown>): Promise<string> {
-  return promise.then(
-    () => 'none',
-    (error: unknown) => (error as { code: string }).code
-  );
-}
 
 const names = [
   'clean',
@@ -158,6 +152,27 @@ describe('refreshPin', () => {
     expect(
       (await verifySource(moved, next)).map((problem) => [problem.kind, problem.path])
     ).toEqual(result.conflicts.map((path) => ['unmerged', path]));
+  });
+
+  it('moves created files under a tombstone along, whatever upstream does to its file', async () => {
+    const value = await fixture();
+    const project = await value.load();
+    const under = ['clean', 'removed', 'conflict'].map((name) => `browser/${name}.txt`);
+    for (const path of under) {
+      await override(project, value.pristine, path, { delete: true });
+      await value.write({ [`src/${path}/inner.js`]: 'export {};\n' });
+    }
+    await value.commit('directories in place of files');
+    const next = await value.advance({ 'browser/conflict.txt': `${TEXT}upstream addition\n` }, [
+      'browser/removed.txt',
+    ]);
+    const { paths } = await refreshPin(project, value.pristine, next, NEW_PIN);
+    expect(paths.filter(({ path }) => under.includes(path))).toEqual([
+      { path: 'browser/clean.txt', outcome: 'kept' },
+      { path: 'browser/conflict.txt', outcome: 'conflict', reason: 'delete-edit' },
+      { path: 'browser/removed.txt', outcome: 'retired' },
+    ]);
+    for (const path of under) expect(await owned(value, `${path}/inner.js`)).toBe('export {};\n');
   });
 
   it('writes the pin whole, so no moment of a rebase leaves the commit of one Firefox beside the version of another', async () => {

@@ -58,6 +58,26 @@ export async function readBlobs(
 }
 
 /**
+ * Reads files as a revision holds them.
+ *
+ * @param cwd - The repository
+ * @param revision - A tree, commit or ref
+ * @param paths - Paths from the top of the tree
+ * @returns Content by path; a path the revision has no file at is absent
+ */
+export async function readFilesAt(
+  cwd: string,
+  revision: string,
+  paths: readonly string[]
+): Promise<Map<string, Buffer>> {
+  const blobs = await readBlobs(
+    cwd,
+    paths.map((path) => `${revision}:${path}`)
+  );
+  return new Map([...blobs].map(([spec, blob]) => [spec.slice(revision.length + 1), blob]));
+}
+
+/**
  * Stores bytes as blobs, exactly as given (no filters, no line-ending conversion).
  *
  * @param cwd - The repository
@@ -180,14 +200,7 @@ export interface CommitOptions {
   date?: string;
 }
 
-/**
- * Creates a commit object for a tree. No ref moves; see {@link updateRef}.
- *
- * @param cwd - The repository
- * @param tree - The tree's id
- * @param options - See {@link CommitOptions}
- * @returns The commit's id
- */
+/** Creates a commit object for a tree and returns its id. No ref moves; see {@link updateRef}. */
 export async function commitTree(
   cwd: string,
   tree: string,
@@ -212,11 +225,7 @@ export async function commitTree(
   return output.trim();
 }
 
-/**
- * The id of the empty tree, written so it exists in the repository.
- *
- * @param cwd - The repository
- */
+/** The id of the empty tree, written so it exists in the repository. */
 export async function emptyTree(cwd: string): Promise<string> {
   return (await git(['mktree'], { cwd, input: '' })).trim();
 }

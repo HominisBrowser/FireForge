@@ -31,11 +31,7 @@ const FAILURE_REASON =
 const UNREADABLE_PATCH =
   /corrupt patch|patch fragment without header|garbage|unrecognized input|No valid patches/;
 
-/**
- * Reads the files git names in `git apply`'s stderr.
- *
- * @param stderr - What git printed
- */
+/** Reads the files git names in `git apply`'s stderr. */
 export function parseConflicts(stderr: string): ApplyConflict[] {
   const conflicts: ApplyConflict[] = [];
   for (const line of stderr.split('\n')) {
@@ -52,10 +48,6 @@ export function parseConflicts(stderr: string): ApplyConflict[] {
  * Applies a patch to a tree, in a private index: nothing in the repository's
  * own index or working tree moves. Not applying is a result (no `tree`, with
  * the files git named); only a failure to run git at all throws.
- *
- * @param cwd - The repository
- * @param patch - The patch bytes
- * @param tree - The tree-ish to apply to
  */
 export async function apply(
   cwd: string,

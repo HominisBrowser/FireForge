@@ -3,6 +3,7 @@
  * What a test run reports: the `FIREFORGE-VERDICT:` fields, the results
  * document (`--results` and `--json`), and the lines a person reads.
  */
+import type { VerdictFields } from '../cli/output.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
 import type { HarnessVerdict, IncompleteRun } from './classify.js';
@@ -16,9 +17,6 @@ import {
   skippedFiles,
   type TestRunResult,
 } from './run.js';
-
-/** `key=value` pairs for `ctx.out.verdict`. */
-export type VerdictFields = Record<string, string | number | undefined>;
 
 function incompleteFields(incomplete: IncompleteRun | undefined): VerdictFields {
   if (incomplete === undefined) return {};
@@ -113,7 +111,8 @@ function verdictFields(
     'skipped-tasks': skippedTasks > 0 ? skippedTasks : undefined,
     shards:
       perRun > 1 && result.plan.repeat === 1
-        ? `${result.dispatches.filter((dispatch) => dispatch.verdict.kind === 'pass').length}/${perRun}`
+        ? // A shard that was continued has lost its browser, whatever the rest of it gave.
+          `${result.dispatches.filter(({ rest, verdict }) => rest === undefined && verdict.kind === 'pass').length}/${perRun}`
         : undefined,
     runs: result.plan.repeat > 1 ? `${runsPassed}/${result.plan.repeat}` : undefined,
     ...incompleteFields(deciding?.verdict.incomplete),
@@ -137,9 +136,6 @@ function verdictFields(
 /**
  * The verdict line of a negative control: the mutated run's line with
  * `control=`, or the baseline's when the mutation was never applied.
- *
- * @param control - The control
- * @param extra - Further fields
  */
 function controlVerdictFields(
   control: ControlResult,
@@ -190,19 +186,13 @@ function redMessage(control: ControlResult): string | undefined {
 /**
  * The verdict line of a run refused before the harness: `reason=preflight`
  * with the refusal's class, or `lock-timeout` when it never got its lock.
- *
- * @param error - What was thrown
  */
 export function refusalVerdict(error: unknown): VerdictFields {
   const code = error instanceof FireForgeError ? error.code : 'unexpected-error';
   return code === 'lock-timeout' ? { reason: 'lock-timeout' } : { reason: 'preflight', note: code };
 }
 
-/**
- * The refusal's own text, for stdout before the verdict line.
- *
- * @param error - What was thrown
- */
+/** The refusal's own text, for stdout before the verdict line. */
 export function refusalLines(error: unknown): string[] {
   if (error instanceof FireForgeError) {
     return ['Preflight refused:', error.message, ...(error.hint === undefined ? [] : [error.hint])];
@@ -250,7 +240,7 @@ function verdictJson(verdict: HarnessVerdict): JsonObject {
  */
 function resultsDocument(result: TestRunResult): JsonObject {
   const files = result.dispatches.flatMap((dispatch) => dispatch.files);
-  const { leftOut } = result.plan;
+  const { leftOut, elsewhere } = result.plan;
   return {
     verdict: result.pass ? 'pass' : 'fail',
     pass: result.pass,
@@ -259,6 +249,7 @@ function resultsDocument(result: TestRunResult): JsonObject {
     tree: result.tree,
     tests: result.plan.tests.map((test) => ({ ...test })),
     ...(leftOut === undefined ? {} : { leftOut }),
+    ...(elsewhere === undefined ? {} : { elsewhere }),
     ...(result.chunks === undefined
       ? {}
       : { chunks: result.chunks.map((chunk) => ({ ...chunk })) }),
@@ -310,8 +301,6 @@ function resultsDocument(result: TestRunResult): JsonObject {
 /**
  * The results document of a negative control: its outcome, and the
  * unmutated and mutated runs.
- *
- * @param control - The control
  */
 function controlDocument(control: ControlResult): JsonObject {
   return {
@@ -487,8 +476,6 @@ function dispatchLines(dispatch: DispatchResult, label: string): string[] {
 /**
  * The lines a person reads about a run: one per dispatch with its reds and
  * what its failure means.
- *
- * @param result - The run
  */
 function renderRun(result: TestRunResult): string[] {
   const lines: string[] = [];
@@ -517,8 +504,14 @@ function renderRun(result: TestRunResult): string[] {
         `(a condition of the manifest holds for this run, or every test task was skipped), so none of their test tasks ran: ${skipped.join(', ')}`
     );
   }
-  if (result.plan.leftOut !== undefined) {
-    lines.push(`${result.plan.leftOut.length} of them need a window: --headed runs them.`);
+  const { leftOut = [], elsewhere = [] } = result.plan;
+  if (elsewhere.length > 0) {
+    lines.push(
+      `${elsewhere.length} of them are for another build or system, as their manifest says.`
+    );
+  }
+  if (leftOut.length > elsewhere.length) {
+    lines.push(`${leftOut.length - elsewhere.length} of them need a window: --headed runs them.`);
   }
   if (result.engineMoved !== undefined) {
     lines.push(
@@ -584,11 +577,7 @@ const CONTROL_OUTCOMES: Readonly<
   },
 };
 
-/**
- * The `reason=` of a control's verdict line, absent for a caught one.
- *
- * @param outcome - The outcome
- */
+/** The `reason=` of a control's verdict line, absent for a caught one. */
 export const controlReason = (outcome: ControlResult['outcome']): string | undefined =>
   outcome === 'caught'
     ? undefined
@@ -599,8 +588,6 @@ export const controlReason = (outcome: ControlResult['outcome']): string | undef
 /**
  * What a control ends the command with, absent for a caught one: exit 5
  * (`control-<outcome>`), or 14 when it was inconclusive.
- *
- * @param control - The outcome, and why
  */
 export function controlFailure({
   outcome,
@@ -618,8 +605,6 @@ export function controlFailure({
 /**
  * The line that names the reds of a caught control no label names. They say
  * something about the mutation, not that the tests missed it.
- *
- * @param control - The result of the control
  */
 export function furtherReds(control: {
   outcome: ControlResult['outcome'];
@@ -631,11 +616,7 @@ export function furtherReds(control: {
     : [];
 }
 
-/**
- * The lines a person reads about a negative control.
- *
- * @param control - The control
- */
+/** The lines a person reads about a negative control. */
 function renderControl(control: ControlResult): string[] {
   const runs = [
     ...(control.baseline === undefined
@@ -678,6 +659,27 @@ export interface TestReport {
   failure?: FireForgeError;
 }
 
+/** What a run that did not pass ends its command with: exit 14 when the engine moved under it, else 5. */
+export function runFailure(
+  result: Pick<TestRunResult, 'reason' | 'engineMoved' | 'log'>
+): FireForgeError | undefined {
+  if (result.reason === undefined) return undefined;
+  if (result.reason === 'inconclusive') {
+    return new FireForgeError(
+      'test-inconclusive',
+      `The engine changed while the tests ran (${(result.engineMoved ?? []).slice(0, 5).join(', ')}); the result was discarded.`,
+      {
+        exitCode: ExitCode.INCONCLUSIVE,
+        hint: 'Run the tests again once the engine is quiet.',
+      }
+    );
+  }
+  return new FireForgeError('test-failure', `The tests did not pass (reason=${result.reason}).`, {
+    exitCode: ExitCode.BUILD_ERROR,
+    hint: `The lines above say what failed; the complete output is ${result.log}.`,
+  });
+}
+
 /**
  * The report of a finished run.
  *
@@ -687,43 +689,25 @@ export interface TestReport {
 export function runReport(result: TestRunResult, extra: VerdictFields = {}): TestReport {
   const { pass, fields } = verdictFields(result, extra);
   const failure =
-    result.reason === undefined
-      ? undefined
-      : result.reason === 'server-startup'
+    result.reason === 'server-startup'
+      ? new FireForgeError(
+          'test-inconclusive',
+          'A mochitest test server could not start or answer; the run is inconclusive.',
+          {
+            exitCode: ExitCode.INCONCLUSIVE,
+            hint: `Run the tests again; the complete output is ${result.log}.`,
+          }
+        )
+      : startupDecides(result)
         ? new FireForgeError(
             'test-inconclusive',
-            'A mochitest test server could not start or answer; the run is inconclusive.',
+            `The browser could not start for the harness (${result.harnessStartup?.line ?? ''}); no test ran, so nothing was judged.`,
             {
               exitCode: ExitCode.INCONCLUSIVE,
-              hint: `Run the tests again; the complete output is ${result.log}.`,
+              hint: 'Run the tests again; "fireforge workspace list" shows what else runs on this host.',
             }
           )
-        : result.reason === 'inconclusive'
-          ? startupDecides(result)
-            ? new FireForgeError(
-                'test-inconclusive',
-                `The browser could not start for the harness (${result.harnessStartup?.line ?? ''}); no test ran, so nothing was judged.`,
-                {
-                  exitCode: ExitCode.INCONCLUSIVE,
-                  hint: 'Run the tests again; "fireforge workspace list" shows what else runs on this host.',
-                }
-              )
-            : new FireForgeError(
-                'test-inconclusive',
-                `The engine changed while the harness ran (${(result.engineMoved ?? []).slice(0, 5).join(', ')}); the result was discarded.`,
-                {
-                  exitCode: ExitCode.INCONCLUSIVE,
-                  hint: 'Run the tests again once the engine is quiet.',
-                }
-              )
-          : new FireForgeError(
-              'test-failure',
-              `The tests did not pass (reason=${result.reason}).`,
-              {
-                exitCode: ExitCode.BUILD_ERROR,
-                hint: `The lines above say what failed; the complete output is ${result.log}.`,
-              }
-            );
+        : runFailure(result);
   return {
     lines: renderRun(result),
     document: resultsDocument(result),
@@ -738,9 +722,6 @@ export function runReport(result: TestRunResult, extra: VerdictFields = {}): Tes
  * `wrong-red`, `baseline-red`) ends with `control-<outcome>` and exit 5; one
  * whose engine moved under it, or whose browser could not start, ends with
  * `control-inconclusive` and exit 14.
- *
- * @param control - The control
- * @param extra - Further verdict fields
  */
 export function controlReport(control: ControlResult, extra: VerdictFields = {}): TestReport {
   const { pass, fields } = controlVerdictFields(control, extra);
@@ -759,9 +740,6 @@ export function controlReport(control: ControlResult, extra: VerdictFields = {})
  * report with `control=held`. A red run ends with `control-not-held` and exit
  * 5, naming the first red (`control-red=` on the verdict line); one that
  * judged nothing stays inconclusive.
- *
- * @param held - The run under the diff
- * @param extra - Further verdict fields
  */
 export function heldReport(held: MutatedRun, extra: VerdictFields = {}): TestReport {
   const { mutated: run, restoreBuild } = held;

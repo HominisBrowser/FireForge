@@ -8,7 +8,7 @@
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import { withPoolLock, workspaceLockPath } from '../engine/pool.js';
 import { leaseWorkspace } from '../engine/poolLease.js';
@@ -16,7 +16,6 @@ import { oldWorkspaces, removeOldWorkspaces } from '../engine/poolRenew.js';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
-import { configureLog, type LogConfig } from '../kernel/log.js';
 import { loadProject, type Project } from '../project/project.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
 import { TEST_PIN, TEST_PIN_KEY } from '../testing/config.js';
@@ -108,6 +107,28 @@ async function moved(config: object = {}, files: Record<string, string> = {}): P
   const commit = await seedPristine(project.host, { 'NEXT.txt': 'the next Firefox\n' }, NEXT);
   await moveToNext(project.root, commit, config);
   return reload(project);
+}
+
+/** Removes the old workspaces while another command holds the pool lock, which it releases after `during`. */
+async function removeWhilePoolIsHeld(
+  project: Project,
+  during: () => Promise<void> = () => Promise.resolve()
+): ReturnType<typeof removeOldWorkspaces> {
+  const lock = join(project.host.locks, 'pool');
+  const holding = await acquireLock(lock, { label: 'a creation' });
+  const renewing = removeOldWorkspaces(project, { waitMs: 60_000 });
+  renewing.catch(() => undefined);
+  try {
+    await waitUntil(
+      async () => (await readLockStatus(lock)).waiting >= 1,
+      'the renewal to wait for the pool lock',
+      10_000
+    );
+    await during();
+  } finally {
+    await holding.release();
+  }
+  return renewing;
 }
 
 describe('fireforge workspace list after the project moved to another Firefox', () => {
@@ -425,8 +446,14 @@ describe('fireforge workspace renew', () => {
     expect(refused.exitCode).toBe(ExitCode.DOWNLOAD_ERROR);
     expect(json(refused)).toMatchObject({
       code: 'pristine-missing',
-      hint: 'Run "fireforge download", then "fireforge workspace renew" again.',
+      hint: 'Run "fireforge download".',
     });
+    expect(await names(project)).toEqual([`w1@${TEST_PIN_KEY}`]);
+
+    // Downloaded, but as another commit than the project pins.
+    await seedPristine(project.host, { 'NEXT.txt': 'the next Firefox\n' }, NEXT);
+    const mismatch = await cli(await reload(project), 'workspace', 'renew', '--no-build', '--json');
+    expect(json(mismatch)).toMatchObject({ code: 'pristine-commit-mismatch' });
     expect(await names(project)).toEqual([`w1@${TEST_PIN_KEY}`]);
 
     const patches = await makeEngineProject(dir(), {}, 'patches');
@@ -815,21 +842,7 @@ describe("removing an old workspace after the invoking checkout's Firefox change
 
   it('keeps the pristine repository of a Firefox the checkout returned to while the renewal waited for the pool lock', async () => {
     const project = await moved();
-    const lock = join(project.host.locks, 'pool');
-    const holding = await acquireLock(lock, { label: 'a creation' });
-    const renewing = removeOldWorkspaces(project, { waitMs: 60_000 });
-    renewing.catch(() => undefined);
-    try {
-      await waitUntil(
-        async () => (await readLockStatus(lock)).waiting >= 1,
-        'the renewal to wait for the pool lock',
-        10_000
-      );
-      await returnToOld(project);
-    } finally {
-      await holding.release();
-    }
-    const renewal = await renewing;
+    const renewal = await removeWhilePoolIsHeld(project, () => returnToOld(project));
     // The workspaces went before the file changed; the repository serves the checkout's Firefox again.
     expect(renewal.removed.map((workspace) => workspace.name)).toEqual(['s1', 'w1']);
     expect(renewal.pristineRemoved).toEqual([]);
@@ -877,23 +890,13 @@ describe('whose workspace is it when no repository was recorded', () => {
 });
 
 describe('removing a pristine repository a creation may need', () => {
-  const logged: string[] = [];
-  let previous: LogConfig = {};
-  beforeEach(() => {
-    logged.length = 0;
-    previous = configureLog({ write: (text) => logged.push(text) });
-  });
-  afterEach(() => {
-    configureLog(previous);
-  });
-
   it('keeps it while another command holds the pool lock that a creation takes, and names how to remove it', async () => {
     const project = await moved();
     const renewal = await withPoolLock(project.host, () => removeOldWorkspaces(project));
     expect(renewal.removed.map((workspace) => workspace.name)).toEqual(['s1', 'w1']);
     expect(renewal.pristineRemoved).toEqual([]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
-    const warning = logged.join('');
+    const warning = logged();
     expect(warning).toContain(`The pristine repositories ${TEST_PIN_KEY} stay`);
     expect(warning).toContain('does not name them again');
     expect(warning).toContain(`remove the directory ${join(project.host.pristine, TEST_PIN_KEY)}`);
@@ -901,16 +904,7 @@ describe('removing a pristine repository a creation may need', () => {
 
   it('keeps it when a workspace that needs it was added while the renewal waited for the pool lock', async () => {
     const project = await moved();
-    const lock = join(project.host.locks, 'pool');
-    const holding = await acquireLock(lock, { label: 'a creation' });
-    const renewing = removeOldWorkspaces(project, { waitMs: 60_000 });
-    renewing.catch(() => undefined);
-    try {
-      await waitUntil(
-        async () => (await readLockStatus(lock)).waiting >= 1,
-        'the renewal to wait for the pool lock',
-        10_000
-      );
+    const renewal = await removeWhilePoolIsHeld(project, async () => {
       // The creation under way finishes: a workspace on the old Firefox, at its pristine commit.
       const record = JSON.parse(
         await readFile(join(project.host.pristine, TEST_PIN_KEY, 'fireforge-pin.json'), 'utf8')
@@ -926,10 +920,7 @@ describe('removing a pristine repository a creation may need', () => {
           },
         })
       );
-    } finally {
-      await holding.release();
-    }
-    const renewal = await renewing;
+    });
     expect(renewal.removed.map((workspace) => workspace.name)).toEqual(['s1', 'w1']);
     expect(renewal.pristineRemoved).toEqual([]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(true);
@@ -938,22 +929,9 @@ describe('removing a pristine repository a creation may need', () => {
 
   it('waits for the pool lock as long as it is allowed to, and then removes it', async () => {
     const project = await moved();
-    const lock = join(project.host.locks, 'pool');
-    const holding = await acquireLock(lock, { label: 'a creation' });
-    const renewing = removeOldWorkspaces(project, { waitMs: 60_000 });
-    renewing.catch(() => undefined);
-    try {
-      await waitUntil(
-        async () => (await readLockStatus(lock)).waiting >= 1,
-        'the renewal to wait for the pool lock',
-        10_000
-      );
-    } finally {
-      await holding.release();
-    }
-    const renewal = await renewing;
+    const renewal = await removeWhilePoolIsHeld(project);
     expect(renewal.pristineRemoved).toEqual([TEST_PIN_KEY]);
     expect(await exists(join(project.host.pristine, TEST_PIN_KEY))).toBe(false);
-    expect(logged.join('')).not.toContain('stay');
+    expect(logged()).not.toContain('stay');
   });
 });

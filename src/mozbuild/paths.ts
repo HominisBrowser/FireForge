@@ -130,8 +130,6 @@ export interface ManifestReference {
   token: string;
   /** Zero-based line it is written on. */
   line: number;
-  /** The trimmed text of that line. */
-  text: string;
   /** What it names. */
   matcher: PathMatcher;
 }

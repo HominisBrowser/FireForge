@@ -59,6 +59,24 @@ describe('lostPrefs', () => {
     expect(await lostPrefs(root, mochitest(A, B), given)).toHaveLength(1);
   });
 
+  it('names each of several prefs pinned on one line', async () => {
+    const root = await engine('[DEFAULT]\nprefs = ["a.b=true", "c.d=1"]\n\n["browser_a.js"]\n');
+    expect(
+      await lostPrefs(root, mochitest(A), ['--setpref=a.b=false', '--setpref=c.d=2'])
+    ).toMatchObject([
+      { name: 'a.b', line: 2 },
+      { name: 'c.d', line: 2 },
+    ]);
+  });
+
+  it('reads a manifest only the moz.build names as one', async () => {
+    const root = await engine('[DEFAULT]\nprefs = ["a.b=true"]\n\n["browser_a.js"]\n', 'eval.toml');
+    await writeTree(root, { 'browser/moz.build': 'BROWSER_CHROME_MANIFESTS += ["t/eval.toml"]\n' });
+    expect(await lostPrefs(root, mochitest(A), ['--setpref=a.b=false'])).toMatchObject([
+      { name: 'a.b', manifest: `${DIR}/eval.toml` },
+    ]);
+  });
+
   it('reads the prefs of an .ini manifest', async () => {
     const root = await engine(
       '[DEFAULT]\nprefs =\n  a.b=true\n  c.d=1\n\n[browser_a.js]\n',

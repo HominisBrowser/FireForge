@@ -13,7 +13,7 @@ import { reset, status } from './status.js';
 const dir = useTempDir();
 const ORIGINAL = Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join('\n') + '\n';
 
-/** A repository at ORIGINAL plus the patch that changes line 6, and the tree it leads to. */
+/** A repository at ORIGINAL plus the patch that changes line 6. */
 async function patched(): Promise<{ repo: string; patch: Buffer }> {
   const repo = dir();
   await initRepo(repo, { 'f.txt': ORIGINAL, 'other.txt': 'o\n' });

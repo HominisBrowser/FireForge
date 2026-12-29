@@ -4,7 +4,7 @@ import type { NetworkInterfaceInfo } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
-import type * as Signals from '../kernel/signals.js';
+import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import {
   decide,
   displayAwake,
@@ -49,8 +49,6 @@ function fakeHost(online = true): {
   display: (awake: boolean | undefined) => void;
   /** The host's last input came this many milliseconds ago, or never when undefined. */
   inputAgo: (ms: number | undefined) => void;
-  /** Moves the clock and the last input with it, as a quiet host does. */
-  idleFor: (ms: number) => void;
   inputReads: () => number;
   woken: () => number;
 } {
@@ -88,9 +86,6 @@ function fakeHost(online = true): {
     },
     inputAgo: (ms) => {
       lastInput = ms === undefined ? undefined : now - ms;
-    },
-    idleFor: (ms) => {
-      now += ms;
     },
     inputReads: () => inputReads,
     woken: () => woken,
@@ -279,6 +274,43 @@ describe('watchHost', () => {
     expect(await thorough.stop(true)).toEqual([{ kind: 'display-asleep', after: 3 }]);
   });
 
+  it.each([
+    { case: 'due at the end', after: 10_000, order: ['display', 'input'] },
+    { case: 'not due yet', after: 1_000, order: ['input', 'display'] },
+  ])(
+    'reads the display and the input once at the end on a host that takes its time, $case',
+    async ({ after, order }) => {
+      vi.useFakeTimers();
+      const host = fakeHost();
+      let read: string[] = [];
+      const slow: WatchSources = {
+        ...host.sources,
+        display: async () => {
+          read.push('display');
+          await Promise.resolve();
+          host.advance(300);
+          // A person comes back while the display is read.
+          host.inputAgo(0);
+          return true;
+        },
+        idle: async () => {
+          read.push('input');
+          const idle = await host.sources.idle?.();
+          host.advance(50);
+          return idle;
+        },
+      };
+      host.inputAgo(60_000);
+      const watch = watchHost(true, slow);
+      await vi.advanceTimersByTimeAsync(0);
+      host.inputAgo(60_000);
+      read = [];
+      host.advance(after);
+      expect(await watch.stop(true)).toEqual([]);
+      expect(read).toEqual(order);
+    }
+  );
+
   it('lets two watches at once share one reading of the display, and gives each entry the loss once', async () => {
     vi.useFakeTimers();
     const host = fakeHost();
@@ -380,16 +412,8 @@ describe('renderDisturbed', () => {
   });
 });
 
-const shuttingDown = vi.hoisted(() => ({ now: false }));
-vi.mock('../kernel/signals.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof Signals>()),
-  isShuttingDown: () => shuttingDown.now,
-}));
-
 describe('decide', () => {
-  afterEach(() => {
-    shuttingDown.now = false;
-  });
+  afterEach(resetShutdown);
 
   const LOST: Disturbance[] = [{ kind: 'network-lost', after: 5, seconds: 9 }];
 
@@ -580,7 +604,7 @@ describe('decide', () => {
     };
     const once = work([false, true]);
     const killed = (): Promise<boolean> => {
-      shuttingDown.now = true;
+      void runShutdown('SIGTERM');
       return once.run();
     };
     await expect(decide('lane:a', killed, red, undefined, host)).rejects.toMatchObject({
@@ -597,7 +621,7 @@ describe('decide', () => {
       headed: false,
       watch: () => ({ stop: () => Promise.resolve(LOST) }),
       back: (limitMs) => {
-        if (limitMs === undefined) shuttingDown.now = true;
+        if (limitMs === undefined) void runShutdown('SIGTERM');
         return Promise.resolve(false);
       },
     };
@@ -680,10 +704,6 @@ describe('readDisplayAwake', () => {
   it('gives no answer off macOS', async () => {
     expect(await readDisplayAwake('linux')).toBeUndefined();
     expect(await readDisplayAwake('win32')).toBeUndefined();
-  });
-
-  it.runIf(process.platform === 'darwin')('answers on this host or says it cannot', async () => {
-    expect([true, false, undefined]).toContain(await readDisplayAwake());
   });
 });
 

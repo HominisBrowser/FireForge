@@ -45,7 +45,7 @@ npx fireforge token coverage --min 80
 - `token-lockstep`: a themed block of the token file, such as `@media (prefers-color-scheme: dark)`, declares a token that the base `:root` block does not. In every other theme that token is empty.
 - `token-undeclared`: a stylesheet uses a project token that nothing declares, and gives no fallback.
 
-`token coverage` measures how much of the project's stylesheets uses tokens. It divides the uses of project tokens by those uses plus raw colours and unknown custom properties. `--min <percent>` fails below that share.
+`token coverage` measures how much of the project's stylesheets uses tokens. It divides the uses of project tokens by those uses plus raw colours and unknown custom properties. The names in `runtimeVariables` and `tokenAllowlist` count as neither. `--min <percent>` fails below that share.
 
 Both judge the stylesheets the project creates or changes and those its Furnace components deploy. A component's stylesheet is judged as deployed, with its [fragments](furnace.md#shared-css-fragments) in place, so a line number counts in that text.
 

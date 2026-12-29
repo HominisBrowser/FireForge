@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-/** Waiting in a test for a state, not for a time. */
+/** Waiting in a test for a state or a signal, not for a time. */
 import { sleep } from '../kernel/time.js';
 
 /**
@@ -23,4 +23,22 @@ export async function waitUntil(
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await sleep(pollMs);
   }
+}
+
+/** A promise a test settles by hand. */
+export interface Held {
+  until: Promise<void>;
+  end: () => void;
+  fail: (error: Error) => void;
+}
+
+/** Makes a {@link Held}. */
+export function held(): Held {
+  let end!: Held['end'];
+  let fail!: Held['fail'];
+  const until = new Promise<void>((resolve, reject) => {
+    end = resolve;
+    fail = reject;
+  });
+  return { until, end, fail };
 }

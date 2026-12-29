@@ -18,11 +18,7 @@ export interface JsonObject {
   [key: string]: JsonValue | undefined;
 }
 
-/**
- * Narrows an unknown value to a plain object (not an array, not null).
- *
- * @param value - The value
- */
+/** Narrows an unknown value to a plain object (not an array, not null). */
 // eslint-disable-next-line no-restricted-syntax -- the check that turns an unknown value into an object
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -68,12 +64,7 @@ export interface StringifyOptions {
   sortKeys?: boolean;
 }
 
-/**
- * Serialises a value as indented JSON text ending in a newline.
- *
- * @param value - The value
- * @param options - See {@link StringifyOptions}
- */
+/** Serialises a value as indented JSON text ending in a newline. */
 export function stringifyJson(value: unknown, options: StringifyOptions = {}): string {
   const subject = options.sortKeys === true ? sortKeys(value) : value;
   return `${JSON.stringify(subject, null, 2)}\n`;
@@ -86,10 +77,6 @@ export type ReadJsonOptions = ErrorDetails & { code?: string };
  * Reads and validates a JSON document, or returns undefined when the file
  * does not exist. A file that exists but does not parse or does not match the
  * schema is an error naming the file and the key path, never an empty default.
- *
- * @param path - The document
- * @param schema - What it must look like
- * @param options - See {@link ReadJsonOptions}
  */
 export async function readJsonIfExists<T>(
   path: string,
@@ -102,17 +89,7 @@ export async function readJsonIfExists<T>(
   return schema.parse(parseJson(text, details), details);
 }
 
-/**
- * Writes a JSON document atomically.
- *
- * @param path - The document
- * @param value - Its content
- * @param options - See {@link StringifyOptions}
- */
-export async function writeJson(
-  path: string,
-  value: unknown,
-  options: StringifyOptions = {}
-): Promise<void> {
-  await writeFile(path, stringifyJson(value, options));
+/** Writes a JSON document atomically. */
+export async function writeJson(path: string, value: unknown): Promise<void> {
+  await writeFile(path, stringifyJson(value));
 }

@@ -21,7 +21,8 @@ export type StopAtReds = (reds: readonly AssertionFailure[]) => boolean;
  * What asks whether a dispatch has shown the reds its caller waits for, or
  * undefined for one that always runs to its end: anything but one browser
  * test file. The log is parsed again only once it holds a further unexpected
- * result, and a yes stays one.
+ * result, or anything further after a yes: a file that has ended since then was
+ * not stopped at its reds.
  *
  * @param stopAtReds - What the caller waits for, if anything
  * @param dispatch - The invocation
@@ -44,13 +45,13 @@ export function redsShown(
   let read = 0;
   let met = false;
   return async () => {
-    if (met) return true;
     const text = (await readTextIfExists(rawLog)) ?? '';
-    if (text.length === read) return false;
+    if (text.length === read) return met;
     // Only an unexpected result names what was expected; from the start of a line the last look cut off.
-    const fresh = text.includes('"expected"', text.lastIndexOf('\n', read - 1) + 1);
+    const fresh = met || text.includes('"expected"', text.lastIndexOf('\n', read - 1) + 1);
     read = text.length;
     if (!fresh) return false;
+    met = false;
     const { unfinished, openFailures } = parseRawTestLog(text);
     const [test, ...others] = unfinished;
     if (test === undefined || others.length > 0 || !sameTest(test, path)) return false;

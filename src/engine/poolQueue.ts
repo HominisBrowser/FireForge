@@ -104,8 +104,7 @@ export async function readPoolQueue(
  */
 export async function readPoolWaiters(host: Pick<HostPaths, 'locks'>): Promise<QueuedWaiter[]> {
   const waiters: QueuedWaiter[] = [];
-  const entries = await listDir(host.locks).catch(() => []);
-  for (const { name, kind } of entries) {
+  for (const { name, kind } of await listDir(host.locks)) {
     if (kind !== 'directory' || !name.startsWith(QUEUE_PREFIX)) continue;
     waiters.push(...(await readPoolQueue(host, name.slice(QUEUE_PREFIX.length))));
   }

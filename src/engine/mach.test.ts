@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { chmod, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, mkdir, rm, symlink } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -28,6 +28,13 @@ describe('runMach', () => {
     expect(call?.env['EXTRA']).toBe('yes');
     // The resource guard reaches mach before any virtualenv exists.
     expect(call?.env['PYTHONPATH']).toBe(join(ws.project.host.cache, 'mach-guard'));
+  });
+
+  it('runs when an object directory is a link that leads nowhere', async () => {
+    const ws = await workspace();
+    await mkdir(dirname(ws.releaseObjDir), { recursive: true });
+    await symlink(join(dir(), 'gone'), ws.releaseObjDir);
+    expect(await runMach(ws, ['build'])).toMatchObject({ exitCode: 0 });
   });
 
   it('hands every raw line to the caller and shows it on stderr, never stdout', async () => {

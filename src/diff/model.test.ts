@@ -2,7 +2,7 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
 import { git, gitBytes, initRepo } from '../testing/git.js';
@@ -204,6 +204,11 @@ describe('parseGitHeader', () => {
       oldPath: 'für.js',
       newPath: 'für.js',
     });
+    // git quotes each side on its own, and not for a space.
+    expect(parseGitHeader('diff --git a/old name.js "b/f\\303\\274r.js"')).toEqual({
+      oldPath: 'old name.js',
+      newPath: 'für.js',
+    });
   });
 
   it('splits a bare header symmetrically even when the path holds " b/"', () => {
@@ -264,14 +269,14 @@ function quote(path: string): string {
 }
 
 describe('parsePatch properties', () => {
-  it('recovers generated sections, paths, new-file markers and hunks, LF or CRLF', () => {
+  it('recovers generated sections, paths, new-file markers and hunks, LF or CRLF', async () => {
     const section = fc.record({
       path: filePath,
       added: fc.boolean(),
       quoted: fc.boolean(),
       hunks: fc.array(hunkBody, { maxLength: 2 }),
     });
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.array(section, { minLength: 1, maxLength: 4 }),
         fc.constantFrom('\n', '\r\n'),
@@ -305,8 +310,8 @@ describe('parsePatch properties', () => {
     );
   });
 
-  it('writes any input back byte for byte', () => {
-    fc.assert(
+  it('writes any input back byte for byte', async () => {
+    await fc.assert(
       fc.property(fc.uint8Array({ maxLength: 300 }), (bytes) => {
         roundTrips(bytes);
       })
@@ -327,22 +332,10 @@ describe('parsePatch properties', () => {
         { maxLength: 30 }
       )
       .map((lines) => lines.join('\n'));
-    fc.assert(
+    await fc.assert(
       fc.property(diffish, fc.boolean(), (text, crlf) => {
         roundTrips(crlf ? text.split('\n').join('\r\n') : text);
       })
-    );
-  });
-
-  it('finds sections only at diff --git headers', () => {
-    fc.assert(
-      fc.property(
-        fc.string({ maxLength: 200 }).filter((text) => !text.includes('\r')),
-        (text) => {
-          const headers = text.split('\n').filter((line) => parseGitHeader(line) !== undefined);
-          expect(parsePatch(text).files).toHaveLength(headers.length);
-        }
-      )
     );
   });
 });

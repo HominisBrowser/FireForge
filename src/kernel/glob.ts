@@ -10,11 +10,7 @@ import { escapeRegExp } from './text.js';
 
 const compiled = new Map<string, RegExp>();
 
-/**
- * Compiles a glob to an anchored regular expression.
- *
- * @param glob - The pattern
- */
+/** Compiles a glob to an anchored regular expression. */
 export function globToRegExp(glob: string): RegExp {
   const cached = compiled.get(glob);
   if (cached !== undefined) return cached;

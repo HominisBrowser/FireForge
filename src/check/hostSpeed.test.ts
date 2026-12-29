@@ -9,7 +9,7 @@ import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
 import { type HostPaths, hostPaths } from '../project/project.js';
 import { useTempDir } from '../testing/temp.js';
-import { readCallMs, SLOW_RECHECK_MS, slowHost } from './hostSpeed.js';
+import { readCallMs, slowHost } from './hostSpeed.js';
 
 const dir = useTempDir();
 const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
@@ -45,8 +45,7 @@ describe('slowHost', () => {
   it('reads a slow host once more after three seconds and lets it through when the second reading is within the limit', async () => {
     const seen = reads(180, 40);
     expect(await slowHost(host())).toBeUndefined();
-    expect(seen.paused).toEqual([SLOW_RECHECK_MS]);
-    expect(SLOW_RECHECK_MS).toBe(3_000);
+    expect(seen.paused).toEqual([3_000]);
     expect(seen.taken).toHaveLength(2);
   });
 
@@ -81,7 +80,7 @@ describe('slowHost', () => {
     expect(await slowHost(host())).toBeUndefined();
     const seen = reads(500, undefined);
     expect(await slowHost(host())).toBeUndefined();
-    expect(seen.paused).toEqual([SLOW_RECHECK_MS]);
+    expect(seen.paused).toEqual([3_000]);
     speedReader.callMs = () => Promise.reject(new Error('no git'));
     expect(await slowHost(host())).toBeUndefined();
   });

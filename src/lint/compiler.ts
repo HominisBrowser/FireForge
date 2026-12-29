@@ -23,7 +23,7 @@ import { type Conversation, converse } from '../kernel/process/spawn.js';
 import { s } from '../kernel/schema.js';
 
 /** The compiler's version, which is part of every answer. */
-export const compilerVersion: string = version;
+export const compilerVersion = version;
 
 /** Compiler options by name, those with a set of values as the compiler numbers them. */
 export type CompilerOptions = RawCompilerOptions;
@@ -397,9 +397,9 @@ async function startSession(setup: CompilerSetup): Promise<Session> {
 async function importsOf(program: Program, file: string): Promise<ModuleImport[]> {
   const is = await import('@typescript/native/ast/is');
   const source = await program.getSourceFile(file);
+  if (source === undefined) return [];
   const imports: ModuleImport[] = [];
-  for (const literal of source?.imports ?? []) {
-    if (source === undefined) continue;
+  for (const literal of source.imports) {
     if (!is.isStringLiteral(literal) && !is.isNoSubstitutionTemplateLiteral(literal)) continue;
     const { parent } = literal;
     const declaration = is.isImportDeclaration(parent) || is.isExportDeclaration(parent);
@@ -608,9 +608,6 @@ export class Compiler {
 /**
  * Runs a pass with a compiler and ends its process, however the pass ends. The
  * process starts with the first question.
- *
- * @param setup - See {@link CompilerSetup}
- * @param work - The pass
  */
 export async function withCompiler<T>(
   setup: CompilerSetup,

@@ -11,10 +11,8 @@
  *  - {@link engineChanges}: what the engine holds now, relative to HEAD. One
  *    step per changed path. A path the queue touches belongs to the first
  *    patch that touches it; an edit to any other path has no group, which is
- *    how work not yet exported appears. Every change carries `meta.state`,
- *    its {@link EngineState}, so a rule or report can tell exported work from
- *    edits not yet in a patch. Rules about what the engine ends up holding
- *    read this (`lint` by default).
+ *    how work not yet exported appears. Rules about what the engine ends up
+ *    holding read this (`lint` by default).
  *
  * Both share the queue's groups, so tier and waivers apply either way.
  */
@@ -22,7 +20,7 @@ import { formatPatch } from '../diff/model.js';
 import { diffTrees } from '../git/diff.js';
 import { readBlobs, writeTree } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import type { JsonObject } from '../kernel/json.js';
+import { inBatches } from '../kernel/turns.js';
 import {
   type ChangeGroup,
   type ChangeSet,
@@ -40,50 +38,18 @@ import {
   projectQueue,
   sameState,
 } from './baseline.js';
-import { loadQueue, type Queue, type QueuePatch, sectionsFor } from './queue.js';
+import { type Queue, type QueuePatch, readQueue, sectionsFor } from './queue.js';
 
-/**
- * Reads blobs on demand, batching the requests made in one turn of the event
- * loop into one `git cat-file --batch`.
- */
+/** Reads blobs on demand, those asked for together through one `git cat-file --batch`. */
 function blobReader(repo: string): (oid: string) => Promise<Uint8Array> {
-  let pending:
-    | Map<string, Array<{ resolve: (bytes: Uint8Array) => void; reject: (error: unknown) => void }>>
-    | undefined;
-  const flush = async (batch: NonNullable<typeof pending>): Promise<void> => {
-    try {
-      const blobs = await readBlobs(repo, [...batch.keys()]);
-      for (const [oid, waiters] of batch) {
-        const bytes = blobs.get(oid);
-        for (const waiter of waiters) {
-          if (bytes === undefined)
-            waiter.reject(
-              new FireForgeError('queue-blob-missing', `Blob ${oid} is missing.`, {
-                exitCode: ExitCode.GIT_ERROR,
-              })
-            );
-          else waiter.resolve(bytes);
-        }
-      }
-    } catch (error: unknown) {
-      for (const waiters of batch.values()) for (const waiter of waiters) waiter.reject(error);
-    }
-  };
-  return (oid) =>
-    new Promise<Uint8Array>((resolve, reject) => {
-      if (pending === undefined) {
-        const batch = new Map<
-          string,
-          Array<{ resolve: (bytes: Uint8Array) => void; reject: (error: unknown) => void }>
-        >();
-        pending = batch;
-        queueMicrotask(() => {
-          pending = undefined;
-          void flush(batch);
-        });
-      }
-      pending.set(oid, [...(pending.get(oid) ?? []), { resolve, reject }]);
+  const read = inBatches((oids) => readBlobs(repo, oids));
+  return async (oid) => {
+    const bytes = await read(oid);
+    if (bytes !== undefined) return bytes;
+    throw new FireForgeError('queue-blob-missing', `Blob ${oid} is missing.`, {
+      exitCode: ExitCode.GIT_ERROR,
     });
+  };
 }
 
 /** The change model's mode for a git file mode. */
@@ -97,21 +63,13 @@ function groupOf(patch: QueuePatch): ChangeGroup {
     file,
     creates,
   }));
-  const meta: JsonObject = {
-    name: patch.name,
-    order: patch.order,
-    category: patch.category,
-    description: patch.description,
-    firefox: patch.firefox,
-    ...(dependencies.length === 0 ? {} : { stagedDependencies: dependencies }),
-  };
   return {
     id: patch.filename,
     ...(patch.tier === undefined ? {} : { tier: patch.tier }),
     ...(patch.lintIgnore === undefined || patch.lintIgnore.length === 0
       ? {}
-      : { lintIgnore: patch.lintIgnore as NonNullable<ChangeGroup['lintIgnore']> }),
-    meta,
+      : { lintIgnore: patch.lintIgnore }),
+    meta: dependencies.length === 0 ? {} : { stagedDependencies: dependencies },
   };
 }
 
@@ -125,7 +83,6 @@ interface StepInput {
   after: TreeState | null;
   binary: boolean;
   group?: string;
-  meta: JsonObject;
 }
 
 /** One change from two states; undefined when they are equal. */
@@ -133,8 +90,13 @@ function changeOf(
   input: StepInput,
   read: (oid: string) => Promise<Uint8Array>
 ): OwnedChange | undefined {
-  const { path, before, after, binary, meta } = input;
-  const base = { path, binary, ...(input.group === undefined ? {} : { group: input.group }), meta };
+  const { path, before, after, binary } = input;
+  const base = {
+    path,
+    binary,
+    ...(input.group === undefined ? {} : { group: input.group }),
+    meta: {},
+  };
   if (before === null && after !== null) {
     return { ...base, kind: 'create', after: () => read(after.oid), mode: changeMode(after.mode) };
   }
@@ -180,7 +142,6 @@ function isBinarySection(patch: QueuePatch, path: string): boolean {
 /**
  * Refuses a projection that stops before the end of the queue.
  *
- * @param projection - The queue replayed onto the engine's HEAD
  * @throws `queue-does-not-apply` (exit code 6)
  */
 function requireApplies(projection: Projection): void {
@@ -200,20 +161,17 @@ function requireApplies(projection: Projection): void {
  * The stored queue as a change set: one group per patch, one step per patch
  * per path it changes. Content is read from the engine's object store.
  *
- * @param project - A patch-mode project with an engine
  * @throws `queue-does-not-apply` (exit code 6) when the queue does not replay onto the engine's HEAD
  */
 export async function queueChanges(project: PatchProject): Promise<ChangeSet> {
   const engine = project.paths.engine;
-  const queue = await loadQueue(project);
+  const queue = await readQueue(project.paths.patches);
   const projection = await projectQueue(project, queue);
   requireApplies(projection);
   const read = blobReader(engine);
   const sections = new Map<OwnedChange, string>();
   const changes: OwnedChange[] = [];
-  const current = new Map(
-    projection.paths.map((path) => [path, projection.history(path)[0]?.state ?? null])
-  );
+  const current = new Map(projection.paths.map((path) => [path, projection.upstream(path)]));
   for (const [index, step] of projection.steps.entries()) {
     const patch = queue.patches[index];
     if (patch === undefined) continue;
@@ -225,7 +183,6 @@ export async function queueChanges(project: PatchProject): Promise<ChangeSet> {
           after: state,
           binary: isBinarySection(patch, path),
           group: patch.filename,
-          meta: {},
         },
         read
       );
@@ -250,14 +207,11 @@ export async function queueChanges(project: PatchProject): Promise<ChangeSet> {
 
 /**
  * What the engine holds now, relative to HEAD, as a change set (see the
- * module comment). Edits not yet exported are the changes without a group,
- * and the queue files' edits carry `meta.state: "modified"`.
- *
- * @param project - A patch-mode project with an engine
+ * module comment). An edit to a path outside the queue has no group.
  */
 export async function engineChanges(project: PatchProject): Promise<ChangeSet> {
   const engine = project.paths.engine;
-  const queue = await loadQueue(project);
+  const queue = await readQueue(project.paths.patches);
   const projection = await projectQueue(project, queue);
   const classified = await classifyEngine(project, projection);
   const paths = classified.map((entry) => entry.path);
@@ -289,7 +243,6 @@ export async function engineChanges(project: PatchProject): Promise<ChangeSet> {
         after,
         binary: !isText(before) || !isText(after),
         ...(entry.owners[0] === undefined ? {} : { group: entry.owners[0] }),
-        meta: { state: entry.state },
       },
       read
     );

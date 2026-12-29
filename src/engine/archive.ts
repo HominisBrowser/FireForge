@@ -12,6 +12,7 @@
  */
 import { basename, dirname, join } from 'node:path';
 
+import type { FirefoxConfig } from '../config/schema/sections.js';
 import { errnoCode, ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import {
   appendFileFromStream,
@@ -30,7 +31,6 @@ import { type Infer, s } from '../kernel/schema.js';
 import { tailLines } from '../kernel/text.js';
 import { sleep } from '../kernel/time.js';
 import type { HostPaths } from '../project/project.js';
-import type { FirefoxPin } from './pin.js';
 
 /** Where a pin's source archive is published and what it is called in the cache. */
 export interface SourceArchive {
@@ -44,12 +44,8 @@ export interface SourceArchive {
   readonly pathInChecksums: string;
 }
 
-/**
- * Resolves a pin to its source archive.
- *
- * @param pin - The pin
- */
-export function sourceArchive(pin: FirefoxPin): SourceArchive {
+/** Resolves a pin to its source archive. */
+export function sourceArchive(pin: FirefoxConfig): SourceArchive {
   const base =
     pin.product === 'firefox-devedition'
       ? 'https://archive.mozilla.org/pub/devedition'
@@ -114,12 +110,12 @@ function connectionHint(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 const ATTEMPTS = 3;
+/** Deadline of one attempt, covering the headers and the reading of the response. */
+const ATTEMPT_MS = 60_000;
 
 /** Timing of {@link fetchWithRetry}. */
 export interface RetryOptions {
   fetch?: typeof fetch | undefined;
-  /** Deadline of one attempt, covering the headers and `consume` (default 60 000). */
-  timeoutMs?: number;
   /** Delay before the second attempt; it grows quadratically (default 1 000). */
   retryDelayMs?: number;
   /** Headers of every attempt. */
@@ -144,7 +140,6 @@ export async function fetchWithRetry<T>(
   options: RetryOptions = {}
 ): Promise<T> {
   const request = options.fetch ?? fetch;
-  const timeoutMs = options.timeoutMs ?? 60_000;
   let failure: unknown;
   for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
     const controller = new AbortController();
@@ -152,8 +147,8 @@ export async function fetchWithRetry<T>(
     const deadline = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new Error(`the request or its response body timed out after ${timeoutMs} ms`));
-      }, timeoutMs);
+        reject(new Error(`the request or its response body timed out after ${ATTEMPT_MS} ms`));
+      }, ATTEMPT_MS);
     });
     try {
       return await Promise.race([
@@ -170,8 +165,6 @@ export async function fetchWithRetry<T>(
         })(),
       ]);
     } catch (error: unknown) {
-      // A refusal `consume` already worded is final: retrying cannot change it.
-      if (error instanceof FireForgeError) throw error;
       failure = error;
     } finally {
       clearTimeout(timer);
@@ -266,11 +259,6 @@ async function keptPart(
   return { offset: info.size, validator: record.validator };
 }
 
-async function discardPart(part: string): Promise<void> {
-  await remove(part);
-  await remove(`${part}.json`);
-}
-
 /** The total a `Content-Range: bytes <from>-<to>/<total>` header gives, when it starts at `offset`. */
 function rangeTotal(response: Response, offset: number): number | undefined {
   const match = /^bytes (\d+)-\d+\/(\d+)$/.exec(response.headers.get('content-range') ?? '');
@@ -351,13 +339,11 @@ async function downloadArchive(
   options: DownloadOptions
 ): Promise<number> {
   const part = `${target}.part`;
-  let resumable = true;
   for (let transfer = 1; ; transfer += 1) {
-    const kept = resumable ? await keptPart(archive, part) : undefined;
+    const kept = await keptPart(archive, part);
     const answer = await requestArchive(archive, kept, options);
     if (answer.kind === 'unfit') {
-      await discardPart(part);
-      resumable = false;
+      await discardArchive(part);
       continue;
     }
     const { offset, total, validator } = answer;
@@ -459,7 +445,7 @@ export const ArchiveEvidence = s.object(
 /** Holds a digest to the project's pin, or else to the published one. */
 async function verifyDigest(
   archive: SourceArchive,
-  pin: FirefoxPin,
+  pin: FirefoxConfig,
   actual: string,
   options: DownloadOptions
 ): Promise<Verification> {
@@ -527,16 +513,13 @@ export interface CachedArchive {
  * The pin's source archive in the host cache, downloaded if it is not there
  * and verified either way. Callers serialise per pin; `ensurePristine` does.
  *
- * @param host - The host locations
- * @param pin - The pin
- * @param options - See {@link DownloadOptions}
  * @returns Where it is, its digest, and what that was held to
  * @throws `version-not-found`, `download-failed`, `checksum-mismatch` or
  *   `checksum-unavailable` (exit code 3)
  */
 export async function ensureArchive(
   host: Pick<HostPaths, 'cache'>,
-  pin: FirefoxPin,
+  pin: FirefoxConfig,
   options: DownloadOptions = {}
 ): Promise<CachedArchive> {
   const archive = sourceArchive(pin);
@@ -578,11 +561,7 @@ export async function ensureArchive(
   }
 }
 
-/**
- * Removes an archive and its record from the cache.
- *
- * @param path - The archive's path
- */
+/** Removes an archive, whole or partial, and the record beside it. */
 async function discardArchive(path: string): Promise<void> {
   await remove(path);
   await remove(`${path}.json`);

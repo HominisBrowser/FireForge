@@ -57,7 +57,7 @@ A widget in a shadow DOM needs its own copy of shared rules. Put such rules in `
 /* @fireforge-include base-button.css */
 ```
 
-The deployed stylesheet has the fragment's text after the comment. The source keeps only the comment. A change to a fragment changes every component that includes it.
+The name is a path inside `components/shared/`. The deployed stylesheet has the fragment's text after the comment. The source keeps only the comment. A change to a fragment changes every component that includes it.
 
 A fragment may include other fragments, but not itself through them. A stylesheet holds each fragment once, at the first place that includes it.
 
@@ -72,7 +72,7 @@ npx fireforge furnace validate moz-my-widget --max-warnings 0
 
 Errors fail the command. Warnings fail it only above `--max-warnings`, or above `check.maxWarnings.furnace` inside `check`.
 
-The checks read the source text, so the accessibility checks are heuristics. They read `<tag>.mjs` and the `<tag>-*.mjs` modules of a component together.
+The checks read the source text, so the accessibility checks are heuristics. They read `<tag>.mjs` and the `<tag>-*.mjs` modules of a component together, without their comments.
 
 | Check                           | Severity | Finds                                                                      |
 | ------------------------------- | -------- | -------------------------------------------------------------------------- |

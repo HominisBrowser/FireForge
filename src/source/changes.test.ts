@@ -51,7 +51,7 @@ describe('the owned set', () => {
       // Left behind by the system and an editor, where no .gitignore names them.
       'src/browser/._kept.js': 'finder noise\n',
       'src/browser/kept.js~': 'editor backup\n',
-      'upstream/overrides/._kept.js.json': 'finder noise\n',
+      '.fireforge-sources/overrides/._kept.js.json': 'finder noise\n',
     });
     const status = await sourceStatus(await value.load(), value.pristine);
     expect(status.owned.map((entry) => [entry.path, entry.kind])).toEqual([
@@ -133,6 +133,21 @@ describe('the owned set', () => {
       ])
     );
     expect((await sourceChanges(project, value.pristine)).changes).toEqual([]);
+  });
+
+  it('blocks an owned file whose directory became an upstream file, though it has a record', async () => {
+    const value = await fixture();
+    await override(await value.load(), value.pristine, 'browser/base/jar.mn');
+    const moved = await value.advance({}, ['browser/base']);
+    const { problems: gone } = await sourceStatus(await value.load(), moved);
+    expect(gone.map((problem) => problem.kind)).toEqual(['stale']);
+    const file = await value.advance({ 'browser/base': 'a file\n' });
+    const status = await sourceStatus(await value.load(), file);
+    expect(status.owned).toEqual([]);
+    expect(status.problems.map((problem) => [problem.kind, problem.blocking])).toEqual([
+      ['path-conflict', true],
+      ['stale', false],
+    ]);
   });
 
   it('accepts a created file under a tombstoned upstream file', async () => {

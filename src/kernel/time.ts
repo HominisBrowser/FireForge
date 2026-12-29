@@ -27,12 +27,7 @@ export function formatDuration(ms: number): string {
   return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
 }
 
-/**
- * Whether `promise` settles (either way) within `ms`.
- *
- * @param promise - The work being waited on
- * @param ms - The bound
- */
+/** Whether `promise` settles (either way) within `ms`. */
 export async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   const expired = new Promise<boolean>((resolve) => {
@@ -55,10 +50,6 @@ export async function settlesWithin(promise: Promise<unknown>, ms: number): Prom
  * Maps `items` with at most `limit` calls in flight, preserving order. On a
  * failure it stops scheduling, waits for what already started, then rejects,
  * so the caller can clean up safely.
- *
- * @param items - Inputs
- * @param limit - Maximum concurrent calls
- * @param fn - The mapper
  */
 export async function mapLimit<T, R>(
   items: readonly T[],

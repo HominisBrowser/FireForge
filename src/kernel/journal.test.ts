@@ -7,8 +7,10 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   chmod,
+  type FileHandle,
   lstat,
   mkdir,
+  open,
   readdir,
   readFile,
   readlink,
@@ -19,7 +21,7 @@ import {
 } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { readTree, useTempDir, writeTree } from '../testing/temp.js';
 import { exists, tempPathFor } from './fs.js';
@@ -128,6 +130,21 @@ describe('commit', () => {
     });
     if (process.platform !== 'win32')
       expect((await stat(work('sub/b.txt'))).mode & 0o777).toBe(0o700);
+  });
+
+  it('leaves no journal whose header found no room', async () => {
+    const probe = await open(work('a.txt'));
+    const prototype = Object.getPrototypeOf(probe) as FileHandle;
+    await probe.close();
+    vi.spyOn(prototype, 'sync').mockRejectedValueOnce(new Error('no space'));
+    try {
+      const body = vi.fn(() => Promise.resolve());
+      await expect(transaction(journal(), 'the update', body)).rejects.toThrow('no space');
+      expect(body).not.toHaveBeenCalled();
+      expect(await exists(journal())).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it('refuses a relative path as a bug in the caller', async () => {
@@ -374,6 +391,16 @@ describe('interrupts', () => {
     expect(reached).toBe('after the interrupted step');
   });
 
+  it('gives no result of a temporary change that was undone under its body', async () => {
+    const running = temporaryTransaction(journal(), 'the trial', async (tx) => {
+      await tx.write(work('a.txt'), 'a2');
+      await runShutdown('SIGINT');
+      return readFile(work('a.txt'), 'utf8');
+    });
+    await expect(running).rejects.toMatchObject({ code: 'interrupted' });
+    expect(await readTree(work())).toEqual(BEFORE);
+  });
+
   it('starts no further step once an interrupt has arrived', async () => {
     let started: () => void = () => undefined;
     let proceed: () => void = () => undefined;
@@ -466,8 +493,6 @@ describe('recovery after a crash', () => {
         work('new/n.txt'),
       ]) as string[],
     });
-    // The crashed run committed in this simulation, so re-create its half-done state.
-    await writeTree(work(), { 'a.txt': 'a2', 'new/n.txt': 'n1' });
     await transaction(journal(), 'the next update', async (tx) => {
       expect(await readTree(work())).toEqual(BEFORE);
       await tx.write(work('a.txt'), 'a3');
@@ -710,6 +735,29 @@ describe('recovery after a crash', () => {
     await writeFile(journal(), '');
     expect(await recoverJournal(journal())).toBe(true);
     expect(await exists(journal())).toBe(false);
+  });
+
+  it.each([
+    ['removed', (tx: Transaction) => tx.remove(work('sub'))],
+    [
+      'changed',
+      (tx: Transaction) => tx.change([work('sub')], () => writeFile(work('sub/b.txt'), 'b3')),
+    ],
+  ])('undoes a file it wrote in a directory it then %s', async (_how, then) => {
+    await crashedJournal(async (tx) => {
+      await tx.write(work('sub/b.txt'), 'b2');
+      await then(tx);
+    });
+    expect(await recoverJournal(journal())).toBe(true);
+    expect(await readTree(work())).toEqual(BEFORE);
+  });
+
+  it('reports a damaged final line that was written whole', async () => {
+    await crashedJournal((tx) => tx.write(work('a.txt'), 'a2'));
+    await writeFile(journal(), `${await readFile(journal(), 'utf8')}not json\n`);
+    await expect(recoverJournal(journal())).rejects.toMatchObject({ code: 'journal-corrupt' });
+    await writeFile(journal(), 'not json\n');
+    await expect(recoverJournal(journal())).rejects.toMatchObject({ code: 'journal-corrupt' });
   });
 
   it('reports damage in the middle of a journal instead of guessing', async () => {

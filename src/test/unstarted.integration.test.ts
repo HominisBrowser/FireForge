@@ -83,7 +83,7 @@ describe('a browser that ends before its last file', () => {
       [C],
     ]);
     const report = runReport(result);
-    expect(report.fields).toMatchObject({ 'first-unstarted': C });
+    expect(report.fields).toMatchObject({ started: '2/3', 'first-unstarted': C });
     expect(report.document).toMatchObject({ summary: { files: 3, failed: 2, neverStarted: 1 } });
     expect(await readFile(result.unstartedFile ?? '', 'utf8')).toBe(`${C}\n`);
   });

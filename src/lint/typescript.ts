@@ -106,14 +106,14 @@ function declaredNames(source: string): Set<string> {
   for (const [index, { label, text }] of tokens.entries()) {
     if (/^(?:[{([]|\$\{)$/.test(label)) depth++;
     else if (/^[})\]]$/.test(label)) depth--;
+    // The labels of `<` and `>>` name every operator of their kind. In a declaration file they are type brackets.
+    else if (/^<.*>/.test(label)) depth += text.split('<').length - text.split('>').length;
     else if (depth === 0) {
-      // The `const` of `<const T>` belongs to a type parameter.
-      const typeParameter = /^[<,]$/.test(tokens[index - 1]?.text ?? '');
-      const first = /^(?:function|var|let|const)$/.test(text) && !typeParameter;
-      if (first || text === ';') inList = first && text !== 'function';
-      // A further name of a list: `declare var a: A, b, c: C;`. The comma of `Map<A, B>` has none.
-      const further = inList && label === ',' && /^[:=,;]?$/.test(tokens[index + 2]?.label ?? '');
-      if (first || further) names.add(tokens[index + 1]?.text ?? '');
+      const first = /^(?:function|var|let|const)$/.test(text);
+      // Only the heritage of a class or interface has commas outside brackets too.
+      if (first || /^(?:;|class|interface)$/.test(text)) inList = first && text !== 'function';
+      // A further name of a list: `declare var a: A, b, c: C;`.
+      if (first || (inList && label === ',')) names.add(tokens[index + 1]?.text ?? '');
     }
   }
   return names;
@@ -215,13 +215,8 @@ async function isOnResolvedImport(diagnostic: CompilerDiagnostic): Promise<boole
  * build resolves. `path`: a relative or absolute file path. `bare`: a
  * package name.
  */
-export type SpecifierKind = 'url' | 'path' | 'bare';
+type SpecifierKind = 'url' | 'path' | 'bare';
 
-/**
- * Classifies a module specifier.
- *
- * @param specifier - The text of an import's module specifier
- */
 function specifierKind(specifier: string): SpecifierKind {
   if (/^\.{1,2}(?:\/|$)|^\//.test(specifier)) return 'path';
   if (/^[a-z][a-z0-9+.-]+:/i.test(specifier) && !specifier.startsWith('node:')) return 'url';

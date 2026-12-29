@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** Source-mode and patch-export/import commands. */
-import { dirname, resolve } from 'node:path';
+import { dirname, posix, resolve } from 'node:path';
 
 import { arg, defineCommand, lockOptions, lockWaitMs, opt } from '../cli/command.js';
 import { withEngineLock } from '../engine/workspace.js';
 import { listTree, readBlobs } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { writeFile } from '../kernel/fs.js';
+import { isInside, writeFile } from '../kernel/fs.js';
 import { warn } from '../kernel/log.js';
 import { exportChanges } from '../mode/export.js';
 import { pinnedPristine } from '../mode/pristine.js';
@@ -200,11 +200,13 @@ export const upstream = defineCommand({
   json: true,
   run: async (ctx, args, opts) => {
     const { repo, commit } = await pinnedPristine(await loadProject(ctx.cwd, ctx.env));
-    const path = args.path.replace(/\/+$/, '') || '.';
-    const found = await listTree(repo, commit, {
-      ...(opts.list && path === '.' ? {} : { paths: [opts.list ? `${path}/` : path] }),
-      recursive: false,
-    });
+    const path = posix.normalize(args.path).replace(/\/+$/, '') || '.';
+    const found = isInside(repo, path)
+      ? await listTree(repo, commit, {
+          ...(opts.list && path === '.' ? {} : { paths: [opts.list ? `${path}/` : path] }),
+          recursive: false,
+        })
+      : [];
     const [entry] = found;
     if (entry === undefined || (!opts.list && (entry.type !== 'blob' || entry.path !== path))) {
       throw new FireForgeError(
@@ -212,7 +214,9 @@ export const upstream = defineCommand({
         `${path} is not an upstream ${opts.list ? 'directory' : 'file'} at the pinned commit.`,
         {
           exitCode: ExitCode.INVALID_ARGUMENT,
-          ...(entry?.type === 'tree' ? { hint: 'Pass --list for the names in a directory.' } : {}),
+          ...(path === '.' || entry?.type === 'tree'
+            ? { hint: 'Pass --list for the names in a directory.' }
+            : {}),
         }
       );
     }
@@ -262,7 +266,9 @@ const run = defineCommand({
         await writeFile(marker, '', { durable: false }).catch(() => undefined);
       }
       throw new FireForgeError('merge-conflict', `Conflicts left in ${args.path}.`, {
-        hint: 'Resolve the conflict markers in the file, then "git add" it.',
+        hint:
+          'Resolve the conflict markers in the file, then "git add" it. A binary file has none: ' +
+          'take one side with "git checkout --ours" or "--theirs".',
       });
     }
   },

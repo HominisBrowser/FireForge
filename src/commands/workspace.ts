@@ -7,7 +7,9 @@ import {
   removeWorkspace,
   removeWorkspacesFor,
   repairWorkspace,
+  requireAddable,
 } from '../engine/pool.js';
+import { leaseWorkspace } from '../engine/poolLease.js';
 import type { OldWorkspace } from '../engine/poolRenew.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { JsonObject } from '../kernel/json.js';
@@ -208,11 +210,12 @@ const add = defineCommand({
   summary: "Create a workspace on the project's Firefox",
   description:
     'Checks the pinned Firefox out of the pristine repository. --from clones the engine of ' +
-    'another workspace copy-on-write instead. Either way the new workspace needs a full build, ' +
-    'because a build works only at the path it was configured for. --build runs that build at ' +
-    'once; it refuses before creating anything when host.json allows no further workspace ' +
-    '("maxWorkspaces") or when too little space would stay free ("minFreeGb"). --static ' +
-    'creates a workspace that is never built, for the commands that only read the source.',
+    'another workspace copy-on-write instead, as soon as no command uses that one. Either way ' +
+    'the new workspace needs a full build, because a build works only at the path it was ' +
+    'configured for. --build runs that build at once; it refuses before creating anything when ' +
+    'host.json allows no further workspace ("maxWorkspaces") or when too little space would ' +
+    'stay free ("minFreeGb"). --static creates a workspace that is never built, for the ' +
+    'commands that only read the source.',
   args: { name: arg.string('Name of the new workspace') },
   options: {
     from: opt.string("Clone this workspace's engine, without its builds", { valueName: 'name' }),
@@ -236,14 +239,27 @@ const add = defineCommand({
         { exitCode: ExitCode.INVALID_ARGUMENT, hint: 'Run "fireforge build".' }
       );
     }
-    const workspace = await addWorkspace(project.host, name, {
+    const waitMs = lockWaitMs(opts.waitLock);
+    const asked = {
       pin: project.config.firefox,
       from,
       static: opts.static,
       build: opts.build,
       for: opts.for,
-      waitMs: lockWaitMs(opts.waitLock),
-    });
+      waitMs,
+    };
+    const { host } = project;
+    let workspace: PoolWorkspace;
+    if (from === undefined) workspace = await addWorkspace(host, name, asked);
+    else {
+      await requireAddable(host, name, asked);
+      // Its lease comes first: whoever waited for it as the one creating workspaces would hold up all others.
+      workspace = await leaseWorkspace(
+        project,
+        { command: 'workspace add', name: from, needs: 'source', claim: false, waitMs },
+        () => addWorkspace(host, name, { ...asked, fromHeld: true })
+      );
+    }
     ctx.out.line(`Created workspace "${workspace.name}" at ${workspace.dir}`);
     let built = workspace.built;
     let buildMs: number | undefined;

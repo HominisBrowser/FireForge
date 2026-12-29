@@ -17,8 +17,8 @@ import { OBJDIR_NAME, type Workspace } from './workspace.js';
 /** A `MOZ_OBJDIR` declaration in either spelling mach honours. */
 const MOZ_OBJDIR = /^\s*(?:mk_add_options\s+|export\s+)?MOZ_OBJDIR\s*=/m;
 
-/** The last `--with-branding=<path>` wins, as in any shell-evaluated mozconfig. */
-const WITH_BRANDING = /^\s*(?:ac_add_options\s+)?--with-branding\s*=\s*(\S+)/gm;
+/** The last `--with-branding=<path>` wins, and quotes around the path go, as in any shell-evaluated mozconfig. */
+const WITH_BRANDING = /^\s*(?:ac_add_options\s+)?--with-branding\s*=\s*["']?([^\s"']+)/gm;
 
 function configError(message: string, hint: string): FireForgeError {
   return new FireForgeError('mozconfig-invalid', message, {

@@ -16,12 +16,12 @@ import { exists } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { readMachLog, scriptMach } from '../testing/firefox.js';
-import { harnessScript, makeTestWorkspace, TEST_PATHS } from '../testing/harness.js';
+import { harnessScript, makeTestWorkspace, runRequest, TEST_PATHS } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { markRunLive, portIsFree } from './host.js';
-import { planTests, type TestRequest } from './plan.js';
-import { lastFailure, planKey, type RunOptions, runTests, type TestRunResult } from './run.js';
-import { openRunDirectory } from './runDirectory.js';
+import { planTests } from './plan.js';
+import { lastFailure, runTests } from './run.js';
+import { openRunDirectory, planKey } from './runDirectory.js';
 import { runReport } from './verdict.js';
 
 const dir = useTempDir();
@@ -36,14 +36,6 @@ async function workspace(config: Readonly<Record<string, unknown>> = {}): Promis
     '.mach-state/record-env': 'FIREFORGE_TEST_RUN TMPDIR TMP TEMP\n',
   });
   return ws;
-}
-
-async function runRequest(
-  ws: Workspace,
-  request: TestRequest,
-  options: RunOptions = {}
-): Promise<TestRunResult> {
-  return runTests(ws, await planTests(ws.engineDir, request), options);
 }
 
 /** A temporary folder every harness of a run shares unless the runner gives each its own. */

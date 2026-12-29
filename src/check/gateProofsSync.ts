@@ -12,8 +12,9 @@ import { resolve } from 'node:path';
 
 import { listRefs, updateRef } from '../git/refs.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
-import { ExitCode, FireForgeError } from '../kernel/errors.js';
+import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
+import { info } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
@@ -30,7 +31,6 @@ import {
   type EntryRed,
   entryRedSchema,
   passStore,
-  readStoredPasses,
   readStoredReds,
   redStore,
 } from './gatePasses.js';
@@ -87,15 +87,33 @@ function repoOf(project: Project): string {
   return project.checkout.worktree ?? project.root;
 }
 
-/** Lists all `refs/fireforge/accepted/<tree>` entries in `repository`. */
+/** Reads stored passes; none, with a line that says so, when they cannot be read. */
+async function readStoredPasses(repository: string): Promise<Record<string, EntryPass[]>> {
+  try {
+    const { entries, foreign } = await passStore.read(repository);
+    if (foreign) {
+      info(
+        'refs/fireforge/passes was written by a newer FireForge version; skipping export of passes.'
+      );
+    }
+    return entries;
+  } catch (error: unknown) {
+    info(
+      `refs/fireforge/passes could not be read (${toError(error).message}); exporting no passes.`
+    );
+    return {};
+  }
+}
+
+/** The acceptances of every `refs/fireforge/accepted/<tree>`; one that cannot be read fails the export. */
 async function readAllAcceptances(
   repository: string
 ): Promise<Record<string, Record<string, Acceptance>>> {
   const result: Record<string, Record<string, Acceptance>> = {};
-  for (const { ref } of await listRefs(repository, ACCEPTED_REF_PREFIX).catch(() => [])) {
+  for (const { ref } of await listRefs(repository, ACCEPTED_REF_PREFIX)) {
     const tree = ref.slice(ACCEPTED_REF_PREFIX.length);
     if (tree === '') continue;
-    const accepted = await readAcceptances(repository, tree).catch(() => ({}));
+    const accepted = await readAcceptances(repository, tree);
     if (Object.keys(accepted).length > 0) result[tree] = accepted;
   }
   return result;

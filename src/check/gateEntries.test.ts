@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { GateConfig, GateLane } from '../config/schema/gate.js';
 import type { Workspace } from '../engine/workspace.js';
-import { ensureDir, exists } from '../kernel/fs.js';
+import { exists } from '../kernel/fs.js';
 import { inTurns } from '../kernel/turns.js';
 import type { Project } from '../project/project.js';
 import type { TestPlan } from '../test/plan.js';
@@ -42,6 +42,8 @@ const state = vi.hoisted(() => ({
   /** The engines tests were planned in, and the plans that were run. */
   planned: [] as unknown[],
   ran: [] as { chunks?: { index: number }[] }[],
+  /** What the runs of the tests say of their files. */
+  files: [] as { test: string; durationMs: number; endedAt: number }[],
   /** Why no test runs from a copy, when none does. */
   refusal: undefined as string | undefined,
 }));
@@ -84,7 +86,6 @@ vi.mock('../test/durations.js', async (original) => ({
 
 vi.mock('../test/run.js', async (original) => ({
   ...(await original<typeof import('../test/run.js')>()),
-  buildIdentity: () => Promise.resolve('built'),
   holdsPortsExclusively: () => Promise.resolve(state.exclusive),
   runTests: (
     _workspace: unknown,
@@ -99,9 +100,15 @@ vi.mock('../test/run.js', async (original) => ({
       pass: reason === undefined,
       ...(reason === undefined ? {} : { reason }),
       tree: 'engine-tree',
-      dispatches: [],
+      dispatches:
+        state.files.length === 0 ? [] : [{ files: state.files, verdict: { kind: 'pass' } }],
     });
   },
+}));
+
+vi.mock('../test/runDirectory.js', async (original) => ({
+  ...(await original<typeof import('../test/runDirectory.js')>()),
+  buildIdentity: () => Promise.resolve('built'),
 }));
 
 vi.mock('../test/gtest.js', async (original) => ({
@@ -190,6 +197,7 @@ beforeEach(() => {
   state.planned = [];
   state.ran = [];
   state.refusal = undefined;
+  state.files = [];
 });
 
 describe('laneBrowsers', () => {
@@ -345,7 +353,7 @@ describe('a lane that runs from a test copy', () => {
     const made = await plan(declaredLane({ browsers: 2, shuffle: true }));
     expect(state.planned).toEqual(['/engine']);
     // The gate clears the directory right before the lane runs.
-    await rm(artifacts(), { recursive: true });
+    await rm(artifacts(), { recursive: true, force: true });
     const copied = {
       ...workspace,
       name: 'w1 (copy)',
@@ -472,120 +480,78 @@ describe('a declared native test entry', () => {
   });
 });
 
-describe('scenes.recheckChanged', () => {
-  const counts = (changed: number): NonNullable<GateEntry['scenes']>['counts'] => ({
-    before: 4,
-    after: 4,
-    same: 4 - changed,
-    small: 0,
-    changed,
-    resized: 0,
-    added: 0,
-    removed: 0,
-    renamed: 0,
-    volatile: 0,
-  });
-
-  const makeSceneProject = (
-    scenesDir: string,
-    withValidate = false,
-    recheckChangedMax?: number
-  ): Project =>
-    ({
-      ...project,
-      config: {
-        test: {},
-        gate: {
-          lanes: [
-            {
-              id: 'a',
-              files: ['a.js'],
-              deep: false,
-              scenes: {
-                dir: scenesDir,
-                recheckChanged: true,
-                ...(recheckChangedMax === undefined ? {} : { recheckChangedMax }),
-              },
-              ...(withValidate
-                ? { validate: { command: ['node', 'judge.mjs', '{artifacts}'] } }
-                : {}),
-            },
-          ],
-        },
-      },
-    }) as unknown as Project;
-
-  const runScene = (from: Project, artifacts: string): Promise<unknown> => {
-    const [entry] = declaredEntries(from);
-    const context = {
-      workspace: { engineDir: '/engine', project: from } as unknown as Workspace,
-      waitMs: undefined,
-      session: undefined,
-      source: 'feedback',
-      turns,
-    } satisfies RunContext;
-    return entry?.run(context, artifacts) ?? Promise.resolve();
-  };
-
-  it('moves the first capture dir to recheck-first, reruns once, and rewrites results.json', async () => {
+describe('a lane whose changed scenes are taken again', () => {
+  it('is red with a red second run, whose results replace those of the first', async () => {
     const artifacts = join(dir(), 'lane-a');
-    const captures = join(artifacts, 'captures');
-    await ensureDir(captures);
-    await writeFile(join(captures, 'manifest.jsonl'), '{"name":"s1"}\n');
-    state.scenes = [
-      { differing: 1, counts: counts(1) },
-      { differing: 0, counts: counts(0) },
-    ];
-    const judged = await runScene(makeSceneProject('{artifacts}/captures'), artifacts);
-    expect(judged).toMatchObject({ pass: true, scenes: { differing: 0 } });
-    expect(state.events).toEqual(['tests', 'tests']);
-    expect(state.resultsWritten).toBe(2);
-    expect(await readFile(join(artifacts, 'recheck-first', 'manifest.jsonl'), 'utf8')).toBe(
-      '{"name":"s1"}\n'
-    );
-    expect(await exists(captures)).toBe(true);
-  });
-
-  it('moves aside to a sibling directory when scenes.dir is {artifacts}, and validates a red retry', async () => {
-    const artifacts = join(dir(), 'lane-a');
-    await ensureDir(artifacts);
-    await writeFile(join(artifacts, 'manifest.jsonl'), '{"name":"s1"}\n');
+    const at = Date.now();
+    state.files = [{ test: 'a.js', durationMs: 60_000, endedAt: at + 30_000 }];
     state.reasons = [undefined, 'test-failures'];
-    state.scenes = [{ differing: 1, counts: counts(1) }];
-    const judged = await runScene(makeSceneProject('{artifacts}', true), artifacts);
+    state.scenes = [{ differing: 1 } as unknown as GateEntry['scenes']];
+    await writeTree(artifacts, {
+      'captures/menu.png': 'one',
+      'scenes.json': JSON.stringify({
+        schemaVersion: 1,
+        lane: 'a',
+        commit: null,
+        tree: null,
+        baseline: null,
+        before: join(dir(), 'before'),
+        after: join(artifacts, 'captures'),
+        tolerance: { channel: 0, ratio: 0 },
+        counts: {
+          before: 1,
+          after: 1,
+          same: 0,
+          changed: 1,
+          resized: 0,
+          added: 0,
+          removed: 0,
+          renamed: 0,
+          small: 0,
+          volatile: 0,
+        },
+        differing: 1,
+        changed: [{ name: 'menu', ratio: 1, pixels: 1, box: [0, 0, 1, 1], size: [1, 1] }],
+        resized: [],
+        added: [],
+        removed: [],
+        volatile: [],
+        page: null,
+      }),
+    });
+    const lane = {
+      id: 'a',
+      files: ['a.js'],
+      deep: false,
+      scenes: { dir: '{artifacts}/captures', recheckChanged: true },
+      env: { OUT: '{lane}' },
+      validate: { command: ['node', 'judge.mjs', '{artifacts}'] },
+    };
+    const from = {
+      ...project,
+      config: { test: {}, gate: { lanes: [lane] } },
+    } as unknown as Project;
+    const [entry] = declaredEntries(from);
+    const judged = await entry?.run(
+      {
+        workspace: { engineDir: '/engine', project: from } as unknown as Workspace,
+        waitMs: undefined,
+        session: undefined,
+        source: 'feedback',
+        turns,
+      } satisfies RunContext,
+      artifacts
+    );
+    const output = join(artifacts, 'recheck');
     expect(judged).toMatchObject({
       pass: false,
-      detail: '1 test file(s), reason=test-failures; its validator exited 3',
+      detail: `1 test file(s), reason=test-failures, when its changed scenes were taken again (${output})`,
     });
-    expect(state.events).toEqual(['tests', 'tests', `node judge.mjs ${artifacts} OUT=`]);
-    expect(state.resultsWritten).toBe(2);
-    expect(await readFile(join(dir(), 'lane-a-recheck-first', 'manifest.jsonl'), 'utf8')).toBe(
-      '{"name":"s1"}\n'
-    );
-  });
-
-  it('skips recheck when changed scenes exceed the default cap of 15 and reruns when recheckChangedMax is 0', async () => {
-    const many = { ...counts(16), before: 20, after: 20, same: 4 };
-    const artifacts = join(dir(), 'lane-capped');
-    await ensureDir(join(artifacts, 'captures'));
-    state.scenes = [{ differing: 16, counts: many }];
-    const skipped = await runScene(makeSceneProject('{artifacts}/captures'), artifacts);
-    expect(skipped).toMatchObject({ pass: true, scenes: { differing: 16 } });
-    expect(state.events).toEqual(['tests']);
-
-    // recheckChangedMax: 0 means unlimited, so even 16 changed scenes trigger a recheck.
-    state.events = [];
-    const unlimitedArtifacts = join(dir(), 'lane-unlimited');
-    await ensureDir(join(unlimitedArtifacts, 'captures'));
-    state.scenes = [
-      { differing: 16, counts: many },
-      { differing: 0, counts: counts(0) },
-    ];
-    const rerun = await runScene(
-      makeSceneProject('{artifacts}/captures', false, 0),
-      unlimitedArtifacts
-    );
-    expect(rerun).toMatchObject({ pass: true, scenes: { differing: 0 } });
+    expect(judged?.scenes).toBeUndefined();
     expect(state.events).toEqual(['tests', 'tests']);
+    // The same file, writing elsewhere, with no validator that asks for the whole lane.
+    expect(state.ran[1]).toMatchObject({ paths: ['a.js'], env: { OUT: output } });
+    expect(state.ran[1]).not.toHaveProperty('validate');
+    expect(state.resultsWritten).toBe(2);
   });
 });

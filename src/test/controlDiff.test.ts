@@ -426,38 +426,42 @@ describe('a control diff written against component sources', () => {
     };
   };
 
-  /** The shared fragments: a fragment reaches the stylesheets that include it. */
-  const SHARED: MutationRoot = {
+  /** The shared fragments: a fragment reaches the stylesheets that include it, given with their engine paths. */
+  const shared = (
+    files: Readonly<Record<string, string>>,
+    stylesheets: readonly (readonly [source: string, engine: string])[]
+  ): MutationRoot => ({
     directory: 'components/shared',
     engine: 'components/shared',
     component: {
       isSharedFragments: true,
-      read: read('components/shared'),
+      read: (file) => {
+        const text = files[`components/shared/${file}`];
+        return Promise.resolve(text === undefined ? undefined : Buffer.from(text));
+      },
       unused: 'no component stylesheet includes',
       deploy: (file, source, fragmentOverrides) => {
-        const overridden: Record<string, string> = { ...FILES };
+        const overridden: Record<string, string> = { ...files };
         for (const [name, text] of fragmentOverrides ?? []) {
           overridden[`components/shared/${name}`] = text;
         }
         overridden[`components/shared/${file}`] = Buffer.from(source).toString();
         return Promise.resolve(
-          [
-            [CHIP, CHIP_ENGINE],
-            [ROW, ROW_ENGINE],
-          ]
-            .filter(([from = '']) =>
-              (FILES as Record<string, string>)[from]?.includes(`include ${file} `)
-            )
-            .map(([from = '', path = '']) => ({
+          stylesheets
+            .filter(([from]) => files[from]?.includes(`include ${file} `))
+            .map(([from, path]) => ({
               path,
-              content: Buffer.from(
-                expanded((FILES as Record<string, string>)[from] ?? '', overridden)
-              ),
+              content: Buffer.from(expanded(files[from] ?? '', overridden)),
             }))
         );
       },
     },
-  };
+  });
+
+  const SHARED = shared(FILES, [
+    [CHIP, CHIP_ENGINE],
+    [ROW, ROW_ENGINE],
+  ]);
 
   /** A project with two widgets that share a fragment, the roots a control gets for it, and a diff. */
   async function setup(diff: readonly string[]): Promise<{
@@ -643,36 +647,6 @@ describe('a control diff written against component sources', () => {
       ...FILES,
       [BOTH]: '/* @fireforge-include base.css */\n/* @fireforge-include extra.css */\n.both {}\n',
     };
-    const sharedBoth: MutationRoot = {
-      directory: 'components/shared',
-      engine: 'components/shared',
-      component: {
-        isSharedFragments: true,
-        read: (file) => {
-          const text = bothFiles[`components/shared/${file}`];
-          return Promise.resolve(text === undefined ? undefined : Buffer.from(text));
-        },
-        unused: 'no component stylesheet includes',
-        deploy: (file, source, fragmentOverrides) => {
-          const overridden: Record<string, string> = { ...bothFiles };
-          for (const [name, text] of fragmentOverrides ?? []) {
-            overridden[`components/shared/${name}`] = text;
-          }
-          overridden[`components/shared/${file}`] = Buffer.from(source).toString();
-          return Promise.resolve(
-            [
-              [CHIP, CHIP_ENGINE],
-              [BOTH, BOTH_ENGINE],
-            ]
-              .filter(([from = '']) => bothFiles[from]?.includes(`include ${file} `))
-              .map(([from = '', path = '']) => ({
-                path,
-                content: Buffer.from(expanded(bothFiles[from] ?? '', overridden)),
-              }))
-          );
-        },
-      },
-    };
     const { root } = await setup([
       ...section(
         'components/shared/base.css',
@@ -683,7 +657,12 @@ describe('a control diff written against component sources', () => {
     ]);
     const reached = await contents(root, {
       engineDirs: [join(root, 'engine')],
-      roots: [sharedBoth],
+      roots: [
+        shared(bothFiles, [
+          [CHIP, CHIP_ENGINE],
+          [BOTH, BOTH_ENGINE],
+        ]),
+      ],
     });
     expect(Object.keys(reached).sort()).toEqual([BOTH_ENGINE, CHIP_ENGINE]);
     expect(reached[BOTH_ENGINE]).toBe(
@@ -706,28 +685,6 @@ describe('a control diff written against component sources', () => {
       ...FILES,
       'components/shared/base.css': ':host { display: block; }\n.base { gap: 1px; }\n',
     };
-    const sharedMulti: MutationRoot = {
-      directory: 'components/shared',
-      engine: 'components/shared',
-      component: {
-        isSharedFragments: true,
-        read: (file) => {
-          const text = multiFiles[`components/shared/${file}`];
-          return Promise.resolve(text === undefined ? undefined : Buffer.from(text));
-        },
-        unused: 'no component stylesheet includes',
-        deploy: (file, source, fragmentOverrides) => {
-          const overridden: Record<string, string> = { ...multiFiles };
-          for (const [name, text] of fragmentOverrides ?? []) {
-            overridden[`components/shared/${name}`] = text;
-          }
-          overridden[`components/shared/${file}`] = Buffer.from(source).toString();
-          return Promise.resolve([
-            { path: ROW_ENGINE, content: Buffer.from(expanded(multiFiles[ROW] ?? '', overridden)) },
-          ]);
-        },
-      },
-    };
     const { root } = await setup([
       '--- a/components/shared/base.css',
       '+++ b/components/shared/base.css',
@@ -744,7 +701,7 @@ describe('a control diff written against component sources', () => {
     ]);
     const reached = await contents(root, {
       engineDirs: [join(root, 'engine')],
-      roots: [sharedMulti],
+      roots: [shared(multiFiles, [[ROW, ROW_ENGINE]])],
     });
     expect(reached[ROW_ENGINE]).toContain(':host { display: none; }');
     expect(reached[ROW_ENGINE]).toContain('.base { gap: 9px; }');

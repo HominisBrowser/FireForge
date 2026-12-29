@@ -14,18 +14,18 @@ import { toError } from '../kernel/errors.js';
 import { toPosixPath } from '../kernel/fs.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
 import { verbose } from '../kernel/log.js';
+import { firstFew } from '../kernel/text.js';
 import { mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
-import { normalizeRequest } from '../test/plan.js';
 import { type LightChange, lightChange } from './controls.js';
-import { acceptanceNeeds, namedPaths } from './gateAccept.js';
+import { acceptanceNeeds } from './gateAccept.js';
 import { evidenceOf } from './gateCarry.js';
 import type { Declared } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { type RangeChange, rangeChange } from './gateRange.js';
 import { namedChange, namedFiles, testTakes } from './gateTakes.js';
 import type { NotRun } from './record.js';
-import { isTestFile } from './testDirectory.js';
+import { isTestFile, type Selection, selectionOf } from './testDirectory.js';
 
 /** Whether a gate runs one declared entry, and why. */
 export interface EntryState {
@@ -98,45 +98,43 @@ async function since(project: Project, head: Head, base: string | undefined): Pr
 }
 
 /**
- * The engine paths of the changed repository paths that the checkout holds
- * as engine files: under the source root of a source-mode project, or a
+ * The changed repository paths that the checkout holds as engine files, each
+ * with its engine path: under the source root of a source-mode project, or a
  * component's directory. A patch-mode project keeps its changes in the patch
  * queue, where no path names one engine file.
- *
- * @param project - The project
- * @param head - The commit, whose repository the paths are relative to
- * @param changed - Changed repository paths
  */
 export async function engineFiles(
   project: Project,
   head: Head,
   changed: readonly string[]
-): Promise<string[]> {
+): Promise<Map<string, string>> {
   const roots = await mutationRoots(project);
   const top = toPosixPath(relative(head.repository, project.root));
-  const inProject = changed.flatMap((path) =>
-    top === '' ? [path] : path.startsWith(`${top}/`) ? [path.slice(top.length + 1)] : []
-  );
-  return inProject.flatMap((path) => {
+  const found = new Map<string, string>();
+  for (const changedPath of changed) {
+    const path = posixPath.relative(top, changedPath);
     const root = roots.find((candidate) => path.startsWith(`${candidate.directory}/`));
-    return root === undefined
-      ? []
-      : [posixPath.join(root.engine, path.slice(root.directory.length + 1))];
-  });
+    if (root === undefined) continue;
+    found.set(changedPath, posixPath.join(root.engine, path.slice(root.directory.length + 1)));
+  }
+  return found;
 }
 
-/** The engine directory a declared test file, directory, manifest or glob lies in, with its slash. */
-function testDirectory(raw: string): string {
-  // As the test planner reads it: `engine/browser/...` names `browser/...`.
-  let declared = raw;
+/**
+ * The engine directory a declared test directory is, or a declared test file, manifest or glob
+ * lies in, with its slash. Empty for the engine's top, which every engine file lies in.
+ */
+function testDirectory(declared: string): string {
+  let selected: Selection;
   try {
-    declared = normalizeRequest(raw);
+    selected = selectionOf(declared);
   } catch {
-    // A request the planner refuses runs nothing; the raw declaration is the best guess left.
+    // The planner refuses the declaration, so nothing says which files are beside its tests.
+    return '';
   }
-  const fixed = declared.slice(0, declared.search(/[*?]|$/));
-  const directory = fixed.endsWith('/') ? fixed.slice(0, -1) : posixPath.dirname(fixed);
-  return directory === '.' || directory === '' ? '' : `${directory}/`;
+  const directory =
+    selected.kind === 'file' ? posixPath.dirname(selected.file) : selected.directory;
+  return directory === '.' ? '' : `${directory}/`;
 }
 
 /**
@@ -153,7 +151,7 @@ function siblingTestOnly(
   project: Project,
   ownId: string,
   ownDirs: readonly string[],
-  inEngine: readonly string[]
+  inEngine: ReadonlyMap<string, string>
 ): (repoPath: string) => boolean {
   const allLanes = [
     ...(project.config.gate?.lanes ?? []).map((lane) => ({
@@ -174,9 +172,7 @@ function siblingTestOnly(
   if (siblingDirs.length === 0) return () => false;
   return (repoPath) => {
     if (!isTestFile(basename(repoPath))) return false;
-    const enginePath = inEngine.find(
-      (candidate) => repoPath === candidate || repoPath.endsWith(`/${candidate}`)
-    );
+    const enginePath = inEngine.get(repoPath);
     return enginePath !== undefined && siblingDirs.some((dir) => enginePath.startsWith(dir));
   };
 }
@@ -219,9 +215,11 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
     needs.set(key, known);
     return known;
   };
-  const engineChanges = new Map<RangeChange, Promise<string[] | undefined>>();
-  /** The changed engine files of a range; undefined when the checkout's roots cannot be read. */
-  const changedInEngine = (change: RangeChange): Promise<string[] | undefined> => {
+  const engineChanges = new Map<RangeChange, Promise<ReadonlyMap<string, string> | undefined>>();
+  /** The changed engine files of a range by repository path; undefined when the checkout's roots cannot be read. */
+  const changedInEngine = (
+    change: RangeChange
+  ): Promise<ReadonlyMap<string, string> | undefined> => {
     const known =
       engineChanges.get(change) ??
       engineFiles(project, head, change.paths).catch((error: unknown) => {
@@ -254,7 +252,9 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
     // Its own tests need no naming: a change beside them owes the lane.
     const inEngine = await changedInEngine(change);
     const directories = (entry.tests ?? []).map(testDirectory);
-    const own = inEngine?.find((path) => directories.some((dir) => path.startsWith(dir)));
+    const own = [...(inEngine?.values() ?? [])].find((path) =>
+      directories.some((dir) => path.startsWith(dir))
+    );
     if (inEngine === undefined || own !== undefined) {
       return {
         id,
@@ -284,7 +284,7 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
     return {
       id,
       state: 'not-owed',
-      why: `no path changed since ${proved} (${base.slice(0, 12)}) matches its paths (${namedPaths(paths)})`,
+      why: `no path changed since ${proved} (${base.slice(0, 12)}) matches its paths (${firstFew(paths, 3)})`,
     };
   };
 }
@@ -293,11 +293,6 @@ function owedRule(project: Project, head: Head, scope: RunScope): Judge {
  * For every declared entry, whether a gate of `head` runs it. A control is
  * always `owed` here: whether the gate runs controls at all, and whether a
  * proof of one stands, is asked elsewhere (`gateCarry.ts`).
- *
- * @param project - The project
- * @param head - The commit
- * @param declared - The declared entries
- * @param scope - See {@link RunScope}
  */
 export async function entryStates(
   project: Project,
@@ -343,9 +338,6 @@ export async function entryStates(
  * against what changed since that commit. The returned judge reads each range
  * once.
  *
- * @param project - The project
- * @param head - The commit
- * @param scope - See {@link RunScope}
  * @returns A judge of one entry against the commit of one of its passes
  */
 export function owedSincePass(
@@ -357,11 +349,7 @@ export function owedSincePass(
   return (entry, commit) => judge(entry, { commit, proved: 'its pass', landing: commit });
 }
 
-/**
- * The entries of {@link entryStates} a gate leaves out, as its report lists them.
- *
- * @param states - From {@link entryStates}
- */
+/** The entries of {@link entryStates} a gate leaves out, as its report lists them. */
 export function leftOut(states: readonly EntryState[]): NotRun[] {
   return states.flatMap((entry) =>
     entry.state === 'owed' || entry.state === 'stood'

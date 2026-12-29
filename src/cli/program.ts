@@ -10,12 +10,12 @@ import { CancelledError, ExitCode, FireForgeError, toError } from '../kernel/err
 import * as log from '../kernel/log.js';
 import {
   type Command,
+  type CommandContext,
   kebabCase,
   type RawInvocation,
   resolveInvocation,
   usageError,
 } from './command.js';
-import type { CommandContext } from './context.js';
 import { Output } from './output.js';
 
 /** What the program is. */
@@ -99,12 +99,11 @@ function declare(parent: Commander, command: Command, io: ProgramIo, parsed: Par
       notes === '' ? spec.description : `${spec.description} (${notes})`
     );
     if (spec.kind === 'list') {
-      option.argParser((value: string, previous: unknown) => [
+      option.argParser((value, previous: unknown) => [
         ...(Array.isArray(previous) ? (previous as string[]) : []),
         value,
       ]);
     }
-    if (spec.hidden) option.hideHelp();
     node.addOption(option);
     if (spec.negatable) {
       node.addOption(new Option(`--no-${kebabCase(key)}`, `Turn off --${kebabCase(key)}`));
@@ -115,16 +114,22 @@ function declare(parent: Commander, command: Command, io: ProgramIo, parsed: Par
     throw error;
   });
   for (const child of command.subcommands) declare(node, child, io, parsed);
+  // Before a subcommand, both options are the subcommand's.
+  if (command.json || command.subcommands.some((child) => child.json)) {
+    node.option('--json', 'Write the result as one JSON document on stdout');
+  }
+  node.option('-v, --verbose', 'Show debug output');
   const run = command.run;
   if (run === undefined) {
-    // A command group run without a subcommand answers with its help.
+    // A command group run without a subcommand answers with its help, which is no JSON document.
     node.action(() => {
+      if (node.optsWithGlobals<{ json?: boolean }>().json === true) {
+        node.error('error: --json needs a subcommand');
+      }
       node.outputHelp();
     });
     return;
   }
-  if (command.json) node.option('--json', 'Write the result as one JSON document on stdout');
-  node.option('-v, --verbose', 'Show debug output');
   node.action((...received: unknown[]) => {
     const values = node.opts<Record<string, string | boolean | string[] | undefined>>();
     const options: Record<string, string | boolean | readonly string[] | undefined> = {};
@@ -137,11 +142,11 @@ function declare(parent: Commander, command: Command, io: ProgramIo, parsed: Par
       given.add(key);
     }
     const inherited = node.optsWithGlobals<{ json?: boolean; verbose?: boolean }>();
+    if (inherited.json === true && !command.json) node.error("error: unknown option '--json'");
     parsed.invocation = {
       command,
       run,
-      // A parent's --json reaches a child that offers it, as --verbose does.
-      json: command.json && inherited.json === true,
+      json: inherited.json === true,
       verbose: inherited.verbose === true,
       raw: {
         args: Object.fromEntries(
@@ -261,13 +266,15 @@ async function execute(
  * @returns The exit code. The caller ends the process
  */
 export async function runProgram(spec: ProgramSpec, io: ProgramIo): Promise<number> {
-  const own = ownTokens(io.argv);
   const logConfig = io.stderr === undefined ? {} : { write: io.stderr };
   const previousLog = log.configureLog(logConfig);
   try {
-    // Only the root's own flags: any other token is left to the parser to judge.
+    // Only the root's own flags: any other command line is left to the parser to judge.
     const isVersion = (token: string): boolean => token === '--version' || token === '-V';
-    if (own.some(isVersion) && own.every((t) => isVersion(t) || t === '--verbose' || t === '-v')) {
+    if (
+      io.argv.some(isVersion) &&
+      io.argv.every((token) => isVersion(token) || token === '--verbose' || token === '-v')
+    ) {
       io.stdout(`${await spec.version()}\n`);
       return ExitCode.SUCCESS;
     }
@@ -275,6 +282,9 @@ export async function runProgram(spec: ProgramSpec, io: ProgramIo): Promise<numb
     const program = build(spec, io, parsed);
     try {
       await program.parseAsync([...io.argv], { from: 'user' });
+      if (parsed.invocation !== undefined && program.getOptionValue('version') === true) {
+        program.error("error: option '--version' cannot be used with a command");
+      }
     } catch (error: unknown) {
       if (!(error instanceof CommanderError)) throw error;
       // Help, and a command group run without a subcommand, are answers, not errors.
@@ -283,7 +293,7 @@ export async function runProgram(spec: ProgramSpec, io: ProgramIo): Promise<numb
       // that did not parse cannot say whether --json was an option's value, so
       // the token decides: a script asking for JSON gets the failure as JSON.
       const usage = usageError(error.message.replace(/^error:\s*/, ''));
-      const out = new Output(io.stdout, own.includes('--json'));
+      const out = new Output(io.stdout, ownTokens(io.argv).includes('--json'));
       if (parsed.refused?.verdict) out.expectVerdict();
       out.fail({ message: usage.message, code: usage.code });
       out.close();

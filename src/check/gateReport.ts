@@ -3,20 +3,19 @@
  * What a gate report means for the caller: the error a command ends with
  * when the report did not pass, and the lines a person reads.
  */
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { JsonObject } from '../kernel/json.js';
 import { formatDuration } from '../kernel/time.js';
-import type { OwedControl } from './controls.js';
 import type { GateReport } from './gate.js';
 import type { DeepStatus } from './gateDeep.js';
 import type { EntryState } from './gateLanes.js';
 import { renderReached } from './gateTurn.js';
 import { renderDisturbed } from './hostWatch.js';
 import { renderLoad } from './load.js';
-import { notCaught } from './proofs.js';
-import { DEEP_REF, type GateEntry, VERIFIED_REF } from './record.js';
+import { notCaught, type OwedControl } from './proofs.js';
+import { DEEP_REF, type GateEntry, isControl, VERIFIED_REF } from './record.js';
 
 /**
  * The error a command ends with for a report that did not pass: exit code 5
@@ -28,7 +27,6 @@ import { DEEP_REF, type GateEntry, VERIFIED_REF } from './record.js';
  * do; so does one whose red entries the host kept from judging, or that a
  * volume with too little free space kept from starting (exit code 14).
  *
- * @param report - The report
  * @returns Undefined for a report that passed
  */
 export function gateFailure(report: GateReport): FireForgeError | undefined {
@@ -86,8 +84,6 @@ export function redFailure(red: readonly string[]): FireForgeError {
 /**
  * The lines that say how many declared controls are owed a run, and which of
  * them their last run did not catch.
- *
- * @param owed - From the report or the status
  */
 export function renderOwed(owed: readonly OwedControl[]): string[] {
   if (owed.length === 0) return [];
@@ -106,8 +102,6 @@ export function renderOwed(owed: readonly OwedControl[]): string[] {
 
 /**
  * The owed controls as a JSON document lists them.
- *
- * @param owed - From the report or the status
  */
 export function owedJson(owed: readonly OwedControl[]): JsonObject[] {
   return owed.map(({ id, reason, detail, inputCount, inputs }) => ({
@@ -124,8 +118,6 @@ export function owedJson(owed: readonly OwedControl[]): JsonObject[] {
  * lane whose scenes were compared, `scenes-renamed` when some only took
  * another name and `scenes-small` when some differ by too little to count as
  * changed. Absent when no lane compared any.
- *
- * @param report - The report
  */
 function scenesChanged(report: GateReport): {
   'scenes-changed'?: number;
@@ -153,15 +145,18 @@ function renderSceneCounts(report: GateReport): string[] {
       entry.scenes.page === undefined || report.artifacts === undefined
         ? ''
         : `: ${join(report.artifacts, entry.scenes.page)}`;
+    // A commit, or the directory `--against` named.
+    const { baseline } = entry.scenes;
+    const from = isAbsolute(baseline) ? baseline : baseline.slice(0, 12);
     return [
-      `Scenes of ${entry.id}: ${entry.scenes.differing} of ${entry.scenes.counts.after} differ from ${entry.scenes.baseline.slice(0, 12)}${page}`,
+      `Scenes of ${entry.id}: ${entry.scenes.differing} of ${entry.scenes.counts.after} differ from ${from}${page}`,
     ];
   });
 }
 
 /** The controls a gate did not start: they are many and share a reason, so they get one line together. */
 const skippedControls = (entries: readonly GateEntry[]): GateEntry[] =>
-  entries.filter((entry) => entry.status === 'skipped' && entry.id.startsWith('control:'));
+  entries.filter((entry) => entry.status === 'skipped' && isControl(entry.id));
 
 /** The declared entries a gate left out: they ran nothing and count for nothing, so they follow what ran. */
 function renderLeftOut(report: GateReport, width: number): string[] {
@@ -195,7 +190,13 @@ function renderBudget(report: GateReport, budgetMinutes: number | undefined): st
   if (report.basis !== 'run' || budgetMinutes === undefined || total === undefined) return [];
   if (total <= budgetMinutes * 60_000) return [];
   const longest = report.entries
-    .filter((entry) => entry.reused !== true && entry.stood === undefined)
+    .filter(
+      (entry) =>
+        entry.status !== 'skipped' &&
+        entry.reused !== true &&
+        entry.stood === undefined &&
+        entry.carried === undefined
+    )
     .sort((a, b) => b.durationMs - a.durationMs)
     .slice(0, 3)
     .map((entry) => `${entry.id} (${formatDuration(entry.durationMs)})`);
@@ -442,8 +443,6 @@ export function renderLanes(lanes: readonly EntryState[], relation: string): str
 /**
  * The lines that say where the deep run stands. None for a project that
  * declares nothing deep and never ran one.
- *
- * @param deep - From the status
  */
 export function renderDeep(deep: DeepStatus): string[] {
   if (deep.error !== undefined) {

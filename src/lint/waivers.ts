@@ -31,13 +31,13 @@ export interface WaiverStatus {
   readonly share?: SizeShare;
   /** The globs of the files it covers; absent for a waiver of the whole group. */
   readonly files?: readonly string[];
-  /** The largest measurement among the rule's findings, or null when none was taken. */
+  /** The largest measurement among the findings it judges, or null when none was taken. */
   readonly measurement: number | null;
   /**
-   * `exceeded`: a warning or error measured past the ceiling surfaced.
-   * `removable`: the rule finds nothing at warning or error on the group
-   * (in the waiver's files, when it names some), so the waiver changes no
-   * outcome. `within`: it is doing its job.
+   * `exceeded`: a warning or error past the ceiling, or without a
+   * measurement, surfaced. `removable`: it judges no warning or error,
+   * because the rule finds none it covers or other waivers of the group
+   * judge them, so it changes no outcome. `within`: it is doing its job.
    */
   readonly state: WaiverState;
 }
@@ -58,10 +58,15 @@ const covers = (entry: Narrowed, finding: Finding): boolean =>
   entry.files === undefined || (finding.path !== undefined && namesFile(entry.files, finding.path));
 
 /**
- * The narrowed entry that judges a finding: one naming its file before one
- * for the whole group, and within either the one naming its share first.
+ * The entry of a group that judges a finding: a bare one, then one naming its
+ * file, then one for the whole group, and within either of these the one
+ * naming its share first.
  */
-function entryFor(entries: readonly LintIgnoreEntry[], finding: Finding): Narrowed | undefined {
+function entryFor(
+  entries: readonly LintIgnoreEntry[],
+  finding: Finding
+): LintIgnoreEntry | undefined {
+  if (entries.includes(finding.rule)) return finding.rule;
   const candidates = entries.filter(
     (entry): entry is Narrowed =>
       typeof entry !== 'string' && entry.rule === finding.rule && covers(entry, finding)
@@ -74,6 +79,12 @@ function entryFor(entries: readonly LintIgnoreEntry[], finding: Finding): Narrow
     byShare(candidates.filter((entry) => entry.files === undefined))
   );
 }
+
+/** Whether an entry waives a finding it judges: a ceiling only one measured at or below it. */
+const waives = (entry: LintIgnoreEntry, { measurement }: Finding): boolean =>
+  typeof entry === 'string' ||
+  entry.max === undefined ||
+  (measurement !== undefined && measurement <= entry.max);
 
 function exceededText(ceiling: Narrowed): string {
   const share = ceiling.share === undefined ? '' : ` (${ceiling.share} share)`;
@@ -94,16 +105,9 @@ function governingGroups(changes: ChangeSet, finding: Finding): string[] {
 function judge(changes: ChangeSet, finding: Finding): { suppressed: boolean; finding: Finding } {
   let exceeded: Narrowed | undefined;
   for (const id of governingGroups(changes, finding)) {
-    const entries = changes.group(id)?.lintIgnore ?? [];
-    if (entries.includes(finding.rule)) return { suppressed: true, finding };
-    const entry = entryFor(entries, finding);
+    const entry = entryFor(changes.group(id)?.lintIgnore ?? [], finding);
     if (entry === undefined) continue;
-    if (
-      entry.max === undefined ||
-      (finding.measurement !== undefined && finding.measurement <= entry.max)
-    ) {
-      return { suppressed: true, finding };
-    }
+    if (typeof entry === 'string' || waives(entry, finding)) return { suppressed: true, finding };
     exceeded ??= entry;
   }
   if (exceeded === undefined || finding.severity === 'notice')
@@ -114,28 +118,20 @@ function judge(changes: ChangeSet, finding: Finding): { suppressed: boolean; fin
   };
 }
 
-function status(group: string, entry: LintIgnoreEntry, findings: readonly Finding[]): WaiverStatus {
+/** The standing of an entry against the findings it judges. */
+function status(group: string, entry: LintIgnoreEntry, judged: readonly Finding[]): WaiverStatus {
   const narrowed = typeof entry === 'string' ? undefined : entry;
   const rule = narrowed?.rule ?? (entry as string);
   const share = narrowed?.share;
-  const max = narrowed?.max ?? null;
-  const relevant = findings.filter(
-    (finding) =>
-      finding.rule === rule &&
-      (share === undefined || finding.share === share) &&
-      (narrowed === undefined || covers(narrowed, finding))
-  );
-  const measured = relevant.flatMap((finding) =>
+  const measured = judged.flatMap((finding) =>
     finding.measurement === undefined ? [] : [finding.measurement]
   );
-  const gating = relevant.filter((finding) => finding.severity !== 'notice');
-  const exceeded =
-    max !== null &&
-    gating.some((finding) => finding.measurement !== undefined && finding.measurement > max);
+  const gating = judged.filter((finding) => finding.severity !== 'notice');
+  const exceeded = gating.some((finding) => !waives(entry, finding));
   return {
     group,
     rule,
-    max,
+    max: narrowed?.max ?? null,
     reason: narrowed?.reason ?? null,
     ...(share === undefined ? {} : { share }),
     ...(narrowed?.files === undefined ? {} : { files: narrowed.files }),
@@ -170,7 +166,7 @@ function removableText(waiver: WaiverStatus, paths: readonly string[]): string |
   const where = files === undefined ? waiver.group : `those files of ${waiver.group}`;
   return (
     `The waiver's ceiling for ${waiver.rule} (${scope}) ` +
-    `is no longer needed: the rule reports nothing at warning or error on ${where}. Remove it.`
+    `is no longer needed: it judges no warning or error of the rule on ${where}. Remove it.`
   );
 }
 
@@ -192,7 +188,14 @@ export function applyWaivers(changes: ChangeSet, findings: readonly Finding[]): 
   }
   const waivers = changes.groups.flatMap((group) => {
     const own = findings.filter((finding) => governingGroups(changes, finding).includes(group.id));
-    return (group.lintIgnore ?? []).map((entry) => status(group.id, entry, own));
+    const entries = group.lintIgnore ?? [];
+    return entries.map((entry) =>
+      status(
+        group.id,
+        entry,
+        own.filter((finding) => entryFor(entries, finding) === entry)
+      )
+    );
   });
   for (const waiver of waivers) {
     const paths = changes.inGroup(waiver.group).map((change) => change.path);

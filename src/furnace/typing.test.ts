@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { ExitCode } from '../kernel/errors.js';
 import { makeFurnaceFixture } from '../testing/furnace.js';
 import { useTempDir } from '../testing/temp.js';
 import { loadFurnaceConfig } from './config.js';
@@ -113,12 +114,18 @@ describe('typing files', () => {
     );
   });
 
-  it('refuses a jsconfig that does not exist', async () => {
+  it.each<[string, Record<string, string>]>([
+    ['does not exist', {}],
+    ['has comments', { 'jsconfig.json': '{\n  // paths\n  "compilerOptions": {}\n}\n' }],
+    ['is not an object', { 'jsconfig.json': '[]\n' }],
+  ])('refuses a jsconfig that %s', async (_what, files) => {
     const f = await makeFurnaceFixture(dir(), {
-      furnace: { version: 1, typecheckJsconfig: 'missing.json' },
+      furnace: { version: 1, typecheckJsconfig: 'jsconfig.json' },
+      files,
     });
     await expect(updateTypingFiles(f.project, f.tracked)).rejects.toMatchObject({
       code: 'furnace-jsconfig-invalid',
+      exitCode: ExitCode.FURNACE_ERROR,
     });
   });
 });

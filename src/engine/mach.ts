@@ -18,7 +18,7 @@
 import { join } from 'node:path';
 
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { exists, readTextIfExists, realPath } from '../kernel/fs.js';
+import { exists, pathSpellings, readTextIfExists } from '../kernel/fs.js';
 import { passthrough, warn } from '../kernel/log.js';
 import { backgroundCommand } from '../kernel/process/priority.js';
 import { run } from '../kernel/process/spawn.js';
@@ -87,10 +87,6 @@ export interface MachOptions {
   };
 }
 
-async function realPathIfExists(path: string): Promise<string> {
-  return (await exists(path)) ? realPath(path) : path;
-}
-
 /** How often `stopOnce` of {@link MachOptions} is asked. */
 const STOP_POLL_MS = 200;
 
@@ -139,9 +135,6 @@ export interface MachResult {
 /**
  * Runs `mach <args>` in a workspace's engine.
  *
- * @param workspace - The workspace
- * @param args - The mach command and its arguments
- * @param options - See {@link MachOptions}
  * @throws `engine-missing` when the engine has no `mach`, and what
  *   {@link machPython} throws when it finds no Python for it
  */
@@ -178,7 +171,7 @@ export async function runMach(
     workspace.releaseObjDir,
     ...(options.appDir === undefined ? [] : [options.appDir]),
   ];
-  const anchors = [...new Set([...roots, ...(await Promise.all(roots.map(realPathIfExists)))])];
+  const anchors = [...new Set((await Promise.all(roots.map(pathSpellings))).flat())];
   const launch =
     options.background === true ? backgroundCommand(direct.command, direct.args) : direct;
   if (launch === undefined) {

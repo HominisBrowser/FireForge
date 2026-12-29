@@ -12,8 +12,9 @@
  * read is never leased, cloned or counted. It is reported beside the others ({@link readPool}) and
  * fails no command that did not name it.
  */
-import { dirname, join, sep } from 'node:path';
+import { dirname, join } from 'node:path';
 
+import type { FirefoxConfig } from '../config/schema/sections.js';
 import { CAPTURE_DIRECTORY } from '../git/capture.js';
 import { gitResult } from '../git/run.js';
 import { cleanWorktree, reset } from '../git/status.js';
@@ -24,6 +25,7 @@ import {
   exists,
   listDir,
   move,
+  pathSpellings,
   remove,
   removeAbandoned,
   tempPathFor,
@@ -38,6 +40,7 @@ import {
   withLock,
 } from '../kernel/lock.js';
 import { listProcesses } from '../kernel/process/identity.js';
+import { commandNamesRoot } from '../kernel/process/listing.js';
 import { run } from '../kernel/process/spawn.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { HostPaths } from '../project/project.js';
@@ -48,9 +51,10 @@ import {
   readStateIfReadable,
   updateState,
 } from '../project/state.js';
+import { forgetBuild } from './appRecords.js';
 import { readHostConfig } from './hostLocks.js';
-import { type FirefoxPin, pinKey } from './pin.js';
-import { checkoutPristine, findPristine } from './pristine.js';
+import { pinKey } from './pin.js';
+import { checkoutPristine, requirePristine } from './pristine.js';
 import { type BuildKind, readBuildBaseline } from './staleness.js';
 import { OBJDIR_NAME } from './workspace.js';
 
@@ -265,7 +269,7 @@ async function inspectWorkspace(
   if (record === undefined) return undefined;
   const lease = await readLockStatus(at.lock);
   const built = await exists(join(at.engineDir, OBJDIR_NAME, 'config.status'));
-  const baseline = built ? await readBuildBaseline(at).catch(() => undefined) : undefined;
+  const baseline = built ? await readBuildBaseline(at) : undefined;
   const user = await readStateIfReadable(at, workspaceUser);
   return {
     ...record,
@@ -418,22 +422,47 @@ export async function recoverInterrupted(dir: string): Promise<void> {
   for (const journal of await pendingJournals(dir)) await recoverJournal(join(dir, journal));
 }
 
-/** Takes a workspace's lease only if it is free, for an operation on the workspace itself. */
+/**
+ * Takes a workspace's lease only if it is free, for an operation on the
+ * workspace itself. The directory is looked for before, since taking a lock
+ * leaves one behind for a name nothing has, and again under the lease, since
+ * another command may have removed the workspace in between.
+ */
 async function holdFree(host: HostPaths, name: string, doing: string): Promise<HeldLock> {
-  const lock = await tryAcquireLock(place(host, name).lock, { info: { command: doing } });
-  if (lock !== undefined) return lock;
-  const { holders } = await readLockStatus(place(host, name).lock);
-  throw poolError(
-    'workspace-busy',
-    `Workspace "${name}" is leased by ${describe(holders) || 'another command'}`,
-    'Wait for that command to finish.'
-  );
+  const { dir, lock } = place(host, name);
+  if (!(await exists(dir))) throw notFound(name, await listWorkspaces(host));
+  const lease = await tryAcquireLock(lock, { info: { command: doing } });
+  if (lease === undefined) {
+    const { holders } = await readLockStatus(lock);
+    throw poolError(
+      'workspace-busy',
+      `Workspace "${name}" is leased by ${describe(holders) || 'another command'}`,
+      'Wait for that command to finish.'
+    );
+  }
+  if (await exists(dir)) return lease;
+  await lease.release();
+  throw notFound(name, await listWorkspaces(host));
+}
+
+/**
+ * The processes whose command line names a directory or something in it, in
+ * either spelling of a directory behind a symbolic link.
+ *
+ * @param dir - `workspaces/<name>/`
+ * @returns Their process ids
+ */
+export async function runningIn(dir: string): Promise<number[]> {
+  const spellings = await pathSpellings(dir);
+  return (await listProcesses(['pid', 'command']))
+    .filter((row) => spellings.some((root) => commandNamesRoot(row.command, root)))
+    .map((row) => row.pid);
 }
 
 /** How {@link addWorkspace} creates a workspace. */
 export interface AddWorkspaceOptions {
   /** The Firefox the workspace holds. */
-  pin: FirefoxPin;
+  pin: FirefoxConfig;
   /** Clone this workspace's engine copy-on-write, without its builds, instead of a fresh checkout. */
   from?: string | undefined;
   /** A workspace that is never built. */
@@ -476,6 +505,28 @@ export async function addWorkspace(
   checkName(name);
   return withPoolLock(host, () => createWorkspace(host, name, options), options.waitMs);
 }
+
+/**
+ * Refuses a workspace {@link addWorkspace} would refuse whatever it is made
+ * from, for a caller that has something to wait for first.
+ *
+ * @param host - The host locations
+ * @param name - The new workspace's name
+ * @param options - See {@link AddWorkspaceOptions}
+ * @throws `invalid-argument` for a bad name, `workspace-exists`, `workspace-limit`, `disk-low`
+ */
+export async function requireAddable(
+  host: HostPaths,
+  name: string,
+  options: AddWorkspaceOptions
+): Promise<void> {
+  checkName(name);
+  if (await exists(place(host, name).dir)) throw workspaceExists(name);
+  if (options.static !== true) await requireCapacity(host, pinKey(options.pin), options);
+}
+
+const workspaceExists = (name: string): FireForgeError =>
+  poolError('workspace-exists', `Workspace "${name}" exists`);
 
 /**
  * Runs `body` as the one command creating workspaces on this host.
@@ -571,7 +622,7 @@ export async function createWorkspace(
 ): Promise<PoolWorkspace> {
   const at = place(host, name);
   const key = pinKey(options.pin);
-  if (await exists(at.dir)) throw poolError('workspace-exists', `Workspace "${name}" exists`);
+  if (await exists(at.dir)) throw workspaceExists(name);
   // First, since what a killed command left behind can be a whole build.
   await removeAbandoned(host.workspaces);
   if (options.static !== true) await requireCapacity(host, key, options);
@@ -583,17 +634,7 @@ export async function createWorkspace(
   const staged = { state: join(staging, 'workspace.json'), stateDir: staging };
   try {
     if (options.from === undefined) {
-      const pristine = await findPristine(host, options.pin);
-      if (pristine === undefined) {
-        throw new FireForgeError(
-          'pristine-missing',
-          `This host has no pristine source for ${key}`,
-          {
-            exitCode: ExitCode.DOWNLOAD_ERROR,
-            hint: 'Run "fireforge download" in the project first.',
-          }
-        );
-      }
+      const pristine = await requirePristine(host, options.pin);
       await checkoutPristine(pristine, join(staging, 'engine'));
       await updateState({ paths: staged }, workspaceRecord, () => ({
         pin: key,
@@ -652,16 +693,16 @@ async function cloneWorkspace(
 ): Promise<void> {
   const { from } = origin;
   const { staging } = target;
-  const source = await requireWorkspace(host, from);
-  if (source.pin !== key) {
-    throw poolError(
-      'workspace-pin-mismatch',
-      `Workspace "${from}" holds ${source.pin}, not ${key}`,
-      'Clone a workspace on the same Firefox, or add a fresh one without --from.'
-    );
-  }
-  const lease = origin.held ? undefined : await holdFree(host, source.name, 'workspace add');
+  const lease = origin.held ? undefined : await holdFree(host, from, 'workspace add');
   try {
+    const source = await requireWorkspace(host, from);
+    if (source.pin !== key) {
+      throw poolError(
+        'workspace-pin-mismatch',
+        `Workspace "${from}" holds ${source.pin}, not ${key}`,
+        'Clone a workspace on the same Firefox, or add a fresh one without --from.'
+      );
+    }
     const pending = await pendingJournals(source.dir);
     if (pending.length > 0) {
       throw poolError(
@@ -724,13 +765,11 @@ export async function removeWorkspace(
   confirm?: (current: PoolWorkspace) => Promise<string | undefined>
 ): Promise<void> {
   const workspace = place(host, name);
-  // A directory without its record is a removal or creation that was cut short.
-  if (!(await exists(workspace.dir))) throw notFound(name, await listWorkspaces(host));
   const lease = await holdFree(host, name, 'workspace remove');
   try {
     if (confirm !== undefined) {
       // Between the caller's reading and the lease the workspace may have
-      // been removed, or removed and created anew, or leased by another project.
+      // been removed and created anew, or leased by another project.
       const current = await inspectWorkspace(host, name);
       if (current === undefined) throw notFound(name, await listWorkspaces(host));
       const why = isUnreadable(current)
@@ -738,16 +777,15 @@ export async function removeWorkspace(
         : await confirm(current);
       if (why !== undefined) throw poolError('workspace-kept', why);
     }
-    const inside = (await listProcesses(['pid', 'command'])).filter((row) =>
-      row.command.includes(workspace.dir + sep)
-    );
+    const inside = await runningIn(workspace.dir);
     if (inside.length > 0) {
       throw poolError(
         'workspace-busy',
-        `Workspace "${name}" still has running processes: PID ${inside.map((row) => row.pid).join(', ')}`,
+        `Workspace "${name}" still has running processes: PID ${inside.join(', ')}`,
         'Close the browser or build started from it, then retry.'
       );
     }
+    await forgetBuild(join(workspace.engineDir, OBJDIR_NAME, 'dist'));
     // Out of every listing before the slow part, which a kill can cut short.
     const doomed = tempPathFor(workspace.dir);
     await move(workspace.dir, doomed);

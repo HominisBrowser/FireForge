@@ -110,7 +110,6 @@ export type HostConfig = Infer<typeof HostConfigSchema>;
  * FireForge does not know is ignored, with one warning that names it; a key
  * it knows must hold a valid value.
  *
- * @param host - The host locations
  * @throws `host-config-invalid` (exit code 2) when a known key holds an invalid value, or the file is not a JSON object
  */
 export async function readHostConfig(host: Pick<HostPaths, 'root'>): Promise<HostConfig> {
@@ -139,8 +138,6 @@ export async function readHostConfig(host: Pick<HostPaths, 'root'>): Promise<Hos
  * the display, the system and the disk do not sleep until the body ends. A
  * platform without a helper for this is not held.
  *
- * @param host - The host locations
- * @param body - The work
  * @throws `host-config-invalid` (exit code 2) when `host.json` does not match its schema
  */
 export async function withHostAwake<T>(
@@ -174,31 +171,6 @@ export function withDisplay<T>(
     { label: 'display', waitMs: waitMs ?? COMMAND_WAIT_MS },
     body
   );
-}
-
-/**
- * Takes one of the host's build slots, so no more compiles run at once than
- * `host.json` allows.
- *
- * @param host - The host locations
- * @param waitMs - How long to wait for a slot (default {@link COMMAND_WAIT_MS}); zero does not wait
- * @param info - What the holder tells whoever waits on it
- * @returns The held slot. The caller must release it
- * @throws `lock-timeout` (exit code 15) naming the holders when the wait expires
- */
-async function holdBuildSlot(
-  host: Pick<HostPaths, 'root' | 'locks'>,
-  waitMs: number | undefined,
-  info?: Readonly<Record<string, string>>
-): Promise<HeldLock> {
-  const { buildSlots } = await readHostConfig(host);
-  return acquireLock(join(host.locks, 'build'), {
-    mode: 'shared',
-    limit: buildSlots,
-    label: 'build',
-    waitMs: waitMs ?? COMMAND_WAIT_MS,
-    ...(info === undefined ? {} : { info }),
-  });
 }
 
 /** What a hold of a host lock gives back. */
@@ -267,7 +239,12 @@ export async function holdCompileLocks(
     mode: 'shared',
   });
   try {
-    const slot = await holdBuildSlot(host, hold.waitMs, hold.info);
+    const { buildSlots } = await readHostConfig(host);
+    const slot = await acquireLock(join(host.locks, 'build'), {
+      ...lockOptions('build', hold),
+      mode: 'shared',
+      limit: buildSlots,
+    });
     return {
       async release() {
         await slot.release();
@@ -284,9 +261,6 @@ export async function holdCompileLocks(
  * Runs `body` as a compile: holding the quiet lock shared and a build slot,
  * taken as {@link holdCompileLocks} takes them.
  *
- * @param host - The host locations
- * @param hold - As for {@link holdCompileLocks}
- * @param body - The compile
  * @throws `lock-timeout` (exit code 15) naming the holders when a wait expires
  */
 export async function withCompileLocks<T>(
@@ -522,7 +496,6 @@ export interface HostLockState {
  * Reports who holds the display, the build slots, the quiet lock and the
  * browser slots, without taking or changing any of them.
  *
- * @param host - The host locations
  * @throws `host-config-invalid` (exit code 2) when `host.json` does not match its schema
  */
 export async function readHostLocks(

@@ -17,7 +17,7 @@ import { initRepository, objectFormat } from '../git/repo.js';
 import { defined, invariant } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import type { SourceEntry, SourceTree } from './tree.js';
+import type { SourceTree } from './tree.js';
 
 /** A repository's object format. */
 export type ObjectFormat = 'sha1' | 'sha256';
@@ -78,15 +78,12 @@ export interface DeltaTrees {
 }
 
 /**
- * Writes the upstream and owned sides of entries as two trees.
+ * Writes the upstream and owned sides of a source tree's entries as two trees.
  *
  * @param tree - The source tree
- * @param entries - The entries to include
  */
-export async function writeDeltaTrees(
-  tree: SourceTree,
-  entries: readonly SourceEntry[]
-): Promise<DeltaTrees> {
+export async function writeDeltaTrees(tree: SourceTree): Promise<DeltaTrees> {
+  const { entries } = tree;
   const store = await objectStore(tree);
   const upstream = entries.flatMap((entry) =>
     entry.upstream === undefined ? [] : [{ path: entry.path, ...entry.upstream }]

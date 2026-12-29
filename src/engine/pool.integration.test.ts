@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { readdirSync } from 'node:fs';
 import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -10,8 +11,8 @@ import { CAPTURE_DIRECTORY } from '../git/capture.js';
 import { diskReader } from '../kernel/disk.js';
 import { ExitCode } from '../kernel/errors.js';
 import { supportsClone } from '../kernel/fs.js';
-import { transaction } from '../kernel/journal.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
+import { configureLog } from '../kernel/log.js';
 import { listProcesses } from '../kernel/process/identity.js';
 import { s } from '../kernel/schema.js';
 import { sleep } from '../kernel/time.js';
@@ -21,6 +22,7 @@ import { TEST_PIN_KEY } from '../testing/config.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { readMachLog, SYNTHETIC_FIREFOX_PATHS as PATHS } from '../testing/firefox.js';
 import { git } from '../testing/git.js';
+import { leaveMutation } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 import { build } from './build.js';
@@ -95,27 +97,13 @@ const hostConfig = (project: Project, config: Record<string, unknown>): Promise<
 const built = (project: Project, name?: string): Promise<unknown> =>
   leaseWorkspace(project, { name }, (workspace) => build(workspace));
 
-/**
- * Mutates `path` in a workspace's engine inside the journal a negative
- * control uses, then leaves the journal and the mutation as a process killed
- * before its undo would have.
- */
-async function leaveMutation(workspaceDir: string, path: string, mutated: string): Promise<void> {
-  const journal = join(workspaceDir, 'journals', 'negative-control');
-  const file = join(workspaceDir, 'engine', path);
-  let snapshot = '';
-  const copies = new Map<string, Buffer>();
-  await transaction(journal, 'a negative control', async (tx) => {
-    await tx.write(file, mutated);
-    snapshot = await readFile(journal, 'utf8');
-    for (const name of await readdir(`${journal}.d`).catch(() => [])) {
-      copies.set(name, await readFile(join(`${journal}.d`, name)));
-    }
-  });
-  for (const [name, bytes] of copies) await writeTree(`${journal}.d`, { [name]: bytes });
-  await writeFile(journal, snapshot);
-  await writeFile(file, mutated);
-}
+/** Leaves the browser script of a pool workspace as a negative control does that was killed. */
+const leaveMutated = (workspaceDir: string): Promise<void> =>
+  leaveMutation(
+    { stateDir: workspaceDir, engineDir: join(workspaceDir, 'engine') },
+    PATHS.browserScript,
+    '// mutated\n'
+  );
 
 describe('addWorkspace', () => {
   it('checks the pristine commit out as a real git repository', async () => {
@@ -370,6 +358,19 @@ describe('removeWorkspace and repairWorkspace', () => {
     });
   });
 
+  it('leave nothing behind for a name no workspace has', async () => {
+    const { project } = await seeded();
+    for (const act of [
+      (): Promise<unknown> => removeWorkspace(project.host, 'typo'),
+      (): Promise<unknown> => repairWorkspace(project.host, 'typo'),
+      (): Promise<unknown> =>
+        addWorkspace(project.host, 'copy', { pin: pin(project), from: 'typo' }),
+    ]) {
+      await expect(act()).rejects.toMatchObject({ code: 'workspace-not-found' });
+    }
+    await expect(lstat(workspaceLockPath(project.host, 'typo'))).rejects.toThrow('ENOENT');
+  });
+
   it('remove takes a workspace whose record is gone, as a cut-short removal leaves it', async () => {
     const { project } = await seeded();
     const added = await addWorkspace(project.host, 'alpha', { pin: pin(project) });
@@ -474,8 +475,7 @@ describe('a workspace cloned from a built one', () => {
         needs: 'full',
         why: 'no build of this workspace is recorded',
       });
-      const result = await build(workspace);
-      expect(result.discardedObjdirOf).toBeUndefined();
+      await build(workspace);
       // The stand-in's log came along with the clone; this call is the clone's own.
       const calls = (await readMachLog(workspace.engineDir)).map((call) => call.args[0]);
       expect(calls.at(-1)).toBe('build');
@@ -486,7 +486,8 @@ describe('a workspace cloned from a built one', () => {
     await leaseWorkspace(project, { name: 'w1' }, async (workspace) => {
       expect((await lstat(join(workspace.releaseObjDir, 'dist/browser.dmg'))).isFile()).toBe(true);
       expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
-      expect((await build(workspace)).discardedObjdirOf).toBeUndefined();
+      await build(workspace);
+      expect((await lstat(join(workspace.releaseObjDir, 'dist/browser.dmg'))).isFile()).toBe(true);
     });
   });
 
@@ -495,7 +496,7 @@ describe('a workspace cloned from a built one', () => {
     await addWorkspace(project.host, 'alpha', { pin: pin(project) });
     const alpha = join(project.host.workspaces, 'alpha');
     const original = await readFile(join(alpha, 'engine', PATHS.browserScript), 'utf8');
-    await leaveMutation(alpha, PATHS.browserScript, '// mutated\n');
+    await leaveMutated(alpha);
     await expect(
       addWorkspace(project.host, 'copy', { pin: pin(project), from: 'alpha' })
     ).rejects.toMatchObject({
@@ -621,13 +622,38 @@ describe('leasing by what a command needs', () => {
     expect(await leasedName(project, undefined, 'source')).toBe('s1');
   });
 
+  it('leaves the line before it makes the static clone', async (test) => {
+    const { project } = await seeded();
+    if (!(await supportsClone(dir()))) test.skip();
+    await built(project);
+    const held = await holdLease(project);
+    let behind: string[] | undefined;
+    const previous = configureLog({
+      write: (text) => {
+        if (!text.includes('Cloning workspace')) return;
+        behind = readdirSync(join(project.host.locks, `pool-queue-${TEST_PIN_KEY}`));
+      },
+    });
+    try {
+      const reader = leaseWorkspace(project, { needs: 'source' }, (workspace) =>
+        Promise.resolve(workspace.name)
+      );
+      await inLine(project, 1);
+      held.release();
+      expect(await reader).toBe('s1');
+    } finally {
+      configureLog(previous);
+    }
+    expect(behind).toEqual([]);
+  });
+
   it('undoes what a killed command left in the built workspace before it clones it', async (test) => {
     const { project } = await seeded();
     if (!(await supportsClone(dir()))) test.skip();
     await built(project);
     const w1 = join(project.host.workspaces, 'w1');
     const original = await readFile(join(w1, 'engine', PATHS.browserScript), 'utf8');
-    await leaveMutation(w1, PATHS.browserScript, '// mutated\n');
+    await leaveMutated(w1);
     await leaseWorkspace(project, { needs: 'source' }, async (workspace) => {
       expect(workspace.name).toBe('s1');
       // The clone holds neither the mutation nor the journal that would undo it in w1.
@@ -643,7 +669,7 @@ describe('leasing by what a command needs', () => {
     if (!(await supportsClone(dir()))) test.skip();
     await built(project);
     const w1 = join(project.host.workspaces, 'w1');
-    await leaveMutation(w1, PATHS.browserScript, '// mutated\n');
+    await leaveMutated(w1);
     // Edited since: neither what the change found nor what it wrote.
     await writeFile(join(w1, 'engine', PATHS.browserScript), '// edited by hand\n');
     expect(await leasedName(project, undefined, 'source')).toBe('w1');

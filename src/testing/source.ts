@@ -5,10 +5,12 @@
  * holds a few upstream files (text, executable, binary); the project's
  * `fireforge.json` pins its commit.
  */
-import { chmod, mkdir, rm } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import type { Pristine } from '../engine/pristine.js';
+import { type Workspace } from '../engine/workspace.js';
+import { transaction } from '../kernel/journal.js';
 import {
   hostPaths,
   JOURNALS,
@@ -90,6 +92,40 @@ await transaction(${JSON.stringify(join(stateDir, journal))}, 'a killed command'
 `;
   await writeTree(stateDir, { 'killed.mts': script });
   await startScript(join(stateDir, 'killed.mts'), [], { cwd: root }).result;
+}
+
+/** The journal a negative control keeps in a workspace's state directory while its mutation is applied. */
+export const CONTROL_JOURNAL = { file: 'journals/negative-control', label: 'a negative control' };
+
+/**
+ * Leaves a workspace as a command does that was killed after it changed one
+ * file of the engine: with the change, and with the journal that undoes it.
+ *
+ * @param workspace - The workspace's directories
+ * @param path - The engine-relative path of the file
+ * @param mutated - What the command wrote into it
+ * @param kind - The journal the command kept, and what it calls the change
+ */
+export async function leaveMutation(
+  workspace: Pick<Workspace, 'engineDir' | 'stateDir'>,
+  path: string,
+  mutated: string,
+  kind = CONTROL_JOURNAL
+): Promise<void> {
+  const journal = join(workspace.stateDir, kind.file);
+  const file = join(workspace.engineDir, path);
+  let snapshot = '';
+  const copies: Record<string, Buffer> = {};
+  await transaction(journal, kind.label, async (tx) => {
+    await tx.write(file, mutated);
+    snapshot = await readFile(journal, 'utf8');
+    for (const name of await readdir(`${journal}.d`).catch(() => [])) {
+      copies[name] = await readFile(join(`${journal}.d`, name));
+    }
+  });
+  await writeTree(`${journal}.d`, copies);
+  await writeFile(journal, snapshot);
+  await writeFile(file, mutated);
 }
 
 async function chmodAll(root: string, paths: readonly string[]): Promise<void> {

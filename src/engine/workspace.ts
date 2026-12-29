@@ -107,11 +107,7 @@ export function workspaceAt(
   };
 }
 
-/**
- * Where the engine lock of a patch-mode project lives, for reading who holds it.
- *
- * @param project - The project
- */
+/** Where the engine lock of a patch-mode project lives, for reading who holds it. */
 export function engineLockPath(project: {
   readonly paths: Pick<ProjectPaths, 'stateDir'>;
 }): string {
@@ -126,7 +122,7 @@ export interface WorkspaceWait {
   command?: string | undefined;
 }
 
-/** How {@link withEngineLock} takes the lock (default wait 30 000 ms). */
+/** How {@link withEngineLock} takes the lock. */
 export interface EngineLockOptions extends WorkspaceWait {
   /** `exclusive` (default) to change the engine or the queue, `shared` to read them. */
   mode?: LockMode | undefined;
@@ -138,9 +134,6 @@ export interface EngineLockOptions extends WorkspaceWait {
  * builds, holds it exclusively; a command that only reads them holds it
  * shared, so readers overlap each other but never a writer.
  *
- * @param project - The project
- * @param options - See {@link EngineLockOptions}
- * @param body - The work
  * @throws `lock-timeout` (exit code 15) naming the holder when the wait expires
  */
 export function withEngineLock<T>(
@@ -153,19 +146,24 @@ export function withEngineLock<T>(
     {
       mode: options.mode ?? 'exclusive',
       label: 'engine',
-      ...(options.waitMs === undefined ? {} : { waitMs: options.waitMs }),
+      waitMs: options.waitMs ?? COMMAND_WAIT_MS,
       info: { ...(options.command === undefined ? {} : { command: options.command }) },
     },
     body
   );
 }
 
+/** The refusal of a patch-mode project whose `engine/` has not been downloaded yet. */
+export function engineMissing(engineDir: string): FireForgeError {
+  return new FireForgeError('engine-missing', `There is no Firefox source at ${engineDir}`, {
+    exitCode: ExitCode.GENERAL_ERROR,
+    hint: 'Run "fireforge download" first.',
+  });
+}
+
 /**
  * Runs `body` in a patch-mode project's `engine/`, holding the engine lock.
  *
- * @param project - The project
- * @param options - See {@link EngineLockOptions}
- * @param body - The work
  * @throws `engine-missing` (exit code 1) when the project has no engine yet,
  *   `lock-timeout` (exit code 15) when another command holds it
  */
@@ -175,12 +173,6 @@ export async function withProjectWorkspace<T>(
   body: (workspace: Workspace) => Promise<T>
 ): Promise<T> {
   const engineDir = project.paths.engine;
-  if (!(await exists(join(engineDir, 'mach')))) {
-    throw new FireForgeError('engine-missing', `There is no Firefox source at ${engineDir}`, {
-      exitCode: ExitCode.GENERAL_ERROR,
-      hint: 'Run "fireforge download" first.',
-    });
-  }
   const workspace = workspaceAt(project, {
     name: 'engine',
     kind: 'project',
@@ -188,7 +180,11 @@ export async function withProjectWorkspace<T>(
     stateDir: project.paths.stateDir,
     stateFile: project.paths.state,
   });
-  return withEngineLock(project, { ...options, waitMs: options.waitMs ?? COMMAND_WAIT_MS }, () =>
-    body(workspace)
-  );
+  return withEngineLock(project, options, async () => {
+    // Asked under the lock, which a download holds until the engine is in place.
+    if (!(await exists(join(engineDir, 'mach')))) {
+      throw engineMissing(engineDir);
+    }
+    return body(workspace);
+  });
 }

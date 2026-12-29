@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-/**
- * A token file in the shape the token commands edit: a base `:root` divided
- * into banner categories, theme-attribute blocks, a variant block and a dark
- * `@media` block.
- */
+/** A token file: a base `:root`, a variant block, a dark `@media` block and theme-attribute blocks. */
 export const TOKENS_CSS = `/* Design tokens */
 
 :root {

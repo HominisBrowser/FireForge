@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { chmod, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { exists } from '../kernel/fs.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
 import { s } from '../kernel/schema.js';
 import { JOURNALS } from '../project/project.js';
@@ -54,12 +55,45 @@ describe('importQueue', () => {
     expect(await fixture.read(BROWSER)).toBe('export const browserTitle = "patched";\n');
   });
 
-  it('undoes a component deployment cut short before it looks at the engine', async () => {
+  it.each([
+    { what: 'a component deployment', journal: JOURNALS.furnaceDeploy },
+    { what: 'a negative control', journal: 'journals/negative-control' },
+  ])('undoes $what cut short before it looks at the engine', async ({ journal }) => {
     const fixture = await twoPatches();
     const project = await fixture.project();
-    const deployed = { [`engine/${BROWSER}`]: 'half deployed\n' };
-    await leaveHalfDone(project, deployed, JOURNALS.furnaceDeploy);
+    await leaveHalfDone(project, { [`engine/${BROWSER}`]: 'half done\n' }, journal);
     expect((await importQueue(project)).written).toEqual([BROWSER, MOZBUILD]);
+    expect(await exists(join(project.paths.stateDir, journal))).toBe(false);
+  });
+
+  it('puts a directory back where a dropped patch had left a link', async () => {
+    const fixture = await createPatchProject(dir());
+    const modules = join(fixture.engine, 'browser/modules');
+    const before = await readdir(modules);
+    const outside = join(dir(), 'outside');
+    await mkdir(outside);
+    await rm(modules, { recursive: true });
+    await symlink(outside, modules);
+    await git(fixture.engine, ['add', '-A']);
+    const body = await git(fixture.engine, ['diff', '--cached', '--binary', '--no-renames']);
+    await fixture.resetEngine();
+    const project = await fixture.project();
+    const patch = {
+      order: 1,
+      name: 'ui-link',
+      description: '',
+      firefox: { product: 'firefox-esr' as const, version: '140.9.0esr' },
+      body: Buffer.from(body),
+    };
+    await writeQueue(project.paths.patches, { patches: [patch] });
+    await importQueue(project);
+    expect((await lstat(modules)).isSymbolicLink()).toBe(true);
+
+    await rm(project.paths.patches, { recursive: true });
+    await importQueue(project);
+    expect((await lstat(modules)).isDirectory()).toBe(true);
+    expect(await readdir(modules)).toEqual(before);
+    expect(await readdir(outside)).toEqual([]);
   });
 
   it('takes back nothing of the project state that was written after it was killed waiting for it', async () => {

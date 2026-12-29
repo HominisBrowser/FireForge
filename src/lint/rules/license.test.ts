@@ -9,25 +9,6 @@ const MPL_BLOCK = licenseHeader('MPL-2.0', 'css');
 const MPL_OLD_WRAP =
   '/* This Source Code Form is subject to the terms of the Mozilla Public\n * License, v. 2.0. If a copy of the MPL was not distributed with this file,\n * You can obtain one at http://mozilla.org/MPL/2.0/. */';
 
-describe('licenseHeader', () => {
-  it.each([
-    ['EUPL-1.2', 'js', '/* SPDX-License-Identifier: EUPL-1.2 */'],
-    ['EUPL-1.2', 'hash', '# SPDX-License-Identifier: EUPL-1.2'],
-  ] as const)('%s in %s style', (license, style, expected) => {
-    expect(licenseHeader(license, style)).toBe(expected);
-  });
-
-  it('writes the MPL as line comments in JS and as one block in CSS', () => {
-    expect(
-      licenseHeader('MPL-2.0', 'js')
-        .split('\n')
-        .every((line) => line.startsWith('// '))
-    ).toBe(true);
-    expect(MPL_BLOCK.startsWith('/* This Source')).toBe(true);
-    expect(MPL_BLOCK.endsWith('MPL/2.0/. */')).toBe(true);
-  });
-});
-
 describe('acceptsCreatedHeader', () => {
   const eupl = '/* SPDX-License-Identifier: EUPL-1.2 */\ncode();\n';
   it.each([

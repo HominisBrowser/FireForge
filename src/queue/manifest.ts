@@ -17,6 +17,7 @@ import { FIREFOX_PRODUCTS } from '../config/schema/sections.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
+import type { LintIgnoreEntry } from '../project/changes.js';
 
 /** The manifest's file name inside the queue directory. */
 export const MANIFEST_FILE = 'patches.json';
@@ -28,8 +29,7 @@ const patchName = s.string({
   format: 'lowercase words joined by hyphens, the first word the category, such as "ui-sidebar"',
 });
 
-/** The schema of a {@link FirefoxStamp}. */
-export const firefoxStamp = s.object({
+const firefoxStamp = s.object({
   product: s.enum(FIREFOX_PRODUCTS),
   version: s.string({ min: 1 }),
 });
@@ -93,9 +93,6 @@ const manifestSchema = s.object({
 /** The Firefox release a patch was last verified against. */
 export type FirefoxStamp = Infer<typeof firefoxStamp>;
 
-/** A `lintIgnore` entry: a bare rule ID, or a waiver narrowed by a ceiling, by files, or by both. */
-export type LintIgnoreEntry = Infer<typeof lintIgnoreEntry>;
-
 /**
  * A declared forward reference: `file`, in this patch, imports or registers
  * `creates`, which a later patch creates. Lint matches it against the
@@ -117,7 +114,7 @@ export interface PatchEntry {
   description: string;
   firefox: FirefoxStamp;
   tier?: 'branding';
-  lintIgnore?: LintIgnoreEntry[];
+  lintIgnore?: readonly LintIgnoreEntry[];
   stagedDependencies?: StagedDependency[];
 }
 
@@ -129,26 +126,11 @@ export interface Manifest {
 }
 
 /**
- * The category of a patch: the first word of its name.
- *
- * @param name - The patch name
- */
-export function categoryOf(name: string): string {
-  return name.split('-', 1)[0] ?? name;
-}
-
-/**
  * The file a patch is stored in: `<order>-<name>.patch`, the order padded to
  * at least three digits.
- *
- * @param entry - The patch's order and name
  */
 export function patchFilename(entry: { order: number; name: string }): string {
   return `${String(entry.order).padStart(3, '0')}-${entry.name}.patch`;
-}
-
-function isPatchName(name: string): boolean {
-  return NAME_PATTERN.test(name);
 }
 
 const REFUSAL = {
@@ -168,7 +150,6 @@ function sameStamp(a: FirefoxStamp | undefined, b: FirefoxStamp | undefined): bo
  * What is wrong with a manifest beyond its schema: duplicate orders or
  * names, retired slots that collide with live patches.
  *
- * @param manifest - The manifest
  * @returns One sentence per problem; empty when consistent
  */
 export function manifestProblems(manifest: Manifest): string[] {
@@ -181,7 +162,7 @@ export function manifestProblems(manifest: Manifest): string[] {
     orders.set(entry.order, entry.name);
     if (names.has(entry.name)) problems.push(`two patches are named ${entry.name}`);
     names.add(entry.name);
-    if (!isPatchName(entry.name)) problems.push(`"${entry.name}" is not a valid patch name`);
+    if (!NAME_PATTERN.test(entry.name)) problems.push(`"${entry.name}" is not a valid patch name`);
   }
   for (const slot of manifest.retired) {
     const holder = orders.get(slot.order);
@@ -257,8 +238,6 @@ function commonStamp(patches: readonly PatchEntry[]): FirefoxStamp | undefined {
  * Serialises a manifest canonically: keys in a fixed order, rows sorted by
  * order, the common stamp hoisted to the queue. Equal manifests give equal
  * bytes.
- *
- * @param manifest - The manifest
  */
 export function formatManifest(manifest: Manifest): string {
   const patches = [...manifest.patches].sort((a, b) => a.order - b.order);

@@ -4,11 +4,13 @@ import { join } from 'node:path';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { FireForgeError } from '../kernel/errors.js';
 import { ensureDir, exists } from '../kernel/fs.js';
 import type { Project } from '../project/project.js';
+import { initRepo } from '../testing/git.js';
 import { useTempDir } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
-import { detachGate, stopGate } from './gateStatus.js';
+import { detachGate, gateStatus, stopGate } from './gateStatus.js';
 
 const state = vi.hoisted(() => ({
   nextPid: 424242,
@@ -19,6 +21,7 @@ const state = vi.hoisted(() => ({
   survivors: [] as number[],
   killed: [] as number[],
   snapshotFailed: false,
+  unreadable: undefined as Error | undefined,
 }));
 
 vi.mock('../kernel/process/detach.js', () => ({
@@ -70,14 +73,16 @@ vi.mock('./record.js', async (original) => ({
         entries: [],
       }))
     ),
-  readRunningGateIdentities: () =>
-    Promise.resolve(
+  readRunningGateIdentities: (_project: Project, onUnreadable: (error: Error) => void) => {
+    if (state.unreadable !== undefined) onUnreadable(state.unreadable);
+    return Promise.resolve(
       state.running.map((entry) => ({
         ...entry,
         since: '2026-12-14T00:00:00.000Z',
         entries: [],
       }))
-    ),
+    );
+  },
 }));
 
 const dir = useTempDir();
@@ -98,6 +103,7 @@ beforeEach(() => {
   state.survivors = [];
   state.killed = [];
   state.snapshotFailed = false;
+  state.unreadable = undefined;
 });
 
 describe('detachGate log rotation', () => {
@@ -143,6 +149,21 @@ describe('detachGate log rotation', () => {
     expect(await exists(join(gateDir, 'detached.prev.log'))).toBe(false);
     expect(await readFile(join(gateDir, 'detached.log'), 'utf8')).toBe('still-running\nnew-run\n');
   });
+
+  it('starts nothing, and a wait does not end, when the gates that are starting cannot be read', async () => {
+    const project = {
+      ...makeProject(),
+      checkout: { worktree: dir() },
+    } as unknown as Project;
+    await initRepo(dir());
+    const gateDir = join(project.paths.stateDir, 'gate');
+    await ensureDir(join(gateDir, 'detached.pid'));
+    await writeFile(join(gateDir, 'detached.log'), 'still-running\n');
+
+    await expect(detachGate(project, ['node', 'gate.js'], project.root, 'full')).rejects.toThrow();
+    expect(await readFile(join(gateDir, 'detached.log'), 'utf8')).toBe('still-running\n');
+    await expect(gateStatus(project, { wait: true })).rejects.toThrow('EISDIR');
+  });
 });
 
 describe('stopGate', () => {
@@ -185,6 +206,16 @@ describe('stopGate', () => {
       { pid: 1001, start: 'boot:1001' },
       { pid: 1002, start: 'boot:1002' },
     ]);
+  });
+
+  it('stops a gate beside a damaged lock record, and names the record when it finds none to stop', async () => {
+    const project = makeProject();
+    state.unreadable = new FireForgeError('gate-lock-unreadable', 'a record is unreadable');
+    await expect(stopGate(project)).rejects.toBe(state.unreadable);
+    await expect(stopGate(project, { pid: 4100 })).rejects.toBe(state.unreadable);
+    state.alivePids.add(4100);
+    state.running = [{ pid: 4100, kind: 'full', start: 'start-4100' }];
+    expect((await stopGate(project)).stopped).toMatchObject([{ pid: 4100 }]);
   });
 
   it('stops a starting detached.pid only when its exact recorded birth identity is still alive', async () => {

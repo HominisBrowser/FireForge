@@ -131,16 +131,16 @@ describe('applyToTree', () => {
       applied: false,
       conflicts: [{ path: 'icon.png', reason: expect.stringContaining('no content') as string }],
     });
-    const escape = patchOf(
-      '002-ui-escape.patch',
-      'diff --git a/../outside.txt b/../outside.txt\nnew file mode 100644\n--- /dev/null\n+++ b/../outside.txt\n@@ -0,0 +1 @@\n+x\n'
-    );
-    expect(await applyToTree(dir(), await headTree(dir()), escape)).toMatchObject({
-      applied: false,
-      conflicts: [
-        { path: '../outside.txt', reason: expect.stringContaining('leaves the engine') as string },
-      ],
-    });
+    for (const path of ['../outside.txt', 'toolkit/.git/config']) {
+      const escape = patchOf(
+        '002-ui-escape.patch',
+        `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1 @@\n+x\n`
+      );
+      expect(await applyToTree(dir(), await headTree(dir()), escape)).toMatchObject({
+        applied: false,
+        conflicts: [{ path, reason: expect.stringContaining('".git" segment') as string }],
+      });
+    }
   });
 });
 

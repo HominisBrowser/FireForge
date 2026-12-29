@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
+import { installedPaths } from '../mozbuild/testManifest.js';
 import {
-  installedBy,
+  type Installed,
+  installedFrom,
   isManifestName,
   isTestFile,
-  namesFile,
   selectionOf,
   withoutHeaders,
 } from './testDirectory.js';
@@ -81,12 +82,7 @@ describe('selectionOf', () => {
   });
 });
 
-describe('namesFile and withoutHeaders', () => {
-  it('finds a file name literally, in the text of a test', () => {
-    expect(namesFile('loadSubScript(`${dir}browser_b.js`);', 'browser_b.js')).toBe(true);
-    expect(namesFile('add_task(async function a() {});', 'browser_b.js')).toBe(false);
-  });
-
+describe('withoutHeaders', () => {
   it('leaves out the table headers and the comment lines of a manifest', () => {
     const manifest = [
       '[DEFAULT]',
@@ -100,18 +96,22 @@ describe('namesFile and withoutHeaders', () => {
       '',
     ].join('\n');
     const text = withoutHeaders(manifest);
-    expect(namesFile(text, 'browser_a.js')).toBe(false);
-    expect(namesFile(text, 'browser_b.js')).toBe(false);
-    expect(namesFile(text, 'head.js')).toBe(true);
-    expect(namesFile(text, 'test_c.html')).toBe(true);
+    expect(text).not.toContain('browser_a.js');
+    expect(text).not.toContain('browser_b.js');
+    expect(text).toContain('head.js');
+    expect(text).toContain('test_c.html');
     // A comment line explains; it does not install.
-    expect(namesFile(text, 'browser_d.js')).toBe(false);
-    expect(namesFile(text, 'test_e.html')).toBe(false);
+    expect(text).not.toContain('browser_d.js');
+    expect(text).not.toContain('test_e.html');
   });
 });
 
-describe('installedBy', () => {
+describe('installedFrom', () => {
   const manifest = 'browser/tests/browser.toml';
+  const installedBy = (path: string, text: string): Installed => {
+    const { paths, unread } = installedPaths(path, text);
+    return installedFrom(path, paths, unread);
+  };
   const toml = (...rows: string[]): string => rows.join('\n') + '\n';
 
   it('resolves a path against the manifest, or from the engine top when it starts with a slash', () => {

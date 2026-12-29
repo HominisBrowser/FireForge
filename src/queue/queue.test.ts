@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -32,7 +32,6 @@ describe('readQueue', () => {
 
   it('names every listed patch file that is missing', async () => {
     const fixture = await threePatches();
-    const { rm } = await import('node:fs/promises');
     await rm(join(fixture.patches, '005-infra-ci.patch'));
     await expect(readQueue(fixture.patches)).rejects.toMatchObject({
       code: 'queue-patch-missing',

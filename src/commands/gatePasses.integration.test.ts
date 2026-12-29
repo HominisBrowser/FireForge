@@ -16,25 +16,27 @@ import { describe, expect, it } from 'vitest';
 import { redStore } from '../check/gatePasses.js';
 import { ExitCode } from '../kernel/errors.js';
 import { cliJson as json, type CliResult } from '../testing/cli.js';
-import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
-import { type MachScript, readMachLog } from '../testing/firefox.js';
-import { entry, refAt, tests, useGateHost, verdict } from '../testing/gate.js';
-import { commitAll, git, initRepo } from '../testing/git.js';
-import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
-import { paintPng } from '../testing/png.js';
+import {
+  CAPTURE,
+  commit,
+  entry,
+  type GateProject,
+  harness,
+  ranBy,
+  refAt,
+  useGateHost,
+  verdict,
+} from '../testing/gate.js';
+import { git } from '../testing/git.js';
+import { TEST_PATHS } from '../testing/harness.js';
+import { RED, shot } from '../testing/png.js';
 import { writeTree } from '../testing/temp.js';
 
-const { dir, host, cli } = useGateHost();
+const { dir, host, cli, patchProject, sourceProject } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const VERIFIED = 'refs/fireforge/verified';
 const PASSES = 'refs/fireforge/passes';
-
-type Project = { root: string; engine: string };
-
-const harness = (): MachScript => ({
-  byArg: { [A]: harnessScript([A]), [B]: harnessScript([B]) },
-});
 
 /**
  * The validator of lane `a`: red while `tools/a/state.txt` says so, and while
@@ -67,53 +69,27 @@ const LANES = [
 ];
 
 /** A committed patch-mode project whose lane `a` is red while `tools/a/state.txt` says `red`. */
-async function project(
+const project = (
   gate: Record<string, unknown> = { lanes: LANES },
   files: Readonly<Record<string, string | Uint8Array>> = {}
-): Promise<Project> {
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify(harness()),
-  });
-  const made = await makeEngineProject(dir(), {
-    config: { test: { mochitestPorts: 'auto' }, gate },
+): Promise<GateProject> =>
+  patchProject(gate, {
     files: {
-      '.gitignore': 'engine/\n.fireforge/\n',
       'tools/a/judge.mjs': JUDGE,
       'tools/a/state.txt': 'green\n',
       'tools/b/note.txt': 'one\n',
       ...files,
     },
   });
-  expect((await cli(made, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-  await initRepo(made.root);
-  return { root: made.root, engine: join(made.root, 'engine') };
-}
-
-/** Commits a change to `files` and gives the commit. */
-async function commit(
-  at: Project,
-  files: Readonly<Record<string, string | Uint8Array>>
-): Promise<string> {
-  await writeTree(at.root, files);
-  return commitAll(at.root, Object.keys(files).join(', '));
-}
-
-/** The tests a command ran, by the calls the stand-in logged while it did. */
-async function ranBy(at: Project, run: () => Promise<CliResult>): Promise<[CliResult, string[]]> {
-  const before = (await tests(at.engine)).length;
-  const result = await run();
-  return [result, (await tests(at.engine)).slice(before)];
-}
 
 type Entry = Record<string, unknown> & { id: string; status: string };
 type Lane = { id: string; state: string; why: string; commit?: string };
-const lanes = async (at: Project): Promise<Lane[]> =>
+const lanes = async (at: GateProject): Promise<Lane[]> =>
   json(await cli(at, 'gate', 'status', '--json'))['lanes'] as Lane[];
 
 /** Gates a commit on which lane `a` is red and every other lane runs and passes. */
 async function redOnA(
-  at: Project,
+  at: GateProject,
   extra: Readonly<Record<string, string | Uint8Array>> = {}
 ): Promise<string> {
   const red = await commit(at, {
@@ -138,11 +114,11 @@ const greenAgain = (): string => `green ${String((fixes += 1))}\n`;
 
 type Passes = { version: number; passes: Record<string, Record<string, unknown>[]> };
 
-const readPasses = async (at: Project): Promise<Passes> =>
+const readPasses = async (at: GateProject): Promise<Passes> =>
   JSON.parse(await git(at.root, ['cat-file', 'blob', PASSES])) as Passes;
 
 /** Points the passes ref at a blob holding `passes`. */
-async function writePasses(at: Project, passes: Passes): Promise<void> {
+async function writePasses(at: GateProject, passes: Passes): Promise<void> {
   const file = join(dir(), `passes-${String(Date.now())}.json`);
   await writeFile(file, JSON.stringify(passes));
   const blob = (await git(at.root, ['hash-object', '-w', file])).trim();
@@ -399,46 +375,34 @@ describe('fireforge gate and the passes of a lane at an ancestor', () => {
   }, 300_000);
 });
 
-type Pixel = readonly [number, number, number, number];
-const GREY: Pixel = [100, 100, 100, 255];
-const RED: Pixel = [255, 0, 0, 255];
-const shot = (spots: Readonly<Record<string, Pixel>> = {}): Buffer =>
-  paintPng(20, 10, (x, y) => spots[`${x},${y}`] ?? GREY);
-
-/** The validator of the scenes lane: it writes the scenes by copying what the commit holds under `shots/`. */
-const CAPTURE = [
-  'import { cpSync, mkdirSync, readdirSync } from "node:fs";',
-  'import { join } from "node:path";',
-  'const out = process.argv[2];',
-  'mkdirSync(out, { recursive: true });',
-  'for (const name of readdirSync("shots")) cpSync(join("shots", name), join(out, name));',
-  '',
-].join('\n');
-
 describe('fireforge gate and the passes of a lane whose scenes a person looks at', () => {
-  it('brings the captures of the pass into the gate of the fix and compares them there, and runs the lane when they are gone', async () => {
-    const SHOTS = {
+  /** A project with a lane of scenes, verified after a person accepted them. */
+  async function acceptedScenes(): Promise<GateProject> {
+    const shots = {
       id: 'shots',
       files: [B],
       paths: ['shots/**', 'tools/capture.mjs'],
       validate: { command: ['node', 'tools/capture.mjs', '{artifacts}/captures'] },
       scenes: { dir: '{artifacts}/captures', acceptance: 'visual' },
     };
-    const VISUAL = {
+    const visual = {
       id: 'visual',
       reason: 'A person looks at the scenes that changed.',
       evidence: ['lane:shots'],
       paths: ['shots/**'],
     };
     const at = await project(
-      { lanes: [LANES[0], SHOTS], acceptance: [VISUAL] },
+      { lanes: [LANES[0], shots], acceptance: [visual] },
       { 'tools/capture.mjs': CAPTURE, 'shots/menu.png': shot() }
     );
-    const first = await cli(at, 'gate', '--json');
-    expect(json(first)).toMatchObject({ outcome: 'pending' });
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'pending' });
     expect((await cli(at, 'gate', 'accept', 'visual', '--note', 'seen')).exitCode).toBe(0);
-    const verified = json(await cli(at, 'gate', '--json'));
-    expect(verified).toMatchObject({ outcome: 'verified' });
+    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+    return at;
+  }
+
+  it('brings the captures of the pass into the gate of the fix and compares them there, and runs the lane when they are gone', async () => {
+    const at = await acceptedScenes();
     const base = await refAt(at, VERIFIED);
 
     const red = await commit(at, {
@@ -508,26 +472,7 @@ describe('fireforge gate and the passes of a lane whose scenes a person looks at
   }, 300_000);
 
   it('stands, in the status and in the gate alike, on the newest pass whose output is still there', async () => {
-    const shots = {
-      id: 'shots',
-      files: [B],
-      paths: ['shots/**', 'tools/capture.mjs'],
-      validate: { command: ['node', 'tools/capture.mjs', '{artifacts}/captures'] },
-      scenes: { dir: '{artifacts}/captures', acceptance: 'visual' },
-    };
-    const visual = {
-      id: 'visual',
-      reason: 'A person looks at the scenes that changed.',
-      evidence: ['lane:shots'],
-      paths: ['shots/**'],
-    };
-    const at = await project(
-      { lanes: [LANES[0], shots], acceptance: [visual] },
-      { 'tools/capture.mjs': CAPTURE, 'shots/menu.png': shot() }
-    );
-    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'pending' });
-    expect((await cli(at, 'gate', 'accept', 'visual', '--note', 'seen')).exitCode).toBe(0);
-    expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
+    const at = await acceptedScenes();
 
     // Two red gates in which the scenes lane passed: the second, run whole, has the newer pass.
     const older = await commit(at, {
@@ -573,49 +518,37 @@ const manifestOf = (test: string): string =>
 
 describe('fireforge gate and what the tests of a lane that stands on a pass take', () => {
   it('runs a lane whose pass predates a change of a file its tests install, or of its validator, outside its paths', async () => {
-    await seedPristine(host(), {
-      ...TEST_ENGINE_FILES,
-      '.mach-state/script-mochitest.json': JSON.stringify({
-        byArg: { [FA]: harnessScript([FA]), [FB]: harnessScript([FB]) },
-      }),
-    });
-    const made = await makeSourceProject(dir(), {
-      config: {
-        test: { mochitestPorts: 'auto' },
-        gate: {
-          lanes: [
-            { ...LANES[0], files: [FA] },
-            {
-              id: 'b',
-              files: [FB],
-              paths: ['tools/b/**'],
-              validate: { command: ['node', 'tools/check-b.mjs'] },
-            },
-          ],
+    const { root } = await sourceProject(
+      {
+        lanes: [
+          { ...LANES[0], files: [FA] },
+          {
+            id: 'b',
+            files: [FB],
+            paths: ['tools/b/**'],
+            validate: { command: ['node', 'tools/check-b.mjs'] },
+          },
+        ],
+      },
+      0,
+      {
+        script: harness({}, [FA, FB]),
+        files: {
+          'tools/a/judge.mjs': JUDGE,
+          'tools/a/state.txt': 'green\n',
+          'tools/b/note.txt': 'one\n',
+          'tools/check-b.mjs': 'process.exit(0);\n',
+          [`src/${OWN}/fa/browser.toml`]: manifestOf('browser_a.js'),
+          [`src/${FA}`]: TEST_JS,
+          [`src/${OWN}/fb/browser.toml`]: manifestOf('browser_b.js'),
+          [`src/${FB}`]: TEST_JS,
+          [SHARED]: `${JS}// one\n`,
         },
-      },
-      files: {
-        'tools/a/judge.mjs': JUDGE,
-        'tools/a/state.txt': 'green\n',
-        'tools/b/note.txt': 'one\n',
-        'tools/check-b.mjs': 'process.exit(0);\n',
-        [`src/${OWN}/fa/browser.toml`]: manifestOf('browser_a.js'),
-        [`src/${FA}`]: TEST_JS,
-        [`src/${OWN}/fb/browser.toml`]: manifestOf('browser_b.js'),
-        [`src/${FB}`]: TEST_JS,
-        [SHARED]: `${JS}// one\n`,
-      },
-    });
-    const at = { root: made.root, engine: join(host().workspaces, 'w1', 'engine') };
-    const ran = async (run: () => Promise<CliResult>): Promise<[CliResult, string[]]> => {
-      const own = async (): Promise<string[]> =>
-        (await readMachLog(at.engine).catch(() => [])).flatMap((call) =>
-          (call.args[0] === 'mochitest' ? [FA, FB] : []).filter((file) => call.args.includes(file))
-        );
-      const before = (await own()).length;
-      const result = await run();
-      return [result, (await own()).slice(before)];
-    };
+      }
+    );
+    const at = { root, engine: join(host().workspaces, 'w1', 'engine') };
+    const ran = (run: () => Promise<CliResult>): Promise<[CliResult, string[]]> =>
+      ranBy(at, run, [FA, FB]);
     const stateOfB = async (): Promise<Lane | undefined> =>
       (await lanes(at)).find((lane) => lane.id === 'lane:b');
     expect(json(await cli(at, 'gate', '--json'))).toMatchObject({ outcome: 'verified' });
@@ -667,7 +600,7 @@ const DIRTY = [
   '',
 ].join('\n');
 
-const passesOf = async (at: Project, id: string): Promise<string[]> =>
+const passesOf = async (at: GateProject, id: string): Promise<string[]> =>
   ((await readPasses(at)).passes[id] ?? []).map((pass) => String(pass['commit']));
 
 describe('fireforge gate and which runs record a pass', () => {
@@ -723,7 +656,7 @@ describe('fireforge gate and which runs record a pass', () => {
 });
 
 describe('fireforge gate and a lane that was red since it passed', () => {
-  const flake = (at: Project, red: boolean): Promise<void> => {
+  const flake = (at: GateProject, red: boolean): Promise<void> => {
     const path = join(at.root, '.fireforge', 'flake');
     return red ? writeFile(path, '') : rm(path);
   };

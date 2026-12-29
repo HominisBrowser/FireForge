@@ -14,9 +14,11 @@ import {
   buildInputClass,
   buildStaleness,
   interruptedBuild,
-  isTestPath,
+  isOutsideBrowser,
   markBuilding,
   readBuildBaseline,
+  recordBuild,
+  snapshotEngine,
 } from './staleness.js';
 import type { Workspace } from './workspace.js';
 
@@ -103,7 +105,7 @@ describe('buildInputClass', () => {
   });
 });
 
-describe('isTestPath', () => {
+describe('isOutsideBrowser', () => {
   it.each([
     ['browser/base/content/test/general/head.js', true],
     ['toolkit/components/x/tests/unit/test_x.js', true],
@@ -111,10 +113,13 @@ describe('isTestPath', () => {
     ['third_party/x/testing/lib.js', true],
     ['browser/components/x/browser_thing.js', true],
     ['browser/components/x/test_thing.js', true],
+    ['docs/guide/index.html', true],
+    ['taskcluster/scripts/helper.js', true],
+    ['dom/base/gtest/helper.js', true],
     ['browser/base/content/browser.js', false],
     ['browser/components/contest/entry.js', false],
   ])('%s: %s', (path, expected) => {
-    expect(isTestPath(path)).toBe(expected);
+    expect(isOutsideBrowser(path)).toBe(expected);
   });
 });
 
@@ -173,7 +178,6 @@ describe('buildStaleness', () => {
       paths: [PATHS.mozbuild, 'dom/base/Thing.cpp'],
     });
     // A UI build that ran anyway (from another tool) leaves the compiled change outstanding.
-    const { recordBuild, snapshotEngine } = await import('./staleness.js');
     await recordBuild(workspace, 'ui', await snapshotEngine(workspace));
     expect(await buildStaleness(workspace)).toMatchObject({
       needs: 'full',
@@ -193,7 +197,6 @@ describe('buildStaleness', () => {
       backend: true,
       paths: [PATHS.mozbuild],
     });
-    const { recordBuild, snapshotEngine } = await import('./staleness.js');
     await recordBuild(workspace, 'ui', await snapshotEngine(workspace));
     // The UI build installed it: nothing is owed until the moz.build changes again.
     expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
@@ -236,6 +239,7 @@ describe('buildStaleness', () => {
       'browser/base/content/test/browser.toml': '["browser_thing.js"]\n',
       'dom/base/test/gtest/TestThing.cpp': 'int test;\n',
       'README.md': 'notes\n',
+      'docs/guide/style.css': 'p {}\n',
     });
     expect(await buildStaleness(workspace)).toMatchObject({ state: 'fresh' });
   });
@@ -298,7 +302,6 @@ describe('buildStaleness', () => {
         needs: 'full',
         paths: ['browser/extra/jar.mn'],
       });
-      const { recordBuild, snapshotEngine } = await import('./staleness.js');
       await recordBuild(workspace, 'ui', await snapshotEngine(workspace));
       expect(await buildStaleness(workspace)).toMatchObject({ needs: 'full' });
       await recordBuild(workspace, 'full', await snapshotEngine(workspace));

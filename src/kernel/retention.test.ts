@@ -31,10 +31,6 @@ describe('removable', () => {
     expect(names(removable(records, 3, 0, 100 * HOUR))).toEqual(['b', 'd']);
   });
 
-  it('is a count alone when the age is zero', () => {
-    expect(names(removable(records, 4, 0, 100 * HOUR))).toEqual(['d']);
-  });
-
   it('never returns a record whose time is unknown', () => {
     expect(names(removable([at('x', undefined), at('y', 90)], 0, HOUR, 100 * HOUR))).toEqual(['y']);
   });

@@ -10,10 +10,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { sourceUrl, type StartedProcess, startScript } from '../testing/script.js';
 import { useTempDir } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { exists } from './fs.js';
 import { readLockStatus } from './lock.js';
 import { isProcessAlive } from './process/identity.js';
-import { sleep } from './time.js';
 
 const dir = useTempDir();
 const started: StartedProcess[] = [];
@@ -29,12 +29,6 @@ afterEach(() => {
     }
   }
 });
-
-/** Waits (bounded) for a process killed with SIGKILL to disappear. */
-async function gone(pid: number): Promise<boolean> {
-  for (let attempt = 0; attempt < 200 && isProcessAlive(pid); attempt++) await sleep(25);
-  return !isProcessAlive(pid);
-}
 
 const kernel = (name: string): string => JSON.stringify(sourceUrl(`kernel/${name}`));
 
@@ -124,6 +118,6 @@ describe.skipIf(process.platform === 'win32')('an interrupted command', () => {
     expect(Date.now() - secondAt).toBeLessThan(5_000);
     expect(await readFile(join(dir(), 'forced'), 'utf8')).toBe('143');
     expect(result.stdout).not.toMatch(/^exit /m);
-    expect(await gone(stubborn)).toBe(true);
+    await waitUntil(() => !isProcessAlive(stubborn), 'the child to be gone');
   });
 });

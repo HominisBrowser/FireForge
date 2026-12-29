@@ -31,8 +31,6 @@ function options(goal: JsGoal, comments: JsComment[]): acorn.Options {
 /**
  * Parses JavaScript under one goal.
  *
- * @param source - The source text
- * @param goal - The parse goal
  * @throws acorn's SyntaxError when the source does not parse
  */
 export function parseJs(source: string, goal: JsGoal): ParsedProgram {
@@ -47,7 +45,6 @@ export function parseJs(source: string, goal: JsGoal): ParsedProgram {
 /**
  * Parses under the module goal, then the script goal.
  *
- * @param source - The source text
  * @returns The program, or undefined when neither goal parses
  */
 export function parseEither(source: string): ParsedProgram | undefined {
@@ -65,9 +62,6 @@ export function parseEither(source: string): ParsedProgram | undefined {
  * Visits every node under `root`, parents first. `enter` receives the node
  * and its ancestors (outermost first); returning `false` skips the node's
  * children.
- *
- * @param root - Where to start
- * @param enter - Called for each node
  */
 export function walkJs(
   root: estree.Node,
@@ -98,8 +92,6 @@ export interface JsToken {
 /**
  * The tokens of a module, up to the first error: a file being edited keeps
  * what precedes the error.
- *
- * @param source - The source text
  */
 export function jsTokens(source: string): JsToken[] {
   const tokens: JsToken[] = [];
@@ -131,7 +123,6 @@ function commentRanges(source: string, goal: JsGoal): JsComment[] | undefined {
  * tokenizer decides what a comment is (module goal, then script), so a regex
  * literal holding `/*` or a string holding `//` is judged correctly.
  *
- * @param source - The source text
  * @returns The blanked source, or undefined when neither goal tokenizes
  */
 export function blankJsCommentsParsed(source: string): string | undefined {
@@ -147,28 +138,14 @@ export function blankJsCommentsParsed(source: string): string | undefined {
 }
 
 /**
- * {@link blankJsCommentsParsed}, falling back to a regex blank for source
- * acorn cannot tokenize (preprocessor directives, syntax errors). The
- * fallback keeps strings and does not model regex literals.
- *
- * @param source - The source text
+ * {@link blankJsCommentsParsed}, falling back to {@link maskJs} for source
+ * acorn cannot tokenize (preprocessor directives, syntax errors).
  */
 export function blankJsComments(source: string): string {
-  return (
-    blankJsCommentsParsed(source) ??
-    source.replace(
-      /\/\/.*$|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/gm,
-      (match) => (match.startsWith('/') ? match.replace(/[^\n]/g, ' ') : match)
-    )
-  );
+  return blankJsCommentsParsed(source) ?? maskJs(source).plain;
 }
 
-/**
- * The 1-based line of a character offset.
- *
- * @param source - The text
- * @param offset - A character offset into it
- */
+/** The 1-based line of a character offset. */
 export function lineAt(source: string, offset: number): number {
   let line = 1;
   for (let i = source.indexOf('\n'); i !== -1 && i < offset; i = source.indexOf('\n', i + 1)) {
@@ -177,31 +154,7 @@ export function lineAt(source: string, offset: number): number {
   return line;
 }
 
-/**
- * The offset of the start of the line holding `offset`.
- *
- * @param text - The text
- * @param offset - A character offset into it
- */
-export function lineStart(text: string, offset: number): number {
-  return text.lastIndexOf('\n', offset - 1) + 1;
-}
-
-/**
- * The leading whitespace of the line holding `offset`.
- *
- * @param text - The text
- * @param offset - A character offset into it
- */
-export function lineIndent(text: string, offset: number): string {
-  return /^[ \t]*/.exec(text.slice(lineStart(text, offset)))?.[0] ?? '';
-}
-
-/**
- * Whether a node is a string literal.
- *
- * @param node - Any node, or nothing
- */
+/** Whether a node is a string literal. */
 export function isStringLiteral(
   node: estree.Node | null | undefined
 ): node is Positioned<estree.SimpleLiteral & { value: string }> {
@@ -248,6 +201,8 @@ const FILLER = '\u0001';
 interface Masked {
   /** Same length and line structure as the source; quotes are kept, their contents are filler. */
   readonly text: string;
+  /** The source with only its comments blanked. */
+  readonly plain: string;
   /** Each single- or double-quoted literal by the offset of its opening quote. */
   readonly literals: ReadonlyMap<number, string>;
 }
@@ -261,11 +216,16 @@ interface Masked {
  */
 function maskJs(source: string): Masked {
   const chars = source.split('');
+  const plain = source.split('');
   const literals = new Map<number, string>();
-  const hide = (from: number, to: number, fill: string): void => {
-    for (let i = from; i < to; i++) {
-      if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = fill;
+  const hide = (from: number, to: number, fill: string, target = chars): void => {
+    for (let i = from; i < Math.min(to, source.length); i++) {
+      if (target[i] !== '\n' && target[i] !== '\r') target[i] = fill;
     }
+  };
+  const hideComment = (from: number, to: number): void => {
+    hide(from, to, ' ');
+    hide(from, to, ' ', plain);
   };
   // Scans code from `i` to the end of the source, or to the `}` that closes a template substitution.
   const code = (start: number, substitution: boolean): number => {
@@ -277,12 +237,12 @@ function maskJs(source: string): Masked {
       if (char === '/' && next === '/') {
         const end = source.indexOf('\n', i);
         const stop = end === -1 ? source.length : end;
-        hide(i, stop, ' ');
+        hideComment(i, stop);
         i = stop;
       } else if (char === '/' && next === '*') {
         const end = source.indexOf('*/', i + 2);
         const stop = end === -1 ? source.length : end + 2;
-        hide(i, stop, ' ');
+        hideComment(i, stop);
         i = stop;
       } else if (char === '"' || char === "'") {
         let end = i + 1;
@@ -295,8 +255,8 @@ function maskJs(source: string): Masked {
         }
         const closed = source.charAt(end) === char;
         if (closed) literals.set(i, source.slice(i + 1, end));
-        hide(i + 1, Math.min(end, source.length), FILLER);
-        i = closed ? end + 1 : Math.min(end, source.length);
+        hide(i + 1, end, FILLER);
+        i = closed ? end + 1 : end;
       } else if (char === '`') {
         i = template(i + 1);
       } else {
@@ -326,7 +286,7 @@ function maskJs(source: string): Masked {
     return i + 1;
   };
   code(0, false);
-  return { text: chars.join(''), literals };
+  return { text: chars.join(''), plain: plain.join(''), literals };
 }
 
 /** `Name: "scheme://…"` as a whole line, with a quoted or bare name. */
@@ -479,12 +439,11 @@ export function importSpecifiers(source: string, parsed = parseEither(source)): 
   return [...found.values()];
 }
 
-const RELATIVE_FALLBACK =
-  /(?:\bimport\s*(?:\(\s*)?(?:[\s\S]*?\bfrom\s*)?|\bexport\s+(?:[\s\S]*?\bfrom\s*)?|(?:ChromeUtils\.import(?:ESModule)?|Cu\.import)\s*\(\s*)["'](?:\.\.?\/)/gm;
+/** An import, re-export or `import*` call in masked text, up to the quote that opens its specifier. */
+const IMPORT_TEXT =
+  /(?:\bimport\s*(?:\(\s*|[^'"();=]*?\bfrom\s*)?|\bexport\s*[^'"();=]*?\bfrom\s*|(?:ChromeUtils\.import(?:ESModule)?|Cu\.import)\s*\(\s*)["']/g;
 
-function isRelative(node: estree.Node | null | undefined): node is Positioned<estree.Literal> {
-  return isStringLiteral(node) && (node.value.startsWith('./') || node.value.startsWith('../'));
-}
+const isRelative = (specifier: string): boolean => /^\.\.?\//.test(specifier);
 
 function isChromeImport(node: estree.CallExpression): boolean {
   const callee = node.callee;
@@ -500,7 +459,7 @@ function isChromeImport(node: estree.CallExpression): boolean {
 /**
  * The 1-based lines of relative specifiers (`./`, `../`) in imports,
  * re-exports, dynamic imports and `ChromeUtils.import*` / `Cu.import`
- * calls. Source acorn cannot parse is scanned as comment-blanked text.
+ * calls. Source acorn cannot parse is read as text, as in {@link importSpecifiers}.
  *
  * @param source - JavaScript source
  * @param parsed - The source's program, when the caller has it
@@ -508,9 +467,10 @@ function isChromeImport(node: estree.CallExpression): boolean {
 export function relativeImportLines(source: string, parsed = parseEither(source)): number[] {
   const offsets: number[] = [];
   if (parsed === undefined) {
-    const blanked = blankJsComments(source);
-    for (const match of blanked.matchAll(RELATIVE_FALLBACK)) {
-      offsets.push(match.index + match[0].length - 1);
+    const { text, literals } = maskJs(source);
+    for (const match of text.matchAll(IMPORT_TEXT)) {
+      const open = match.index + match[0].length - 1;
+      if (isRelative(literals.get(open) ?? '')) offsets.push(open);
     }
   } else {
     walkJs(parsed.program, (node) => {
@@ -524,7 +484,8 @@ export function relativeImportLines(source: string, parsed = parseEither(source)
             ? [node.arguments[0] as estree.Node | undefined]
             : [];
       for (const candidate of sources) {
-        if (isRelative(candidate)) offsets.push(candidate.start);
+        if (isStringLiteral(candidate) && isRelative(candidate.value))
+          offsets.push(candidate.start);
       }
     });
   }

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Workspace } from '../engine/workspace.js';
+import { diskReader, GIB } from '../kernel/disk.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
 import { configureLog, type LogConfig, passthrough } from '../kernel/log.js';
@@ -15,10 +16,16 @@ import type { TestPlan } from '../test/plan.js';
 import type { TestCopy } from '../test/testCopy.js';
 import { commitAll, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { waitUntil } from '../testing/wait.js';
+import { held, waitUntil } from '../testing/wait.js';
 import type { CheckReport } from './check.js';
 import type { CopiedLane, Declared, Judged, RunContext } from './gateEntries.js';
-import { buildAndRun, checkAndRun, createGateRecorder } from './gateRun.js';
+import {
+  buildAndRun,
+  checkAndRun,
+  createGateRecorder,
+  lowDisk,
+  requireResults,
+} from './gateRun.js';
 import { interrupted } from './hostWatch.js';
 import type { GateEntry, RunRecorder } from './record.js';
 
@@ -27,8 +34,6 @@ const state = vi.hoisted(() => ({
   trees: new Map<string, string>(),
   /** A path fragment whose removal fails. */
   removeFails: undefined as string | undefined,
-  /** Whether the queue gives back no result at all. */
-  dropQueued: false,
   /** Whether a red entry runs once more, as on a disturbed host. */
   retry: false,
   /** Why no spare is free, when none is. */
@@ -39,6 +44,8 @@ const state = vi.hoisted(() => ({
   leased: false,
   /** What happens while the engine is built. */
   building: undefined as (() => void) | undefined,
+  /** The floor of free disk space of the host, in gigabytes. */
+  minFreeGb: 0,
   /** What the check of a gate does. */
   check: undefined as (() => Promise<unknown>) | undefined,
   /** What a gate that asks for a test copy gets. */
@@ -65,7 +72,6 @@ vi.mock('./check.js', async (original) => ({
 
 vi.mock('../engine/build.js', async (original) => ({
   ...(await original<typeof import('../engine/build.js')>()),
-  build: () => Promise.resolve({ kind: 'full' }),
   ensureBuilt: () => {
     state.building?.();
     return Promise.resolve(undefined);
@@ -74,7 +80,7 @@ vi.mock('../engine/build.js', async (original) => ({
 
 vi.mock('../engine/hostLocks.js', async (original) => ({
   ...(await original<typeof import('../engine/hostLocks.js')>()),
-  readHostConfig: () => Promise.resolve({ minFreeGb: 0 }),
+  readHostConfig: () => Promise.resolve({ minFreeGb: state.minFreeGb }),
 }));
 
 vi.mock('../engine/staleness.js', async (original) => ({
@@ -97,7 +103,6 @@ vi.mock('../mode/foreign.js', () => ({ refuseForeignFiles: () => Promise.resolve
 
 vi.mock('../mode/workspace.js', async (original) => ({
   ...(await original<typeof import('../mode/workspace.js')>()),
-  deployComponents: () => Promise.resolve(),
   withSpareWorkspace: async (
     _project: unknown,
     options: { except: string[]; waitMs?: number },
@@ -126,14 +131,6 @@ vi.mock('../kernel/fs.js', async (original) => {
   };
 });
 
-vi.mock('./disk.js', () => ({ diskLow: () => Promise.resolve(undefined) }));
-vi.mock('./hostLoad.js', () => ({ sampleLoad: () => undefined }));
-vi.mock('./load.js', () => ({
-  attributeLoad: () => Promise.resolve(undefined),
-  hostLoad: () => ({}),
-  renderLoad: () => '',
-  watchPeakLoad: () => ({ current: () => undefined, stop: () => undefined }),
-}));
 vi.mock('./hostWatch.js', async (original) => ({
   ...(await original<typeof import('./hostWatch.js')>()),
   decide: async (
@@ -149,15 +146,6 @@ vi.mock('./hostWatch.js', async (original) => ({
   },
   hostNotes: () => ({}),
 }));
-vi.mock('./gateQueue.js', async (original) => {
-  const actual = await original<typeof import('./gateQueue.js')>();
-  return {
-    ...actual,
-    runQueue: (...args: Parameters<typeof actual.runQueue>) =>
-      state.dropQueued ? Promise.resolve(new Map<string, GateEntry>()) : actual.runQueue(...args),
-  };
-});
-
 const dir = useTempDir();
 
 const project = {
@@ -214,15 +202,6 @@ const gate = (
 const result = (entries: GateEntry[], id: string): GateEntry | undefined =>
   entries.find((entry) => entry.id === id);
 
-/** A promise a test settles by hand. */
-function held(): { until: Promise<void>; end: () => void } {
-  let end = (): void => undefined;
-  const until = new Promise<void>((resolve) => {
-    end = resolve;
-  });
-  return { until, end };
-}
-
 let previous: LogConfig = {};
 beforeEach(() => {
   state.trees = new Map([
@@ -230,9 +209,9 @@ beforeEach(() => {
     ['/engine/w2', 'tree'],
   ]);
   state.removeFails = undefined;
-  state.dropQueued = false;
   state.retry = false;
   state.busy = undefined;
+  state.minFreeGb = 0;
   state.spareWaits = [];
   state.building = undefined;
   state.check = undefined;
@@ -242,6 +221,39 @@ beforeEach(() => {
 afterEach(() => {
   configureLog(previous);
   resetShutdown();
+});
+
+describe('lowDisk', () => {
+  it('names the first volume below the floor, and passes one with room or one that cannot be read', async () => {
+    const free = new Map([
+      ['/engine/roomy', 200 * GIB],
+      ['/engine/tight', 2.5 * GIB],
+    ]);
+    diskReader.free = (path) => Promise.resolve(free.get(path));
+    state.minFreeGb = 10;
+    expect(await lowDisk(project, workspaceOf('roomy'))).toBeUndefined();
+    expect(await lowDisk(project, workspaceOf('unknown'))).toBeUndefined();
+    expect(await lowDisk(project, workspaceOf('tight'))).toMatchObject({
+      code: 'disk-low',
+      exitCode: ExitCode.INCONCLUSIVE,
+      message:
+        'Only 2.5 GB are free on the volume of /engine/tight; the gate starts no work below 10 GB ("minFreeGb" in host.json).',
+    });
+    state.minFreeGb = 2;
+    expect(await lowDisk(project, workspaceOf('tight'))).toBeUndefined();
+  });
+});
+
+describe('requireResults', () => {
+  it('fails a gate that would end without a result for an entry it owes', () => {
+    const owed = [{ id: 'lane:a' }, { id: 'lane:b' }];
+    expect(() => {
+      requireResults(owed, [{ id: 'lane:a' }]);
+    }).toThrow('without a result for lane:b');
+    expect(() => {
+      requireResults(owed, [{ id: 'lane:b' }, { id: 'lane:a' }]);
+    }).not.toThrow();
+  });
 });
 
 describe('buildAndRun and what an entry waits for', () => {
@@ -463,14 +475,6 @@ describe('buildAndRun in several workspaces', () => {
     expect(result(entries, 'lane:a')).toMatchObject({ status: 'fail' });
     expect(result(entries, 'lane:a')?.detail).toContain('cannot remove');
     expect(result(entries, 'lane:b')).toMatchObject({ status: 'pass' });
-  });
-
-  it('is an error, not a pass, when an entry the gate owed has no result', async () => {
-    state.dropQueued = true;
-    await expect(gate([lane('a', () => Promise.resolve(judged('tree')))])).rejects.toMatchObject({
-      code: 'internal',
-      message: expect.stringContaining('lane:a') as string,
-    });
   });
 
   it('starts no entry once a signal arrived while the entry was being set up', async () => {

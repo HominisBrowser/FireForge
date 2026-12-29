@@ -19,7 +19,7 @@ import { recoverJournal, type Transaction, transaction } from '../kernel/journal
 import { isRecord, readJsonIfExists } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
 import { JOURNALS, LOCKS, type Project, type SourceProject } from '../project/project.js';
-import { attributesFile, completedAttributes, installMergeDriver } from './merge.js';
+import { completedAttributes, installMergeDriver } from './merge.js';
 import { blobId, readPristineBlobs } from './objects.js';
 import {
   assertEnginePath,
@@ -119,6 +119,11 @@ function locate(project: SourceProject, path: string): Located {
     file: join(project.paths.source, path),
     record: join(layout.worktree, recordFile(layout, path)),
   };
+}
+
+/** The bytes of an owned file. A directory there holds owned files of its own and is none. */
+async function readOwned(file: string): Promise<Buffer | undefined> {
+  return (await pathInfo(file))?.kind === 'directory' ? undefined : readBytesIfExists(file);
 }
 
 async function readRecordAt(file: string): Promise<OverrideRecord | undefined> {
@@ -253,7 +258,7 @@ export async function override(
   );
   const declare = async (tx: Transaction): Promise<void> => {
     const existing = await readRecordAt(located.record);
-    const current = await readBytesIfExists(located.file);
+    const current = await readOwned(located.file);
     if (existing !== undefined) {
       const same = encodeRecord(existing) === encodeRecord(record);
       if (same && (current !== undefined || record.kind === 'delete')) return;
@@ -272,7 +277,8 @@ export async function override(
       current !== undefined &&
       options.delete !== true &&
       blobId(current, upstream.blob.length === 64 ? 'sha256' : 'sha1') === upstream.blob;
-    if (current !== undefined && !untouched) {
+    const occupied = options.delete === true ? current : await pathInfo(located.file);
+    if (occupied !== undefined && !untouched) {
       throw new FireForgeError(
         'source-undeclared-edit',
         `${project.config.source.root}/${path} already exists without an override record.`,
@@ -285,14 +291,15 @@ export async function override(
         }
       );
     }
-    const attributes = completedAttributes(await readTextIfExists(attributesFile(project)));
+    const attributesFile = join(project.paths.source, '.gitattributes');
+    const attributes = completedAttributes(await readTextIfExists(attributesFile));
     await tx.write(located.record, encodeRecord(record));
     if (record.kind === 'override' && current === undefined) {
       await tx.write(located.file, pristineBytes, {
         mode: upstream.mode === '100755' ? 0o755 : 0o644,
       });
     }
-    if (attributes !== undefined) await tx.write(attributesFile(project), attributes);
+    if (attributes !== undefined) await tx.write(attributesFile, attributes);
   };
   const { tx, waitMs } = options;
   if (tx !== undefined) await declare(tx);
@@ -406,7 +413,7 @@ export async function restore(
         hint: 'See "fireforge status --json" for the recorded paths.',
       });
     }
-    const current = await readBytesIfExists(located.file);
+    const current = await readOwned(located.file);
     if (current !== undefined && options.discard !== true) {
       const pristineFormat = record.base.blob.length === 64 ? 'sha256' : 'sha1';
       const committed = await resolveRevision(layout.worktree, `HEAD:${layout.source}/${path}`);
@@ -422,7 +429,7 @@ export async function restore(
         );
       }
     }
-    await tx.remove(located.file);
+    if (current !== undefined) await tx.remove(located.file);
     await tx.remove(located.record);
     return { path, wasDeletion: record.kind === 'delete', removedFile: current !== undefined };
   });
@@ -447,7 +454,7 @@ export async function readSourceFiles(
   const unowned: string[] = [];
   for (const path of new Set(paths)) {
     const located = locate(project, path);
-    const owned = await readBytesIfExists(located.file);
+    const owned = await readOwned(located.file);
     if (owned !== undefined) found.set(path, owned);
     else if ((await readRecordAt(located.record))?.kind !== 'delete') unowned.push(path);
   }
@@ -466,19 +473,6 @@ export async function readSourceFiles(
     );
   }
   return found;
-}
-
-/**
- * {@link readSourceFiles} for one path.
- *
- * @returns The bytes, or undefined when the path is absent or deleted by a record
- */
-export async function readSourceFile(
-  project: SourceProject,
-  pristine: Pristine,
-  path: string
-): Promise<Buffer | undefined> {
-  return (await readSourceFiles(project, pristine, [path])).get(path);
 }
 
 /**

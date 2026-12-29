@@ -10,8 +10,8 @@ import { DOES_NOT_APPLY_HINT } from '../queue/apply.js';
 import type { EnginePath } from '../queue/baseline.js';
 import { queueStatus, verifyQueue } from '../queue/status.js';
 import { sourceStatus, verifySource } from '../source/changes.js';
-import { componentGroups } from './changes.js';
-import { pinnedPristine, requireEngine } from './pristine.js';
+import { deployedComponents } from './changes.js';
+import { pinnedPristine } from './pristine.js';
 
 /** One thing that is not as it should be. */
 export type Problem = {
@@ -24,10 +24,14 @@ export type Problem = {
   hint?: string;
 };
 
+/** A problem as a line of output. */
+export const problemLine = ({ code, subject, message }: Problem): string =>
+  `${code}  ${subject === undefined ? '' : `${subject}: `}${message}`;
+
 /** One owned path the storage accounts for. */
 export type OwnedEntry = {
   path: string;
-  /** The ID of the group that owns it. */
+  /** The ID of the group that owns it; of several patches, the first that changes it. */
   group: string;
 };
 
@@ -40,7 +44,7 @@ export type OwnedEntry = {
 export type GroupEntry = {
   id: string;
   kind: 'patch' | 'component' | 'created' | 'furnace';
-  /** How many owned paths it holds. */
+  /** How many owned paths it holds. Patches that change one path each count it. */
   paths: number;
 };
 
@@ -54,42 +58,38 @@ export type StatusReport = {
   pending: Problem[];
 };
 
-const PENDING: Readonly<
-  Partial<Record<EnginePath['state'], (path: string) => Omit<Problem, 'subject'>>>
-> = {
-  modified: () => ({
+const PENDING: Readonly<Partial<Record<EnginePath['state'], Omit<Problem, 'subject'>>>> = {
+  modified: {
     code: 'unexported',
     message: 'edited since the patch queue was imported',
     hint: 'fireforge import --force',
-  }),
-  unmanaged: () => ({
+  },
+  unmanaged: {
     code: 'unmanaged',
     message: 'changed, and no patch holds it',
     hint: 'Remove the edit in engine/, or author it in source mode and export the queue again.',
-  }),
-  unapplied: () => ({
+  },
+  unapplied: {
     code: 'unapplied',
     message: 'the queue changes it, and the engine holds the upstream state',
     hint: 'fireforge import',
-  }),
-  outdated: () => ({
+  },
+  outdated: {
     code: 'outdated',
     message: 'the engine still holds what an earlier import wrote, and the queue has moved on',
     hint: 'fireforge import',
-  }),
-  missing: () => ({
+  },
+  missing: {
     code: 'missing',
     message: 'absent from the engine, where the queue leaves a file',
     hint: 'fireforge import --force',
-  }),
+  },
 };
 
 /**
  * The owned changes and anything unaccounted for: in patch mode edits no
  * patch holds and a queue that is not applied; in source mode undeclared
  * upstream edits and stale records.
- *
- * @param project - The project
  */
 export async function status(project: Project): Promise<StatusReport> {
   if (project.mode === 'source') {
@@ -99,10 +99,10 @@ export async function status(project: Project): Promise<StatusReport> {
       owned: report.owned.map((entry) => ({ path: entry.path, group: entry.group })),
       groups: [
         ...report.groups.map((group) => ({ ...group })),
-        ...(await componentGroups(project)).map((group) => ({
-          id: group.id,
+        ...(await deployedComponents(project)).map(({ name, files }) => ({
+          id: name,
           kind: 'furnace' as const,
-          paths: group.paths.length,
+          paths: files.size,
         })),
       ],
       pending: report.problems.map((problem) => ({
@@ -113,7 +113,6 @@ export async function status(project: Project): Promise<StatusReport> {
       })),
     };
   }
-  await requireEngine(project);
   const report = await queueStatus(project);
   const pending: Problem[] = [];
   if (report.failure !== undefined) {
@@ -125,14 +124,16 @@ export async function status(project: Project): Promise<StatusReport> {
     });
   }
   for (const entry of report.paths) {
-    const describe = PENDING[entry.state];
-    if (describe !== undefined) pending.push({ subject: entry.path, ...describe(entry.path) });
+    const problem = PENDING[entry.state];
+    if (problem !== undefined) pending.push({ subject: entry.path, ...problem });
   }
   const owned = report.paths.flatMap((entry) =>
     entry.owners[0] === undefined ? [] : [{ path: entry.path, group: entry.owners[0] }]
   );
   const sizes = new Map<string, number>();
-  for (const entry of owned) sizes.set(entry.group, (sizes.get(entry.group) ?? 0) + 1);
+  for (const id of report.paths.flatMap((entry) => entry.owners)) {
+    sizes.set(id, (sizes.get(id) ?? 0) + 1);
+  }
   return {
     mode: 'patches',
     owned,
@@ -154,8 +155,6 @@ export type VerifyReport = {
  * The integrity of the storage: the manifest and queue in patch mode, the
  * override records and owned files against the pristine repository in
  * source mode.
- *
- * @param project - The project
  */
 export async function verify(project: Project): Promise<VerifyReport> {
   if (project.mode === 'source') {
@@ -196,8 +195,6 @@ const STORAGE = {
 
 /**
  * How a verify report ends: the line for a sound storage, or the failure.
- *
- * @param report - From {@link verify}
  */
 export function verifyOutcome(
   report: VerifyReport

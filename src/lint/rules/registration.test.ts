@@ -121,6 +121,31 @@ describe('unregistered-system-module', () => {
     expect(await lintSteps(['unregistered-system-module'], steps)).toEqual([]);
   });
 
+  it.each([
+    'browser/components/mine/Thing.sys.mjs',
+    'browser/components/mine/modules/Thing.sys.mjs',
+  ])('names the list for %s, also beside a module of Firefox with the same name', async (path) => {
+    const both = {
+      path: importer.path,
+      after: `import("resource:///modules/Thing.sys.mjs");\n${importer.after}`,
+    };
+    const findings = await lintSteps(
+      ['unregistered-system-module'],
+      [{ path, after: module.after }, both]
+    );
+    expect(findings.map((f) => [f.path, f.message.split(':')[0]?.split(' to ')[1]])).toEqual([
+      [path, 'EXTRA_JS_MODULES.mine'],
+    ]);
+  });
+
+  it('leaves a module alone when only its file name is that of an imported one', async () => {
+    const steps = [
+      { path: 'browser/components/mine/Thing.sys.mjs', after: module.after },
+      { path: importer.path, after: 'import("resource:///modules/Thing.sys.mjs");\n' },
+    ];
+    expect(await lintSteps(['unregistered-system-module'], steps)).toEqual([]);
+  });
+
   it('ignores a module nothing imports', async () => {
     expect(await lintSteps(['unregistered-system-module'], [module])).toEqual([]);
   });
@@ -220,6 +245,18 @@ describe('forward references between sequential groups', () => {
     ];
     const findings = await lintSteps(rules, steps, { groups: groups(), sequential: true });
     expect(findings.map((f) => [f.rule, f.line])).toEqual([['forward-registration', 2]]);
+  });
+
+  it.each([
+    ['browser/modules/moz.build', 'EXTRA_JS_MODULES += [\n    "A.sys.mjs",\n]\n'],
+    ['browser/modules/browser.toml', '[DEFAULT]\nsupport-files = [\n    "A.sys.mjs",\n]\n'],
+  ])('flags an item an earlier group adds to a list %s has already', async (path, before) => {
+    const after = before.replace(',\n', ',\n    "B.sys.mjs",\n');
+    const steps = [{ path, group: '001-a.patch', before, after }, created];
+    const findings = await lintSteps(rules, steps, { groups: groups(), sequential: true });
+    expect(findings.map((f) => [f.rule, f.line])).toEqual([
+      ['forward-registration', after.split('\n').indexOf('    "B.sys.mjs",') + 1],
+    ]);
   });
 
   it('flags a module an earlier group lists under a nested name', async () => {

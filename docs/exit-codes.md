@@ -57,6 +57,7 @@ A command that a signal ends first undoes the changes it had under way. What it 
 | The same for a control, or the volume is too full for one (`control-inconclusive`)                            |   14 |
 | No test could run from a [test copy](testing.md#runs-from-a-copy) (`test-copy-broken`)                        |   14 |
 | The engine changed while a test copy was made of it (`engine-moved`)                                          |   14 |
+| The checkout was edited while the command waited (`checkout-moved`)                                           |   14 |
 | A lock or a workspace did not come free, so nothing was judged (`lock-timeout`)                               |   15 |
 
 A refusal keeps the exit code of its cause. It is 8 for a wrong argument, 2 for the configuration and 14 for a workspace that could not be set up.
@@ -84,6 +85,7 @@ The codes for what a killed command left are `journal-conflict`, `journal-busy`,
 | The working tree differs from HEAD (`gate-dirty-tree`)                                        |    1 |
 | The project's lockfile installs another version of FireForge (`gate-version`)                 |    1 |
 | A declared control cannot run (`negative-control`, `test-path-missing`)                       |    1 |
+| The record of a running gate cannot be read (`gate-lock-unreadable`)                          |    1 |
 | There is no commit to judge (`gate-no-commit`)                                                |    4 |
 | HEAD does not descend from the verified commit (`gate-not-fast-forward`)                      |    4 |
 | HEAD does not descend from the last deep pass, for a deep gate (`gate-deep-not-fast-forward`) |    4 |
@@ -115,9 +117,9 @@ The codes for what a killed command left are `journal-conflict`, `journal-busy`,
 
 With `--verify` it ends as the gate it runs. When the recorded run of the commit is red it runs none, and ends as that run did.
 
-`gate status` exits 0 whatever it finds, a red gate included. With `--wait` it ends as soon as the gate of HEAD has a red entry. It exits 15 when the wait runs out first (`lock-timeout`).
+`gate status` exits 0 whatever it finds, a red gate included. With `--wait` it ends as soon as the gate of HEAD has a red entry, with `--until-end` only once that gate has ended. It exits 15 when the wait runs out first (`lock-timeout`).
 
-`gate stop` exits 0 when it stopped every gate it was asked to, or when none was running. It exits 1 when `--pid` names no running gate of this checkout (`gate-not-running`), or when a gate could not be stopped (`gate-stop-failed`).
+`gate stop` exits 0 when it stopped every gate it was asked to, or when none was running. It exits 1 when `--pid` names no running gate of this checkout (`gate-not-running`), or when a gate could not be stopped (`gate-stop-failed`), or when it finds none to stop and the record of one cannot be read (`gate-lock-unreadable`).
 
 ### Workspaces
 

@@ -14,7 +14,7 @@ import { ensurePristine } from '../engine/pristine.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import type { Project } from '../project/project.js';
 import { changeSource, requireSourceMode } from '../source/edit.js';
-import { refreshPin } from '../source/refresh.js';
+import { type FirefoxDocument, refreshPin } from '../source/refresh.js';
 import { pinnedPristine } from './pristine.js';
 
 /** How {@link rebase} runs. */
@@ -65,7 +65,7 @@ function newPin(project: Project, options: RebaseOptions): FirefoxConfig {
   };
 }
 
-function pinDocument(pin: FirefoxConfig): Record<string, unknown> {
+function pinDocument(pin: FirefoxConfig): FirefoxDocument {
   const { allowUnverifiedDownload, ...rest } = pin;
   return { ...rest, ...(allowUnverifiedDownload ? { allowUnverifiedDownload } : {}) };
 }
@@ -92,7 +92,7 @@ export async function rebase(project: Project, options: RebaseOptions): Promise<
     pin,
     options.onProgress === undefined ? {} : { onProgress: options.onProgress }
   );
-  const result = await refreshPin(source, current, next, pinDocument(pin) as FirefoxConfig);
+  const result = await refreshPin(source, current, next, pinDocument(pin));
   return {
     status: result.conflicts.length > 0 ? 'conflicts' : 'complete',
     pin: { version: pin.version, product: pin.product },

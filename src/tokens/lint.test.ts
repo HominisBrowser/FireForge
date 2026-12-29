@@ -37,7 +37,7 @@ function owned(files: Record<string, string>): OwnedFiles {
 
 describe('lintTokens lockstep', () => {
   it('reports prefixed tokens that only a themed block declares', async () => {
-    const report = await lintTokens(TOKEN_FILE, owned({ [TOKEN_FILE]: TOKENS }), SETTINGS);
+    const report = await lintTokens(owned({ [TOKEN_FILE]: TOKENS }), SETTINGS);
     expect(report.findings.map((f) => [f.check, f.token, f.line])).toEqual([
       ['token-lockstep', '--acme-only-dark', 8],
       ['token-lockstep', '--acme-only-skin', 14],
@@ -47,14 +47,12 @@ describe('lintTokens lockstep', () => {
 
   it('judges blocks written on the same line as the base block', async () => {
     const text = ':root { --acme-a: 1 } :root[dark] { --acme-b: 2 }\n';
-    const report = await lintTokens(TOKEN_FILE, owned({ [TOKEN_FILE]: text }), SETTINGS);
+    const report = await lintTokens(owned({ [TOKEN_FILE]: text }), SETTINGS);
     expect(report.findings.map((f) => f.token)).toEqual(['--acme-b']);
   });
 
   it('refuses a missing token file', async () => {
-    await expect(lintTokens(TOKEN_FILE, owned({}), SETTINGS)).rejects.toThrow(
-      /Token file not found/
-    );
+    await expect(lintTokens(owned({}), SETTINGS)).rejects.toThrow(/Token file not found/);
   });
 });
 
@@ -63,7 +61,6 @@ describe('lintTokens references', () => {
 
   it('reports a prefixed reference no block declares, once per sheet', async () => {
     const report = await lintTokens(
-      TOKEN_FILE,
       owned({
         ...base,
         'toolkit/a.css':
@@ -84,7 +81,6 @@ describe('lintTokens references', () => {
 
   it('does not report fallbacks, other prefixes, exempt names, local declarations or comments', async () => {
     const report = await lintTokens(
-      TOKEN_FILE,
       owned({
         ...base,
         'toolkit/a.css': [
@@ -105,7 +101,6 @@ describe('lintTokens references', () => {
 
   it('judges the token file itself', async () => {
     const report = await lintTokens(
-      TOKEN_FILE,
       owned({ [TOKEN_FILE]: ':root {\n  --acme-a: var(--acme-b);\n}\n' }),
       SETTINGS
     );
@@ -121,7 +116,7 @@ describe('lintTokens sibling sheets', () => {
   };
 
   it('reports the reference when nothing links the sheets', async () => {
-    const report = await lintTokens(TOKEN_FILE, owned(files), SETTINGS);
+    const report = await lintTokens(owned(files), SETTINGS);
     expect(report.findings.map((f) => f.token)).toEqual(['--acme-host']);
   });
 
@@ -133,7 +128,7 @@ describe('lintTokens sibling sheets', () => {
       'widgets/doc.xhtml':
         '<html>\n<link rel="stylesheet" href="chrome://global/content/elements/host.css"/>\n<html:link rel="stylesheet" href="user.css"/>\n</html>\n',
     };
-    expect((await lintTokens(TOKEN_FILE, owned(linked), SETTINGS)).findings).toEqual([]);
+    expect((await lintTokens(owned(linked), SETTINGS)).findings).toEqual([]);
   });
 
   it('resolves a token through @import and through configured pairings', async () => {
@@ -141,8 +136,8 @@ describe('lintTokens sibling sheets', () => {
       ...files,
       'widgets/user.css': '@import url("host.css");\na { gap: var(--acme-host); }\n',
     };
-    expect((await lintTokens(TOKEN_FILE, owned(imported), SETTINGS)).findings).toEqual([]);
-    const paired = await lintTokens(TOKEN_FILE, owned(files), {
+    expect((await lintTokens(owned(imported), SETTINGS)).findings).toEqual([]);
+    const paired = await lintTokens(owned(files), {
       ...SETTINGS,
       siblingSheets: { 'widgets/user.css': ['widgets/host*.css'] },
     });
@@ -153,7 +148,6 @@ describe('lintTokens sibling sheets', () => {
 describe('measureCoverage', () => {
   it('counts tokens, allowlisted and unknown variables and raw colors per sheet', async () => {
     const report = await measureCoverage(
-      TOKEN_FILE,
       owned({
         [TOKEN_FILE]: ':root {\n  --acme-a: 1;\n  --stray: 2;\n}\n',
         'a.css': [
@@ -173,15 +167,14 @@ describe('measureCoverage', () => {
       SETTINGS
     );
     expect(report.files).toEqual([
-      { file: 'a.css', tokenUsages: 3, allowlisted: 1, unknownVars: 1, rawColors: 2 },
+      { file: 'a.css', tokenUsages: 2, allowlisted: 2, unknownVars: 1, rawColors: 2 },
     ]);
-    expect(report).toMatchObject({ percent: 50, tokenUsages: 3, unknownVars: 1, rawColors: 2 });
+    expect(report).toMatchObject({ percent: 40, tokenUsages: 2, unknownVars: 1, rawColors: 2 });
     expect(report.foreignDeclarations).toEqual(['--stray']);
   });
 
   it('is fully covered when there is nothing to cover and ignores non-value colors', async () => {
     const report = await measureCoverage(
-      TOKEN_FILE,
       owned({
         'a.css':
           '/* #fff */\n#add-button, #fade-in { gap: 0 }\n.a { color: red; content: "#fff"; filter: url(#bee); }\n',
@@ -199,14 +192,14 @@ describe('siblingSheets', () => {
   it('pairs linked sheets through jar.mn, relative URLs, @import, and configured globs', async () => {
     const files = owned({
       'browser/base/jar.mn':
-        'browser.jar:\n  content/browser/a.css  (content/a.css)\n  skin/classic/browser/b.css  (content/b.css)\n',
+        'browser.jar:\n  content/browser/a.css  (content/a.css)\n  skin/classic/browser/b.css\n',
       'browser/base/content/doc.xhtml': [
         '<?xml-stylesheet href="chrome://browser/content/a.css"?>',
         '<html:link rel="stylesheet" href="chrome://browser/skin/b.css"/>',
         '<link rel="stylesheet" href="c.css">',
       ].join('\n'),
       'browser/base/content/a.css': '',
-      'browser/base/content/b.css': '',
+      'browser/base/b.css': '',
       'browser/base/content/c.css': '',
       'x/main.css': '/* @import "gone.css"; */\n@import url(parts/one.css);\n',
       'x/parts/one.css': '',
@@ -215,7 +208,7 @@ describe('siblingSheets', () => {
     });
     const sheets = [
       'browser/base/content/a.css',
-      'browser/base/content/b.css',
+      'browser/base/b.css',
       'browser/base/content/c.css',
       'x/main.css',
       'x/parts/one.css',
@@ -224,9 +217,9 @@ describe('siblingSheets', () => {
     ];
     const settings = tokenSettings({ tokenSiblingSheets: { 'y/p*.css': ['y/base.css'] } }, 'acme');
     expect(plain(await siblingSheets(files, sheets, settings))).toEqual({
-      'browser/base/content/a.css': ['browser/base/content/b.css', 'browser/base/content/c.css'],
-      'browser/base/content/b.css': ['browser/base/content/a.css', 'browser/base/content/c.css'],
-      'browser/base/content/c.css': ['browser/base/content/a.css', 'browser/base/content/b.css'],
+      'browser/base/content/a.css': ['browser/base/b.css', 'browser/base/content/c.css'],
+      'browser/base/b.css': ['browser/base/content/a.css', 'browser/base/content/c.css'],
+      'browser/base/content/c.css': ['browser/base/b.css', 'browser/base/content/a.css'],
       'x/main.css': ['x/parts/one.css'],
       'x/parts/one.css': ['x/main.css'],
       'y/panel.css': ['y/base.css'],

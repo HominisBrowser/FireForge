@@ -34,10 +34,6 @@ function wrapped(
 /**
  * The command line that runs `command` at background priority, or undefined
  * where this platform has no way to.
- *
- * @param command - The program
- * @param args - Its arguments
- * @param platform - `process.platform` (default this one)
  */
 export function backgroundCommand(
   command: string,
@@ -51,10 +47,6 @@ export function backgroundCommand(
 /**
  * As {@link backgroundCommand}, at utility priority: for work that is long and
  * nobody watches, but that must not starve while the host is busy.
- *
- * @param command - The program
- * @param args - Its arguments
- * @param platform - `process.platform` (default this one)
  */
 export function utilityCommand(
   command: string,

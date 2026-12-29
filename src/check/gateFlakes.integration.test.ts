@@ -16,6 +16,8 @@ import { updateRef } from '../git/refs.js';
 import { readRefBlob } from '../git/refStore.js';
 import { inTurns } from '../kernel/turns.js';
 import { loadProject } from '../project/project.js';
+import { planTests } from '../test/plan.js';
+import { isRecordedGreen } from '../test/runDirectory.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
 import { git, initRepo } from '../testing/git.js';
@@ -208,16 +210,14 @@ const inOrder = (
   command = 'mochitest'
 ): Promise<void> => {
   const path = join(ws.engineDir, '.mach-state', `script-${command}.json`);
-  const [first = {}] = [
-    scripts.reduceRight<MachScript | undefined>(
-      (next, script) =>
-        next === undefined
-          ? script
-          : { ...script, writes: { ...script.writes, [path]: JSON.stringify(next) } },
-      undefined
-    ),
-  ].filter((script) => script !== undefined);
-  return scriptMach(ws.engineDir, command, first);
+  const first = scripts.reduceRight<MachScript | undefined>(
+    (next, script) =>
+      next === undefined
+        ? script
+        : { ...script, writes: { ...script.writes, [path]: JSON.stringify(next) } },
+    undefined
+  );
+  return scriptMach(ws.engineDir, command, first ?? {});
 };
 
 /** The test files each harness call since `after` was given. */
@@ -314,6 +314,8 @@ describe('a red lane of a full gate', () => {
     expect(await recorded(ws)).toMatchObject({
       [X]: [{ check: 'test_replaces_the_wildcard: the provider builder is not reachable' }],
     });
+    // The passes excuse the red: they are no baseline of a control.
+    expect(await isRecordedGreen(ws, await planTests(ws.engineDir, { paths: [X] }))).toBe(false);
   });
 
   it('is never run again when anything but named files is red', async () => {
@@ -634,9 +636,12 @@ describe('the record of excused files', () => {
     expect(judged.detail).toContain(`the red stands: ${B} was excused 3 times in 14 days`);
   });
 
-  it('excuses nothing while it cannot be read', async () => {
+  it.each([
+    ['is of a newer version', { version: 99, flakes: {} }],
+    ['holds no record', { version: 1, flakes: 'none' }],
+  ])('excuses nothing while it %s', async (_why, held) => {
     const ws = await makeWorkspace();
-    await record(ws, { version: 99, flakes: {} });
+    await record(ws, held);
     await inOrder(ws, [ran(FOLDER, [B]), ran([B])]);
     const judged = await gateRuns(ws, 'lane:folder');
     expect(judged.pass).toBe(false);

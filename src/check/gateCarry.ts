@@ -21,10 +21,7 @@ import type { Project } from '../project/project.js';
 import { CONTROLS_AT_ONCE } from './controls.js';
 import type { Declared } from './gateEntries.js';
 import { controlStandings, notCaught } from './proofs.js';
-import type { GateEntry } from './record.js';
-
-/** Whether an entry ID is a control's. */
-export const isControl = (id: string): boolean => id.startsWith('control:');
+import { type GateEntry, isControl } from './record.js';
 
 /** The entries an acceptance names as evidence: a person is to look at what each run of them produced. */
 export const evidenceOf = (project: Project): Set<string> =>
@@ -34,10 +31,6 @@ export const evidenceOf = (project: Project): Set<string> =>
  * The declared entries a gate looks at: all of them for a deep run and for a
  * gate asked for every control, and otherwise all but the controls no
  * acceptance names as evidence.
- *
- * @param project - The project
- * @param declared - Every declared entry
- * @param asked - What the gate was asked for
  */
 export function gatedEntries(
   project: Project,
@@ -53,7 +46,7 @@ export function gatedEntries(
 export interface ControlsStanding {
   /** The controls that stand as caught and are not run, by entry ID, as the report shows them. */
   carried: Map<string, GateEntry>;
-  /** The entry IDs of the controls whose last run did not catch the mutation. */
+  /** The entry IDs of the controls whose last run did not catch the mutation, or whose runs cannot be read. */
   failed: Set<string>;
 }
 
@@ -82,7 +75,7 @@ export async function carriedControls(
   } catch (error: unknown) {
     // Without the proofs nothing is known to stand, so everything runs.
     verbose(`The control proofs were not read: ${toError(error).message}`);
-    return found;
+    return { ...found, failed: controls };
   }
   for (const { id, proof, owed } of standings) {
     const entry = `control:${id}`;
@@ -121,11 +114,7 @@ export async function carriedControls(
  * The controls among `declared` that a gate of `head` still has to run, by
  * entry ID: those that do not stand as caught. One whose output an
  * acceptance names stands on no proof, so it counts only when its last run
- * did not catch the mutation.
- *
- * @param project - The project
- * @param head - The gated tree
- * @param declared - The entries the gate looks at
+ * did not catch the mutation or cannot be read.
  */
 export async function owedToRun(
   project: Project,
@@ -144,7 +133,6 @@ export async function owedToRun(
  * about to run without one, so a control that cannot run stops the gate
  * before its wait and its build instead of hours into it.
  *
- * @param entries - The entries about to run
  * @throws One error naming every control that cannot run, each with what it reports
  */
 export async function preflightEntries(entries: readonly Declared[]): Promise<void> {

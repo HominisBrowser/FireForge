@@ -1,30 +1,30 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { defineCommand, lockOptions, lockWaitMs, opt } from '../cli/command.js';
-import type { CommandContext } from '../cli/context.js';
-import { loadFurnaceConfig } from '../furnace/config.js';
+import {
+  type CommandContext,
+  defineCommand,
+  lockOptions,
+  lockWaitMs,
+  opt,
+} from '../cli/command.js';
+import { loadFurnaceConfigIfExists } from '../furnace/config.js';
 import { FireForgeError } from '../kernel/errors.js';
-import { exists } from '../kernel/fs.js';
 import { type OwnedFiles, ownedFiles } from '../mode/changes.js';
 import { withOwnedRead } from '../mode/workspace.js';
 import { loadProject, type Project } from '../project/project.js';
-import { lintTokens, measureCoverage } from '../tokens/lint.js';
+import { lintTokens, measureCoverage, tokenFindingLine } from '../tokens/lint.js';
 import { type TokenSettings, tokenSettings } from '../tokens/model.js';
 
 /** The project's token file and conventions. */
 interface TokenTarget {
   project: Project;
-  /** Engine path of the token file. */
-  path: string;
   settings: TokenSettings;
 }
 
 async function target(ctx: CommandContext): Promise<TokenTarget> {
   const project = await loadProject(ctx.cwd, ctx.env);
-  const furnace = (await exists(project.paths.furnace))
-    ? await loadFurnaceConfig(project)
-    : undefined;
+  const furnace = await loadFurnaceConfigIfExists(project);
   const settings = tokenSettings(furnace, project.config.binaryName);
-  return { project, path: settings.file, settings };
+  return { project, settings };
 }
 
 /** Runs `judge` over the files the project owns, held still for the duration. */
@@ -47,10 +47,10 @@ const lint = defineCommand({
     const { filesScanned, findings } = await withOwnedFiles(
       tokens,
       { command: 'token lint', waitLock: opts.waitLock },
-      (owned) => lintTokens(tokens.path, owned, tokens.settings)
+      (owned) => lintTokens(owned, tokens.settings)
     );
     for (const finding of findings) {
-      ctx.out.line(`${finding.file}:${finding.line} [${finding.check}] ${finding.message}`);
+      ctx.out.line(tokenFindingLine(finding));
     }
     ctx.out.line(`${filesScanned} stylesheet(s) scanned`);
     ctx.out.json({ filesScanned, findings: findings.map((finding) => ({ ...finding })) });
@@ -83,7 +83,7 @@ const coverage = defineCommand({
     const report = await withOwnedFiles(
       tokens,
       { command: 'token coverage', waitLock: opts.waitLock },
-      (owned) => measureCoverage(tokens.path, owned, tokens.settings)
+      (owned) => measureCoverage(owned, tokens.settings)
     );
     for (const file of report.files) {
       ctx.out.line(

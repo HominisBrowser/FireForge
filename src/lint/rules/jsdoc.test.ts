@@ -148,12 +148,12 @@ describe('moduleJsDocProblems', () => {
 });
 
 describe('scriptJsDocProblems', () => {
-  it('judges top-level functions and classes of a script, not its constants or nested functions', () => {
+  it('judges top-level functions and classes of a script, not its constants, nested functions or methods', () => {
     const source = [
       'var gThing = 1;',
       'function load() { function inner() {} }',
       '/** Documented. */',
-      'class Panel {}',
+      'class Panel { open(tab) {} }',
     ].join('\n');
     expect(messages(scriptJsDocProblems(source))).toEqual([
       'Function "load" at line 2 has no JSDoc comment.',

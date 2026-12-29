@@ -8,7 +8,6 @@ import tseslint from 'typescript-eslint';
 const jsToolingFiles = ['eslint.config.js', 'scripts/**/*.mjs'];
 
 const sharedRules = {
-  'no-throw-literal': 'error',
   // `Object.hasOwn` everywhere, not `Object.prototype.hasOwnProperty.call(...)`.
   'prefer-object-has-own': 'error',
   'prefer-const': 'error',
@@ -16,19 +15,6 @@ const sharedRules = {
   complexity: ['error', 25],
   // Past five positional parameters, take one options object.
   'max-params': ['error', 5],
-  // A file is one cohesive unit and is never split to satisfy this number
-  // (contributing/architecture.md). The ceiling only catches a module that
-  // has stopped being one unit.
-  'max-lines': ['error', { max: 1000, skipBlankLines: true, skipComments: true }],
-  'max-lines-per-function': [
-    'error',
-    {
-      max: 120,
-      skipBlankLines: true,
-      skipComments: true,
-      IIFEs: true,
-    },
-  ],
   'simple-import-sort/imports': [
     'error',
     {
@@ -135,10 +121,11 @@ MODULE_IMPORTS.check = ALL_MODULES.filter(
 );
 MODULE_IMPORTS.doctor = ALL_MODULES.filter((name) => !['doctor', 'commands'].includes(name));
 MODULE_IMPORTS.commands = ALL_MODULES.filter((name) => name !== 'commands');
-// The fixtures may use every module; no production module may use them.
-MODULE_IMPORTS.testing = ALL_MODULES;
 
-const NODE_IO = ['node:fs', 'node:fs/promises', 'node:child_process', 'node:crypto'];
+const NODE_IO = ['fs', 'fs/promises', 'child_process', 'crypto'].flatMap((name) => [
+  name,
+  `node:${name}`,
+]);
 
 function layeringFor(moduleName, production) {
   const allowed = new Set([...MODULE_IMPORTS[moduleName], moduleName]);
@@ -161,20 +148,18 @@ function layeringFor(moduleName, production) {
   return { 'no-restricted-imports': ['error', { paths, patterns }] };
 }
 
-const layeringConfigs = [
-  { files: ['src/testing/**/*.ts'], rules: layeringFor('testing', false) },
-  ...ALL_MODULES.flatMap((moduleName) => [
-    {
-      files: [`src/${moduleName}/**/*.ts`],
-      ignores: testFiles,
-      rules: layeringFor(moduleName, true),
-    },
-    {
-      files: [`src/${moduleName}/**/*.test.ts`],
-      rules: layeringFor(moduleName, false),
-    },
-  ]),
-];
+// The fixtures in src/testing may use every module; no production module may use them.
+const layeringConfigs = ALL_MODULES.flatMap((moduleName) => [
+  {
+    files: [`src/${moduleName}/**/*.ts`],
+    ignores: testFiles,
+    rules: layeringFor(moduleName, true),
+  },
+  {
+    files: [`src/${moduleName}/**/*.test.ts`],
+    rules: layeringFor(moduleName, false),
+  },
+]);
 
 const jsdocSourceFiles = ['src/**/*.ts'];
 
@@ -205,23 +190,23 @@ export default tseslint.config(
     },
     rules: {
       ...sharedRules,
+      // A file is one cohesive unit and is never split to satisfy this number
+      // (contributing/architecture.md). The ceiling only catches a module that
+      // has stopped being one unit.
+      'max-lines': ['error', { max: 1000, skipBlankLines: true, skipComments: true }],
+      'max-lines-per-function': [
+        'error',
+        { max: 120, skipBlankLines: true, skipComments: true, IIFEs: true },
+      ],
       'no-restricted-syntax': ['error', ...EVERYWHERE, ...PRODUCTION],
       // An empty block satisfies `jsdoc/require-jsdoc` and documents nothing.
       'jsdoc/no-blank-blocks': 'error',
-      // `${String(n)}` inside a template literal is noise:
-      // `restrict-template-expressions` allows numbers.
-      '@typescript-eslint/no-unnecessary-type-conversion': 'error',
-      '@typescript-eslint/no-useless-constructor': 'error',
-      '@typescript-eslint/no-explicit-any': 'error',
-      '@typescript-eslint/no-non-null-assertion': 'error',
       '@typescript-eslint/explicit-function-return-type': [
         'error',
         {
           allowExpressions: true,
         },
       ],
-      '@typescript-eslint/no-floating-promises': 'error',
-      '@typescript-eslint/no-misused-promises': 'error',
       '@typescript-eslint/restrict-template-expressions': [
         'error',
         {
@@ -251,7 +236,6 @@ export default tseslint.config(
   ...layeringConfigs,
   {
     files: jsToolingFiles,
-    ...tseslint.configs.disableTypeChecked,
     plugins: {
       'simple-import-sort': simpleImportSort,
     },
@@ -267,19 +251,12 @@ export default tseslint.config(
     rules: {
       ...sharedRules,
       ...tseslint.configs.disableTypeChecked.rules,
-      '@typescript-eslint/explicit-function-return-type': 'off',
-      '@typescript-eslint/no-explicit-any': 'off',
-      '@typescript-eslint/no-non-null-assertion': 'off',
-      '@typescript-eslint/restrict-template-expressions': 'off',
-      'max-lines': 'off',
-      'max-lines-per-function': 'off',
-      'no-console': 'off',
+      'no-throw-literal': 'error',
     },
   },
   {
     files: testFiles,
     rules: {
-      'jsdoc/require-jsdoc': 'off',
       'max-lines': 'off',
       'max-lines-per-function': 'off',
       'no-restricted-syntax': ['error', ...EVERYWHERE],

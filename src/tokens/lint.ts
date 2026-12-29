@@ -53,8 +53,9 @@ async function jarTargets(owned: OwnedFiles): Promise<Map<string, string>> {
   const targets = new Map(owned.packaged);
   for (const manifest of owned.paths.filter((path) => manifestKind(path) === 'jar')) {
     for (const entry of parseJar((await owned.read(manifest)) ?? '').entries) {
-      if (entry.source === undefined || entry.localized) continue;
-      const exact = resolveManifestPath(manifest, entry.source)?.exact;
+      if (entry.localized) continue;
+      const source = entry.source ?? posix.basename(entry.target);
+      const exact = resolveManifestPath(manifest, source)?.exact;
       if (exact !== undefined) targets.set(entry.target, exact);
     }
   }
@@ -149,11 +150,10 @@ function measureFile(file: string, css: string, settings: TokenSettings): Covera
     rawColors: 0,
   };
   for (const { name } of cssVarReferences(sheet)) {
-    if (name.startsWith(settings.prefix)) entry.tokenUsages++;
-    else if (
-      settings.exempt.has(name) ||
-      settings.platformPrefixes.some((prefix) => name.startsWith(prefix))
-    ) {
+    // An exempt name may carry the project prefix, and is no token all the same.
+    if (settings.exempt.has(name)) entry.allowlisted++;
+    else if (name.startsWith(settings.prefix)) entry.tokenUsages++;
+    else if (settings.platformPrefixes.some((prefix) => name.startsWith(prefix))) {
       entry.allowlisted++;
     } else entry.unknownVars++;
   }
@@ -163,10 +163,10 @@ function measureFile(file: string, css: string, settings: TokenSettings): Covera
 
 /** Measures owned stylesheets for token usages, unknown variables, and raw colors. */
 export async function measureCoverage(
-  tokenFile: string,
   owned: OwnedFiles,
   settings: TokenSettings
 ): Promise<CoverageReport> {
+  const tokenFile = settings.file;
   const files: CoverageFile[] = [];
   for (const path of owned.paths.filter((p) => p.endsWith('.css') && p !== tokenFile).sort()) {
     const css = await owned.read(path);
@@ -206,6 +206,10 @@ export interface TokenLintFinding {
   token: string;
   message: string;
 }
+
+/** A finding as a line of output. */
+export const tokenFindingLine = ({ file, line, check, message }: TokenLintFinding): string =>
+  `${file}:${line} [${check}] ${message}`;
 
 /** What token lint judged. */
 export interface TokenLintReport {
@@ -270,16 +274,13 @@ function undeclared(
 /**
  * Judges the token file and every owned stylesheet.
  *
- * @param tokenFile - Engine path of the token file
- * @param owned - The project's owned files
- * @param settings - The project's token conventions
  * @throws `token-file-missing`
  */
 export async function lintTokens(
-  tokenFile: string,
   owned: OwnedFiles,
   settings: TokenSettings
 ): Promise<TokenLintReport> {
+  const tokenFile = settings.file;
   const tokens = await readTokenFile(owned, tokenFile);
   const known = declaredTokens(tokens);
   const findings = [

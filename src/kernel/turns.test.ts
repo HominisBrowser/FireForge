@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
+import { held } from '../testing/wait.js';
 import { inSlots, inTurns } from './turns.js';
-
-/** A promise a test settles by hand. */
-function held(): { until: Promise<void>; end: () => void } {
-  let end = (): void => undefined;
-  const until = new Promise<void>((resolve) => {
-    end = resolve;
-  });
-  return { until, end };
-}
 
 describe('inTurns', () => {
   it('runs the bodies one at a time, in the order they were asked for', async () => {

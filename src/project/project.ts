@@ -92,11 +92,7 @@ export type Project = PatchProject | SourceProject;
 /** Environment variables FireForge reads. */
 export type Environment = Readonly<Record<string, string | undefined>>;
 
-/**
- * The locations both modes share, for a project directory.
- *
- * @param root - The project directory
- */
+/** The locations both modes share, for a project directory. */
 export function projectPaths(root: string): ProjectPaths {
   const stateDir = join(root, '.fireforge');
   return {
@@ -184,9 +180,6 @@ export async function loadProject(cwd: string, env: Environment = process.env): 
 /**
  * Paths a person named, as engine-relative ones: in source mode a leading
  * `<source.root>/` is dropped, so repository paths work beside engine paths.
- *
- * @param project - The project
- * @param paths - The paths as named
  */
 export function engineRelative(project: Project, paths: readonly string[]): string[] {
   const clean = paths.map((path) => toPosixPath(path).replace(/^(?:\.\/)+/, ''));
@@ -273,14 +266,17 @@ function keyOf(path: string): string {
 }
 
 /** The nearest directory at or above `start` holding a `.git` entry. */
-async function findWorktree(
-  start: string
-): Promise<{ root: string; isDirectory: boolean } | undefined> {
+async function findWorktree(start: string): Promise<string | undefined> {
   for (let current = resolve(start); ; current = dirname(current)) {
-    const info = await pathInfo(join(current, '.git'));
-    if (info !== undefined) return { root: current, isDirectory: info.kind === 'directory' };
+    if (await exists(join(current, '.git'))) return current;
     if (dirname(current) === current) return undefined;
   }
+}
+
+/** The real path of the directory `path` names, links followed, or undefined when it names none. */
+async function directoryAt(path: string): Promise<string | undefined> {
+  const real = await realPath(path).catch(() => undefined);
+  return real !== undefined && (await pathInfo(real))?.kind === 'directory' ? real : undefined;
 }
 
 function brokenCheckout(worktree: string, why: string): FireForgeError {
@@ -294,35 +290,33 @@ function brokenCheckout(worktree: string, why: string): FireForgeError {
  * Describes the git checkout a project sits in.
  *
  * @param projectRoot - The project directory
- * @throws `checkout-broken` (exit code 4) when a `.git` file points nowhere
+ * @throws `checkout-broken` (exit code 4) when a `.git` file or its worktree's repository points nowhere
  */
 export async function readCheckout(projectRoot: string): Promise<Checkout> {
-  const found = await findWorktree(projectRoot);
-  if (found === undefined) {
+  const worktree = await findWorktree(projectRoot);
+  if (worktree === undefined) {
     const key = keyOf(await realPath(projectRoot));
-    return { worktree: undefined, gitDir: undefined, commonDir: undefined, key };
+    return { worktree, gitDir: undefined, commonDir: undefined, key };
   }
-  const dotGit = join(found.root, '.git');
-  if (found.isDirectory) {
-    const gitDir = await realPath(dotGit);
-    return { worktree: found.root, gitDir, commonDir: gitDir, key: keyOf(gitDir) };
+  const dotGit = join(worktree, '.git');
+  let gitDir = await directoryAt(dotGit);
+  if (gitDir === undefined) {
+    const pointer = /^gitdir:\s*(.+?)\s*$/m.exec((await readTextIfExists(dotGit)) ?? '')?.[1];
+    if (pointer === undefined)
+      throw brokenCheckout(worktree, 'has a .git file without a gitdir line');
+    const target = resolve(worktree, pointer);
+    gitDir = await directoryAt(target);
+    if (gitDir === undefined)
+      throw brokenCheckout(worktree, `points at ${target}, which does not exist`);
   }
-  const pointer = /^gitdir:\s*(.+?)\s*$/m.exec((await readTextIfExists(dotGit)) ?? '')?.[1];
-  if (pointer === undefined)
-    throw brokenCheckout(found.root, 'has a .git file without a gitdir line');
-  const target = resolve(found.root, pointer);
-  if ((await pathInfo(target))?.kind !== 'directory') {
-    throw brokenCheckout(found.root, `points at ${target}, which does not exist`);
-  }
-  const gitDir = await realPath(target);
-  const common = (await readTextIfExists(join(gitDir, 'commondir')))?.trim();
-  const commonDir = common === undefined ? gitDir : await realPath(resolve(gitDir, common));
-  return {
-    worktree: found.root,
+  const common = resolve(
     gitDir,
-    commonDir,
-    key: keyOf(gitDir),
-  };
+    (await readTextIfExists(join(gitDir, 'commondir')))?.trim() ?? '.'
+  );
+  const commonDir = await directoryAt(common);
+  if (commonDir === undefined)
+    throw brokenCheckout(worktree, `belongs to a repository at ${common}, which does not exist`);
+  return { worktree, gitDir, commonDir, key: keyOf(gitDir) };
 }
 
 /** Engine files the project tracks. */

@@ -13,36 +13,32 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
-import { makeEngineProject, seedPristine } from '../testing/engine.js';
-import { head, refAt, useGateHost, verdict } from '../testing/gate.js';
+import { makeEngineProject } from '../testing/engine.js';
+import {
+  CAPTURE,
+  commit,
+  type GateProject,
+  head,
+  refAt,
+  useGateHost,
+  verdict,
+} from '../testing/gate.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
-import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
-import { paintPng } from '../testing/png.js';
+import { TEST_PATHS } from '../testing/harness.js';
+import { GREY, paintPng, RED, shot } from '../testing/png.js';
 import { writeTree } from '../testing/temp.js';
 
-const { dir, host, cli } = useGateHost();
+const { dir, host, cli, patchProject } = useGateHost();
 
 const { browserA: A } = TEST_PATHS;
 
-type Pixel = readonly [number, number, number, number];
-const GREY: Pixel = [100, 100, 100, 255];
-const RED: Pixel = [255, 0, 0, 255];
-
-/** A 20x10 grey picture with other colours at the places named `x,y`. */
-const shot = (spots: Readonly<Record<string, Pixel>> = {}): Buffer =>
-  paintPng(20, 10, (x, y) => spots[`${x},${y}`] ?? GREY);
-
 /**
- * The validator of the lane: it writes the scenes, by copying what the commit holds under `shots/`,
- * and the files a test leaves in a directory outside the repository, over them.
+ * The validator of the lane: it writes the scenes, and over them the files a
+ * test leaves in a directory outside the repository.
  */
 const capture = (): string =>
   [
-    'import { cpSync, existsSync, mkdirSync, readdirSync } from "node:fs";',
-    'import { join } from "node:path";',
-    'const out = process.argv[2];',
-    'mkdirSync(out, { recursive: true });',
-    'for (const name of readdirSync("shots")) cpSync(join("shots", name), join(out, name));',
+    `${CAPTURE}import { existsSync } from "node:fs";`,
     `const tweak = ${JSON.stringify(join(dir(), 'tweak'))};`,
     'if (existsSync(tweak)) for (const name of readdirSync(tweak)) cpSync(join(tweak, name), join(out, name));',
     // A validator that wrote its captures and then judged them red.
@@ -73,40 +69,21 @@ const VISUAL = {
 };
 
 /** A committed patch-mode project whose lane writes the scenes under `shots/`. */
-async function project(
+const project = (
   shots: Readonly<Record<string, Uint8Array | string>>,
   gate: Record<string, unknown> = {}
-): Promise<{ root: string }> {
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify({ byArg: { [A]: harnessScript([A]) } }),
-  });
-  const made = await makeEngineProject(dir(), {
-    config: {
-      test: { mochitestPorts: 'auto' },
-      gate: { lanes: [LANE], acceptance: [VISUAL], ...gate },
-    },
-    files: {
-      '.gitignore': 'engine/\n.fireforge/\n',
-      'tools/capture.mjs': capture(),
-      ...Object.fromEntries(Object.entries(shots).map(([name, bytes]) => [`shots/${name}`, bytes])),
-    },
-  });
-  expect((await cli(made, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-  await initRepo(made.root);
-  return { root: made.root };
-}
-
-/** Commits new contents of `shots/` (and other files), and returns the commit. */
-async function commit(
-  at: { root: string },
-  files: Readonly<Record<string, Uint8Array | string>>,
-  removed: readonly string[] = []
-): Promise<string> {
-  await writeTree(at.root, files);
-  for (const path of removed) await rm(join(at.root, path));
-  return commitAll(at.root, 'next');
-}
+): Promise<GateProject> =>
+  patchProject(
+    { lanes: [LANE], acceptance: [VISUAL], ...gate },
+    {
+      files: {
+        'tools/capture.mjs': capture(),
+        ...Object.fromEntries(
+          Object.entries(shots).map(([name, bytes]) => [`shots/${name}`, bytes])
+        ),
+      },
+    }
+  );
 
 /** Gates the commit and records the acceptance when it is owed; the commit ends verified. */
 async function verify(at: { root: string }): Promise<void> {
@@ -313,9 +290,8 @@ describe('scenes in the gate', () => {
     // A picture that stands under another name is one renamed scene: it owes nothing, and the stored set takes the name.
     const moved = await commit(at, { 'shots/start.png': shot({ '7,7': RED }) });
     await verify(at);
-    const renamed = await commit(at, { 'shots/landing.png': shot({ '7,7': RED }) }, [
-      'shots/start.png',
-    ]);
+    await rm(join(at.root, 'shots/start.png'));
+    const renamed = await commit(at, { 'shots/landing.png': shot({ '7,7': RED }) });
     const named = await cli(at, 'gate', '--json');
     expect(json(named)).toMatchObject({ outcome: 'verified', pending: [] });
     expect((json(named)['entries'] as Record<string, unknown>[])[2]).toMatchObject({
@@ -337,11 +313,11 @@ describe('scenes in the gate', () => {
     expect(await storedScenes(renamed)).not.toContain('start.png');
 
     // A scene added, one removed and one resized are each a change a person is owed.
-    const third = await commit(
-      at,
-      { 'shots/new.png': shot({ '9,9': RED }), 'shots/menu.png': paintPng(20, 12, () => GREY) },
-      ['shots/home.png']
-    );
+    await rm(join(at.root, 'shots/home.png'));
+    const third = await commit(at, {
+      'shots/new.png': shot({ '9,9': RED }),
+      'shots/menu.png': paintPng(20, 12, () => GREY),
+    });
     const owed = json(await cli(at, 'gate', '--json'));
     expect(owed).toMatchObject({ outcome: 'pending', pending: ['visual'] });
     expect((owed['entries'] as Record<string, unknown>[])[2]).toMatchObject({
@@ -395,7 +371,7 @@ describe('scenes in the gate', () => {
     expect(verdict(next)).toBe(`FIREFORGE-VERDICT: PASS result=verified commit=${second}`);
   });
 
-  it.skipIf(process.platform === 'win32')(
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'owes the acceptance of a comparison that failed, refuses it, and compares the kept captures again',
     async () => {
       // The paths of the acceptance match nothing this change touches: only the failure owes it.
@@ -789,9 +765,8 @@ describe('scenes in the gate', () => {
     await verify(at);
     const first = await head(at);
 
-    await commit(at, { 'shots/menu-new.png': shot({ '3,3': RED, '4,3': RED }) }, [
-      'shots/menu.png',
-    ]);
+    await rm(join(at.root, 'shots/menu.png'));
+    await commit(at, { 'shots/menu-new.png': shot({ '3,3': RED, '4,3': RED }) });
     const feedback = await cli(at, 'gate', '--lane', 'captures', '--json');
     expect(feedback.stderr).toContain(
       `scenes: 4 compared with ${first.slice(0, 12)}: 1 changed, 0 resized, 0 added, 0 removed`

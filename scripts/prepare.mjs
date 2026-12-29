@@ -24,10 +24,8 @@ const result = spawnSync(process.execPath, [huskyBin], {
   stdio: 'ignore',
 });
 
-if (typeof result.status === 'number') {
-  process.exit(result.status);
-}
-
 if (result.error) {
   throw result.error;
 }
+// A child ended by a signal has no status.
+process.exit(result.status ?? 1);

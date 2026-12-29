@@ -21,7 +21,7 @@
  * the object directory's `_tests` that makes the next install fail with
  * `FileExistsError`. That one symlink is removed and the dispatch retried.
  */
-import { join, posix, relative } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 
 import {
   isInside,
@@ -34,24 +34,20 @@ import {
 import { isRecord, parseJson } from '../kernel/json.js';
 import { info, warn } from '../kernel/log.js';
 import { defaultValue } from '../mozbuild/testManifest.js';
+import { Manifests } from './plan.js';
 
 /** The variables the harness's Python reads its temporary directory from. */
 export const TEMP_ENV = ['TMPDIR', 'TEMP', 'TMP'] as const;
+
+/** The environment that makes a directory the temporary folder of a harness and everything it starts. */
+export const tempEnvironment = (dir: string): Record<string, string> =>
+  Object.fromEntries(TEMP_ENV.map((name) => [name, dir]));
 
 async function readAppname(objDir: string): Promise<string> {
   const text = await readTextIfExists(join(objDir, 'mozinfo.json'));
   if (text === undefined) return 'firefox';
   const parsed = parseJson(text, { source: join(objDir, 'mozinfo.json') });
   return isRecord(parsed) && typeof parsed['appname'] === 'string' ? parsed['appname'] : 'firefox';
-}
-
-/** The nearest `xpcshell.toml` at or above a test, engine-relative. */
-async function nearestManifest(engineDir: string, test: string): Promise<string | undefined> {
-  for (let dir = posix.dirname(test); dir !== '.' && dir !== ''; dir = posix.dirname(dir)) {
-    const candidate = `${dir}/xpcshell.toml`;
-    if ((await pathInfo(join(engineDir, candidate)))?.kind === 'file') return candidate;
-  }
-  return undefined;
 }
 
 /** Where an appdir lives in a build: `dist/bin/<dir>`, or inside the macOS bundle's Resources. */
@@ -75,11 +71,6 @@ async function locateAppdir(objDir: string, appdir: string): Promise<string | un
  * The `--app-path` argument a rebranded build needs for these xpcshell
  * tests, or none: when the build is Firefox, when the manifests already
  * use the build's own key, or when the caller passed `--app-path`.
- *
- * @param engineDir - The engine
- * @param objDir - The development object directory
- * @param tests - The dispatch's xpcshell tests
- * @param machArgs - The caller's mach arguments
  */
 export async function appPathArguments(
   engineDir: string,
@@ -90,12 +81,12 @@ export async function appPathArguments(
   if (machArgs.some((arg) => arg.startsWith('--app-path='))) return [];
   const appname = await readAppname(objDir);
   if (appname === 'firefox') return [];
+  const manifests = new Manifests(engineDir);
   const found = new Map<string, string>();
   for (const test of tests) {
-    const manifest = await nearestManifest(engineDir, test);
-    const text =
-      manifest === undefined ? undefined : await readTextIfExists(join(engineDir, manifest));
-    if (manifest === undefined || text === undefined) continue;
+    const [listing] = await manifests.listing(test);
+    if (listing === undefined) continue;
+    const { path: manifest, text } = listing;
     if (defaultValue(manifest, text, `${appname}-appdir`) !== undefined) continue;
     const appdir = defaultValue(manifest, text, 'firefox-appdir')?.value;
     if (appdir === undefined) continue;
@@ -127,9 +118,6 @@ export async function appPathArguments(
  * removed afterwards, so the profile the harness makes under it belongs to
  * this run alone. A temporary directory the caller's environment names is
  * used as is.
- *
- * @param env - The harness environment
- * @param body - The dispatch
  */
 export async function withRunTempDir<T>(
   env: Readonly<Record<string, string>>,
@@ -138,7 +126,7 @@ export async function withRunTempDir<T>(
   if (TEMP_ENV.some((name) => (env[name] ?? '') !== '')) return body({ ...env });
   const dir = await makeTempDir('fireforge-xpcshell-');
   try {
-    return await body({ ...env, ...Object.fromEntries(TEMP_ENV.map((name) => [name, dir])) });
+    return await body({ ...env, ...tempEnvironment(dir) });
   } finally {
     await remove(dir).catch(() => undefined);
   }
@@ -149,8 +137,6 @@ export async function withRunTempDir<T>(
  * one: a quoted destination inside the object directory's `_tests` that is
  * a symlink.
  *
- * @param objDir - The development object directory
- * @param output - The failed dispatch's output
  * @returns Whether one was removed, so the dispatch should run again
  */
 export async function repairStaleInstallLink(objDir: string, output: string): Promise<boolean> {
@@ -159,7 +145,8 @@ export async function repairStaleInstallLink(objDir: string, output: string): Pr
       output
     );
   const destination = match?.[1];
-  if (destination === undefined || !isInside(join(objDir, '_tests'), destination)) return false;
+  if (destination === undefined || !isAbsolute(destination)) return false;
+  if (!isInside(join(objDir, '_tests'), destination)) return false;
   if ((await pathInfo(destination))?.kind !== 'symlink') return false;
   await remove(destination);
   warn(

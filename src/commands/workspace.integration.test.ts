@@ -11,7 +11,7 @@ import { engineLockPath } from '../engine/workspace.js';
 import { ExitCode } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
 import { hostPaths, type Project } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli } from '../testing/cli.js';
+import { cliJson as json, type CliResult, runCli, startCli } from '../testing/cli.js';
 import { TEST_PIN_KEY } from '../testing/config.js';
 import {
   makeEngineProject,
@@ -22,6 +22,7 @@ import {
 } from '../testing/engine.js';
 import { readMachLog } from '../testing/firefox.js';
 import { useTempDir } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -81,6 +82,50 @@ describe('fireforge workspace', () => {
     ]);
     const again = await cli(project, 'workspace', 'add', 'other', '--from', 'w1', '--json');
     expect(json(again)).toMatchObject({ name: 'other', built: false });
+  });
+
+  it('waits for the workspace it clones, and refuses a name that is taken before that', async (test) => {
+    await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }));
+    const project = await makeSourceProject(dir());
+    expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
+    const lesseeOfSource = async (): Promise<unknown> =>
+      (
+        json(await cli(project, 'workspace', 'list', '--json'))['workspaces'] as {
+          name: string;
+          lessee: unknown;
+        }[]
+      ).find(({ name }) => name === 'w1')?.lessee;
+    const lessee = await lesseeOfSource();
+    expect(lessee).toMatchObject({ root: project.root });
+    const lease = await acquireLock(workspaceLockPath(project.host, 'w1'));
+    const taken = await cli(project, 'workspace', 'add', 'w1', '--from', 'w1');
+    expect(taken.exitCode).not.toBe(ExitCode.LOCK_TIMEOUT);
+    expect(taken.stderr).not.toContain('Waiting');
+    const late = await cli(
+      project,
+      ...['workspace', 'add', 'copy', '--from', 'w1', '--wait-lock', '0']
+    );
+    expect(late.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+
+    const waiting = startCli(['workspace', 'add', 'copy', '--from', 'w1'], {
+      cwd: project.root,
+      env: { FIREFORGE_HOME: project.host.root },
+    });
+    try {
+      await waitUntil(async () => {
+        const listed = json(await cli(project, 'workspace', 'list', '--json'));
+        return (listed['waiters'] as unknown[]).length > 0;
+      }, 'the clone to wait');
+      // The pool stays usable meanwhile: the wait holds no lock of it.
+      expect((await cli(project, 'workspace', 'add', 'beside')).exitCode).toBe(ExitCode.SUCCESS);
+    } finally {
+      await lease.release();
+    }
+    const cloned = await waiting.result;
+    if (cloned.stderr.includes('clone-unsupported')) test.skip();
+    expect(cloned.exitCode, cloned.stderr).toBe(ExitCode.SUCCESS);
+    // The source was only read: whose it is, and since when, stays.
+    expect(await lesseeOfSource()).toEqual(lessee);
   });
 
   it('refuses a bad name with the usage exit code', async () => {

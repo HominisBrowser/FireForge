@@ -21,8 +21,30 @@
  * Content is read lazily, so a set over thousands of paths costs nothing
  * until a rule asks for bytes.
  */
+import { posix } from 'node:path';
+
 import { invariant } from '../kernel/errors.js';
 import type { JsonObject } from '../kernel/json.js';
+import { foldCase } from '../kernel/text.js';
+
+/**
+ * Why a string cannot be an engine path, or undefined: it must be one
+ * canonical relative POSIX spelling with no `.`, `..` or `.git` segment and
+ * no backslash or control character.
+ *
+ * @param path - The candidate
+ */
+export function enginePathProblem(path: string): string | undefined {
+  if (path === '' || posix.isAbsolute(path) || /^[A-Za-z]:/.test(path)) {
+    return 'is not a relative path';
+  }
+  if (/[\\\p{Cc}]/u.test(path)) return 'holds a backslash or a control character';
+  if (posix.normalize(path) !== path || path.endsWith('/')) return 'is not in canonical form';
+  if (path.split('/').some((part) => part === '.' || part === '..' || foldCase(part) === '.git')) {
+    return 'has a ".", ".." or ".git" segment';
+  }
+  return undefined;
+}
 
 /** Reads one version of a file on demand. Each call reads again; keep the bytes to reuse them. */
 export type ContentReader = () => Promise<Uint8Array>;
@@ -98,7 +120,8 @@ export type LintIgnoreEntry =
       readonly reason: string;
       readonly share?: 'product' | 'test';
       readonly files?: readonly string[];
-      readonly meta?: ChangeMeta;
+      /** Notes of whoever wrote the entry, which no rule reads. */
+      readonly meta?: Readonly<Record<string, unknown>>;
     };
 
 /** A unit of ownership: a patch of the queue, or a source-mode component. */
@@ -249,11 +272,23 @@ function assertConsistent(
   }
 }
 
+function groupedBy<K>(
+  changes: readonly OwnedChange[],
+  keyOf: (change: OwnedChange) => K
+): Map<K, OwnedChange[]> {
+  const groups = new Map<K, OwnedChange[]>();
+  for (const change of changes) {
+    const members = groups.get(keyOf(change));
+    if (members === undefined) groups.set(keyOf(change), [change]);
+    else members.push(change);
+  }
+  return groups;
+}
+
 /**
  * Builds a change set from a provider's steps, ordering them by group and
  * indexing them by path and group.
  *
- * @param input - See {@link ChangeSetInput}
  * @throws An internal error when the steps are inconsistent: duplicate group
  *   IDs, a step naming an unknown group, two steps of one group on one path,
  *   an ungrouped step beside others on its path, or an impossible sequence
@@ -265,14 +300,8 @@ export function createChangeSet(input: ChangeSetInput): ChangeSet {
   const rank = (change: OwnedChange): number =>
     change.group === undefined ? groups.length : (order.get(change.group) ?? groups.length);
   const changes = [...input.changes].sort((a, b) => rank(a) - rank(b) || comparePaths(a, b));
-  const byPath = new Map<string, OwnedChange[]>();
-  const byGroup = new Map<string, OwnedChange[]>();
-  for (const change of changes) {
-    byPath.set(change.path, [...(byPath.get(change.path) ?? []), change]);
-    if (change.group !== undefined) {
-      byGroup.set(change.group, [...(byGroup.get(change.group) ?? []), change]);
-    }
-  }
+  const byPath = groupedBy(changes, (change) => change.path);
+  const byGroup = groupedBy(changes, (change) => change.group);
   assertConsistent(groups, byPath);
   const net = new Map<string, OwnedChange>();
   for (const [path, steps] of [...byPath].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {

@@ -10,55 +10,23 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { holdBrowserSlot, readHostLocks } from '../engine/hostLocks.js';
-import type { Workspace } from '../engine/workspace.js';
 import { captureWorktree } from '../git/capture.js';
 import { acquireLock } from '../kernel/lock.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
-import { makeTestWorkspace, writeScriptMutation } from '../testing/harness.js';
+import {
+  calls,
+  gtestScript,
+  makeTestWorkspace,
+  record,
+  writeScriptMutation,
+} from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 import { gtestControlReport, gtestReport, planGtest, runGtest, runGtestControl } from './gtest.js';
 
 const dir = useTempDir();
 useMachSandbox();
-
-const record = (action: string, fields: Record<string, unknown> = {}): unknown => ({
-  action,
-  ...fields,
-});
-
-/** The structured log of a process that ran `tests`, failing those in `failing`. */
-function gtestScript(tests: readonly string[], failing: readonly string[] = []): MachScript {
-  return {
-    rawLog: [
-      record('suite_start', { source: 'gtest', name: 'gtest', tests: {} }),
-      ...tests.flatMap((test) =>
-        failing.includes(test)
-          ? [
-              record('test_start', { test }),
-              record('test_status', {
-                test,
-                subtest: '',
-                status: 'FAIL',
-                expected: 'PASS',
-                message: 'Value of: radius',
-                stack: 'gfx/tests/gtest/TestLayers.cpp:42',
-              }),
-              record('test_end', { test, status: 'FAIL', expected: 'PASS' }),
-            ]
-          : [record('test_start', { test }), record('test_end', { test, status: 'PASS' })]
-      ),
-      record('suite_end', { source: 'gtest' }),
-    ],
-    exit: failing.length > 0 ? 1 : 0,
-  };
-}
-
-const calls = async (ws: Workspace, command: string): Promise<string[][]> =>
-  (await readMachLog(ws.engineDir))
-    .filter((call) => call.args[0] === command)
-    .map((call) => call.args);
 
 describe('planGtest', () => {
   it('joins filters, keeps one that excludes tests, and reads the deadline', () => {
@@ -349,7 +317,86 @@ describe('runGtest', () => {
     });
   });
 
-  it('builds the mutation of a control whatever tree its caller found in the engine', async () => {
+  /** A process that dies in `test` after the tests before it, with the exit status `exit`. */
+  const dying = (test: string, exit: number, before: readonly string[] = []): MachScript => ({
+    rawLog: [
+      record('suite_start', { source: 'gtest', name: 'gtest', tests: {} }),
+      ...before.flatMap((name) => [
+        record('test_start', { test: name }),
+        record('test_end', { test: name, status: 'PASS' }),
+      ]),
+      record('test_start', { test }),
+    ],
+    exit,
+  });
+
+  it.each([
+    ['caught', 'in the test a label names', 'Layers.Radius', 139, ['Layers.Radius']],
+    ['wrong-red', 'in another test', 'Layers.Clip', 139, ['Layers.Radius']],
+    [
+      'wrong-red',
+      'before another expected test ran',
+      'Layers.Clip',
+      139,
+      ['Layers.Clip', 'Layers.Radius'],
+    ],
+    ['wrong-red', 'by a signal from outside', 'Layers.Radius', 137, ['Layers.Radius']],
+    ['wrong-red', 'only by its log, with exit code 0', 'Layers.Radius', 0, ['Layers.Radius']],
+  ])(
+    'reads a control as %s when its process dies %s',
+    async (outcome, _where, test, exit, expected) => {
+      const ws = await makeTestWorkspace(dir());
+      await scriptMach(ws.engineDir, 'gtest', gtestScript(['Layers.Clip', 'Layers.Radius']));
+      const diff = join(dir(), 'dies.diff');
+      const before = test === 'Layers.Radius' ? ['Layers.Clip'] : [];
+      await writeScriptMutation(ws.engineDir, 'gtest', dying(test, exit, before), diff);
+      const result = await runGtestControl(
+        ws,
+        { filters: ['Layers.*'] },
+        { diff, expect: expected }
+      );
+      expect(result).toMatchObject({ outcome, mutated: { reason: 'crash' } });
+      if (outcome === 'caught') expect(result.red).toEqual(['Layers.Radius']);
+    }
+  );
+
+  it('names the test the process died in after the expected red, when no label does', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const both = ['Layers.Radius', 'Layers.Clip'];
+    await scriptMach(ws.engineDir, 'gtest', gtestScript(both));
+    const diff = join(dir(), 'dies.diff');
+    const red = gtestScript(['Layers.Radius'], ['Layers.Radius']).rawLog ?? [];
+    const mutated = {
+      rawLog: [
+        ...red.filter((entry) => (entry as { action: string }).action !== 'suite_end'),
+        record('test_start', { test: 'Layers.Clip' }),
+      ],
+      exit: 139,
+    };
+    await writeScriptMutation(ws.engineDir, 'gtest', mutated, diff);
+    const control = (expected: string[]): ReturnType<typeof runGtestControl> =>
+      runGtestControl(ws, { filters: ['Layers.*'] }, { diff, expect: expected });
+    expect(await control(['Layers.Radius'])).toMatchObject({
+      outcome: 'wrong-red',
+      why: expect.stringContaining('died in Layers.Clip, which no label names') as string,
+    });
+    expect(await control(both)).toMatchObject({ outcome: 'caught' });
+  });
+
+  it('does not take a deadline that passed in the expected test for its red', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'gtest', gtestScript(['Slow.Test']));
+    const diff = join(dir(), 'hangs.diff');
+    await writeScriptMutation(ws.engineDir, 'gtest', { ...dying('Slow.Test', 0), sleep: 60 }, diff);
+    const result = await runGtestControl(
+      ws,
+      { filters: ['Slow.*'], machArgs: ['--timeout=10'] },
+      { diff, expect: ['Slow.Test'] }
+    );
+    expect(result).toMatchObject({ outcome: 'wrong-red' });
+  });
+
+  it('builds the mutation of a control whatever tree and variant its caller found', async () => {
     const ws = await makeTestWorkspace(dir());
     const green = gtestScript(['Layers.Clip']);
     await scriptMach(ws.engineDir, 'gtest', green);
@@ -360,8 +407,10 @@ describe('runGtest', () => {
       ws,
       { filters: ['Layers.*'] },
       { diff, expect: ['Layers.Clip'] },
-      { knownEngineTree: await captureWorktree(ws.engineDir) }
+      { knownEngineTree: await captureWorktree(ws.engineDir), variantBuilt: true }
     );
     expect(result).toMatchObject({ outcome: 'caught', mutated: { built: 'ui' } });
+    const variants = (await calls(ws, 'build')).filter((args) => args.includes('recurse_gtest'));
+    expect(variants).toHaveLength(1);
   });
 });

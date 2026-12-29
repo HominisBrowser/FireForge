@@ -27,8 +27,6 @@ export interface QueuePatch {
   /** Its name in the queue, unique among the planned patches. */
   readonly name: string;
   readonly description: string;
-  /** The engine paths it changes, in the order the body holds them. */
-  readonly files: readonly string[];
   /** The patch bytes, in the pinned diff format. */
   readonly body: Buffer;
 }
@@ -38,11 +36,11 @@ export interface QueueExportPlan {
   /** In application order. */
   readonly patches: readonly QueuePatch[];
   /**
-   * What the queue was generated from, for the manifest's `source`: the
-   * pristine commit and a digest of the upstream and owned sides of every
+   * What the queue was generated from, for the manifest's `source`: a
+   * digest of the pristine commit and of the upstream and owned sides of every
    * owned path. Two checkouts with the same owned content give the same.
    */
-  readonly manifestSource: { readonly pristineCommit: string; readonly digest: string };
+  readonly manifestSource: { readonly digest: string };
 }
 
 /**
@@ -69,7 +67,7 @@ export async function planQueueExport(
     );
   }
   const groups = planGroups(tree.entries, project.config.exportQueue);
-  const trees = await writeDeltaTrees(tree, tree.entries);
+  const trees = await writeDeltaTrees(tree);
   const sections = await diffSections(trees);
   const patches: QueuePatch[] = [];
   const named = new Map<string, string>();
@@ -94,7 +92,6 @@ export async function planQueueExport(
       group: group.id,
       name,
       description: group.description,
-      files,
       body: Buffer.concat(
         files.map((path) =>
           defined(sections.get(path), () => `the diff holds a section for ${path}`)
@@ -105,7 +102,6 @@ export async function planQueueExport(
   return {
     patches,
     manifestSource: {
-      pristineCommit: pristine.commit,
       digest: hash(`${pristine.commit}\n${trees.before}\n${trees.after}\n`),
     },
   };

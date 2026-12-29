@@ -276,10 +276,14 @@ describe('packageBrowser', () => {
       release: { overlay: 'configs/release.mozconfig', outputs: ['config.status'] },
     });
     await writeTree(workspace.releaseObjDir, { 'config.status': 'built\n' });
+    const alias = join(dir(), 'alias');
+    await symlink(workspace.releaseObjDir, alias);
     for (const outputDir of [
       workspace.releaseObjDir,
       join(workspace.releaseObjDir, 'dist'),
       join(workspace.releaseObjDir, '..'),
+      // A directory that does not exist yet, below another name of the build.
+      join(alias, 'new', 'output'),
     ]) {
       await expect(packageBrowser(workspace, { release: true, outputDir })).rejects.toMatchObject({
         code: 'release-output-overlaps-build',
@@ -423,6 +427,21 @@ describe('links among release outputs', () => {
       code: 'release-output-dangling-link',
       exitCode: ExitCode.BUILD_ERROR,
       message: expect.stringContaining('dist/bin/dangling') as unknown,
+    });
+  });
+
+  it('refuses links that lead to each other as a loop', async () => {
+    const { objDir, copy } = await staged();
+    for (const [from, to] of [
+      ['one', 'two'],
+      ['two', 'one'],
+    ] as const) {
+      await symlink(to, join(objDir, 'dist/bin', from));
+      await symlink(to, join(copy, 'bin', from));
+    }
+    await expect(settle(objDir, copy)).rejects.toMatchObject({
+      code: 'release-output-link-loop',
+      exitCode: ExitCode.BUILD_ERROR,
     });
   });
 });

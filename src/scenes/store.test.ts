@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { mkdir, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
@@ -47,7 +47,7 @@ async function store(
 describe('storeScenes', () => {
   it('copies the scenes of a lane, and nothing else, under the repository and the commit', async () => {
     const stored = await store('a', ['home', 'menu']);
-    expect(stored).toMatchObject({ commit: commit('a'), lane: 'captures', scenes: 2, dropped: [] });
+    expect(stored).toMatchObject({ commit: commit('a'), lane: 'captures', scenes: 2 });
     expect(stored.dir).toBe(join(repositoryDir(), commit('a'), 'captures'));
     expect((await readdir(stored.dir)).sort()).toEqual(['home.png', 'menu.png', 'set.json']);
     expect(await readFile(join(stored.dir, 'home.png'))).toEqual(
@@ -69,10 +69,8 @@ describe('storeScenes', () => {
   it('keeps the six newest sets of a lane and leaves the other lanes alone', async () => {
     await store('a', ['home'], 'popups');
     for (const letter of ['a', 'b', 'c', 'd', 'e', 'f']) await store(letter, ['home']);
-    const seventh = await store('7', ['home']);
-    expect(seventh.dropped).toEqual([commit('a')]);
-    const eighth = await store('8', ['home']);
-    expect(eighth.dropped).toEqual([commit('b')]);
+    await store('7', ['home']);
+    await store('8', ['home']);
     expect((await storedSets(host(), REPOSITORY, 'captures')).map((set) => set.commit)).toEqual([
       commit('8'),
       commit('7'),
@@ -119,22 +117,19 @@ describe('storeScenes', () => {
     const newer = await store('0', ['home']);
     await writeFile(join(newer.dir, 'set.json'), '{ "schemaVersion": 2 }');
     for (const letter of ['a', 'b', 'c', 'd', 'e', 'f']) await store(letter, ['home']);
-    expect((await store('7', ['home'])).dropped).toEqual([commit('a')]);
+    await store('7', ['home']);
+    expect(await readdir(repositoryDir())).not.toContain(commit('a'));
     expect((await readdir(newer.dir)).sort()).toEqual(['home.png', 'set.json']);
   });
 
-  it('removes what a store that died left behind, once it is old', async () => {
+  it('removes what a store that died left behind, and nothing of one at work', async () => {
     await store('a', ['home']);
     const commitDir = join(repositoryDir(), commit('a'));
-    const [old, fresh] = [tempPathFor(join(commitDir, 'x')), tempPathFor(join(commitDir, 'y'))];
-    await mkdir(old);
-    await mkdir(fresh);
-    const lastWeek = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    await utimes(old, lastWeek, lastWeek);
+    const live = tempPathFor(join(commitDir, 'x'));
+    await mkdir(live);
+    await mkdir(live.replace(`-${process.pid}-`, '-99999999-'));
     await store('b', ['home']);
-    const left = await readdir(commitDir);
-    expect(left).toContain('captures');
-    expect(left).toHaveLength(2);
+    expect((await readdir(commitDir)).sort()).toEqual([basename(live), 'captures']);
   });
 
   it('fails without leaving a set when the directory is missing or a scene cannot be read', async () => {
@@ -180,7 +175,7 @@ describe('storeScenes', () => {
       repository: REPOSITORY,
       commit: commit('a').slice(0, 8),
       lane: 'captures',
-      scenes: ['home', 'menu.png'],
+      scenes: ['home', 'menu.png', 'home.png'],
       to: subset,
     });
     expect(one).toEqual({
@@ -211,5 +206,23 @@ describe('storeScenes', () => {
         to: all,
       })
     ).rejects.toMatchObject({ code: 'scenes-export-missing' });
+  });
+
+  it('refuses to export a commit that names no stored set, or several', async () => {
+    const attempt = (named: string): Promise<unknown> =>
+      exportStoredScenes(host(), {
+        repository: REPOSITORY,
+        commit: named,
+        lane: 'captures',
+        scenes: [],
+        to: join(dir(), 'exported'),
+      });
+    await expect(attempt('latest')).rejects.toMatchObject({ code: 'scenes-export-missing' });
+    await store('ab', ['home']);
+    await store('ac', ['home']);
+    for (const named of ['', 'b', 'a']) {
+      await expect(attempt(named)).rejects.toMatchObject({ code: 'scenes-export-missing' });
+    }
+    expect(await attempt('ab')).toMatchObject({ commit: commit('ab') });
   });
 });

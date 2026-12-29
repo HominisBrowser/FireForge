@@ -22,9 +22,11 @@ import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
 import {
+  calls,
   directScript,
   harnessScript,
   makeTestWorkspace,
+  runRequest,
   TEST_PATHS,
   writeScriptMutation,
 } from '../testing/harness.js';
@@ -33,15 +35,9 @@ import { useTempDir, writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 import { runControl } from './control.js';
 import { startTurn } from './host.js';
-import { planTests, type TestRequest } from './plan.js';
-import {
-  buildIdentity,
-  holdsPortsExclusively,
-  isRecordedGreen,
-  runTests,
-  type TestRunResult,
-} from './run.js';
-import { openRunDirectory } from './runDirectory.js';
+import { planTests } from './plan.js';
+import { holdsPortsExclusively, runTests, type TestRunResult } from './run.js';
+import { buildIdentity, isRecordedGreen, keepGreens, openRunDirectory } from './runDirectory.js';
 import { controlReport, runReport } from './verdict.js';
 
 const dir = useTempDir();
@@ -50,19 +46,6 @@ const printed = useMachSandbox();
 const { browserDir: FORK, browserA: A, browserB: B, xpcshellX: X, xpcshellY: Y } = TEST_PATHS;
 const SCRIPT = '.mach-state/script-mochitest.json';
 const xpcshell = (files: readonly string[]): MachScript => harnessScript(files, {}, 'xpcshell');
-
-async function runRequest(
-  ws: Workspace,
-  request: TestRequest,
-  options = {}
-): Promise<TestRunResult> {
-  return runTests(ws, await planTests(ws.engineDir, request), options);
-}
-
-const calls = async (ws: Workspace, command: string): Promise<string[][]> =>
-  (await readMachLog(ws.engineDir))
-    .filter((call) => call.args[0] === command)
-    .map((call) => call.args);
 
 /** Builds a workspace whose xpcshell harness can be started without mach, and is this `sh` script. */
 async function directXpcshell(ws: Workspace, script: string): Promise<void> {
@@ -636,6 +619,77 @@ describe('runTests', () => {
     expect(await isRecordedGreen(ws, plan)).toBe(false);
     expect((await runTests(ws, plan)).pass).toBe(true);
     expect(await isRecordedGreen(ws, plan)).toBe(true);
+  });
+
+  it('keeps the greens of several plans on one engine, and forgets those of a test that was red there since', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const green = (test: string): Promise<void> =>
+      scriptMach(ws.engineDir, 'mochitest', harnessScript([test]));
+    // The script lies in the engine: both plans run on the tree that holds the last one.
+    await green(A);
+    const planA = await planTests(ws.engineDir, { paths: [A] });
+    const planX = await planTests(ws.engineDir, { paths: [X] });
+    await scriptMach(ws.engineDir, 'xpcshell-test', harnessScript([X]));
+    const tree = await captureWorktree(ws.engineDir);
+    expect((await runTests(ws, planA)).pass).toBe(true);
+    expect((await runTests(ws, planX)).pass).toBe(true);
+    expect(await isRecordedGreen(ws, planA, tree)).toBe(true);
+    expect(await isRecordedGreen(ws, planX, tree)).toBe(true);
+
+    const red = { plan: planA, tree, dispatches: [], reason: 'test-failures' };
+    await keepGreens([ws], { ...red, tree: 'another tree' });
+    await keepGreens([ws], { ...red, reason: 'inconclusive' });
+    await keepGreens([ws], { ...red, plan: { ...planA, profileFiles: ['/user.js'] } });
+    expect(await isRecordedGreen(ws, planA, tree)).toBe(true);
+    // The script is no part of the tree: the engine is the same, and its test is red now.
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A], { [A]: 'boom' }));
+    expect((await runTests(ws, planA, { unrecorded: true })).pass).toBe(false);
+    expect(await isRecordedGreen(ws, planA, tree)).toBe(true);
+    expect((await runTests(ws, planA)).pass).toBe(false);
+    expect(await isRecordedGreen(ws, planA, tree)).toBe(false);
+    expect(await isRecordedGreen(ws, planX, tree)).toBe(true);
+
+    // One of another kind of login session is no baseline here, and a red here says nothing of it.
+    const state = await readFile(ws.paths.state, 'utf8');
+    const elsewhere = state.replace(/"session": *"[^"]+"/, '"session": "elsewhere"');
+    expect(elsewhere).not.toBe(state);
+    await writeFile(ws.paths.state, elsewhere);
+    expect(await isRecordedGreen(ws, planX, tree)).toBe(false);
+    await keepGreens([ws], { ...red, plan: planX });
+    expect(await readFile(ws.paths.state, 'utf8')).toContain('elsewhere');
+
+    // The next engine holds none of them.
+    await writeTree(ws.engineDir, { 'browser/base/content/browser.js': '// edited\n' });
+    expect((await runTests(ws, planX, { build: true })).pass).toBe(true);
+    expect(await isRecordedGreen(ws, planX, tree)).toBe(false);
+    expect(await isRecordedGreen(ws, planX)).toBe(true);
+  });
+
+  it('forgets the greens of a red run in the workspace that helped with a part of it, too', async () => {
+    const [ws, helper] = [
+      await makeTestWorkspace(join(dir(), 'one')),
+      await makeTestWorkspace(join(dir(), 'two')),
+    ];
+    const planB = await planTests(helper.engineDir, { paths: [B] });
+    await scriptMach(helper.engineDir, 'mochitest', harnessScript([B]));
+    expect((await runTests(helper, planB)).pass).toBe(true);
+    expect(await isRecordedGreen(helper, planB)).toBe(true);
+
+    const red = { ...harnessScript([A]), byArg: { [B]: harnessScript([B], { [B]: 'boom' }) } };
+    for (const each of [ws, helper]) await scriptMach(each.engineDir, 'mochitest', red);
+    const turns = [ws, helper];
+    const split = await planTests(ws.engineDir, { paths: [A, B], browsers: 2 });
+    const run = await runTests(ws, split, {
+      build: true,
+      chunkWorkspaces: {
+        maxWorkspaces: 2,
+        acquire: () =>
+          Promise.resolve({ workspace: turns.shift() ?? helper, release: () => undefined }),
+      },
+    });
+    expect(run).toMatchObject({ pass: false, reason: 'test-failures' });
+    expect(run.helperChunks?.size).toBeGreaterThan(0);
+    expect(await isRecordedGreen(helper, planB)).toBe(false);
   });
 
   it('records no green for an engine something came into while the run built', async () => {

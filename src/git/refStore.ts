@@ -109,19 +109,15 @@ export async function readRefBlob(
 }
 
 /** The document a blob holds, or undefined when it is not JSON. */
-function decode(content: Buffer, source: string): unknown {
+function decode(content: Buffer): unknown {
   try {
-    return parseJson(content.toString('utf8'), { source });
+    return parseJson(content.toString('utf8'));
   } catch {
     return undefined;
   }
 }
 
-/**
- * Creates a compare-and-swap Git-ref JSON store for timestamped records grouped by key.
- *
- * @param spec - See {@link RefStoreSpec}
- */
+/** Creates a compare-and-swap Git-ref JSON store for timestamped records grouped by key. */
 export function createRefStore<T extends { at: string }>(spec: RefStoreSpec<T>): RefStore<T> {
   const read = async (repository: string): Promise<RefStoreSnapshot<T>> => {
     const held = await readRefBlob(repository, spec.ref);
@@ -133,7 +129,7 @@ export function createRefStore<T extends { at: string }>(spec: RefStoreSpec<T>):
       malformed: false,
     };
     if (held === undefined) return empty;
-    const document = decode(held.content, spec.ref);
+    const document = decode(held.content);
     if (!isRecord(document)) return { ...empty, malformed: true };
     const { version } = document;
     if (typeof version === 'number' && version > spec.version) return { ...empty, foreign: true };
@@ -165,6 +161,7 @@ export function createRefStore<T extends { at: string }>(spec: RefStoreSpec<T>):
     for (const [id, items] of Object.entries(added)) {
       const byIdentity = new Map<string, T>();
       const known = Object.hasOwn(entries, id) ? (entries[id] ?? []) : [];
+      // Of two with one date the stored one stays: it may say more, such as what answered a red since.
       for (const item of [...known, ...items].sort(newestFirst).reverse()) {
         byIdentity.set(spec.identity(item), item);
       }

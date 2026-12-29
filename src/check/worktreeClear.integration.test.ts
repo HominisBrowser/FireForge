@@ -7,7 +7,16 @@
  */
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, mkdir, readdir, readFile, stat, utimes, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -452,6 +461,44 @@ describe('fireforge worktree clear', () => {
     expect(await exists(stays)).toBe(false);
     expect(await branches(main)).toEqual(['committed', 'main', 'other', 'started', 'switched']);
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'keeps a worktree whose records, or the locks of commands, cannot be read',
+    async () => {
+      const repo = await repository();
+      const { main } = repo;
+      const closed = await repo.add('closed');
+      const open = await repo.add('open');
+      const project = await loadProject(main, repo.env);
+      const records = join(closed, '.fireforge/gate');
+      await mkdir(records, { recursive: true });
+      for (const worktree of [closed, open]) await backdate(main, worktree);
+      await mkdir(project.host.copies, { recursive: true });
+      const left = async (
+        beforeRemoval?: (worktree: string) => Promise<void>
+      ): Promise<Record<string, string[]>> =>
+        Object.fromEntries(
+          (await clearWorktrees(project, { env: repo.env, beforeRemoval })).worktrees.left.map(
+            (entry) => [basename(entry.path), entry.reasons]
+          )
+        );
+      await chmod(records, 0);
+      try {
+        // A test copy could be the one of a command that runs from the worktree.
+        expect(await left(() => chmod(project.host.copies, 0))).toEqual({
+          [basename(main)]: ['main'],
+          'project-closed': ['no-record'],
+          'project-open': ['failed'],
+        });
+      } finally {
+        await chmod(records, 0o755);
+        await chmod(project.host.copies, 0o755);
+      }
+      for (const kept of [closed, open]) expect(await exists(kept)).toBe(true);
+      await backdate(main, closed);
+      expect(await left()).toEqual({ [basename(main)]: ['main'] });
+    }
+  );
 
   it('keeps a worktree that holds another, in the first listing and in the one before removal', async () => {
     const repo = await repository();

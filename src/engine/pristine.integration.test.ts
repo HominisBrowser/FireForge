@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
+import type { FirefoxConfig } from '../config/schema/sections.js';
 import { saveRecoverySnapshot } from '../git/refs.js';
 import { hashFile } from '../kernel/hash.js';
 import { hostPaths, loadProject, type PatchProject } from '../project/project.js';
@@ -14,14 +15,11 @@ import { makeSyntheticFirefoxArchive } from '../testing/firefox.js';
 import { git } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { sourceArchive } from './archive.js';
-import type { FirefoxPin } from './pin.js';
 import {
   checkoutPristine,
   ensurePristine,
   findPristine,
   installProjectEngine,
-  listPristineTree,
-  readPristineFiles,
 } from './pristine.js';
 
 const run = promisify(execFile);
@@ -34,7 +32,7 @@ async function endedPid(): Promise<number> {
 }
 const dir = useTempDir();
 
-const pin: FirefoxPin = {
+const pin: FirefoxConfig = {
   version: '140.9.0esr',
   product: 'firefox-esr',
   allowUnverifiedDownload: false,
@@ -135,23 +133,16 @@ describe('ensurePristine', () => {
   );
 
   it.skipIf(process.platform === 'win32')(
-    'holds every archive file, ignored ones included, and exposes them to readers',
+    'holds every archive file, ignored ones included',
     async () => {
       const pristine = await ensurePristine(hostAt('host'), pin, { fetch: await mozilla() });
-      const files = await readPristineFiles(pristine, [
-        'obj-shipped/kept.txt',
-        '.hgignore',
-        '.gitignore',
-        'no/such/file',
-      ]);
-      expect(files.get('obj-shipped/kept.txt')?.toString()).toBe(EXTRA['obj-shipped/kept.txt']);
-      expect(files.get('.hgignore')).toEqual(files.get('.gitignore'));
-      expect(files.has('no/such/file')).toBe(false);
-      const mach = await listPristineTree(pristine, ['mach']);
-      expect(mach).toMatchObject([{ path: 'mach', mode: '100755', type: 'blob' }]);
-      expect((await listPristineTree(pristine)).map((entry) => entry.path)).toContain(
-        'browser/base/content/browser.js'
-      );
+      const show = (path: string): Promise<string> =>
+        git(pristine.repo, ['show', `${pristine.commit}:${path}`]);
+      expect(await show('obj-shipped/kept.txt')).toBe(EXTRA['obj-shipped/kept.txt']);
+      expect(await show('.hgignore')).toBe(await show('.gitignore'));
+      const listed = await git(pristine.repo, ['ls-tree', '-r', pristine.commit]);
+      expect(listed).toMatch(/^100755 blob \w+\tmach$/m);
+      expect(listed).toContain('\tbrowser/base/content/browser.js\n');
     }
   );
 

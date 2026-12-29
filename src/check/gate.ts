@@ -20,22 +20,18 @@ import { withLockPriority } from '../kernel/lock.js';
 import { info } from '../kernel/log.js';
 import { withWorkspace } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
+import type { GreenRun } from '../test/control.js';
 import type { ControlRun } from '../test/controlRecord.js';
 import { clearDeadCopies } from '../test/testCopy.js';
 import type { CheckReport } from './check.js';
-import type { LightChange, OwedControl } from './controls.js';
+import type { LightChange } from './controls.js';
 import { acceptanceState, type NotOwed } from './gateAccept.js';
-import {
-  carriedControls,
-  gatedEntries,
-  isControl,
-  owedToRun,
-  preflightEntries,
-} from './gateCarry.js';
+import { earlierGreens } from './gateBaselines.js';
+import { carriedControls, gatedEntries, owedToRun, preflightEntries } from './gateCarry.js';
 import { deepRedsSince, recordDeepFailure, recordDeepPass, redDeepRun } from './gateDeep.js';
 import { type Declared, declaredEntries, judgedBeforeWait } from './gateEntries.js';
 import { owedFor, requireDisk, runFeedbackGate, sharePassingControlRuns } from './gateFeedback.js';
-import { cleanHead, type Head, isTreeMoved, requireConsumed, requireUnmoved } from './gateHead.js';
+import { cleanHead, type Head, requireConsumed, requireUnmoved } from './gateHead.js';
 import { inputsHash } from './gateInputs.js';
 import { entryStates, leftOut, type RunScope, shortRun } from './gateLanes.js';
 import {
@@ -64,6 +60,7 @@ import {
   withGateTurn,
 } from './gateTurn.js';
 import { landingAtWork, waitForHostCapacity, waitForRunningTests } from './hostBackpressure.js';
+import type { OwedControl } from './proofs.js';
 import {
   DEEP_REF,
   dropResult,
@@ -71,6 +68,7 @@ import {
   type GateEntry,
   type GateResult,
   hasArtifacts,
+  isControl,
   type NotRun,
   openRunRecord,
   prepareGateDir,
@@ -315,6 +313,8 @@ interface RunPlanned {
   /** Whether tests may start beside the run ({@link besideLandings}), so it does not wait for those at work. */
   beside: boolean;
   passedCheck: PassedCheck | undefined;
+  /** What the lanes the run leaves out passed in an earlier gate of the commit: baselines for its controls. */
+  earlier: readonly GreenRun[];
   /** The refs the gate may move: no entry starts once one has left the commit behind. */
   watch: RefWatch;
   /** When the gate began to plan the run (epoch milliseconds). */
@@ -394,6 +394,8 @@ async function executeRun(
         head: { commit, tree },
         recorder,
         reuse,
+        earlier: planned.earlier,
+        fresh: options.fresh,
         proofs,
         passedCheck: planned.passedCheck,
         release,
@@ -407,7 +409,7 @@ async function executeRun(
   } catch (error: unknown) {
     // Entries that passed while the checkout moved prove nothing a later run may reuse. A git
     // call that failed says nothing against them: the record stays for the next gate to go on from.
-    if (isTreeMoved(error)) await recorder.close();
+    if (error instanceof FireForgeError && error.code === 'gate-tree-moved') await recorder.close();
     throw error;
   }
   // Only now is it known that the controls ran cleanly on the commit: share proofs only for passing control entries.
@@ -416,10 +418,7 @@ async function executeRun(
   const position = (id: string): number => planned.order.indexOf(id);
   const all = [
     ran.checked,
-    ...[...ran.entries, ...carried]
-      .map((entry, index) => ({ entry, index }))
-      .sort((a, b) => position(a.entry.id) - position(b.entry.id) || a.index - b.index)
-      .map(({ entry }) => entry),
+    ...[...ran.entries, ...carried].sort((a, b) => position(a.id) - position(b.id)),
   ];
   const notRun = [...planned.notRun];
   const durationMs = Date.now() - planned.startedAt;
@@ -588,57 +587,60 @@ async function staleResult(
     : `${owed.join(', ')} ${owed.length === 1 ? 'does' : 'do'} not stand as caught now`;
 }
 
-/**
- * Refuses to move the deep ref to a commit that does not descend from the
- * commit of the last deep pass, unless a rewrite was allowed.
- *
- * @throws `gate-deep-not-fast-forward` (exit code 4)
- */
-async function requireDeepFastForward(
+/** How a gate refuses a commit that a ref it would move is no ancestor of. */
+const NOT_FAST_FORWARD: Record<GateRef, { code: string; hint: string }> = {
+  [VERIFIED_REF]: {
+    code: 'gate-not-fast-forward',
+    hint:
+      'Gate a descendant of the verified commit: merge the verified commit, or the branch that holds it, ' +
+      'into this one instead of rebasing a verified commit. --allow-rewrite moves the ref here anyway.',
+  },
+  [DEEP_REF]: {
+    code: 'gate-deep-not-fast-forward',
+    hint: `Gate a descendant of the commit of the last deep pass; --allow-rewrite moves ${DEEP_REF} here anyway.`,
+  },
+};
+
+/** Refuses a commit that does not descend from the one `ref` is `at`, unless a rewrite was allowed. */
+async function requireFastForward(
   head: Head,
-  deepRef: string | undefined,
+  ref: GateRef,
+  at: string | undefined,
   options: GateOptions
 ): Promise<void> {
   if (
-    deepRef === undefined ||
+    at === undefined ||
     options.allowRewrite === true ||
-    (await isAncestor(head.repository, deepRef, head.commit))
+    (await isAncestor(head.repository, at, head.commit))
   ) {
     return;
   }
+  const { code, hint } = NOT_FAST_FORWARD[ref];
   throw new FireForgeError(
-    'gate-deep-not-fast-forward',
-    `${DEEP_REF} is at ${deepRef}, which is not an ancestor of ${head.commit}.`,
+    code,
+    `${ref} is at ${at}, which is not an ancestor of ${head.commit}.`,
     {
       exitCode: ExitCode.GIT_ERROR,
-      hint: `Gate a descendant of the commit of the last deep pass; --allow-rewrite moves ${DEEP_REF} here anyway.`,
+      hint,
     }
   );
 }
 
-/** Refuses a commit the verified commit is not an ancestor of, unless a rewrite was allowed. */
-async function requireFastForward(
+/**
+ * Whether the recorded pass of a deep run that a landing gate takes may move the deep ref as well:
+ * it does when it would answer a deep run now. Otherwise the gate says why and lands without it.
+ */
+async function deepPassStands(
+  project: Project,
   head: Head,
-  verified: string | undefined,
-  options: GateOptions
-): Promise<void> {
-  if (
-    verified === undefined ||
-    options.allowRewrite === true ||
-    (await isAncestor(head.repository, verified, head.commit))
-  ) {
-    return;
-  }
-  throw new FireForgeError(
-    'gate-not-fast-forward',
-    `${VERIFIED_REF} is at ${verified}, which is not an ancestor of ${head.commit}.`,
-    {
-      exitCode: ExitCode.GIT_ERROR,
-      hint:
-        'Gate a descendant of the verified commit: merge the verified commit, or the branch that holds it, ' +
-        'into this one instead of rebasing a verified commit. --allow-rewrite moves the ref here anyway.',
-    }
-  );
+  found: GateResult,
+  asked: Asked
+): Promise<boolean> {
+  const declared = declaredEntries(project);
+  const reds = await redsSince(head, declared, { deep: true });
+  const stale = await staleResult(project, head, declared, found, { ...asked, deep: true, reds });
+  if (stale !== undefined) info(`${DEEP_REF} stays where it is: ${stale}.`);
+  return stale === undefined;
 }
 
 /** What the result recorded for the commit contributes, when it answers this gate. */
@@ -675,7 +677,9 @@ async function recordedRun(
     ...(found.durationMs === undefined ? {} : { durationMs: found.durationMs }),
     ...(found.waited ? { waited: true } : {}),
     notRun: found.notRun ?? [],
-    deepRan: found.deep === true,
+    deepRan:
+      found.deep === true &&
+      (gate.asked.deep || (await deepPassStands(project, head, found, gate.asked))),
   };
 }
 
@@ -712,8 +716,15 @@ async function fullRun(project: Project, head: Head, running: Running): Promise<
     reds: asked.reds,
     passedCheck: running.passedCheck,
   });
+  // A lane that was red since it passed is no baseline, and a fresh gate takes nothing of an earlier one.
+  const greenLanes = declared.filter(({ id }) => !asked.reds.has(id)).map(({ id }) => id);
+  const earlier =
+    options.fresh === true || !entries.some(({ id }) => isControl(id))
+      ? []
+      : await earlierGreens(project, head.commit, greenLanes);
   const report = await executeRun(project, head, options, {
     entries,
+    earlier,
     declaration,
     reuse: planned.reuse,
     carried,
@@ -825,9 +836,9 @@ async function judge(
   if (await nothingToRun(project, head, declared, options, { verified, deepRef })) {
     return alreadyVerified(project, head, deepRef);
   }
-  await requireFastForward(head, verified, options);
+  await requireFastForward(head, VERIFIED_REF, verified, options);
   const deep = options.deep === true;
-  if (deep) await requireDeepFastForward(head, deepRef, options);
+  if (deep) await requireFastForward(head, DEEP_REF, deepRef, options);
   const reds = await redsSince(head, declared, { deep, askedAt });
   if (reds.size > 0) {
     const owed = [...reds].map(([id, { why }]) => `${id} (${why})`);
@@ -862,7 +873,7 @@ async function judge(
   });
   // A recorded result that ran the deep entries moves the deep ref like a run would: the same guard.
   if (report?.deepRan === true && report.entries.every((entry) => entry.status === 'pass')) {
-    await requireDeepFastForward(head, deepRef, options);
+    await requireFastForward(head, DEEP_REF, deepRef, options);
   }
   if (report === undefined) {
     // Every control or lane, or the deep entries, were asked for, or a lane is red: the check alone does not decide.

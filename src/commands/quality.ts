@@ -1,23 +1,32 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** Status, lint, typecheck, verify, check, and scenes commands. */
-import { dirname, resolve } from 'node:path';
+import { dirname } from 'node:path';
 
 import { checkJson, renderCheckSummary, runCheck } from '../check/check.js';
 import { diffScenes, exportScenes, renderScenes } from '../check/gateScenes.js';
 import { waitForQuietLanes } from '../check/hostBackpressure.js';
-import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '../cli/command.js';
+import {
+  arg,
+  type CommandContext,
+  defineCommand,
+  lockOptions,
+  lockWaitMs,
+  opt,
+  usageError,
+} from '../cli/command.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { info, isVerbose } from '../kernel/log.js';
 import { lintReportJson, lintVerdict, renderLintReport } from '../lint/report.js';
 import { runLint, under } from '../lint/run.js';
 import { lintSubject, typeCacheDir } from '../mode/changes.js';
-import { status as readStatus, verify as verifyStorage, verifyOutcome } from '../mode/report.js';
 import {
-  deployComponents,
-  requireCurrentTyping,
-  withOwnedRead,
-  withWorkspace,
-} from '../mode/workspace.js';
+  type Problem,
+  problemLine,
+  status as readStatus,
+  verify as verifyStorage,
+  verifyOutcome,
+} from '../mode/report.js';
+import { requireCurrentTyping, withOwnedRead, withWorkspace } from '../mode/workspace.js';
 import { engineRelative, loadProject, loadProjectIfAny } from '../project/project.js';
 import {
   renderTypecheckReport,
@@ -26,6 +35,13 @@ import {
   typecheckVerdict,
 } from '../typecheck/typecheck.js';
 import { workspaceOptions } from './workspace.js';
+
+function printProblems(ctx: CommandContext, problems: readonly Problem[]): void {
+  for (const problem of problems) {
+    ctx.out.line(problemLine(problem));
+    if (problem.hint !== undefined) ctx.out.line(`  ${problem.hint}`);
+  }
+}
 
 export const status = defineCommand({
   name: 'status',
@@ -59,11 +75,7 @@ export const status = defineCommand({
         ctx.out.line(`  ${group.id}  ${group.kind}  ${group.paths} path(s)`);
       }
     }
-    for (const problem of report.pending) {
-      const subject = problem.subject === undefined ? '' : `${problem.subject}: `;
-      ctx.out.line(`${problem.code}  ${subject}${problem.message}`);
-      if (problem.hint !== undefined) ctx.out.line(`  ${problem.hint}`);
-    }
+    printProblems(ctx, report.pending);
     if (report.pending.length === 0) ctx.out.line('Nothing is unaccounted for.');
     ctx.out.json({ ...report, clean: report.pending.length === 0 });
     if (opts.check && report.pending.length > 0) {
@@ -103,10 +115,12 @@ export const lint = defineCommand({
   json: true,
   run: async (ctx, args, { maxWarnings, perPatch, waitLock }) => {
     const project = await loadProject(ctx.cwd, ctx.env);
-    const named = engineRelative(project, args.paths);
-    // The source root itself holds every owned file.
-    const root = project.mode === 'source' ? project.config.source.root : '';
-    const inside = named.filter((path) => path !== '' && path !== root);
+    // With a slash behind it, the source root itself becomes the empty path, which holds every owned file.
+    const named = engineRelative(
+      project,
+      args.paths.map((path) => `${path}/`)
+    ).map((path) => path.replace(/\/+$/, ''));
+    const inside = named.filter((path) => path !== '');
     const paths = inside.length < named.length ? [] : named;
     await withOwnedRead(project, { command: 'lint', waitMs: lockWaitMs(waitLock) }, async () => {
       const subject = await lintSubject(project, { scope: perPatch ? 'queue' : 'engine' });
@@ -166,9 +180,14 @@ export const typecheck = defineCommand({
     await requireCurrentTyping(project);
     const waitMs = lockWaitMs(waitLock);
     await waitForQuietLanes(project, { waitMs, label: 'the type check' });
-    const lease = { command: 'typecheck', workspace, waitMs, needs: 'source' as const };
+    const lease = {
+      command: 'typecheck',
+      workspace,
+      waitMs,
+      needs: 'source' as const,
+      deploy: true,
+    };
     await withWorkspace(project, lease, async (leased) => {
-      if (project.mode === 'patches') await deployComponents(leased, { waitMs });
       const subject = await lintSubject(project, { workspace: leased });
       const report = await runTypecheck({
         config: project.config,
@@ -211,11 +230,7 @@ export const verify = defineCommand({
       { command: 'verify', waitMs: lockWaitMs(opts.waitLock) },
       () => verifyStorage(project)
     );
-    for (const problem of report.problems) {
-      const subject = problem.subject === undefined ? '' : `${problem.subject}: `;
-      ctx.out.line(`${problem.code}  ${subject}${problem.message}`);
-      if (problem.hint !== undefined) ctx.out.line(`  ${problem.hint}`);
-    }
+    printProblems(ctx, report.problems);
     const outcome = verifyOutcome(report);
     if ('sound' in outcome) ctx.out.line(outcome.sound);
     ctx.out.json({ ...report, pass: report.problems.length === 0 });
@@ -361,7 +376,7 @@ const exportCommand = defineCommand({
       commit,
       lane: opts.lane,
       scenes: names,
-      to: resolve(ctx.cwd, opts.to),
+      to: opts.to,
     });
     ctx.out.line(
       `Exported ${result.exported.length} scene(s) from ${result.lane}@${result.commit.slice(0, 12)} to ${result.to}`

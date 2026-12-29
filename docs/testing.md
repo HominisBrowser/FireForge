@@ -110,21 +110,29 @@ npx fireforge test --unstarted ~/.fireforge/workspaces/w1/test-runs/<id>
 
 A skipped file ran no test, so it is not a pass. The verdict line counts such files as `skipped=<n>`. A run with green files beside them still passes, and a run whose files were all skipped is `no-tests`.
 
-- The harness skips a file when a condition of its manifest entry holds, such as `skip-if = ["os == 'mac'"]`. The mochitest harness does so only when it is given several files at once. A mochitest file that runs in a browser of its own runs whatever its manifest says.
+- The harness skips a file when a condition of its manifest entry holds, such as `skip-if = ["os == 'mac'"]`. The mochitest harness does so only when it is given several files at once. For mochitest files that get a browser each, FireForge reads the conditions itself ([below](#files-left-out)).
 - A browser test file also counts as skipped when its tasks skipped themselves (`add_task(...).skip(<condition>)`) and none ran. Setup tasks do not count. Single skipped tasks are counted as `skipped-tasks=<n>`.
 - A test that cannot judge under some condition should skip its tasks this way. One that returns early counts as green.
 
-Some mochitest files need a window, and their manifest says so with `skip-if = ["headless"]` or `run-if = ["!headless"]`. A headless run that gives each file its own browser leaves them out when it has other files to run. They count as skipped too. Run them with `--headed`.
+#### Files left out
+
+A run leaves out a mochitest file that would get a browser of its own when its manifest rules it out here. This includes a file that matches `test.runAlone` under `--no-shard`. They count as skipped, and a line above the verdict says how many there are of each kind:
+
+- **Files for another build or system**, such as one with `run-if = ["os == 'mac'"]` on Linux. FireForge compares `skip-if` and `run-if` with the facts of the build in `mozinfo.json`. A condition on anything else, such as `os_version` or a variant the harness sets, rules nothing out.
+- **Files that need a window**, with `skip-if = ["headless"]` or `run-if = ["!headless"]`. Run them with `--headed`. The opposite, a file only for headless runs, also runs with `--headed`.
+
+When nothing else is left to run, the files you named one by one run anyway. A directory, a manifest or a glob that holds only files for another build or system is refused as `no-tests`.
 
 ### Nothing was judged
 
 Exit 14 means the run says nothing about your tests. Run it again.
 
-| Verdict line                               | Cause                                                                    |
-| ------------------------------------------ | ------------------------------------------------------------------------ |
-| `reason=inconclusive`                      | A file of the engine changed while the tests ran                         |
-| `reason=inconclusive note=harness-startup` | The browser could not start; `port=` is the control port it was given    |
-| `reason=server-startup`                    | A server of the mochitest harness did not start, or refused a connection |
+| Verdict line                               | Cause                                                                                   |
+| ------------------------------------------ | --------------------------------------------------------------------------------------- |
+| `reason=inconclusive`                      | A file of the engine changed while the tests ran                                        |
+| `reason=inconclusive note=harness-startup` | The browser could not start; `port=` is the control port it was given                   |
+| `reason=server-startup`                    | A server of the mochitest harness did not start, or refused a connection                |
+| `reason=preflight note=checkout-moved`     | The checkout was edited while the run waited ([below](#the-checkout-while-a-run-waits)) |
 
 When a launch fails in a way FireForge knows before any test has started, FireForge repeats it up to twice by itself. A browser that could not start gets another port each time. Nothing is repeated once a test has started.
 
@@ -334,7 +342,7 @@ npx fireforge test browser/base/content/test/sidebar/browser_focus.js \
 ```
 
 1. FireForge checks the diff and the test before it waits for a workspace ([Before the wait](#before-the-wait)).
-2. The tests run without the mutation and must be green. This step is skipped when the workspace has recorded a green run of these tests on this engine and this build. `baseline=run` or `baseline=recorded` on the verdict line says which it was.
+2. The tests run without the mutation and must be green. This step is skipped when the workspace has recorded a green run of exactly these tests on this engine and this build. It keeps the green runs of up to 200 different selections, until the engine or the build changes or one of the tests is red. On macOS a green run counts only in the same kind of login session: one on the desktop is no baseline over SSH. `baseline=run` or `baseline=recorded` on the verdict line says which it was.
 3. The diff is applied to the engine, and what it needs is built.
 4. The tests run again and must go red at every `--expect` label.
 5. The engine is put back, and built again if step 3 built (`control-restore-build=done`). This also happens after an error. After Ctrl+C the engine is put back but not built; the next `test` or `build` does that. When FireForge was killed, the next command that takes the workspace puts the engine back first.
@@ -351,7 +359,7 @@ A mutation is not applied while the workspace's volume has less free space than 
 | `baseline-red` | The tests were red without the mutation                       |    5 | `control-baseline-red` |
 | `inconclusive` | A run could not judge the tests; run it again                 |   14 | `control-inconclusive` |
 
-A `wrong-red` is a failed control. Running it again does not help. Correct `--expect`, or make the mutation or the test smaller. The message names what went red. `control-red=` on the verdict line lists the first test functions, and `control-red-msg=` holds the first 160 characters of the first message.
+A `wrong-red` is a failed control. Running it again does not help. Correct `--expect`, or make the mutation or the test smaller. The message names what went red. In a [native control](#native-tests) a crash can be the expected red. `control-red=` on the verdict line lists the first test functions, and `control-red-msg=` holds the first 160 characters of the first message.
 
 ### Expected labels
 
@@ -418,7 +426,7 @@ A run of `test --control` also counts for a declared control when it repeats the
 
 The command prints the IDs it counted for, and every worktree of the repository shares the proof. Each control run is also written to `.fireforge/gate/controls.json` in the checkout. To run every control that is owed, use `npx fireforge gate --lane control:owed`. To run all of them, use `npx fireforge gate --lane 'control:*'`.
 
-For a control that a gate runs, a green lane of the same gate can stand in for step 2. [gate.md](gate.md#the-baseline-of-a-control) says when. `test --control` never uses a lane's result.
+For a control that a gate runs, a green lane can stand in for step 2. [gate.md](gate.md#the-baseline-of-a-control) says when. `test --control` never uses a lane's result.
 
 ### A clone instead of the engine
 
@@ -473,6 +481,7 @@ FIREFORGE-VERDICT: FAIL reason=crash note=died-in-test tests=7 unexpected=0 unfi
 - `--mach-arg --timeout=<seconds>` changes the 20 minutes. It is the only `--mach-arg` here.
 - `--repeat <n>` runs the filter `n` times, each time in a new process.
 - `--control` works with `--expect`, `--allow` and `--expect-green`, as [for test files](#negative-controls). With `--expect` it always runs the tests without the mutation first.
+- A mutation may make the process die, as when it removes the check that an assertion of the engine relies on. The test that was running then counts as red, and naming it with `--expect Suite.Name` makes the control `caught`. It is `wrong-red` when the process died in a test no label names, at the time limit, by a `SIGKILL` or `SIGTERM` from outside, or with exit code 0. Tests after the crash never ran, so a label for one of them stays unmet.
 - `--env`, `--results`, `--keep-log`, `--json`, `--workspace` and `--wait-lock` work as for test files. `--env` refuses the variables FireForge sets itself, such as `GTEST_FILTER`. The options that shape a browser, such as `--headed` and `--browsers`, are refused.
 
 ## What a run shares with the host
@@ -483,6 +492,12 @@ No other FireForge command uses the workspace while a run holds it. A few things
 - **The gate.** With `"yieldToGate": true` in `host.json`, `test` waits until a landing gate has ended. With `maxLoadFactor` it waits up to a minute for the load to fall ([configuration.md](configuration.md#host-configuration)).
 - **The display**, for `--headed`.
 - **Ports**, see below.
+
+### The checkout while a run waits
+
+In source mode the tests are chosen when you start the command, and the workspace gets your source after the wait. When a file that belongs in the workspace was edited in between, the run is refused with `checkout-moved` (exit 14) and names the files. This covers the source and its metadata, `components/`, `configs/`, `fireforge.json`, `furnace.json` and the diff of `--control`. Edits elsewhere, such as in documents, do not matter, and neither does an edit that was undone. To go on editing while a test waits, use another git worktree.
+
+### Leftovers and sleep
 
 **Leftovers.** After a run, FireForge ends the helpers that run started and counts them (`orphans-reaped=<n>`). What the harness of a killed run leaves behind, a browser or its servers, the next command that works in the workspace ends and names first, a `build` as well as a `test`. It never touches a process of anybody else.
 

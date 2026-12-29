@@ -5,18 +5,19 @@
  * workspace a source-mode check takes only when a step needs it.
  */
 import { writeFileSync } from 'node:fs';
-import { readdir, readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readdir, readFile, rm, utimes } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
+import { loadReader } from '../check/hostLoad.js';
 import { runProgram } from '../cli/program.js';
 import { program } from '../commands/index.js';
 import { DEFAULT_LICENSE } from '../config/schema/sections.js';
 import { engineLockPath } from '../engine/workspace.js';
 import { speedReader } from '../git/speed.js';
 import { ExitCode } from '../kernel/errors.js';
-import { exists } from '../kernel/fs.js';
+import { exists, tempTargetOf } from '../kernel/fs.js';
 import { acquireLock, readLockStatus } from '../kernel/lock.js';
 import { licenseHeader } from '../project/license.js';
 import { loadProject } from '../project/project.js';
@@ -24,27 +25,29 @@ import { type CliResult, runCli } from '../testing/cli.js';
 import { makeEngineProject, makeSourceProject, seedPristine } from '../testing/engine.js';
 import { makeFurnaceFixture } from '../testing/furnace.js';
 import { useGateHost, verdict } from '../testing/gate.js';
+import { lineDiff } from '../testing/git.js';
 import { writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 
-/** The load a timed-out step reads, on 4 CPUs: quiet unless a test raises it. */
-const hostState = vi.hoisted(() => ({ load: 1 }));
-
-vi.mock('../check/hostLoad.js', () => ({
-  sampleLoad: () => ({ load: hostState.load, cpus: 4 }),
-  busiestOutsider: () => Promise.resolve(undefined),
-}));
-
 const { dir, host, cli } = useGateHost();
-afterEach(() => {
-  hostState.load = 1;
-});
 
 const HEADER = `${licenseHeader(DEFAULT_LICENSE, 'js')}\n`;
 const PANEL = 'browser/base/content/panel.mjs';
 const BROWSER_JS = 'browser/base/content/browser.js';
 const TEST = 'browser/base/content/test/browser_panel.js';
 const NODE = process.execPath;
+
+/** A component that is deployed and not registered. */
+const widget = 'toolkit/content/widgets/moz-acme-x';
+const furnace = {
+  'furnace.json': JSON.stringify({
+    version: 1,
+    custom: {
+      'moz-acme-x': { description: '', targetPath: widget, register: false, localized: false },
+    },
+  }),
+  'components/custom/moz-acme-x/moz-acme-x.mjs': `${HEADER}customElements.define("moz-acme-x", class extends HTMLElement {});\n`,
+};
 
 interface Step {
   name: string;
@@ -302,6 +305,14 @@ describe('fireforge check in patch mode', () => {
       );
     }
     expect(await readdir(runs)).toHaveLength(2);
+    // The logs of a check that is still at work in another process stay, however old they are.
+    const live = join(runs, `20200101T000000-${process.ppid}-0a1b2c3d`);
+    await mkdir(live);
+    await utimes(live, 0, 0);
+    await cli(project, 'check', '--only', 'audit');
+    expect(await readdir(runs)).toHaveLength(3);
+    expect(await readdir(runs)).toContain(basename(live));
+    await rm(live, { recursive: true });
     // A check that passes makes no directory and drops none.
     expect((await cli(project, 'check', '--only', 'verify')).exitCode).toBe(ExitCode.SUCCESS);
     expect(await readdir(runs)).toHaveLength(2);
@@ -317,7 +328,7 @@ describe('fireforge check in patch mode', () => {
         ],
       },
     });
-    hostState.load = 9;
+    loadReader.sample = () => ({ load: 9, cpus: 4 });
     const starved = await cli(project, 'check', '--only', 'slow');
     expect(starved.exitCode).toBe(ExitCode.INCONCLUSIVE);
     expect(starved.stdout).toMatch(
@@ -331,7 +342,7 @@ describe('fireforge check in patch mode', () => {
     );
     expect(starved.stderr).toContain('"fireforge check --only slow"');
 
-    hostState.load = 1;
+    loadReader.sample = () => ({ load: 1, cpus: 4 });
     // A step that says itself that it could not judge ran into no timeout.
     const unsure = await cli(project, 'check', '--only', 'unsure');
     expect(unsure.exitCode).toBe(ExitCode.INCONCLUSIVE);
@@ -367,7 +378,6 @@ describe('fireforge check in patch mode', () => {
   });
 
   it('deploys the components only once nothing else reads the engine, and then runs every step', async () => {
-    const widget = 'toolkit/content/widgets/moz-acme-x';
     const project = await patchProject({
       check: {
         status: { allow: ['unmanaged'] },
@@ -380,13 +390,7 @@ describe('fireforge check in patch mode', () => {
       },
     });
     await writeTree(project.root, {
-      'furnace.json': JSON.stringify({
-        version: 1,
-        custom: {
-          'moz-acme-x': { description: '', targetPath: widget, register: false, localized: false },
-        },
-      }),
-      'components/custom/moz-acme-x/moz-acme-x.mjs': `${HEADER}customElements.define("moz-acme-x", class extends HTMLElement {});\n`,
+      ...furnace,
       [`engine/${TEST}`]:
         'add_task(async function opens() {\n  ok(true, "the panel opens");\n});\n',
       'controls/panel.diff': [
@@ -428,7 +432,6 @@ describe('fireforge check in patch mode', () => {
   });
 
   it('ends while another command waits to change the engine', async () => {
-    const widget = 'toolkit/content/widgets/moz-acme-x';
     const paused = join(dir(), 'paused');
     const go = join(dir(), 'go');
     // Its input is there once the components are: the run after that is the one of the shared lease.
@@ -448,15 +451,7 @@ describe('fireforge check in patch mode', () => {
         extraSteps: [{ name: 'late', command: [NODE, '-e', '0'], after: ['furnace-validate'] }],
       },
     });
-    await writeTree(project.root, {
-      'furnace.json': JSON.stringify({
-        version: 1,
-        custom: {
-          'moz-acme-x': { description: '', targetPath: widget, register: false, localized: false },
-        },
-      }),
-      'components/custom/moz-acme-x/moz-acme-x.mjs': `${HEADER}customElements.define("moz-acme-x", class extends HTMLElement {});\n`,
-    });
+    await writeTree(project.root, furnace);
     const lock = engineLockPath(await loadProject(project.root));
     const only = ['--only', 'furnace-validate', '--only', 'late'];
     const checked = cli(project, 'check', ...only, '--wait-lock', '5');
@@ -474,16 +469,6 @@ describe('fireforge check in patch mode', () => {
 });
 
 describe('the engine of a patch-mode check', () => {
-  const widget = 'toolkit/content/widgets/moz-acme-x';
-  const furnace = {
-    'furnace.json': JSON.stringify({
-      version: 1,
-      custom: {
-        'moz-acme-x': { description: '', targetPath: widget, register: false, localized: false },
-      },
-    }),
-    'components/custom/moz-acme-x/moz-acme-x.mjs': `${HEADER}customElements.define("moz-acme-x", class extends HTMLElement {});\n`,
-  };
   const deployed = (project: { root: string }): Promise<boolean> =>
     exists(join(project.root, 'engine', widget, 'moz-acme-x.mjs'));
 
@@ -501,7 +486,8 @@ describe('the engine of a patch-mode check', () => {
     const watch = setInterval(() => {
       void readdir(join(lock, 'waiters')).then(
         (names) => {
-          names.forEach((name) => places.add(name));
+          // A ticket is replaced through a temporary file beside it, which is no place.
+          for (const name of names) if (tempTargetOf(name) === undefined) places.add(name);
         },
         () => undefined
       );
@@ -671,25 +657,23 @@ describe('fireforge check in source mode', () => {
       assertions,
       ...extra,
     });
-    const diffOf = (path: string, from: string, to: string): string =>
-      [`--- a/${path}`, `+++ b/${path}`, '@@ -1 +1 @@', `-${from}`, `+${to}`, ''].join('\n');
     const project = await makeSourceProject(dir(), {
       files: {
         [`src/${PANEL}`]: 'export const panel = 1;\n',
         [`src/${test}`]:
           'add_task(async function panelOpens() {\n  ok(true, "the panel opens");\n});\n',
-        'controls/fits.diff': diffOf(
+        'controls/fits.diff': lineDiff(
           `src/${PANEL}`,
           'export const panel = 1;',
           'export const panel = 2;'
         ),
-        'controls/stale.diff': diffOf(
+        'controls/stale.diff': lineDiff(
           `src/${PANEL}`,
           'export const panel = 9;',
           'export const panel = 2;'
         ),
-        'controls/elsewhere.diff': diffOf('browser/base/content/gone.mjs', 'a', 'b'),
-        'controls/labels.diff': diffOf(
+        'controls/elsewhere.diff': lineDiff('browser/base/content/gone.mjs', 'a', 'b'),
+        'controls/labels.diff': lineDiff(
           `src/${PANEL}`,
           'export const panel = 1;',
           'export const panel = 3;'
@@ -726,17 +710,17 @@ describe('fireforge check in source mode', () => {
 
     // Fixed, the step passes; a project without controls skips it.
     await writeTree(project.root, {
-      'controls/stale.diff': diffOf(
+      'controls/stale.diff': lineDiff(
         `src/${PANEL}`,
         'export const panel = 1;',
         'export const panel = 4;'
       ),
-      'controls/elsewhere.diff': diffOf(
+      'controls/elsewhere.diff': lineDiff(
         `src/${PANEL}`,
         'export const panel = 1;',
         'export const panel = 5;'
       ),
-      'controls/missing.diff': diffOf(
+      'controls/missing.diff': lineDiff(
         `src/${PANEL}`,
         'export const panel = 1;',
         'export const panel = 6;'

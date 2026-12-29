@@ -1,13 +1,34 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
-import { escapeRegExp, lineSplitter, nearest, splitLines, tailLines, unquoteC } from './text.js';
+import {
+  escapeRegExp,
+  firstFew,
+  lineIndent,
+  lineSplitter,
+  lineStart,
+  nearest,
+  splitLines,
+  tailLines,
+  unquoteC,
+} from './text.js';
 
 describe('escapeRegExp', () => {
   it('escapes every metacharacter so the text matches itself literally', () => {
     const text = 'a.b*c+d?e^f$g{h}i(j)k|l[m]n\\o';
     expect(new RegExp(`^${escapeRegExp(text)}$`).test(text)).toBe(true);
     expect(new RegExp(`^${escapeRegExp('a.c')}$`).test('abc')).toBe(false);
+  });
+});
+
+describe('lineStart and lineIndent', () => {
+  it.each([
+    ['a\n  bc\n', 5, 2, '  '],
+    ['a\n\tb', 1, 0, ''],
+    ['\n  b', 0, 0, ''],
+  ])('%j at %d', (text, offset, start, indent) => {
+    expect(lineStart(text, offset)).toBe(start);
+    expect(lineIndent(text, offset)).toBe(indent);
   });
 });
 
@@ -20,6 +41,15 @@ describe('splitLines and tailLines', () => {
 
   it('keeps the last non-empty lines', () => {
     expect(tailLines('a\n\nb\nc\n  \n', 2)).toEqual(['b', 'c']);
+  });
+});
+
+describe('firstFew', () => {
+  it.each([
+    [['a', 'b'], 'a, b'],
+    [['a', 'b', 'c', 'd'], 'a, b and 2 more'],
+  ])('names the first two of %j', (items, said) => {
+    expect(firstFew(items, 2)).toBe(said);
   });
 });
 

@@ -96,6 +96,11 @@ export function encodePng(spec: PngSpec): Buffer {
   ]);
 }
 
+/** Red, green, blue and alpha. */
+export type Pixel = readonly [number, number, number, number];
+export const GREY: Pixel = [100, 100, 100, 255];
+export const RED: Pixel = [255, 0, 0, 255];
+
 /**
  * An RGBA picture painted pixel by pixel.
  *
@@ -107,7 +112,7 @@ export function encodePng(spec: PngSpec): Buffer {
 export function paintPng(
   width: number,
   height: number,
-  paint: (x: number, y: number) => readonly [number, number, number, number],
+  paint: (x: number, y: number) => Pixel,
   spec: Partial<PngSpec> = {}
 ): Buffer {
   const rows = new Uint8Array(width * height * 4);
@@ -116,3 +121,9 @@ export function paintPng(
   }
   return encodePng({ width, height, rows, ...spec });
 }
+
+/** A 20x10 grey picture with other colours at the places named `x,y`. */
+export const shot = (
+  spots: Readonly<Record<string, Pixel>> = {},
+  spec: Partial<PngSpec> = {}
+): Buffer => paintPng(20, 10, (x, y) => spots[`${x},${y}`] ?? GREY, spec);

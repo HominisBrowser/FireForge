@@ -178,20 +178,14 @@ describe('mozBuildTestManifests', () => {
       {
         path: 'browser/components/x/tests/browser-srd.toml',
         flavor: 'browser-chrome',
-        variable: 'BROWSER_CHROME_MANIFESTS',
-        value: 'tests/browser-srd.toml',
       },
       {
         path: 'browser/components/x/eval.toml',
         flavor: 'browser-chrome',
-        variable: 'BROWSER_CHROME_MANIFESTS',
-        value: 'eval.toml',
       },
       {
         path: 'browser/components/x/unit/xpcshell-remote.toml',
         flavor: 'xpcshell',
-        variable: 'XPCSHELL_TESTS_MANIFESTS',
-        value: 'unit/xpcshell-remote.toml',
       },
     ]);
   });
@@ -366,19 +360,19 @@ describe('mozBuildEntryChanges', () => {
       )
     ).toEqual(
       expect.arrayContaining([
-        { name: 'EXTRA_JS_MODULES', value: 'Other.sys.mjs', manifest: false },
-        { name: 'BROWSER_CHROME_MANIFESTS', value: 'content/test/browser.toml', manifest: true },
-        { name: 'BROWSER_CHROME_MANIFESTS', value: 'other/browser.toml', manifest: true },
+        { value: 'Other.sys.mjs', manifest: false },
+        { value: 'content/test/browser.toml', manifest: true },
+        { value: 'other/browser.toml', manifest: true },
       ])
     );
     expect(
       mozBuildEntryChanges(BASE, swap('["Mac.sys.mjs"]', '["Mac.sys.mjs", "M.sys.mjs"]'))
-    ).toEqual([{ name: 'EXTRA_JS_MODULES', value: 'M.sys.mjs', manifest: false }]);
+    ).toEqual([{ value: 'M.sys.mjs', manifest: false }]);
     expect(mozBuildEntryChanges(BASE, BASE)).toEqual([]);
   });
 
   it('names an entry moved into a block or between blocks', () => {
-    const moved = { name: 'EXTRA_JS_MODULES', value: 'Thing.sys.mjs', manifest: false };
+    const moved = { value: 'Thing.sys.mjs', manifest: false };
     expect(
       mozBuildEntryChanges(
         BASE,
@@ -388,7 +382,7 @@ describe('mozBuildEntryChanges', () => {
         )
       )
     ).toEqual([moved, moved]);
-    const between = { name: 'EXTRA_JS_MODULES', value: 'Win.sys.mjs', manifest: false };
+    const between = { value: 'Win.sys.mjs', manifest: false };
     expect(
       mozBuildEntryChanges(
         BASE,

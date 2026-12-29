@@ -19,7 +19,7 @@ import { join, relative } from 'node:path';
 import { setConfigValues } from '../config/edit.js';
 import type { FirefoxConfig } from '../config/schema/sections.js';
 import type { Pristine } from '../engine/pristine.js';
-import { listTree, type TreeEntry, writeBlobs } from '../git/objects.js';
+import { type TreeEntry, writeBlobs } from '../git/objects.js';
 import { gitDir, objectFormat } from '../git/repo.js';
 import { git } from '../git/run.js';
 import { status } from '../git/status.js';
@@ -38,10 +38,18 @@ import {
   type OverrideRecord,
   type RegularMode,
 } from './records.js';
-import { readSourceTree, recordFile, type SourceEntry, type SourceTree } from './tree.js';
+import {
+  pristineEntries,
+  readSourceTree,
+  recordFile,
+  regularMode,
+  type SourceEntry,
+  type SourceTree,
+} from './tree.js';
 
-/** The new pin's Firefox release, written to `firefox` in `fireforge.json`. */
-export type FirefoxPin = Pick<FirefoxConfig, 'version' | 'product' | 'sha256'>;
+/** The `firefox` section as `fireforge.json` holds it, where a default may be left out. */
+export type FirefoxDocument = Omit<FirefoxConfig, 'allowUnverifiedDownload'> &
+  Partial<Pick<FirefoxConfig, 'allowUnverifiedDownload'>>;
 
 /** Why a refreshed path conflicts. */
 export type RefreshConflict =
@@ -146,20 +154,20 @@ async function newUpstream(
   newPristine: Pristine
 ): Promise<Map<string, TreeEntry>> {
   const paths = tree.entries.map((entry) => entry.path);
-  const wanted = new Set(paths.flatMap((path) => [path, ...ancestorsOf(path)]));
-  const entries = new Map(
-    (
-      await listTree(newPristine.repo, newPristine.commit, { paths: [...wanted], recursive: false })
-    ).map((entry) => [entry.path, entry])
+  const entries = await pristineEntries(newPristine, paths);
+  const tombstones = new Set(
+    tree.entries.filter((entry) => entry.kind === 'delete').map((entry) => entry.path)
   );
   const blocked: string[] = [];
   for (const path of paths) {
     const entry = entries.get(path);
-    const fileAbove = ancestorsOf(path).find((ancestor) => entries.get(ancestor)?.type === 'blob');
+    const fileAbove = ancestorsOf(path).find(
+      (ancestor) => entries.get(ancestor)?.type === 'blob' && !tombstones.has(ancestor)
+    );
     if (fileAbove !== undefined) blocked.push(`${path}: upstream now has a file at ${fileAbove}`);
     else if (entry !== undefined && entry.type !== 'blob') {
       blocked.push(`${path}: upstream now has a directory here`);
-    } else if (entry !== undefined && entry.mode !== '100644' && entry.mode !== '100755') {
+    } else if (entry !== undefined && regularMode(entry) === undefined) {
       blocked.push(`${path}: upstream now has an entry of mode ${entry.mode} here`);
     }
   }
@@ -228,7 +236,13 @@ async function planEntry(
 ): Promise<Plan> {
   const { path } = entry;
   const { base, ours, theirs } = sides;
-  const retired: Plan = { path, result: { path, outcome: 'retired' }, file: null, record: null };
+  const retired: Plan = {
+    path,
+    result: { path, outcome: 'retired' },
+    // A tombstone has no file: what may be at its path is a directory of created files.
+    ...(ours === undefined ? {} : { file: null }),
+    record: null,
+  };
   if (entry.record === undefined || base === undefined) {
     if (upstream === undefined || theirs === undefined) {
       return { path, result: { path, outcome: 'kept' } };
@@ -315,7 +329,7 @@ async function applyPlans(
  * @param project - A source-mode project at the old pin with no uncommitted source changes
  * @param oldPristine - The pristine repository of the current pin
  * @param newPristine - The pristine repository of the new pin
- * @param firefox - The new pin's release
+ * @param firefox - The new pin's `firefox` section
  * @throws `refresh-pin-mismatch`, `refresh-dirty`, `refresh-blocked`,
  *   `source-invalid`
  */
@@ -323,7 +337,7 @@ export function refreshPin(
   project: SourceProject,
   oldPristine: Pristine,
   newPristine: Pristine,
-  firefox: FirefoxPin
+  firefox: FirefoxDocument
 ): Promise<RefreshResult> {
   // Under the source lock, so no other FireForge writer changes an owned file between the read and the merge.
   return changeSource(project, { label: 'the rebase' }, async (tx) => {

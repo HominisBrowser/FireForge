@@ -95,8 +95,6 @@ function readChunks(file: Buffer): Chunks | PngProblem {
 
 /**
  * Finds the chunks of a PNG that decide its pixels, inflating nothing.
- *
- * @param bytes - The file
  */
 export function readPng(bytes: Uint8Array): PngFile | PngProblem {
   const file = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -130,9 +128,6 @@ const sameBytes = (a: Uint8Array | undefined, b: Uint8Array | undefined): boolea
 /**
  * Whether two files encode their pixels with the same bytes, so that they
  * hold the same picture whatever else differs (a text chunk, a time stamp).
- *
- * @param a - One file
- * @param b - The other
  */
 export function sameEncoding(a: PngFile, b: PngFile): boolean {
   return (
@@ -283,11 +278,7 @@ function keyed(rows: Uint8Array, key: Uint8Array): Uint8Array {
   return data;
 }
 
-/**
- * The pixels of a file {@link readPng} read.
- *
- * @param file - The file's chunks
- */
+/** The pixels of a file {@link readPng} read. */
 export async function decodePng(file: PngFile): Promise<PngImage | PngProblem> {
   const { width, height, depth, colourType } = file;
   const samples = SAMPLES[colourType] ?? 1;

@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { dirtyPaths } from '../git/dirty.js';
 import { countAhead, isAncestor, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { ensureDir, exists, move, remove } from '../kernel/fs.js';
+import { ensureDir, exists, move } from '../kernel/fs.js';
 import { COMMAND_WAIT_MS, PROGRESS_EVERY_MS, withLock } from '../kernel/lock.js';
 import { info, warn } from '../kernel/log.js';
 import { startDetached } from '../kernel/process/detach.js';
@@ -29,7 +29,7 @@ import {
 import { isShuttingDown } from '../kernel/signals.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
-import { type OwedControl, owedControls } from './controls.js';
+import { owedControls } from './controls.js';
 import { acceptanceState, type NotOwed } from './gateAccept.js';
 import { type DeepStatus, deepStatus } from './gateDeep.js';
 import { declaredEntries, deepEntryIds } from './gateEntries.js';
@@ -37,6 +37,7 @@ import { type Head, headCommit } from './gateHead.js';
 import { type EntryState, entryStates, shortRun } from './gateLanes.js';
 import { markStanding, redsSince, standingPasses } from './gatePasses.js';
 import { headScenes } from './gateScenes.js';
+import type { OwedControl } from './proofs.js';
 import {
   type Acceptance,
   describeRunning,
@@ -45,6 +46,7 @@ import {
   type FeedbackEnd,
   forgetDetached,
   type GateEntry,
+  isRecorded,
   type NamedDetached,
   queuedRuns,
   readAcceptances,
@@ -189,12 +191,10 @@ export async function detachGate(
     },
     async () => {
       // Rotate an earlier run's detached.log only once no gate is running or starting in this checkout.
-      const active = await readRunningGates(project).catch(() => []);
-      const alive = await aliveDetached(project).catch(() => []);
+      const active = await readRunningGates(project);
+      const alive = await aliveDetached(project);
       if (active.length === 0 && alive.length === 0 && (await exists(output))) {
-        const previous = join(gateStateDir, DETACHED_PREV_OUTPUT);
-        await remove(previous).catch(() => undefined);
-        await move(output, previous).catch(() => undefined);
+        await move(output, join(gateStateDir, DETACHED_PREV_OUTPUT)).catch(() => undefined);
       }
       const started = await startDetached(program, args, { cwd, output });
       const start = (await processIdentity(started))?.start;
@@ -205,7 +205,7 @@ export async function detachGate(
   );
   const until = Date.now() + DETACHED_SETTLE_MS;
   for (;;) {
-    const running = await readRunningGates(project).catch(() => []);
+    const running = await readRunningGates(project);
     if (running.some((gate) => gate.pid === pid)) {
       await forgetDetached(project, pid);
       return { pid, output, state: 'running' };
@@ -243,24 +243,29 @@ async function startingGates(project: Project): Promise<StartingGate[]> {
  * Waits while a full gate of `commit` or a feedback run runs in this
  * checkout, a gate started detached here has yet to take the run slot, or a
  * gate waits in line for that slot, which then
- * runs or reports what the one before it recorded. It ends early once the
- * gate of `commit` has an entry that is red for its verdict: that commit does
- * not land, whatever the rest of the run says. It reads the run's lock,
+ * runs or reports what the one before it recorded. Unless `untilEnd` is set it
+ * ends early once the gate of `commit` has an entry that is red for its
+ * verdict: that commit does not land, whatever the rest of the run says. It
+ * reads the run's lock,
  * its line and its record; it holds nothing a gate waits for.
  *
  * @returns How long it waited, in milliseconds
  * @throws `lock-timeout` (exit code 15) when the run still runs after `waitMs`
  */
-async function waitForGate(project: Project, commit: string, waitMs: number): Promise<number> {
+async function waitForGate(
+  project: Project,
+  commit: string,
+  { waitMs, untilEnd }: { waitMs: number; untilEnd: boolean }
+): Promise<number> {
   const startedAt = Date.now();
   let lastProgress: number | undefined;
   for (;;) {
     // The line is read first: a gate leaves it only once it holds the slot, so none falls between the two reads.
-    const queued = await queuedRuns(project).catch(() => 0);
-    const detached = await startingGates(project).catch(() => []);
-    const gates = await readRunningGates(project).catch(() => []);
+    const queued = await queuedRuns(project);
+    const detached = await startingGates(project);
+    const gates = await readRunningGates(project);
     const running = gates.find((gate) => gate.kind === 'feedback' || gate.commit === commit);
-    const red = gates.some((gate) => gate.commit === commit && gate.reds.length > 0);
+    const red = !untilEnd && gates.some((gate) => gate.commit === commit && gate.reds.length > 0);
     const starting = detached.find(({ pid }) => !gates.some((gate) => gate.pid === pid));
     const waited = Date.now() - startedAt;
     const idle = running === undefined && queued === 0 && starting === undefined;
@@ -312,9 +317,7 @@ async function laneStates(
   refs: { verified: string | undefined; descends: boolean; deep: DeepStatus }
 ): Promise<EntryState[]> {
   const { verified, descends, deep } = refs;
-  const lanes = declaredEntries(project).filter(
-    (entry) => entry.id.startsWith('lane:') || entry.id.startsWith('stress:')
-  );
+  const lanes = declaredEntries(project).filter(isRecorded);
   if (lanes.length === 0) return [];
   const deepRef = deep.commit ?? undefined;
   const reds = await redsSince(head, lanes, { deep: false });
@@ -376,8 +379,6 @@ export interface StopGateOptions {
   pid?: number | undefined;
   /** Stop only feedback (`--lane`) runs of this checkout. */
   feedbackOnly?: boolean | undefined;
-  /** Milliseconds to wait after SIGTERM before SIGKILL (default {@link STOP_GRACE_MS}). */
-  graceMs?: number | undefined;
 }
 
 interface StopCandidate extends StoppedGate {
@@ -395,6 +396,7 @@ interface StopCandidate extends StoppedGate {
  *
  * @param project - The project
  * @param options - See {@link StopGateOptions}
+ * @throws `gate-lock-unreadable` when no gate to stop was found and a lock does not say who holds it
  * @throws `gate-not-running` when `--pid` does not match any running gate of this checkout
  * @throws `gate-stop-failed` when a process could not be verified or survived termination
  */
@@ -404,7 +406,11 @@ export async function stopGate(
 ): Promise<StopGateResult> {
   // Before the running ones: a gate leaves this record only once it holds its run slot.
   const detached = await readDetached(project);
-  const active = await readRunningGateIdentities(project);
+  let unreadable: FireForgeError | undefined;
+  const active = await readRunningGateIdentities(project, (error) => {
+    unreadable = error;
+    warn(error.message);
+  });
   const candidates: StopCandidate[] = active
     .filter((entry) => entry.pid !== process.pid)
     .map((entry) => ({
@@ -424,6 +430,7 @@ export async function stopGate(
       (options.feedbackOnly !== true || (entry.starts ?? entry.kind) === 'feedback') &&
       (options.pid === undefined || entry.pid === options.pid)
   );
+  if (filtered.length === 0 && unreadable !== undefined) throw unreadable;
   if (options.pid !== undefined && filtered.length === 0) {
     const wrongKind =
       options.feedbackOnly === true && candidates.some((entry) => entry.pid === options.pid);
@@ -471,7 +478,7 @@ export async function stopGate(
       },
     ])
   );
-  const result = await terminateNamed(identities, options.graceMs ?? STOP_GRACE_MS);
+  const result = await terminateNamed(identities);
   const survivorPids = new Set(result.survivors.map((id) => id.pid));
   const killed = new Set(result.killed.map((id) => id.pid));
   const stopped = result.signalled.flatMap(({ pid }): StoppedGate[] => {
@@ -499,19 +506,16 @@ export async function stopGate(
 }
 
 /** Terminates gates by identity, saying from time to time what is waited for. */
-async function terminateNamed(
-  gates: readonly ProcessIdentity[],
-  graceMs: number
-): Promise<IdentityTermination> {
+async function terminateNamed(gates: readonly ProcessIdentity[]): Promise<IdentityTermination> {
   const startedAt = Date.now();
   const progress = setInterval(() => {
     info(
       `Waiting for PID ${gates.map(({ pid }) => pid).join(', ')} to end: ` +
-        `${formatDuration(Date.now() - startedAt)} of up to ${formatDuration(graceMs)}, then it is killed.`
+        `${formatDuration(Date.now() - startedAt)} of up to ${formatDuration(STOP_GRACE_MS)}, then it is killed.`
     );
   }, STOP_PROGRESS_MS);
   try {
-    return await terminateByIdentity(gates, graceMs);
+    return await terminateByIdentity(gates, STOP_GRACE_MS);
   } finally {
     clearInterval(progress);
   }
@@ -533,21 +537,24 @@ export async function gateStatus(
   project: Project,
   options: {
     wait?: boolean | undefined;
+    /** With `wait`: a red entry does not end the wait. */
+    untilEnd?: boolean | undefined;
     waitMs?: number | undefined;
     env?: Readonly<Record<string, string | undefined>> | undefined;
   } = {}
 ): Promise<GateStatus> {
   const waitedMs =
     options.wait === true
-      ? await waitForGate(
-          project,
-          (await headCommit(project)).commit,
-          options.waitMs ?? COMMAND_WAIT_MS
-        )
+      ? await waitForGate(project, (await headCommit(project)).commit, {
+          waitMs: options.waitMs ?? COMMAND_WAIT_MS,
+          untilEnd: options.untilEnd === true,
+        })
       : undefined;
   // Read right after the wait and before anything slower, so that the report shows the gates it waited for as they were then.
   const starting = await startingGates(project).catch(() => []);
-  const running = await readRunningGates(project).catch(() => []);
+  const running = await readRunningGates(project, (error) => {
+    warn(`${error.message} ${error.hint ?? ''}`);
+  });
   const checkedOut = await headCommit(project);
   const { repository, commit: head, tree } = checkedOut;
   const verified = await resolveRevision(repository, VERIFIED_REF, 'commit');

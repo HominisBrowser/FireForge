@@ -33,15 +33,16 @@ import { matchesAnyGlob, matchesGlob } from '../kernel/glob.js';
 import { parseJson, stringifyJson } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { firstFew } from '../kernel/text.js';
 import { mapLimit } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
-import { isGlob, normalizeRequest } from '../test/plan.js';
+import { isGlob, MANIFEST_FILE, normalizeRequest } from '../test/plan.js';
 import { type Declared, declaredEntries, deepEntryIds } from './gateEntries.js';
 import type { Head } from './gateHead.js';
 import { engineFiles, type RedSince } from './gateLanes.js';
-import { isRecorded, KEPT_REDS, redsSince } from './gatePasses.js';
+import { KEPT_REDS, redsSince } from './gatePasses.js';
 import { rangeChange } from './gateRange.js';
-import { DEEP_REF } from './record.js';
+import { DEEP_REF, isRecorded } from './record.js';
 
 const STATE_REF = 'refs/fireforge/deep-state';
 const STATE_VERSION = 1;
@@ -124,15 +125,14 @@ function unreadableState(why: string, cause?: unknown): FireForgeError {
  * malformed, of another version or holds a time that is not a date is an
  * error.
  *
- * @param repository - The repository's directory
- * @throws `gate-deep-state-unreadable`
+ * @throws `gate-deep-state-unreadable`; what git throws when it cannot say what the ref holds
  */
 export async function readDeepState(repository: string): Promise<DeepState> {
   const blob = await resolveRevision(repository, STATE_REF);
   if (blob === undefined) return { version: STATE_VERSION };
+  const content = (await readBlobs(repository, [blob])).get(blob);
   let state: DeepState;
   try {
-    const content = (await readBlobs(repository, [blob])).get(blob);
     if (content === undefined) throw new Error(`the blob ${blob.slice(0, 12)} is missing`);
     state = deepStateSchema.parse(parseJson(content.toString('utf8'), { source: STATE_REF }), {
       source: STATE_REF,
@@ -162,7 +162,7 @@ function selectsTest(declared: string, path: string): boolean {
   }
   if (isGlob(request)) return matchesGlob(path, request);
   // A manifest selects the tests beside it.
-  const base = /\.(?:toml|ini)$/.test(request) ? posixPath.dirname(request) : request;
+  const base = MANIFEST_FILE.test(request) ? posixPath.dirname(request) : request;
   return base === '.' || path === base || path.startsWith(`${base}/`);
 }
 
@@ -180,7 +180,7 @@ async function changedEntry(
     (entry) => entry.deep && (entry.paths !== undefined || entry.tests !== undefined)
   );
   if (entries.length === 0) return undefined;
-  const engine = await engineFiles(project, head, changed);
+  const engine = [...(await engineFiles(project, head, changed)).values()];
   for (const { id, paths = [], tests = [] } of entries) {
     const path =
       changed.find((candidate) => matchesAnyGlob(candidate, paths, { basename: true })) ??
@@ -307,8 +307,6 @@ async function lastPass(head: Head, state: DeepState, now: number): Promise<Last
  * Where the deep run stands for a commit: the last deep pass, how far HEAD
  * is from it, and whether one is owed.
  *
- * @param project - The project
- * @param head - The commit
  * @throws What git throws when the refs cannot be read
  */
 export async function deepStatus(project: Project, head: Head): Promise<DeepStatus> {
@@ -353,12 +351,7 @@ async function countedReds(
 async function redSincePass(head: Head, state: DeepState, since = ''): Promise<string | undefined> {
   const [red] = await countedReds(head, state);
   if (red === undefined || red.at < since) return undefined;
-  const rest = red.entries.length - NAMED_REDS;
-  return (
-    `the last deep run, of ${red.commit.slice(0, 12)}, was red: ` +
-    red.entries.slice(0, NAMED_REDS).join(', ') +
-    (rest > 0 ? ` and ${rest} more` : '')
-  );
+  return `the last deep run, of ${red.commit.slice(0, 12)}, was red: ${firstFew(red.entries, NAMED_REDS)}`;
 }
 
 /**
@@ -412,19 +405,14 @@ export async function redDeepRun(head: Head, since?: string): Promise<string | u
 /** How often the state record is written again after another writer changed it. */
 const WRITE_ATTEMPTS = 5;
 
-/** The state record as it can be read; one that cannot is replaced by the next write. */
-const stateOrNone = (repository: string): Promise<DeepState> =>
-  readDeepState(repository).catch(() => ({ version: STATE_VERSION }));
-
-/** Writes the reds of the record anew, from the record as `read` gives it; false when other writers were faster each time. */
+/** Writes the reds of the record anew; false when other writers were faster each time. A record that cannot be read stays as it is. */
 async function changeReds(
   repository: string,
-  read: (repository: string) => Promise<DeepState>,
   change: (state: DeepState) => Promise<DeepRed[]>
 ): Promise<boolean> {
   for (let attempt = 1; attempt <= WRITE_ATTEMPTS; attempt += 1) {
     const expect = (await resolveRevision(repository, STATE_REF)) ?? null;
-    const state = await read(repository);
+    const state = await readDeepState(repository);
     const failed = (await change(state)).slice(-KEPT_REDS);
     if (expect === null && failed.length === 0) return true;
     const [blob] = await writeBlobs(repository, [Buffer.from(stringifyJson({ ...state, failed }))]);
@@ -470,8 +458,6 @@ async function unanswered(
  * Adds the red deep runs another machine recorded to those of this
  * repository, but for the ones its own last deep pass answers.
  *
- * @param repository - The repository's directory
- * @param incoming - The record of the other machine
  * @returns Whether they are recorded now
  * @throws `gate-deep-state-unreadable`, which replaces no record that is here
  */
@@ -479,7 +465,7 @@ export async function mergeDeepReds(
   repository: string,
   { failed: incoming = [] }: DeepState
 ): Promise<boolean> {
-  return changeReds(repository, readDeepState, async ({ passed, failed = [] }) => {
+  return changeReds(repository, async ({ passed, failed = [] }) => {
     const all = withoutRepeats(
       [...failed, ...incoming].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
     );
@@ -508,7 +494,7 @@ export async function recordDeepFailure(
     ...(unrecorded.length === 0 ? {} : { unrecorded: [...unrecorded] }),
   };
   try {
-    const recorded = await changeReds(repository, stateOrNone, ({ failed = [] }) =>
+    const recorded = await changeReds(repository, ({ failed = [] }) =>
       Promise.resolve(withoutRepeats([...failed, red]))
     );
     if (recorded) return;
@@ -524,14 +510,14 @@ export async function recordDeepFailure(
  * started, and keeps when. The deep ref and the record of the time move in
  * one ref transaction, so a pass that lost the race leaves the record of the
  * pass that won. A ref another gate moved meanwhile is left where that gate
- * put it. The record is replaced whatever it holds: a new pass is how an
- * unreadable one is repaired.
+ * put it. A record that is unreadable as it stands is replaced: a new pass is
+ * how one is repaired. A git call that failed says nothing about the record.
  *
  * @param head - The repository and the commit
  * @param before - What the deep ref held when the gate started
  * @param at - When the run that passed ended (ISO); now by default
  * @returns Whether the ref is at the commit now
- * @throws What git throws when the record or the refs cannot be written
+ * @throws What git throws when the record cannot be read or the refs cannot be written
  */
 export async function recordDeepPass(
   { repository, commit }: Pick<Head, 'repository' | 'commit'>,
@@ -540,7 +526,12 @@ export async function recordDeepPass(
 ): Promise<boolean> {
   for (let attempt = 1; attempt <= WRITE_ATTEMPTS; attempt += 1) {
     const kept = await resolveRevision(repository, STATE_REF);
-    const { failed = [] } = await stateOrNone(repository);
+    const { failed = [] } = await readDeepState(repository).catch((error: unknown): DeepState => {
+      if (!(error instanceof FireForgeError) || error.code !== 'gate-deep-state-unreadable') {
+        throw error;
+      }
+      return { version: STATE_VERSION };
+    });
     const passed = { commit, at };
     const state = {
       version: STATE_VERSION,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile, stat, utimes } from 'node:fs/promises';
+import { readFile, rm, stat, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -50,8 +50,10 @@ describe('renderMozconfig', () => {
 
   it('works without a common template and refuses without the platform one', async () => {
     const project = await makeEngineProject(dir());
-    await writeTree(project.root, { 'configs/common.mozconfig': '' });
-    expect(await renderMozconfig({ project })).toContain(`# ${PLATFORM}`);
+    await rm(join(project.root, 'configs/common.mozconfig'));
+    const rendered = await renderMozconfig({ project });
+    expect(rendered).toContain(`# ${PLATFORM}`);
+    expect(rendered).not.toContain('common.mozconfig');
     const bare = await makeEngineProject(dir(), {}, 'bare');
     await writeTree(bare.root, { [PLATFORM]: 'mk_add_options MOZ_OBJDIR=/elsewhere\n' });
     await expect(renderMozconfig({ project: bare })).rejects.toMatchObject({
@@ -59,7 +61,6 @@ describe('renderMozconfig', () => {
       exitCode: ExitCode.CONFIG_ERROR,
       message: expect.stringContaining('sets MOZ_OBJDIR') as string,
     });
-    const { rm } = await import('node:fs/promises');
     await rm(join(bare.root, PLATFORM));
     await expect(renderMozconfig({ project: bare })).rejects.toMatchObject({
       code: 'mozconfig-invalid',
@@ -101,6 +102,8 @@ describe('writeMozconfig', () => {
 describe('brandingDirectory', () => {
   it.each([
     ['ac_add_options --with-branding=browser/branding/a\n', 'browser/branding/a'],
+    ['ac_add_options --with-branding="browser/branding/a"\n', 'browser/branding/a'],
+    ["ac_add_options --with-branding='browser/branding/a' # ours\n", 'browser/branding/a'],
     ['--with-branding=a\nac_add_options --with-branding = b\n', 'b'],
     ['ac_add_options --with-branding=browser\\branding\\win\n', 'browser/branding/win'],
     ['# ac_add_options --with-branding=commented\n', undefined],

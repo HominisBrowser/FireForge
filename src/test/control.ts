@@ -24,12 +24,13 @@ import { exists, readBytesIfExists, resolveInside } from '../kernel/fs.js';
 import { temporaryTransaction } from '../kernel/journal.js';
 import { info, warn } from '../kernel/log.js';
 import { isShuttingDown } from '../kernel/signals.js';
+import { firstFew } from '../kernel/text.js';
 import type { InTurn } from '../kernel/turns.js';
 import {
-  labelOverlap,
   mutated as mutatedBytes,
   type MutationRoot,
   readTargets,
+  refuseLabels,
 } from './controlDiff.js';
 import {
   type Cloner,
@@ -39,18 +40,16 @@ import {
   planOverlay,
   withOverlay,
 } from './overlay.js';
-import { type PlannedDispatch, refusal, type TestPlan } from './plan.js';
+import { type PlannedDispatch, type TestPlan } from './plan.js';
 import { type AssertionFailure, clip } from './rawLog.js';
 import {
-  buildIdentity,
   describeInconclusive,
   type DispatchResult,
-  isRecordedGreen,
-  planKey,
   type RunOptions,
   runTests,
   type TestRunResult,
 } from './run.js';
+import { buildIdentity, isRecordedGreen, planKey } from './runDirectory.js';
 
 /**
  * How a control came out: `caught` (red at every expected assertion),
@@ -119,12 +118,12 @@ export interface ControlResult {
   plan?: TestPlan;
   /** Why it is not `caught`. */
   why?: string;
-  /** The unmutated run; absent when a green run of the same tests on the same engine stood in. */
+  /** The unmutated run; absent when a recorded green or one of a gate entry stood in. */
   baseline?: TestRunResult;
   /**
    * Where the green of the unmutated tests came from: `run` (the control, or
    * the run it is part of, ran them), `lane:<id>` or `stress:<id>` (that
-   * entry of the same gate passed them on this engine), or `recorded` (the
+   * entry of a gate of the commit passed them on this engine), or `recorded` (the
    * workspace recorded a green run of them on this engine and build).
    */
   baselineFrom?: string;
@@ -167,7 +166,7 @@ export interface ControlResult {
 interface Green {
   engine: string;
   from: string;
-  /** The green unmutated run {@link proveBaselines} made. */
+  /** The green unmutated run, when the session made it. */
   result?: TestRunResult;
 }
 
@@ -180,6 +179,8 @@ interface Green {
 export interface ControlSession {
   /** The engine holds the original bytes, but the build may still hold a mutation. */
   restoreOwed: boolean;
+  /** Whether a green run the workspace has on record is a baseline; without it only what this session ran or adopted. */
+  takesRecorded: boolean;
   /** Plan fingerprint to where its tests are green. */
   green: Map<string, Green>;
   /** Cached clean engine tree hash for this session, cleared before any engine mutation. */
@@ -202,10 +203,19 @@ export interface ControlSession {
   engineTurn?: InTurn;
 }
 
-/** An empty {@link ControlSession}. */
-export function controlSession(workspace?: Workspace): ControlSession {
+/**
+ * An empty {@link ControlSession}.
+ *
+ * @param workspace - The workspace, for a pool of application clones
+ * @param options - `takesRecorded`: see {@link ControlSession} (default true)
+ */
+export function controlSession(
+  workspace?: Workspace,
+  options: { takesRecorded?: boolean } = {}
+): ControlSession {
   return {
     restoreOwed: false,
+    takesRecorded: options.takesRecorded ?? true,
     green: new Map(),
     inFlightBaselines: new Map(),
     ...(workspace === undefined ? {} : { overlayPool: createOverlayPool(workspace) }),
@@ -286,9 +296,6 @@ function messagesOf({ message = '' }: AssertionFailure): string[] {
  * details: the exception's own message, with or without what follows it. The
  * red of a throw that did not happen is also named by the message the test
  * gave `Assert.throws` or `Assert.rejects`.
- *
- * @param entry - The red
- * @param label - The label
  */
 export function matchesLabel(entry: AssertionFailure, label: string): boolean {
   return (
@@ -488,11 +495,9 @@ export function unaccounted(
   }
   if (found.length === 0) return undefined;
   const wanted = expected.map((label) => JSON.stringify(label)).join(', ');
-  const shown = [...new Set(found)];
-  const rest = shown.length - 5;
   return (
     `expected ${wanted} to go red in a run that ends; besides its failing assertions the run had ` +
-    `${shown.slice(0, 5).join('; ')}${rest > 0 ? ` and ${rest} more` : ''}`
+    firstFew([...new Set(found)], 5, '; ')
   );
 }
 
@@ -548,17 +553,6 @@ export async function lacksRoom(workspace: Workspace): Promise<string | undefine
   );
 }
 
-/** The allowed labels of a request whose labels can be judged, before anything is mutated. */
-function validateControlRequest(request: ControlRequest): readonly string[] {
-  const allow = request.allow ?? [];
-  if (request.expect.length === 0) {
-    throw refusal('negative-control', 'A control names at least one expected assertion.');
-  }
-  const both = labelOverlap(request.expect, allow);
-  if (both !== undefined) throw refusal('negative-control', both);
-  return allow;
-}
-
 /** Whether a mutated run was ended at the reds its control expected. */
 const stoppedAtReds = (run: TestRunResult): boolean =>
   run.dispatches.some((dispatch) => dispatch.files.some((file) => file.stoppedAtReds === true));
@@ -588,10 +582,11 @@ export async function runControl(
   options: RunOptions = {},
   session?: ControlSession
 ): Promise<ControlResult> {
-  const allow = validateControlRequest(request);
+  refuseLabels(request);
+  const allow = request.allow ?? [];
   const mutation = [workspace, request.diff, request.roots ?? []] as const;
   let { targets, hash: diff } = await mutationTargets(...mutation);
-  const paths = targets.map((target) => target.path);
+  let paths = targets.map((target) => target.path);
   const full = await lacksRoom(workspace);
   if (full !== undefined) return { outcome: 'inconclusive', why: full, targets: paths, diff, plan };
   const found =
@@ -611,7 +606,10 @@ export async function runControl(
   const refused = baseline === undefined ? undefined : baselineRefusal(baseline, paths, engine);
   if (refused !== undefined) return { ...refused, diff, baselineFrom: unmutated.from, plan };
   // An edit made while the build waited is in the engine the tests were green on, so it stays in the mutated one.
-  if (engine !== found) ({ targets, hash: diff } = await mutationTargets(...mutation));
+  if (engine !== found) {
+    ({ targets, hash: diff } = await mutationTargets(...mutation));
+    paths = targets.map((target) => target.path);
+  }
   if (session !== undefined && session.green.get(key)?.engine !== engine) {
     session.green.set(key, { engine, from: unmutated.from });
   }
@@ -724,7 +722,10 @@ async function runOverlaid(
     if ((await buildStaleness(workspace, engine)).state !== 'fresh') {
       return { refused: 'the build does not match the engine' };
     }
-    if (session !== undefined) session.buildFreshFor = engine;
+    if (session !== undefined) {
+      session.buildFreshFor = engine;
+      session.buildIdentity = undefined;
+    }
   }
   const build = session?.buildIdentity ?? (await buildIdentity(workspace));
   if (session !== undefined) session.buildIdentity = build;
@@ -811,7 +812,12 @@ async function runMutated(
   try {
     // Whatever tree the caller knew, the engine holds another one under the mutation.
     mutated = await underMutation(workspace, targets, () =>
-      runTests(workspace, plan, { ...options, build: true, knownEngineTree: undefined })
+      runTests(workspace, plan, {
+        ...options,
+        build: true,
+        knownEngineTree: undefined,
+        unrecorded: true,
+      })
     );
   } finally {
     // A run that threw may have built the mutation before it did.
@@ -853,6 +859,9 @@ export async function runHeld(
   return runMutated(workspace, plan, targets, options);
 }
 
+const RECORDED_GREEN =
+  'These tests are recorded green on this engine state; the unmutated run is not repeated.';
+
 /**
  * How the unmutated run of a control's tests stands, and where its green
  * came from: an earlier proof, a gate entry that passed them, a recorded
@@ -870,9 +879,9 @@ async function unmutatedRun(
     const { from } = green;
     if (green.result !== undefined) return { result: green.result, from };
     info(
-      from === 'run'
-        ? 'These tests were green on this engine state earlier in this run; they are not repeated.'
-        : `These tests passed in ${from} of this gate on this engine state: that run is the baseline, and they are not run again without the mutation.`
+      from === 'recorded'
+        ? RECORDED_GREEN
+        : `These tests passed in ${from} on this engine state: that run is the baseline, and they are not run again without the mutation.`
     );
     return { result: undefined, from };
   }
@@ -884,10 +893,8 @@ async function unmutatedRun(
     from: string;
   }> => {
     // `engine` was captured by the caller, and nothing has run since.
-    if (await isRecordedGreen(workspace, plan, engine)) {
-      info(
-        'These tests are recorded green on this engine state; the unmutated run is not repeated.'
-      );
+    if (session?.takesRecorded !== false && (await isRecordedGreen(workspace, plan, engine))) {
+      info(RECORDED_GREEN);
       return { result: undefined, from: 'recorded' };
     }
     info('Running the tests without the mutation first: a control needs them green.');
@@ -1011,7 +1018,7 @@ export async function proveBaselines(
   for (const plan of plans) {
     const key = planKey(plan);
     if (session.green.get(key)?.engine === engine) continue;
-    if (await isRecordedGreen(workspace, plan, engine)) {
+    if (session.takesRecorded && (await isRecordedGreen(workspace, plan, engine))) {
       session.green.set(key, { engine, from: 'recorded' });
       continue;
     }
@@ -1064,7 +1071,7 @@ export interface NeutralSettings {
  * what `neutral` names, in the plan and in each of its chunks, and no mach
  * argument, shuffle, coverage, throttle or profile file.
  */
-const runsPlain = (plan: TestPlan, neutral: NeutralSettings = {}): boolean => {
+export const runsPlain = (plan: TestPlan, neutral: NeutralSettings = {}): boolean => {
   const envNeutral = (env: Readonly<Record<string, string>> | undefined): boolean =>
     Object.keys(env ?? {}).every((name) => neutral.env?.includes(name) === true);
   const uploadNeutral = (dir: string | undefined): boolean =>

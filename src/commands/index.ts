@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * Every top-level command, in the order the root help lists them. A command
- * lives in its own file here, declares itself with `defineCommand`, and calls
- * one feature function.
+ * Every top-level command, in the order the root help lists them. Each
+ * file here declares a group of commands with `defineCommand`.
  */
 import type { Command } from '../cli/command.js';
 import type { ProgramSpec } from '../cli/program.js';
@@ -60,6 +59,7 @@ export const commands: readonly Command[] = [
   token,
   // Components
   furnace,
+  // Diagnostics
   version,
 ];
 

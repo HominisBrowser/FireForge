@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readdir, readFile, rm } from 'node:fs/promises';
+import { readdir, readFile, readlink, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -8,7 +8,7 @@ import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { exportChanges, replaceDirectory } from './export.js';
+import { exportChanges } from './export.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -34,13 +34,35 @@ describe('export in source mode', () => {
     expect((await readdir(out)).sort()).toEqual([...written, 'notes.txt'].sort());
 
     await rm(join(out, 'notes.txt'));
-
     await writeTree(project.root, {
       'src/browser/base/content/panel.mjs': 'export const panel = 2;\n',
     });
-    await exportChanges(project, { out: join(dir(), 'second') });
-    await exportChanges(project, { out: join(dir(), 'second') });
-    expect((await readdir(dir())).filter((name) => name.includes('fireforge-tmp'))).toEqual([]);
+    const second = await exportChanges(project);
+    const patch = await readFile(join(out, second.patches[0]?.filename ?? ''), 'utf8');
+    expect(patch).toContain('+export const panel = 2;');
+    expect((await readdir(project.root)).filter((name) => name.includes('fireforge-tmp'))).toEqual(
+      []
+    );
+  });
+
+  it('refuses a file or a link at the target, and keeps it', async () => {
+    const project = await makeSourceProject(dir(), { files: { 'src/browser/new.js': 'A\n' } });
+    const queue = join(dir(), 'queue');
+    await exportChanges(project, { out: queue });
+    const before = await readdir(queue);
+    const file = join(dir(), 'notes.txt');
+    const link = join(dir(), 'link');
+    await writeTree(dir(), { 'notes.txt': 'keep me\n' });
+    await symlink(queue, link);
+    for (const out of [file, link]) {
+      await expect(exportChanges(project, { out })).rejects.toMatchObject({
+        code: 'export-target-not-generated',
+        exitCode: ExitCode.INVALID_ARGUMENT,
+      });
+    }
+    expect(await readFile(file, 'utf8')).toBe('keep me\n');
+    expect(await readlink(link)).toBe(queue);
+    expect(await readdir(queue)).toEqual(before);
   });
 });
 
@@ -63,21 +85,5 @@ describe('export over a queue that holds a file named like a patch to come', () 
       exitCode: ExitCode.INVALID_ARGUMENT,
     });
     expect(await readFile(join(out, coming[0] ?? ''), 'utf8')).toBe('mine\n');
-  });
-});
-
-describe('replaceDirectory', () => {
-  it('puts the staged directory in place and leaves nothing beside it', async () => {
-    await writeTree(dir(), { 'out/old.txt': 'old\n', 'staged/new.txt': 'new\n' });
-    await replaceDirectory(join(dir(), 'staged'), join(dir(), 'out'));
-    expect(await readdir(join(dir(), 'out'))).toEqual(['new.txt']);
-    expect((await readdir(dir())).sort()).toEqual(['out']);
-  });
-
-  it('keeps the previous directory when the new one cannot be moved in', async () => {
-    await writeTree(dir(), { 'out/old.txt': 'old\n' });
-    await expect(replaceDirectory(join(dir(), 'missing'), join(dir(), 'out'))).rejects.toThrow();
-    expect(await readdir(join(dir(), 'out'))).toEqual(['old.txt']);
-    expect((await readdir(dir())).sort()).toEqual(['out']);
   });
 });

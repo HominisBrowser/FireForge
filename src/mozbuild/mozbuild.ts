@@ -41,11 +41,10 @@ export interface MozBuildList {
   conditional: boolean;
   items: ListItem[];
   /**
-   * The first element that is not a plain quoted string (a variable, a call,
-   * a concatenation, a nested list); undefined when the whole list is
-   * understood.
+   * Whether an element is not a plain quoted string (a variable, a call, a
+   * concatenation, a nested list).
    */
-  unrecognised?: { line: number; text: string };
+  unrecognised: boolean;
 }
 
 /** A parsed moz.build. `lines` covers the whole file, so the parse is lossless. */
@@ -55,31 +54,6 @@ export interface MozBuildFile {
 }
 
 const LIST_START = /^(\s*)([A-Z_][A-Z_0-9]*)((?:\.[A-Za-z_]\w*|\[[^\]]+\])*)\s*(\+=|=)\s*\[/;
-const BLOCK_KEYWORD = /^\s*(?:if|elif|else|for|with|while|try|except|finally|def|class)\b/;
-
-/** A line without its trailing `#` comment; strings are not modelled, which moz.build headers do not need. */
-function code(line: string): string {
-  return line.replace(/#.*$/, '').trimEnd();
-}
-
-/**
- * The last line of a block header starting at `index`: the line where the
- * brackets opened on the header close and the text ends with `:`, so
- * `if (\n    a\n    and b\n):` is one header. Undefined when no such line
- * follows (the keyword starts no block).
- */
-function headerEnd(lines: readonly SourceLine[], index: number): number | undefined {
-  let depth = 0;
-  for (let at = index; at < lines.length; at++) {
-    const text = code(lines[at]?.text ?? '');
-    for (const char of text) {
-      if ('([{'.includes(char)) depth++;
-      else if (')]}'.includes(char)) depth--;
-    }
-    if (depth <= 0) return text.endsWith(':') ? at : undefined;
-  }
-  return undefined;
-}
 
 /**
  * Parses a moz.build. Never throws: statements it does not recognise are
@@ -110,14 +84,11 @@ export function parseMozBuild(text: string): MozBuildFile {
           indent: start[1] ?? '',
           conditional: indent > 0,
           items: scan.items,
-          ...(scan.unrecognised === undefined ? {} : { unrecognised: scan.unrecognised }),
+          unrecognised: scan.unrecognised,
         });
         index = scan.endLine;
       }
-      continue;
     }
-    const end = BLOCK_KEYWORD.test(line) ? headerEnd(lines, index) : undefined;
-    if (end !== undefined) index = end;
   }
   return { lines, lists };
 }
@@ -142,7 +113,6 @@ export function mozBuildReferences(manifestPath: string, text: string): Manifest
         kind: 'list-item',
         token: item.value,
         line: item.line,
-        text: (file.lines[item.line]?.text ?? '').trim(),
         matcher,
       });
     }
@@ -194,10 +164,6 @@ export interface ListedTestManifest {
   /** Engine-relative path of the manifest. */
   path: string;
   flavor: TestFlavor;
-  /** The list variable, such as `BROWSER_CHROME_MANIFESTS`. */
-  variable: string;
-  /** The item as written, relative to the moz.build. */
-  value: string;
 }
 
 /**
@@ -215,7 +181,7 @@ export function mozBuildTestManifests(manifestPath: string, text: string): Liste
     if (flavor === undefined) continue;
     for (const item of list.items) {
       const path = resolveManifestPath(manifestPath, item.value)?.exact;
-      if (path !== undefined) listed.push({ path, flavor, variable: list.name, value: item.value });
+      if (path !== undefined) listed.push({ path, flavor });
     }
   }
   return listed;
@@ -303,7 +269,7 @@ function withoutInstalledLists(
   const entries: string[] = [];
   for (const list of file.lists) {
     if (!INSTALLED_LISTS.has(list.name)) continue;
-    if (list.unrecognised !== undefined) return undefined;
+    if (list.unrecognised) return undefined;
     const tail = (file.lines[list.endLine]?.text ?? '').slice(list.endColumn + 1).trim();
     if (tail !== '' && !tail.startsWith('#')) return undefined;
     for (let line = list.startLine; line <= list.endLine; line++) dropped.add(line);
@@ -352,8 +318,6 @@ export function mozBuildChangesInstallsOnly(before: string, after: string): bool
 
 /** An entry of a list of test manifests or script modules that one version of a moz.build holds and the other does not. */
 export interface MozBuildEntryChange {
-  /** The list's variable without attribute or subscript, such as `BROWSER_CHROME_MANIFESTS`. */
-  name: string;
   /** The entry as written, relative to the moz.build. */
   value: string;
   /** Whether the variable lists test manifests. */
@@ -375,7 +339,7 @@ function installedChanges(
     const value = entry.slice(entry.indexOf(':') + 1);
     if (!INSTALLED_ENTRY.test(value)) return undefined;
     const name = /^[A-Z_][A-Z_0-9]*/.exec(entry)?.[0] ?? '';
-    changes.push({ name, value, manifest: Object.hasOwn(TEST_MANIFEST_VARIABLES, name) });
+    changes.push({ value, manifest: Object.hasOwn(TEST_MANIFEST_VARIABLES, name) });
   }
   return changes;
 }

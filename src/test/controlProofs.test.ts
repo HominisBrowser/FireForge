@@ -66,11 +66,15 @@ describe('shared control proofs', () => {
     expect(a?.map((entry) => entry.tree)).toEqual(['t7', 't6', 't5', 't4']);
   });
 
-  it('keeps proofs that differ only in their allowed labels apart', async () => {
+  it.each<[string, Partial<ControlProof>]>([
+    ['allowed labels', { allowed: ['B holds'] }],
+    ['commit, as after an amend of the message', { commit: 'c2' }],
+    ['lane', { lane: 'l2' }],
+  ])('keeps proofs that differ only in their %s apart', async (_name, extra) => {
     const root = dir();
     await initRepo(root);
-    const strict = proof('t1', '2026-01-01T00:00:00.000Z');
-    const lenient = proof('t1', '2026-01-02T00:00:00.000Z', { allowed: ['B holds'] });
+    const strict = proof('t1', '2026-01-01T00:00:00.000Z', { commit: 'c1' });
+    const lenient = proof('t1', '2026-01-02T00:00:00.000Z', { commit: 'c1', ...extra });
     await shareControlProofs(root, { a: [strict] });
     await shareControlProofs(root, { a: [lenient] });
     expect((await readControlProofs(root))['a']).toEqual([lenient, strict]);
@@ -80,7 +84,8 @@ describe('shared control proofs', () => {
     const root = dir();
     await initRepo(root);
     const first = proof('t1', '2026-01-01T00:00:00.000Z');
-    expect(await shareControlProofs(root, { constructor: [first] })).toBe(true);
+    const proofs = Object.fromEntries([['constructor', [first]]]);
+    expect(await shareControlProofs(root, proofs)).toBe(true);
     expect((await readControlProofs(root))['constructor']).toEqual([first]);
   });
 

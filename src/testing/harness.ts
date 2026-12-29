@@ -10,8 +10,11 @@ import { basename, dirname, join } from 'node:path';
 import { build } from '../engine/build.js';
 import { OBJDIR_NAME, type Workspace } from '../engine/workspace.js';
 import { hash } from '../kernel/hash.js';
+import { type ControlOutcome, type ControlResult } from '../test/control.js';
+import { planTests, type TestRequest } from '../test/plan.js';
+import { type RunOptions, runTests, type TestRunResult } from '../test/run.js';
 import { makeEngineProject, makeProjectEngine } from './engine.js';
-import type { MachScript } from './firefox.js';
+import { type MachScript, readMachLog } from './firefox.js';
 import { type FileTree, writeTree } from './temp.js';
 
 /** Paths of the tests in {@link makeTestWorkspace}. */
@@ -67,6 +70,21 @@ export async function makeTestWorkspace(
   await build(workspace);
   return workspace;
 }
+
+/** Plans what a request asks for and runs it in the workspace. */
+export async function runRequest(
+  ws: Workspace,
+  request: TestRequest,
+  options: RunOptions = {}
+): Promise<TestRunResult> {
+  return runTests(ws, await planTests(ws.engineDir, request), options);
+}
+
+/** The arguments of each call of a mach command the stand-in of a workspace received, oldest first. */
+export const calls = async (ws: Workspace, command: string): Promise<string[][]> =>
+  (await readMachLog(ws.engineDir))
+    .filter((call) => call.args[0] === command)
+    .map((call) => call.args);
 
 /**
  * Writes a diff that replaces the stand-in's script for `command` with
@@ -137,7 +155,11 @@ export async function scratchMutation(
   return readFile(path, 'utf8');
 }
 
-const record = (action: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+/** One line of a harness's structured log. */
+export const record = (
+  action: string,
+  extra: Record<string, unknown> = {}
+): Record<string, unknown> => ({
   action,
   ...extra,
 });
@@ -193,24 +215,49 @@ export function harnessScript(
   };
 }
 
+/** The structured log of a gtest process that ran `tests`, failing those in `failing`. */
+export const gtestScript = (
+  tests: readonly string[],
+  failing: readonly string[] = []
+): MachScript => ({
+  rawLog: [
+    record('suite_start', { source: 'gtest', name: 'gtest', tests: {} }),
+    ...tests.flatMap((test) =>
+      failing.includes(test)
+        ? [
+            record('test_start', { test }),
+            record('test_status', {
+              test,
+              subtest: '',
+              status: 'FAIL',
+              expected: 'PASS',
+              message: 'Value of: radius',
+              stack: 'gfx/tests/gtest/TestLayers.cpp:42',
+            }),
+            record('test_end', { test, status: 'FAIL', expected: 'PASS' }),
+          ]
+        : [record('test_start', { test }), record('test_end', { test, status: 'PASS' })]
+    ),
+    record('suite_end', { source: 'gtest' }),
+  ],
+  exit: failing.length > 0 ? 1 : 0,
+});
+
+/** What a run of one native test, `Layers.Clip`, logs. */
+export const nativeScript = (failing: boolean): MachScript =>
+  gtestScript(['Layers.Clip'], failing ? ['Layers.Clip'] : []);
+
 /**
  * What the browser harness prints and logs when `hung` stops answering: the
  * file is red twice, by its task and by its own end, the browser is closed in
- * order and the files behind it never start. The files before it pass, but
- * for those `reds` names.
+ * order and the files behind it never start. The files before it pass.
  *
  * @param files - Engine-relative test files, in run order
  * @param hung - The file that hangs
- * @param reds - Failing assertion by file
  */
-export function hungScript(
-  files: readonly string[],
-  hung: string,
-  reds: Readonly<Record<string, string>> = {}
-): MachScript {
+export function hungScript(files: readonly string[], hung: string): MachScript {
   const before = files.slice(0, files.indexOf(hung));
-  const { stdout = [], rawLog = [] } = harnessScript(before, reds);
-  const unexpected = before.filter((file) => reds[file] !== undefined).length + 2;
+  const { stdout = [], rawLog = [] } = harnessScript(before);
   const ended = { status: 'FAIL', expected: 'PASS', message: 'Test timed out' };
   return {
     stdout: [
@@ -219,7 +266,7 @@ export function hungScript(
       ` 0:47.50 TEST-UNEXPECTED-TIMEOUT | ${hung} | Test timed out`,
       ' 0:47.60 SUITE_END',
       `Ran ${files.length} checks (${files.length} subtests, 0 tests)`,
-      `Unexpected results: ${unexpected}`,
+      'Unexpected results: 2',
       'FAILED',
     ],
     exit: 1,
@@ -310,6 +357,7 @@ export async function layDirectHarness(engineDir: string, python: string): Promi
     '_tests/xpcshell/xpcshell.toml': '',
     'dist/bin/components/httpd.sys.mjs': '',
     'dist/bin/elsewhere': 'not in the bundle',
+    'dist/bin/helper.app/Contents/Info.plist': place,
     'dist/xpi-stage/mochijar/api.js': '',
     'dist/xpi-stage/webcompat/api.js': '',
     [`${contents}/Info.plist`]: place,
@@ -334,3 +382,23 @@ export async function layDirectHarness(engineDir: string, python: string): Promi
   await symlink(join(objDir, contents, 'MacOS/xpcshell'), join(objDir, 'dist/bin/xpcshell'));
   return join(environments, 'common');
 }
+
+/** The mutated run of a control under the plan the gate makes of it. */
+export const plainRun = (): NonNullable<ControlResult['mutated']> =>
+  ({ plan: { headed: false, repeat: 1, tests: [], dispatches: [] } }) as unknown as NonNullable<
+    ControlResult['mutated']
+  >;
+
+/** What a run of a control gives, for a test of what is recorded and concluded from it. */
+export const controlResult = (
+  outcome: ControlOutcome,
+  extra: Partial<ControlResult> = {}
+): ControlResult => ({
+  outcome,
+  targets: ['x'],
+  engine: 'engine-tree',
+  red: [],
+  unexpected: [],
+  mutated: plainRun(),
+  ...extra,
+});

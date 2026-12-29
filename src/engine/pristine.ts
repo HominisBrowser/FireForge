@@ -12,8 +12,9 @@
  */
 import { join } from 'node:path';
 
+import type { FirefoxConfig } from '../config/schema/sections.js';
 import { captureWorktree } from '../git/capture.js';
-import { commitTree, listTree, readBlobs, type TreeEntry } from '../git/objects.js';
+import { commitTree, listTree } from '../git/objects.js';
 import { listRefs, RECOVERY_REF_PREFIX, saveRecoverySnapshot, updateRef } from '../git/refs.js';
 import {
   cloneRepository,
@@ -33,6 +34,7 @@ import {
   move,
   remove,
   removeAbandoned,
+  replaceDirectory,
   tempPathFor,
   walkFiles,
 } from '../kernel/fs.js';
@@ -41,7 +43,7 @@ import { tryAcquireLock, withLock } from '../kernel/lock.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { HostPaths, PatchProject } from '../project/project.js';
 import { ArchiveEvidence, type DownloadOptions, ensureArchive, extractArchive } from './archive.js';
-import { type FirefoxPin, pinKey } from './pin.js';
+import { pinKey } from './pin.js';
 import { OBJDIR_NAME, withEngineLock } from './workspace.js';
 
 /** A pin's pristine repository and the commit holding the Firefox source. */
@@ -96,7 +98,7 @@ function recordedDigest(record: PinRecord): string | undefined {
 }
 
 /** Why a record does not meet the pin's verification requirements, or undefined when it does. */
-function unmet(record: PinRecord, pin: FirefoxPin): string | undefined {
+function unmet(record: PinRecord, pin: FirefoxConfig): string | undefined {
   if (pin.sha256 !== undefined) {
     const sha256 = recordedDigest(record);
     if (sha256 === pin.sha256) return undefined;
@@ -114,7 +116,7 @@ type Lookup =
   | { kind: 'found'; pristine: Pristine }
   | { kind: 'unmet'; pristine: Pristine; reason: string; sha256: string | undefined };
 
-async function lookup(host: Pick<HostPaths, 'pristine'>, pin: FirefoxPin): Promise<Lookup> {
+async function lookup(host: Pick<HostPaths, 'pristine'>, pin: FirefoxConfig): Promise<Lookup> {
   const repo = join(host.pristine, pinKey(pin));
   const record = await readJsonIfExists(join(repo, PIN_FILE), PinRecord, {
     code: 'pristine-invalid',
@@ -136,15 +138,13 @@ async function lookup(host: Pick<HostPaths, 'pristine'>, pin: FirefoxPin): Promi
  * unless `firefox.allowUnverifiedDownload` is set. Reads nothing from the
  * network.
  *
- * @param host - The host locations
- * @param pin - The pin
  * @throws `pristine-invalid` (exit code 2) when the repository's record is
  *   malformed; `pristine-unsatisfied` (exit code 3) when the repository does
  *   not meet the pin, which `fireforge download` settles
  */
 export async function findPristine(
   host: Pick<HostPaths, 'pristine'>,
-  pin: FirefoxPin
+  pin: FirefoxConfig
 ): Promise<Pristine | undefined> {
   const found = await lookup(host, pin);
   if (found.kind === 'unmet') {
@@ -160,31 +160,47 @@ export async function findPristine(
   return found.kind === 'found' ? found.pristine : undefined;
 }
 
+/**
+ * {@link findPristine}, for a caller that cannot go on without it.
+ *
+ * @param host - The host's pristine directory
+ * @param pin - The Firefox the project pins
+ * @param expectCommit - The commit the project pins, if it pins one
+ * @throws also `pristine-missing` (exit code 3) when this host never
+ *   downloaded the pin, and `pristine-commit-mismatch` (exit code 2)
+ */
+export async function requirePristine(
+  host: Pick<HostPaths, 'pristine'>,
+  pin: FirefoxConfig,
+  expectCommit?: string
+): Promise<Pristine> {
+  const pristine = await findPristine(host, pin);
+  if (pristine === undefined) {
+    throw new FireForgeError(
+      'pristine-missing',
+      `This host has no pristine source for ${pinKey(pin)}.`,
+      { exitCode: ExitCode.DOWNLOAD_ERROR, hint: 'Run "fireforge download".' }
+    );
+  }
+  return requireCommit(pristine, pin, expectCommit);
+}
+
 /** A pristine repository of the host, by the name of its directory. */
 export interface StoredPristine {
   /** The directory's name: the key of the pin it was imported for. */
   name: string;
-  repo: string;
   /** The commit it holds; undefined when its record does not read. */
   commit?: string;
 }
 
-/**
- * The pristine repositories this host holds.
- *
- * @param host - The host locations
- */
+/** The pristine repositories this host holds. */
 export async function listPristine(host: Pick<HostPaths, 'pristine'>): Promise<StoredPristine[]> {
   const stored: StoredPristine[] = [];
   for (const entry of await listDir(host.pristine)) {
     if (entry.kind !== 'directory' || entry.name.startsWith('.')) continue;
-    const repo = join(host.pristine, entry.name);
-    const record = await readJsonIfExists(join(repo, PIN_FILE), PinRecord).catch(() => undefined);
-    stored.push({
-      name: entry.name,
-      repo,
-      ...(record === undefined ? {} : { commit: record.commit }),
-    });
+    const path = join(host.pristine, entry.name, PIN_FILE);
+    const record = await readJsonIfExists(path, PinRecord).catch(() => undefined);
+    stored.push({ name: entry.name, ...(record === undefined ? {} : { commit: record.commit }) });
   }
   return stored;
 }
@@ -263,10 +279,16 @@ export interface PristineOptions extends DownloadOptions {
   expectCommit?: string | undefined;
 }
 
-function commitMismatch(pin: FirefoxPin, expected: string, actual: string): FireForgeError {
-  return new FireForgeError(
+/** Refuses a pristine repository at another commit than the project pins. */
+function requireCommit(
+  pristine: Pristine,
+  pin: FirefoxConfig,
+  expected: string | undefined
+): Pristine {
+  if (expected === undefined || expected === pristine.commit) return pristine;
+  throw new FireForgeError(
     'pristine-commit-mismatch',
-    `The source archive of ${pinKey(pin)} imports as commit ${actual}, not the pinned ${expected}`,
+    `The source archive of ${pinKey(pin)} imports as commit ${pristine.commit}, not the pinned ${expected}`,
     {
       exitCode: ExitCode.CONFIG_ERROR,
       hint: 'The pin and the archive disagree: check firefox.version, firefox.candidate and source.pristineCommit.',
@@ -280,23 +302,16 @@ function commitMismatch(pin: FirefoxPin, expected: string, actual: string): Fire
  * extracted and committed as one reproducible commit. Two commands asking
  * for the same pin import it once.
  *
- * @param host - The host locations
- * @param pin - The pin
- * @param options - See {@link PristineOptions}
  * @throws The download and extraction errors of `archive.ts` (exit code 3),
  *   `pristine-commit-mismatch` (exit code 2)
  */
 export async function ensurePristine(
   host: HostPaths,
-  pin: FirefoxPin,
+  pin: FirefoxConfig,
   options: PristineOptions = {}
 ): Promise<Pristine> {
-  const check = (pristine: Pristine): Pristine => {
-    if (options.expectCommit !== undefined && options.expectCommit !== pristine.commit) {
-      throw commitMismatch(pin, options.expectCommit, pristine.commit);
-    }
-    return pristine;
-  };
+  const check = (pristine: Pristine): Pristine =>
+    requireCommit(pristine, pin, options.expectCommit);
   const present = await lookup(host, pin);
   if (present.kind === 'found') return check(present.pristine);
 
@@ -404,19 +419,13 @@ export interface EngineInstall {
  *
  * @param project - The project
  * @param pristine - The pristine repository of its pin
- * @param options - `force`; `waitMs` for the engine lock; `beforeReplace`,
- *   run under that lock once an existing engine is about to be replaced, which
- *   leaves the engine alone by throwing
+ * @param options - `force`; `waitMs` for the engine lock
  * @throws `engine-exists` when there is an engine and `force` is not set
  */
 export async function installProjectEngine(
   project: PatchProject,
   pristine: Pristine,
-  options: {
-    force?: boolean;
-    waitMs?: number | undefined;
-    beforeReplace?: (() => Promise<void>) | undefined;
-  } = {}
+  options: { force?: boolean; waitMs?: number | undefined } = {}
 ): Promise<EngineInstall> {
   const engineDir = project.paths.engine;
   return withEngineLock(project, { command: 'download', waitMs: options.waitMs }, async () => {
@@ -430,12 +439,10 @@ export async function installProjectEngine(
         hint: 'Pass --force to replace it. Its uncommitted changes are kept as a recovery snapshot; its build is not.',
       });
     }
-    await options.beforeReplace?.();
     const snapshot = (await isRepository(engineDir))
       ? await saveRecoverySnapshot(engineDir, 'download')
       : undefined;
     const replacement = tempPathFor(engineDir);
-    const retired = tempPathFor(engineDir);
     try {
       await checkoutPristine(pristine, replacement);
       if (await isRepository(engineDir)) {
@@ -444,57 +451,14 @@ export async function installProjectEngine(
           await updateRef(replacement, ref, oid);
         }
       }
-      await move(engineDir, retired);
-      try {
-        await move(replacement, engineDir);
-      } catch (error: unknown) {
-        await move(retired, engineDir);
-        throw error;
-      }
+      await replaceDirectory(replacement, engineDir);
     } finally {
       await remove(replacement);
     }
-    await remove(retired);
     return {
       engineDir,
       replaced: true,
       ...(snapshot === undefined ? {} : { recovery: snapshot.ref }),
     };
   });
-}
-
-/**
- * Reads files of the pristine commit.
- *
- * @param pristine - The pristine repository
- * @param paths - Engine-relative paths
- * @returns Content by path; a path the commit lacks is absent
- */
-export async function readPristineFiles(
-  pristine: Pristine,
-  paths: readonly string[]
-): Promise<Map<string, Buffer>> {
-  const blobs = await readBlobs(
-    pristine.repo,
-    paths.map((path) => `${pristine.commit}:${path}`)
-  );
-  const files = new Map<string, Buffer>();
-  for (const path of paths) {
-    const content = blobs.get(`${pristine.commit}:${path}`);
-    if (content !== undefined) files.set(path, content);
-  }
-  return files;
-}
-
-/**
- * Lists the files of the pristine commit, with their modes and blob ids.
- *
- * @param pristine - The pristine repository
- * @param paths - Limit the listing to these files or directories
- */
-export function listPristineTree(
-  pristine: Pristine,
-  paths?: readonly string[]
-): Promise<TreeEntry[]> {
-  return listTree(pristine.repo, pristine.commit, paths === undefined ? {} : { paths });
 }

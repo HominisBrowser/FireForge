@@ -160,7 +160,9 @@ const laneKeys = {
   exclude: tests.describe('Tests left out of files').optional(),
   dispatch: s
     .enum(['shards', 'one-browser', 'standalone'])
-    .describe('A browser per file, one browser for all, or a restart between files')
+    .describe(
+      'A browser per file, one browser for all, or a browser per file in the harness mode of standalone tests'
+    )
     .default('shards'),
   headed: s.boolean().describe('Runs with a visible window, holding the display').default(false),
   quiet: s
@@ -231,15 +233,15 @@ const sceneName = s.string({
 });
 
 /** What a `renames` map cannot say: a scene renamed to itself, two scenes to one name, or a chain. */
-function renamesProblem(renames: Readonly<Record<string, string>> | undefined): string | undefined {
-  const entries = Object.entries(renames ?? {});
+function renamesProblem(renames: Readonly<Record<string, string>>): string | undefined {
+  const entries = Object.entries(renames);
   const targets = new Set<string>();
   for (const [from, to] of entries) {
     if (from === to) return `renames ${from} to itself`;
     if (targets.has(to)) return `renames two scenes to ${to}`;
     targets.add(to);
   }
-  const chained = entries.find(([, to]) => renames !== undefined && Object.hasOwn(renames, to));
+  const chained = entries.find(([, to]) => Object.hasOwn(renames, to));
   return chained === undefined
     ? undefined
     : `renames ${chained[0]} to ${chained[1]}, which it renames again: name the final scene`;
@@ -314,13 +316,13 @@ const scenesSchema = s.object({
   recheckChanged: s
     .boolean()
     .describe(
-      'When true and a passing lane has only changed scenes (no added, removed or resized), re-run the capture once to clear transient paint flakes'
+      'When a passing lane has only changed scenes (none added, removed or resized), run the test files that wrote them once more; one that then matches the baseline is not changed'
     )
     .default(false),
   recheckChangedMax: s
     .int({ min: 0 })
     .describe(
-      'Most changed scenes recheckChanged will re-run the capture for (0 means no limit, default 15); above this, skip the re-run and report the first pass'
+      'Most changed scenes recheckChanged takes again (0 means no limit, default 15); with more of them nothing runs again'
     )
     .optional(),
 });
@@ -344,7 +346,6 @@ function neutralProblem(lane: {
 function splitProblem(lane: {
   browsers?: number | undefined;
   headed: boolean;
-  quiet: boolean;
   scenes?: { dir: string } | undefined;
 }): string | undefined {
   if ((lane.browsers ?? 1) < 2) return undefined;
@@ -403,11 +404,10 @@ const controlObject = s.object({
     .describe('googletest filter that must catch it (alternative to test)')
     .optional(),
   assertions: s
-    .array(text)
+    .array(text, { min: 1 })
     .describe(
       'Labels of the reds it must produce, every one; further reds are reported and not held against it'
-    )
-    .optional(),
+    ),
   allowed: s
     .array(text)
     .describe(
@@ -426,18 +426,16 @@ const controlObject = s.object({
 });
 
 export const controlSchema = controlObject
-  .refine(({ test, gtest, headed, lane, assertions }) => {
+  .refine(({ test, gtest, headed, lane }) => {
     if ((test === undefined) === (gtest === undefined)) {
       return 'must set either test or gtest, not both';
     }
-    if (gtest !== undefined && (headed || lane !== undefined)) {
-      return 'a gtest control cannot set headed or lane';
-    }
-    return (assertions ?? []).length === 0 ? 'must name at least one assertion' : undefined;
+    return gtest !== undefined && (headed || lane !== undefined)
+      ? 'a gtest control cannot set headed or lane'
+      : undefined;
   })
   .refine(({ assertions, allowed }) => {
-    const labels = assertions ?? [];
-    const both = (allowed ?? []).find((label) => labels.includes(label));
+    const both = (allowed ?? []).find((label) => assertions.includes(label));
     return both === undefined
       ? undefined
       : `names ${JSON.stringify(both)} in both assertions and allowed; a label is either required or allowed`;
@@ -543,7 +541,7 @@ const gateObject = s.object({
   controlBaseline: s
     .enum(['invocation', 'file', 'run'])
     .describe(
-      'Which pass of a lane of the same gate stands as the unmutated run of a control: "invocation" (an invocation of exactly its test files), "file" (its test files passed in a lane invocation, in lane order), "run" (none: the control runs its tests itself)'
+      'Which pass of a lane of the commit stands as the unmutated run of a control: "invocation" (an invocation of exactly its test files), "file" (its test files passed in a lane invocation, in lane order), "run" (none: the control runs its tests itself)'
     )
     .default('invocation'),
   controlOverlay: s

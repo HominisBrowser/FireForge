@@ -12,13 +12,7 @@
 import { GIB } from '../kernel/disk.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { listDir, supportsClone } from '../kernel/fs.js';
-import {
-  COMMAND_WAIT_MS,
-  type HeldLock,
-  PROGRESS_EVERY_MS,
-  PROGRESS_FIRST_MS,
-  tryAcquireLock,
-} from '../kernel/lock.js';
+import { COMMAND_WAIT_MS, type HeldLock, progressDue, tryAcquireLock } from '../kernel/lock.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { arrivedBefore, type HeldTicket } from '../kernel/tickets.js';
 import { formatDuration, sleep } from '../kernel/time.js';
@@ -82,6 +76,8 @@ export interface LeaseOptions extends WorkspaceWait {
    * `prepare` makes holds its lease throughout.
    */
   giveBack?: boolean | undefined;
+  /** False for a command that only reads the workspace for another one: whose it is stays as it was (default true). */
+  claim?: boolean | undefined;
   /** Called once before the first sleep when no workspace is immediately free. */
   onWait?: (() => void) | undefined;
   /** When aborted, the wait ends cleanly without taking or preparing a workspace. */
@@ -202,22 +198,23 @@ async function candidates(project: Project, options: LeaseOptions): Promise<Pool
     }
     return [workspace];
   }
-  let unreadable: UnreadableWorkspace[] = [];
   const usable = async (): Promise<PoolWorkspace[]> => {
-    const pool = await readPool(project.host);
-    ({ unreadable } = pool);
-    return preference(
-      pool.workspaces.filter((workspace) => workspace.pin === key && allows(options, workspace)),
+    const { workspaces, unreadable } = await readPool(project.host);
+    warnUnreadable(unreadable);
+    const found = preference(
+      workspaces.filter((workspace) => workspace.pin === key && allows(options, workspace)),
       project.checkout.key,
       needs
     );
+    // A workspace this FireForge cannot read may be the very one the command
+    // would use; making another beside it is not this command's to decide.
+    if (found.length === 0 && options.built !== true && unreadable.length > 0) {
+      throw unreadableError(unreadable);
+    }
+    return found;
   };
   const found = await usable();
-  warnUnreadable(unreadable);
   if (found.length > 0 || options.built === true) return found;
-  // A workspace this FireForge cannot read may be the very one the command
-  // would use; making another beside it is not this command's to decide.
-  if (unreadable.length > 0) throw unreadableError(unreadable);
   // The first workspace of a pin is always wanted; further ones cost tens of
   // gigabytes each once built, so those are the operator's decision. Two
   // commands that both find none agree under the pool lock on who creates it.
@@ -391,7 +388,7 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
   const key = pinKey(project.config.firefox);
   const taking: Taking = { project, options, needs: options.needs ?? 'build', staticTried: false };
   const startedAt = Date.now();
-  let lastProgress = startedAt;
+  const dueProgress = progressDue(startedAt);
   let pollMs = 50;
   let ticket: HeldTicket | undefined;
   if (taking.needs === 'build' && options.name === undefined && options.built !== true) {
@@ -442,7 +439,11 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
         }
         return { taken, waiters };
       });
-      if (turn.taken !== undefined) return await preferStatic(taking, turn.taken);
+      if (turn.taken !== undefined) {
+        // Left before a static clone is made, which takes minutes others would stand behind the ticket.
+        await ticket?.leave();
+        return await preferStatic(taking, turn.taken);
+      }
       if (isAborted(options.signal)) throw stoppedWait();
       const { waiters } = turn;
       const own = ticket?.name;
@@ -473,11 +474,7 @@ async function takeLease(project: Project, options: LeaseOptions): Promise<Taken
         options.onWait?.();
         if (isAborted(options.signal)) throw stoppedWait();
       }
-      if (
-        Date.now() - lastProgress >=
-        (lastProgress === startedAt ? PROGRESS_FIRST_MS : PROGRESS_EVERY_MS)
-      ) {
-        lastProgress = Date.now();
+      if (dueProgress()) {
         info(
           `Waiting for a free workspace (${held})${position}: ${formatDuration(waited)} of up to ${formatDuration(waitMs)}.`
         );
@@ -546,14 +543,14 @@ export async function leaseWorkspace<T>(
                 : await tryLease(taking, name);
               if (taken === undefined) return false;
               held.lock = taken.lock;
-              await claim(project, at);
+              if (options.claim !== false) await claim(project, at);
               await options.prepare?.(workspace);
               return true;
             },
           }
         : undefined;
     if (isAborted(options.signal)) throw stoppedWait();
-    await claim(project, at);
+    if (options.claim !== false) await claim(project, at);
     const workspace = workspaceAt(project, {
       name,
       kind: 'pool',

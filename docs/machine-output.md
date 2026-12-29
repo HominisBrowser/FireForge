@@ -237,7 +237,8 @@ Keys of a [negative control](testing.md#negative-controls), and of a run [green 
 | `log`               | The file with the whole output                                                                                       |
 | `tree`              | The git tree of the engine that was tested                                                                           |
 | `tests`             | The planned files: `{ path, suite }`                                                                                 |
-| `leftOut?`          | Requested files a headless run left out, since they need a window                                                    |
+| `leftOut?`          | Requested files the run left out, since they need a window or are for another build or system                        |
+| `elsewhere?`        | Those of `leftOut` that are for another build or system                                                              |
 | `dispatches`        | One [record per start of the harness](#a-start-of-the-harness)                                                       |
 | `files`             | One [record per test file](#a-test-file), for each start of the harness                                              |
 | `summary`           | Counts: `files`, `passed`, `skipped`, `skippedTasks`, `failed`, `unfinished`, `neverStarted`, and `reaped` processes |
@@ -644,7 +645,7 @@ The document is `{ file, passesImported, redsImported, controlsImported, accepta
 | `pending` | What is unaccounted for: `{ code, subject?, message, hint? }` |
 | `clean`   | Whether `pending` is empty                                    |
 
-`paths` is how many paths a group holds. `kind` is `patch`, `component` (upstream changes of a component in source mode), `created` (created files in source mode) or `furnace` (files a Furnace component deploys). The files of a `furnace` group are not in `owned`.
+`paths` is how many paths a group holds. A path that several patches change counts for each of them, and its `group` in `owned` is the first. `kind` is `patch`, `component` (upstream changes of a component in source mode), `created` (created files in source mode) or `furnace` (files a Furnace component deploys). The files of a `furnace` group are not in `owned`.
 
 ### `furnace validate`
 
@@ -786,7 +787,7 @@ A worktree stays for `main`, `current` (the command ran in it), `locked`, `detac
 | `missing`   | Its directory is gone                                       |
 | `no-commit` | Its branch has no commit                                    |
 | `unread`    | Its changes could not be read                               |
-| `no-record` | Nothing says when it was last used                          |
+| `no-record` | Nothing readable says when it was last used                 |
 | `running`   | A process runs from it                                      |
 | `operation` | A rebase, bisect, merge, cherry-pick or revert is under way |
 | `nested`    | Another worktree lies inside it                             |

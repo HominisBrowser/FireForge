@@ -273,7 +273,8 @@ const XPCSHELL_THROWN = /^(?:.* - )?Unexpected exception (?:[\w$]+: )?(.*?)(?: a
  * reported there and not as a test status, so it becomes a red of the task
  * the head announced last, with the exception's own message. A failed
  * assertion ends its task by throwing too: an exception in a file that
- * already holds a red is that red's end and none of its own.
+ * already holds a red is that red's end and none of its own. A start or an end
+ * of the file ends what it announced, so a later throw is not put on it.
  */
 function xpcshellThrows(
   redsOf: (test: string) => AssertionFailure[]
@@ -281,6 +282,7 @@ function xpcshellThrows(
   let file: string | undefined;
   let task = '';
   return ({ action, source, level, message, test }) => {
+    if ((action === 'test_start' || action === 'test_end') && test === file) file = undefined;
     if (action !== 'log' || source !== 'xpcshell/head.js' || typeof message !== 'string') return;
     const announced = XPCSHELL_TASK.exec(message);
     if (announced !== null) [, file, task = ''] = announced;

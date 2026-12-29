@@ -36,11 +36,42 @@ const lease = (project: SourceProject, workspace?: string): Promise<string> =>
     Promise.resolve(leased.engineDir)
   );
 
-const failure = (promise: Promise<unknown>): Promise<string> =>
-  promise.then(
-    () => 'none',
-    (error: unknown) => (error as { code: string }).code
-  );
+/** A checkout with one component. */
+const CHIP_FILES = {
+  'furnace.json': JSON.stringify({
+    version: 1,
+    custom: {
+      'moz-test-chip': {
+        description: 'A chip',
+        targetPath: 'toolkit/content/widgets/moz-test-chip',
+        register: true,
+        localized: false,
+      },
+    },
+  }),
+  'components/custom/moz-test-chip/moz-test-chip.mjs':
+    'export default class MozTestChip extends HTMLElement {}\n' +
+    'customElements.define("moz-test-chip", MozTestChip);\n',
+};
+
+/** Leases a workspace and keeps it until the returned function is called, which waits for its end. */
+async function holdWorkspace(
+  project: SourceProject,
+  workspace?: string
+): Promise<() => Promise<void>> {
+  let entered = (): void => undefined;
+  let leave = (): void => undefined;
+  const inside = new Promise<void>((resolve) => (entered = resolve));
+  const holder = withWorkspace(project, { command: 'build', workspace }, () => {
+    entered();
+    return new Promise<void>((resolve) => (leave = resolve));
+  });
+  await inside;
+  return () => {
+    leave();
+    return holder;
+  };
+}
 
 describe('a pool workspace', () => {
   it('is usable again after the repair the drift refusal names', async () => {
@@ -105,22 +136,7 @@ describe('a pool workspace', () => {
 
   it('takes components registered in a manifest the checkout overrides, lease after lease', async () => {
     const project = await makeSourceProject(dir(), {
-      files: {
-        'furnace.json': JSON.stringify({
-          version: 1,
-          custom: {
-            'moz-test-chip': {
-              description: 'A chip',
-              targetPath: 'toolkit/content/widgets/moz-test-chip',
-              register: true,
-              localized: false,
-            },
-          },
-        }),
-        'components/custom/moz-test-chip/moz-test-chip.mjs':
-          'export default class MozTestChip extends HTMLElement {}\n' +
-          'customElements.define("moz-test-chip", MozTestChip);\n',
-      },
+      files: CHIP_FILES,
     });
     await override(project, await pinnedPristine(project), PATHS.widgetsJar);
     const owned = join(project.root, 'src', PATHS.widgetsJar);
@@ -128,10 +144,7 @@ describe('a pool workspace', () => {
       [`src/${PATHS.widgetsJar}`]: `${await readFile(owned, 'utf8')}# owned by the checkout\n`,
     });
     for (let round = 0; round < 3; round++) {
-      const engine = await withWorkspace(project, { command: 'build' }, async (workspace) => {
-        await deployComponents(workspace);
-        return workspace.engineDir;
-      });
+      const engine = await lease(project);
       const jar = await readFile(join(engine, PATHS.widgetsJar), 'utf8');
       expect(jar).toContain('# owned by the checkout');
       expect(jar).toContain('moz-test-chip.mjs');
@@ -140,36 +153,14 @@ describe('a pool workspace', () => {
     await writeTree(project.root, {
       [`src/${PATHS.widgetsJar}`]: `${await readFile(owned, 'utf8')}# second version\n`,
     });
-    expect(
-      await failure(
-        withWorkspace(project, { command: 'build' }, async (workspace) => {
-          await deployComponents(workspace);
-          const jar = await readFile(join(workspace.engineDir, PATHS.widgetsJar), 'utf8');
-          expect(jar).toContain('# second version');
-          expect(jar).toContain('moz-test-chip.mjs');
-        })
-      )
-    ).toBe('none');
+    const jar = await readFile(join(await lease(project), PATHS.widgetsJar), 'utf8');
+    expect(jar).toContain('# second version');
+    expect(jar).toContain('moz-test-chip.mjs');
   });
 
   it('lets two deployments of one process into one workspace follow each other, neither waiting for a lock', async () => {
     const project = await makeSourceProject(dir(), {
-      files: {
-        'furnace.json': JSON.stringify({
-          version: 1,
-          custom: {
-            'moz-test-chip': {
-              description: 'A chip',
-              targetPath: 'toolkit/content/widgets/moz-test-chip',
-              register: true,
-              localized: false,
-            },
-          },
-        }),
-        'components/custom/moz-test-chip/moz-test-chip.mjs':
-          'export default class MozTestChip extends HTMLElement {}\n' +
-          'customElements.define("moz-test-chip", MozTestChip);\n',
-      },
+      files: CHIP_FILES,
     });
     // A gate's check and its build each begin with a deployment, at the same
     // moment and with no time to wait for the other's lock.
@@ -198,36 +189,15 @@ describe('a pool workspace', () => {
     const withComponent = await makeSourceProject(
       dir(),
       {
-        files: {
-          'furnace.json': JSON.stringify({
-            version: 1,
-            custom: {
-              'moz-test-chip': {
-                description: 'A chip',
-                targetPath: 'toolkit/content/widgets/moz-test-chip',
-                register: true,
-                localized: false,
-              },
-            },
-          }),
-          'components/custom/moz-test-chip/moz-test-chip.mjs':
-            'export default class MozTestChip extends HTMLElement {}\n' +
-            'customElements.define("moz-test-chip", MozTestChip);\n',
-        },
+        files: CHIP_FILES,
       },
       'configured'
     );
     const bare = await makeSourceProject(dir(), { files: {} }, 'bare');
     const chip = 'toolkit/content/widgets/moz-test-chip/moz-test-chip.mjs';
-    const engine = await withWorkspace(withComponent, { command: 'build' }, async (workspace) => {
-      await deployComponents(workspace);
-      return workspace.engineDir;
-    });
+    const engine = await lease(withComponent);
     expect(await exists(join(engine, chip))).toBe(true);
-    await withWorkspace(bare, { command: 'build' }, async (workspace) => {
-      expect(workspace.engineDir).toBe(engine);
-      await deployComponents(workspace);
-    });
+    expect(await lease(bare)).toBe(engine);
     expect(await exists(join(engine, chip))).toBe(false);
     expect(await readFile(join(engine, PATHS.widgetsJar), 'utf8')).not.toContain('moz-test-chip');
   });
@@ -328,14 +298,7 @@ describe('the check a command makes right before its workspace is prepared', () 
       withSpareWorkspace(project, { command: 'gate', except: [], ...options }, (workspace) =>
         Promise.resolve(workspace.name)
       );
-    let entered = (): void => undefined;
-    let leave = (): void => undefined;
-    const inside = new Promise<void>((resolve) => (entered = resolve));
-    const holder = withWorkspace(project, { command: 'build' }, () => {
-      entered();
-      return new Promise<void>((resolve) => (leave = resolve));
-    });
-    await inside;
+    const leave = await holdWorkspace(project);
     // Without a wait the spare is refused at once, and says who holds the workspace.
     expect(await spare()).toMatchObject({
       taken: false,
@@ -343,8 +306,7 @@ describe('the check a command makes right before its workspace is prepared', () 
     });
     const waiting = spare({ waitMs: 60_000 });
     await sleep(200);
-    leave();
-    await holder;
+    await leave();
     expect(await waiting).toEqual({ taken: true, result: 'w1' });
     // A pool that holds no workspace the spare may be is not waited for.
     const asked = Date.now();
@@ -359,14 +321,7 @@ describe('the check a command makes right before its workspace is prepared', () 
     const project = await makeSourceProject(dir(), { files: { 'src/browser/new.js': 'A\n' } });
     await writeTree(await lease(project), { 'obj-fireforge/config.status': '' });
     await addWorkspace(project.host, 'unbuilt', { pin: project.config.firefox });
-    let entered = (): void => undefined;
-    let leave = (): void => undefined;
-    const inside = new Promise<void>((resolve) => (entered = resolve));
-    const holder = withWorkspace(project, { command: 'build', workspace: 'w1' }, () => {
-      entered();
-      return new Promise<void>((resolve) => (leave = resolve));
-    });
-    await inside;
+    const leave = await holdWorkspace(project, 'w1');
     const spare = withSpareWorkspace(
       project,
       { command: 'gate', except: [], waitMs: 60_000 },
@@ -383,8 +338,7 @@ describe('the check a command makes right before its workspace is prepared', () 
       (workspace) => Promise.resolve(workspace.name)
     );
     expect(await later).toBe('unbuilt');
-    leave();
-    await holder;
+    await leave();
     expect(await spare).toEqual({ taken: true, result: 'w1' });
   });
 });
@@ -395,14 +349,7 @@ describe('a spare that rules workspaces out', () => {
     await writeTree(await lease(project, undefined), { 'obj-fireforge/config.status': '' });
     await addWorkspace(project.host, 'w2', { pin: project.config.firefox });
     await writeTree(await lease(project, 'w2'), { 'obj-fireforge/config.status': '' });
-    let entered = (): void => undefined;
-    let leave = (): void => undefined;
-    const inside = new Promise<void>((resolve) => (entered = resolve));
-    const holder = withWorkspace(project, { command: 'build', workspace: 'w1' }, () => {
-      entered();
-      return new Promise<void>((resolve) => (leave = resolve));
-    });
-    await inside;
+    const leave = await holdWorkspace(project, 'w1');
     const spare = withSpareWorkspace(
       project,
       { command: 'gate', except: ['w2'], waitMs: 60_000 },
@@ -418,8 +365,7 @@ describe('a spare that rules workspaces out', () => {
         Promise.resolve(workspace.name)
       )
     ).toBe('w2');
-    leave();
-    await holder;
+    await leave();
     expect(await spare).toEqual({ taken: true, result: 'w1' });
   });
 });

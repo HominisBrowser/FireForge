@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { ExitCode, type FireForgeError } from '../kernel/errors.js';
 import { acquireLock } from '../kernel/lock.js';
+import { failure } from '../testing/failure.js';
 import { useTempDir } from '../testing/temp.js';
 import { coerceConfigValue, getConfigValue, setConfigValue } from './edit.js';
 import { loadConfig } from './load.js';
@@ -31,15 +32,6 @@ async function project(text = DOCUMENT): Promise<string> {
 }
 
 const read = (): Promise<string> => readFile(join(dir(), 'fireforge.json'), 'utf8');
-
-async function failure(promise: Promise<unknown>): Promise<FireForgeError> {
-  return promise.then(
-    () => {
-      throw new Error('expected a failure');
-    },
-    (error: unknown) => error as FireForgeError
-  );
-}
 
 describe('loadConfig', () => {
   it('returns the validated configuration with defaults applied', async () => {
@@ -102,6 +94,10 @@ describe('getConfigValue', () => {
     expect(error.code).toBe('config-unknown-key');
     expect(error.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(error.hint).toBe('Did you mean "firefox.version"?');
+    // A list holds indices only.
+    expect((await failure(getConfigValue(dir(), 'gate.lanes.files'))).code).toBe(
+      'config-unknown-key'
+    );
   });
 });
 
@@ -165,8 +161,10 @@ describe('setConfigValue', () => {
     expect(await read()).toBe(DOCUMENT.replace('153.4.0esr', '153.5.0esr'));
   });
 
-  it('inserts a missing key and creates the objects on its way', async () => {
+  it('inserts a missing key and creates the objects and lists on its way', async () => {
     const root = await project();
+    await setConfigValue(root, 'test.runAlone[0]', 'browser/a.js');
+    expect((await loadConfig(root)).test.runAlone).toEqual(['browser/a.js']);
     await setConfigValue(root, 'build.jobs', '12');
     await setConfigValue(root, 'patchLint.rawColorAllowlist[2]', 'c.css');
     const text = await read();
@@ -200,6 +198,10 @@ describe('setConfigValue', () => {
     expect(error.code).toBe('config-invalid-value');
     expect(error.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(error.message).toBe('"patchLint" sets checkJsStrict, which needs checkJs: true');
+    const source = { root: 'src', metadataRoot: 'meta', pristineCommit: 'a'.repeat(40) };
+    expect((await failure(setConfigValue(root, 'source', JSON.stringify(source)))).message).toBe(
+      'The document has a "source" block, which applies only when "mode" is "source"'
+    );
     expect(await read()).toBe(DOCUMENT);
   });
 
@@ -210,6 +212,9 @@ describe('setConfigValue', () => {
     expect(toSource.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
     expect(toSource.message).toContain('"mode" cannot be set to "source" with "config set"');
     expect(toSource.hint).toContain('fireforge setup --mode source');
+    expect((await failure(setConfigValue(root, '["mode"]', 'source'))).code).toBe(
+      'config-mode-switch'
+    );
     expect(await read()).toBe(DOCUMENT);
     expect(await setConfigValue(root, 'mode', 'patches')).toMatchObject({ changed: true });
 

@@ -71,9 +71,6 @@ function findingJson(finding: Finding): JsonObject {
 
 /**
  * The `--json` document of a run.
- *
- * @param report - The report
- * @param verdict - Its judgement
  */
 export function lintReportJson(report: LintReport, verdict: LintVerdict): JsonObject {
   return {

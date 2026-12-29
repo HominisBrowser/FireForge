@@ -10,13 +10,13 @@ import { pathToFileURL } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { GIT_PASSES_ANCESTOR_LABEL } from '../testing/git.js';
 import { REPO_ROOT } from '../testing/script.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import { override } from './edit.js';
-import { installMergeDriver } from './merge.js';
+import { gitPassesAncestorLabel, installMergeDriver } from './merge.js';
 
+const PASSES_ANCESTOR_LABEL = await gitPassesAncestorLabel(REPO_ROOT);
 const dir = useTempDir();
 const PATH = 'browser/manifest.txt';
 const OURS = 'FIRST\nsecond\nthird\nfourth\nfifth\n';
@@ -71,8 +71,8 @@ async function driven(driver: 'installed' | 'broken' | 'none'): Promise<SourceFi
 /** Two branches each first-touching the same upstream file, from a commit that has neither. */
 async function twoFirstTouches(
   value: SourceFixture,
-  ours: string,
-  theirs: string
+  ours: string | Buffer,
+  theirs: string | Buffer
 ): Promise<SourceFixture> {
   const project = await value.load();
   for (const [branch, content] of [
@@ -109,7 +109,7 @@ const owned = (value: SourceFixture): Promise<string> =>
   readFile(join(value.root, 'src', PATH), 'utf8');
 
 describe('first touches', () => {
-  it.skipIf(!GIT_PASSES_ANCESTOR_LABEL)(
+  it.skipIf(!PASSES_ANCESTOR_LABEL)(
     'merge non-overlapping edits against the pristine ancestor',
     async () => {
       const value = await twoFirstTouches(await driven('installed'), OURS, THEIRS);
@@ -120,17 +120,14 @@ describe('first touches', () => {
     }
   );
 
-  it.skipIf(!GIT_PASSES_ANCESTOR_LABEL)(
-    'rebase and cherry-pick through the same driver',
-    async () => {
-      const rebased = await twoFirstTouches(await driven('installed'), OURS, THEIRS);
-      expect(git(rebased.root, 'rebase', 'agent-b').status).toBe(0);
-      expect(await owned(rebased)).toBe(MERGED);
-      const picked = await twoFirstTouches(await driven('installed'), OURS, THEIRS);
-      expect(git(picked.root, 'cherry-pick', 'agent-b').status).toBe(0);
-      expect(await owned(picked)).toBe(MERGED);
-    }
-  );
+  it.skipIf(!PASSES_ANCESTOR_LABEL)('rebase and cherry-pick through the same driver', async () => {
+    const rebased = await twoFirstTouches(await driven('installed'), OURS, THEIRS);
+    expect(git(rebased.root, 'rebase', 'agent-b').status).toBe(0);
+    expect(await owned(rebased)).toBe(MERGED);
+    const picked = await twoFirstTouches(await driven('installed'), OURS, THEIRS);
+    expect(git(picked.root, 'cherry-pick', 'agent-b').status).toBe(0);
+    expect(await owned(picked)).toBe(MERGED);
+  });
 
   it('leave conflict markers for overlapping edits', async () => {
     const value = await twoFirstTouches(
@@ -144,6 +141,19 @@ describe('first touches', () => {
     expect(content).toContain('OURS');
     expect(content).toContain('THEIRS');
     expect(content).toContain('second\nthird');
+  });
+
+  it('keep the edits of both sides of a file that is no UTF-8 text', async () => {
+    const latin = (text: string): Buffer => Buffer.from(text, 'latin1');
+    const value = await twoFirstTouches(
+      await driven('installed'),
+      latin('ours \xe9\nsecond\n'),
+      latin('theirs \xe9\nsecond\n')
+    );
+    expect(git(value.root, 'merge', '--no-edit', 'agent-b').status).not.toBe(0);
+    const merged = await readFile(join(value.root, 'src', PATH), 'latin1');
+    expect(merged).toContain('ours \xe9');
+    expect(merged).toContain('theirs \xe9');
   });
 
   it('keep git add/add behaviour without the driver, or when git passes no ancestor label', async () => {
@@ -189,17 +199,14 @@ describe('first touches', () => {
     expect(await owned(value)).toBe(MERGED);
   });
 
-  it.skipIf(!GIT_PASSES_ANCESTOR_LABEL)(
-    'use one configuration for every linked worktree',
-    async () => {
-      const value = await twoFirstTouches(await driven('installed'), OURS, THEIRS);
-      const linked = join(dir(), 'linked');
-      git(value.root, 'checkout', '-q', '--detach');
-      git(value.root, 'worktree', 'add', '-q', linked, 'agent-a');
-      expect(git(linked, 'merge', '--no-edit', 'agent-b').status).toBe(0);
-      expect(await readFile(join(linked, 'src', PATH), 'utf8')).toBe(MERGED);
-    }
-  );
+  it.skipIf(!PASSES_ANCESTOR_LABEL)('use one configuration for every linked worktree', async () => {
+    const value = await twoFirstTouches(await driven('installed'), OURS, THEIRS);
+    const linked = join(dir(), 'linked');
+    git(value.root, 'checkout', '-q', '--detach');
+    git(value.root, 'worktree', 'add', '-q', linked, 'agent-a');
+    expect(git(linked, 'merge', '--no-edit', 'agent-b').status).toBe(0);
+    expect(await readFile(join(linked, 'src', PATH), 'utf8')).toBe(MERGED);
+  });
 });
 
 describe('a committed empty file as the common ancestor', () => {

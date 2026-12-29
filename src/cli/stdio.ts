@@ -25,7 +25,6 @@ export function handleBrokenPipe(): void {
   brokenPipeHandled = true;
   const onError = (error: NodeJS.ErrnoException): void => {
     if (error.code !== 'EPIPE') throw error;
-    process.exitCode = 0;
   };
   process.stdout.on('error', onError);
   process.stderr.on('error', onError);

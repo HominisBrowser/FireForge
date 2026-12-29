@@ -12,6 +12,7 @@
  * both.
  */
 import type { DirEntry } from '../kernel/fs.js';
+import { escapeRegExp } from '../kernel/text.js';
 import { parseJar } from '../mozbuild/jar.js';
 import { blankCssComments } from '../syntax/css.js';
 import { blankJsComments } from '../syntax/js.js';
@@ -26,9 +27,6 @@ const ELEMENTS_TARGET = 'content/global/elements/';
  * file of a kind it does not copy, and any subdirectory. Dot files and an
  * override's `override.json` are no part of the component.
  *
- * @param entries - The directory's entries
- * @param name - The component
- * @param component - Its configuration: a custom component, or an override
  * @returns Their names, a directory with a trailing slash
  */
 export function undeployedEntries(
@@ -53,12 +51,11 @@ export function undeployedEntries(
  * extension, is built at run time and is not judged.
  *
  * @param file - The file's name, which says how its comments are written
- * @param text - Its content
  */
 export function elementUrlFiles(file: string, text: string): string[] {
   const code = file.endsWith('.css') ? blankCssComments(text) : blankJsComments(text);
   const found = new Set<string>();
-  const pattern = new RegExp(`${ELEMENTS_URL.replaceAll('/', '\\/')}([\\w.-]+)`, 'g');
+  const pattern = new RegExp(`${escapeRegExp(ELEMENTS_URL)}([\\w.-]+)`, 'g');
   for (const match of code.matchAll(pattern)) {
     const named = (match[1] ?? '').replace(/\.+$/, '');
     const after = code.slice(match.index + match[0].length, match.index + match[0].length + 2);

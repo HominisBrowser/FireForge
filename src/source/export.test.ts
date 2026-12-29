@@ -4,22 +4,21 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { parsePatch } from '../diff/model.js';
+import { failureCode } from '../testing/failure.js';
 import { git } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import { override } from './edit.js';
-import { planQueueExport, type QueueExportPlan } from './export.js';
+import { planQueueExport, type QueueExportPlan, type QueuePatch } from './export.js';
 import { exportedPatchName } from './groups.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';
 
-async function failureCode(promise: Promise<unknown>): Promise<string> {
-  return promise.then(
-    () => 'none',
-    (error: unknown) => (error as { code: string }).code
-  );
-}
+/** The engine paths a patch changes. */
+const filesOf = (patch: QueuePatch | undefined): string[] =>
+  parsePatch(patch?.body ?? '').files.map((file) => file.path);
 
 /** Applies the plan's patches in order onto a fresh pristine checkout, as `fireforge import` would. */
 async function replay(value: SourceFixture, plan: QueueExportPlan, name: string): Promise<string> {
@@ -60,7 +59,7 @@ describe('planQueueExport', () => {
     );
     await value.commit();
     const first = await plan(value);
-    expect(first.patches.map((patch) => [patch.group, patch.name, patch.files])).toEqual([
+    expect(first.patches.map((patch) => [patch.group, patch.name, filesOf(patch)])).toEqual([
       ['012-ui-sidebar.patch', 'ui-sidebar', [MANIFEST]],
       [
         'infra-registration',
@@ -69,7 +68,6 @@ describe('planQueueExport', () => {
       ],
       ['created-root', 'created-root', ['browser/crlf.txt', 'browser/tool.sh']],
     ]);
-    expect(first.manifestSource.pristineCommit).toBe(value.pristine.commit);
     expect(await plan(value)).toEqual(first);
     const engine = await replay(value, first, 'consumer');
     for (const path of [
@@ -124,7 +122,7 @@ describe('planQueueExport', () => {
       'created-toolkit',
       'ui-tiles',
     ]);
-    expect(first.patches.find((patch) => patch.group === 'ui-tiles')?.files).toEqual([
+    expect(filesOf(first.patches.find((patch) => patch.group === 'ui-tiles'))).toEqual([
       'browser/tiles/a.js',
       'browser/tiles/deep/b.js',
     ]);
@@ -180,7 +178,7 @@ describe('two directories whose names differ only in a separator', () => {
       hint: expect.stringContaining('exportQueue.groups entry of its own') as unknown,
     });
     const queue = await planned('named', [{ name: 'ui-x', paths: ['browser/components-x/**'] }]);
-    expect(queue.patches.map((patch) => patch.files)).toEqual([
+    expect(queue.patches.map(filesOf)).toEqual([
       ['browser/components/x/b.js'],
       ['browser/components/y/c.js'],
       ['browser/components-x/a.js'],

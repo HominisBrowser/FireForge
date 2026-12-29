@@ -4,16 +4,15 @@
  * unchanged run costs, what is taken away, and that a failure or an
  * interrupted run leaves the engine and its record consistent.
  */
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { transaction } from '../kernel/journal.js';
+import { exists } from '../kernel/fs.js';
 import * as log from '../kernel/log.js';
 import { type FurnaceFixture, makeFurnaceFixture } from '../testing/furnace.js';
+import { leaveMutation } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { applyComponents, deploymentStatus, unaccountedByDeployment } from './deploy.js';
 import { validateComponents } from './validate.js';
@@ -54,11 +53,6 @@ async function fixture(
 
 const engine = (f: FurnaceFixture, path: string): Promise<string> =>
   readFile(join(f.engineDir, path), 'utf8');
-const exists = (path: string): Promise<boolean> =>
-  stat(path).then(
-    () => true,
-    () => false
-  );
 
 const CHIP = 'toolkit/content/widgets/moz-acme-chip';
 
@@ -394,28 +388,10 @@ describe('applyComponents', () => {
   it('undoes an interrupted run before planning the next', async () => {
     const f = await fixture();
     await applyComponents(f.project, f.workspace);
-    const journal = join(f.workspace.stateDir, 'furnace-deployment.journal');
-    const dead = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-    await once(dead, 'exit');
-    let snapshot = '';
-    const copies = new Map<string, Buffer>();
-    const half = join(f.engineDir, `${CHIP}/moz-acme-chip.css`);
-    await transaction(journal, 'the component deployment', async (tx) => {
-      await tx.write(half, 'half written\n');
-      snapshot = await readFile(journal, 'utf8');
-      for (const name of await readdir(`${journal}.d`)) {
-        copies.set(name, await readFile(join(`${journal}.d`, name)));
-      }
+    await leaveMutation(f.workspace, `${CHIP}/moz-acme-chip.css`, 'half written\n', {
+      file: 'furnace-deployment.journal',
+      label: 'the component deployment',
     });
-    await writeFile(half, 'half written\n');
-    for (const [name, bytes] of copies) await writeTree(`${journal}.d`, { [name]: bytes });
-    const [header = '', ...entries] = snapshot.split('\n');
-    const forged = JSON.stringify({
-      ...(JSON.parse(header) as object),
-      pid: dead.pid,
-      start: 'gone',
-    });
-    await writeFile(journal, [forged, ...entries].join('\n'));
     const warnings: string[] = [];
     const previous = log.configureLog({ write: (text) => warnings.push(text) });
     try {

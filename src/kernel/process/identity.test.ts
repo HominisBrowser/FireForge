@@ -148,5 +148,8 @@ describe('snapshotFromProcfs', () => {
 
   it('is unknown, not empty, when procfs cannot be read', async () => {
     expect(await snapshotFromProcfs(join(dir(), 'missing'))).toBeUndefined();
+    // A process whose record cannot be read must not look as if it had ended.
+    await writeTree(dir(), { 'sys/kernel/random/boot_id': 'boot-1\n', '100/stat/x': 'unreadable' });
+    expect(await snapshotFromProcfs(dir())).toBeUndefined();
   });
 });

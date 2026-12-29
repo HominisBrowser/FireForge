@@ -3,7 +3,7 @@
  * What one regular test file takes from the files around it, read without
  * running it: the parts of a test manifest that apply to it, and the scripts
  * it and its heads load. The proof of a control on such a test reads these
- * on two trees (`proofs.ts`) and counts only what they reach.
+ * on two trees (`proofReach.ts`) and counts only what they reach.
  *
  * Everything here reads text statically. A load whose target is assembled
  * at run time, or a manifest value that could not be read, is reported as
@@ -15,7 +15,6 @@ import type * as estree from 'estree';
 
 import {
   FILE_KEYS,
-  NO_PATHS,
   parseTestManifest,
   pathsIn,
   type TestManifest,
@@ -39,23 +38,19 @@ export interface ManifestShare {
   heads: string[];
   /**
    * The manifest could not be read whole (a line that is neither a table, a
-   * key, a comment nor part of a value, or a list that never closes), or a
-   * `support-files`, `head` or `tail` value of those parts held something
-   * but yielded no path.
+   * key, a comment nor part of a value, a list that never closes, or a value
+   * that holds more than strings).
    */
   unread: boolean;
 }
 
-/** Whether every line of a parsed manifest was read as a table header, a key, a comment or a blank. */
+/** Whether every line of a parsed manifest was read as a table header, a key, a comment or a blank, and every value wholly. */
 function readWhole(parsed: TestManifest): boolean {
   const read = new Set<number>();
   for (const section of parsed.sections) {
     if (section.line >= 0) read.add(section.line);
     for (const key of section.keys) {
-      // A list that never closes is read as its first line alone.
-      if (parsed.format === 'toml' && key.raw.startsWith('[') && !/\](?:\s*#.*)?$/.test(key.raw)) {
-        return false;
-      }
+      if (key.unread) return false;
       for (let line = key.line; line <= key.endLine; line++) read.add(line);
     }
   }
@@ -69,8 +64,6 @@ function readWhole(parsed: TestManifest): boolean {
  * The parts of a test manifest that apply to one test of its directory.
  *
  * @param manifest - The manifest's path, in the same tree of paths as `test`
- * @param text - The manifest's text
- * @param test - The test's path
  */
 export function manifestShare(manifest: string, text: string, test: string): ManifestShare {
   const parsed = parseTestManifest(manifest, text);
@@ -114,12 +107,10 @@ export function manifestShare(manifest: string, text: string, test: string): Man
   const installed: string[] = [];
   const sharedSupport: string[] = [];
   const heads: string[] = [];
-  let unread = false;
   for (const section of sections) {
     if (section.kind === 'include') continue;
     for (const key of section.keys) {
       if (!FILE_KEYS.some((wanted) => wanted === key.name)) continue;
-      if (key.items.length === 0 && !NO_PATHS.test(key.raw.trim())) unread = true;
       for (const value of key.items.flatMap((item) => pathsIn(item.value))) {
         const concreteDefaultSupport =
           section.kind !== 'test' &&
@@ -138,7 +129,7 @@ export function manifestShare(manifest: string, text: string, test: string): Man
       }
     }
   }
-  return { projection, installed, sharedSupport, heads, unread };
+  return { projection, installed, sharedSupport, heads, unread: false };
 }
 
 /** A script one file loads, as far as its text says. */
@@ -207,7 +198,7 @@ function loadOf(argument: estree.Node | undefined, resolve: Resolve): Load {
 /** A script parsed once, with what its readings under any set of known constants share. */
 export interface Script {
   program: estree.Program;
-  /** How many times each name is bound in the script: declarations, parameters, functions, classes, catch clauses. */
+  /** How many times each name is bound in the script: declarations, parameters, functions, classes, catch clauses, imports. */
   bound: ReadonlyMap<string, number>;
   /** Every name the script uses and binds nowhere: the only names a constant of another script can supply. */
   free: ReadonlySet<string>;
@@ -217,7 +208,6 @@ export interface Script {
  * A script's text parsed, with the names it binds and the names it uses
  * unbound.
  *
- * @param text - The script's text
  * @returns Undefined when the text does not parse as JavaScript
  */
 export function readScript(text: string): Script | undefined {
@@ -244,6 +234,13 @@ export function readScript(text: string): Script | undefined {
       bind([node.id.name]);
     }
     if (node.type === 'CatchClause') bind(patternNames(node.param));
+    if (
+      node.type === 'ImportSpecifier' ||
+      node.type === 'ImportDefaultSpecifier' ||
+      node.type === 'ImportNamespaceSpecifier'
+    ) {
+      bind([node.local.name]);
+    }
     return undefined;
   });
   return { program, bound, free: new Set([...used].filter((name) => !bound.has(name))) };
@@ -359,8 +356,9 @@ function spawnedArguments(
     const values = new Map<string, string>();
     for (const [index, parameter] of task.params.entries()) {
       const element = list.elements[index];
+      // What a spread passes moves every element after it.
+      if (element?.type === 'SpreadElement') break;
       if (parameter.type !== 'Identifier' || element === null || element === undefined) continue;
-      if (element.type === 'SpreadElement') break;
       if (bound.get(parameter.name) !== 1 || assigned.has(parameter.name)) continue;
       const value = valueOf(element, resolve);
       if (value !== undefined) values.set(parameter.name, value);
@@ -385,6 +383,3 @@ export function harnessPaths(text: string): string[] {
 
 /** Whether a name ends in a file name with an extension, which is what a tail must for it to be placed. */
 export const namesAFile = (value: string): boolean => /[^/]\.[\w]+$/.test(value);
-
-/** Whether a file is a script another may load. */
-export const isScript = (path: string): boolean => /\.m?js$/.test(path);

@@ -50,6 +50,21 @@ describe('appPathArguments', () => {
     ]);
   });
 
+  it('reads the manifest that lists the test, whatever its name and whatever lies beside it', async () => {
+    const { engineDir, objDir } = await engine({
+      appname: 'fork',
+      manifest: '["test_other.js"]\n',
+      layouts: ['bin'],
+    });
+    await writeTree(engineDir, {
+      'browser/modules/test/unit/xpcshell-remote.toml':
+        '[DEFAULT]\nfirefox-appdir = "browser"\n\n["test_x.js"]\n',
+    });
+    expect(await appPathArguments(engineDir, objDir, [TEST], [])).toEqual([
+      `--app-path=${join(objDir, 'dist/bin/browser')}`,
+    ]);
+  });
+
   it('prefers the layout of the platform when both exist', async () => {
     const { engineDir, objDir } = await engine({ appname: 'fork', layouts: ['bin', 'bundle'] });
     const expected =
@@ -157,6 +172,14 @@ describe('repairStaleInstallLink', () => {
       `FileExistsError: [Errno 17] File exists: '/src/head.js' -> '${path}'`;
     expect(await repairStaleInstallLink(objDir, 'no such error')).toBe(false);
     expect(await repairStaleInstallLink(objDir, error(outside))).toBe(false);
+    // A relative path names no place in _tests: it would be looked up in the working directory.
+    const before = process.cwd();
+    process.chdir(dir());
+    try {
+      expect(await repairStaleInstallLink(objDir, error('outside-link'))).toBe(false);
+    } finally {
+      process.chdir(before);
+    }
     expect(await repairStaleInstallLink(objDir, error(link))).toBe(true);
     expect(await readdir(join(link, '..'))).toEqual([]);
     expect(await exists(outside)).toBe(true);

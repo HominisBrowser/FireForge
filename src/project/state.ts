@@ -150,7 +150,6 @@ export interface UpdateStateOptions {
  * @param project - The project whose state to update
  * @param section - The section
  * @param update - Receives the current section (undefined when absent) and returns the next
- * @param options - See {@link UpdateStateOptions}
  * @returns The section as written
  * @throws `state-invalid` (exit code 2) when the current document is malformed, or the current section is and `replaceUnreadable` is off
  */

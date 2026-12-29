@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-/** The furnace commands through the CLI, in a patch-mode project whose engine is `engine/`. */
-import { readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -220,6 +219,40 @@ describe('fireforge furnace', () => {
     expect((await types('--check')).exitCode).toBe(0);
   });
 
+  it('takes engine/ of a patch-mode project only to deploy into it, and leaves an interrupted change to that', async () => {
+    const chip = 'components/custom/moz-acme-chip/moz-acme-chip.css';
+    const f = await makeFurnaceFixture(dir(), {
+      furnace: {
+        version: 1,
+        custom: {
+          'moz-acme-chip': {
+            description: 'A chip',
+            targetPath: 'toolkit/content/widgets/moz-acme-chip',
+            register: false,
+            localized: false,
+          },
+        },
+      },
+      files: { [chip]: ':host { display: block; }\n' },
+    });
+    const run = (...args: string[]): ReturnType<typeof runCli> =>
+      runCli(['furnace', ...args, '--wait-lock', '0'], { cwd: f.root });
+    await leaveHalfDone(f.project, { 'engine/half.txt': 'half done' }, JOURNALS.engine);
+    const half = join(f.engineDir, 'half.txt');
+    const reader = await acquireLock(engineLockPath(f.project), { mode: 'shared' });
+    try {
+      expect((await run('status')).stdout).toContain('moz-acme-chip (custom) outdated');
+      expect((await run('apply', '--dry-run')).stdout).toContain('would deploy moz-acme-chip');
+      expect((await run('validate')).stdout).toContain('1 component(s)');
+      expect((await run('apply')).exitCode).toBe(ExitCode.LOCK_TIMEOUT);
+      expect(await exists(half)).toBe(true);
+    } finally {
+      await reader.release();
+    }
+    expect((await run('apply')).stdout).toContain('deployed moz-acme-chip');
+    expect(await exists(half)).toBe(false);
+  });
+
   it('undoes a killed import of a patch-mode project before it writes', async () => {
     const file = 'engine/types/widgets.d.ts';
     const f = await createPatchProject(dir());
@@ -339,21 +372,16 @@ describe('fireforge furnace', () => {
       project.host.workspaces,
       'w1/engine/toolkit/content/widgets/moz-test-chip/moz-test-chip.mjs'
     );
-    const held = (): Promise<boolean> =>
-      stat(chip).then(
-        () => true,
-        () => false
-      );
 
     const dry = await run(['apply', '--dry-run', '--json']);
     expect(JSON.parse(dry.stdout)).toMatchObject({ changed: true, dryRun: true });
-    expect(await held()).toBe(false);
+    expect(await exists(chip)).toBe(false);
     const status = await run(['status']);
     expect(status.stdout).toContain('moz-test-chip (custom) outdated');
-    expect(await held()).toBe(false);
+    expect(await exists(chip)).toBe(false);
 
     expect((await run(['apply'])).stdout).toContain('deployed moz-test-chip');
-    expect(await held()).toBe(true);
+    expect(await exists(chip)).toBe(true);
     expect((await run(['status'])).stdout).toBe('moz-test-chip (custom) current\n');
   });
 

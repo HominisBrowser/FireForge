@@ -4,12 +4,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Workspace } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { countWait, tallyingWaits } from '../kernel/lock.js';
+import { sleep } from '../kernel/time.js';
 import type { Project } from '../project/project.js';
 import type { ControlSession, GreenRun } from '../test/control.js';
 import type { TestPlan } from '../test/plan.js';
-import { waitUntil } from '../testing/wait.js';
+import { held, waitUntil } from '../testing/wait.js';
 import type { Declared } from './gateEntries.js';
-import { runControls } from './gateWorkers.js';
+import { controlWorkers, runControls } from './gateWorkers.js';
 import type { GateEntry } from './record.js';
 
 const state = vi.hoisted(() => ({
@@ -86,8 +87,6 @@ vi.mock('../mode/workspace.js', () => ({
     _project: unknown,
     options: {
       except: string[];
-      before?: () => Promise<void>;
-      prepared?: (workspace: unknown) => Promise<void>;
       onWait?: () => void;
       signal?: AbortSignal;
     },
@@ -102,14 +101,7 @@ vi.mock('../mode/workspace.js', () => ({
       return { taken: true, result: await body(workspace('w2')) };
     }
     if (!state.spare || options.except.includes('w2')) return { taken: false };
-    const spare = workspace('w2');
-    try {
-      await options.before?.();
-      await options.prepared?.(spare);
-    } catch (error: unknown) {
-      return { taken: false, name: 'w2', why: (error as Error).message };
-    }
-    return { taken: true, result: await body(spare) };
+    return { taken: true, result: await body(workspace('w2')) };
   },
 }));
 
@@ -152,6 +144,29 @@ beforeEach(() => {
 const interrupt = (): FireForgeError =>
   new FireForgeError('cancelled', 'Cancelled.', { exitCode: ExitCode.USER_CANCELLED });
 
+describe('controlWorkers', () => {
+  const four = ['c1', 'c2', 'c3', 'c4'].map((id) => control(id, id));
+  const overlaid = (gate: Record<string, unknown>): Project =>
+    ({
+      config: { gate: { controlWorkers: 4, controlOverlay: 'on', browsers: 1, ...gate } },
+    }) as unknown as Project;
+
+  it('gives controls over clones only the workspaces that fill the browser slots of the host', () => {
+    expect(controlWorkers(overlaid({ controlBrowsers: 4 }), four, 2)).toBe(1);
+    expect(controlWorkers(overlaid({ controlBrowsers: 4 }), four, 5)).toBe(2);
+    expect(controlWorkers(overlaid({}), four, 3)).toBe(3);
+    expect(controlWorkers(overlaid({ controlWorkers: 1 }), four, 5)).toBe(1);
+    expect(controlWorkers(overlaid({}), four.slice(0, 2), 5)).toBe(2);
+  });
+
+  it('leaves the limit to the project without clones or without slots, and counts controls that need a workspace', () => {
+    expect(controlWorkers(overlaid({ controlOverlay: 'off' }), four, 1)).toBe(4);
+    expect(controlWorkers(overlaid({ controlBrowsers: 4 }), four, undefined)).toBe(4);
+    const native = ['n1', 'n2', 'n3'].map((id) => ({ id: `control:${id}` }) as unknown as Declared);
+    expect(controlWorkers(overlaid({ controlBrowsers: 4 }), [...four, ...native], 2)).toBe(3);
+  });
+});
+
 describe('runControls', () => {
   /** Where each control ran, with the control of `late` held until all of `first` ran. */
   async function ranIn(
@@ -159,10 +174,7 @@ describe('runControls', () => {
     options: { workers: number; greens?: GreenRun[]; hold?: string; until?: string[] }
   ): Promise<Map<string, string>> {
     const where = new Map<string, string>();
-    let release: () => void = () => undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const gate = held();
     const left = new Set(options.until ?? []);
     await runControls(controls, {
       project: project(options.workers),
@@ -171,9 +183,9 @@ describe('runControls', () => {
       greens: options.greens ?? [],
       run: async (entry, ws) => {
         where.set(entry.id, ws.name);
-        if (entry.id === options.hold) await gate;
+        if (entry.id === options.hold) await gate.until;
         left.delete(entry.id);
-        if (options.hold !== undefined && left.size === 0) release();
+        if (options.hold !== undefined && left.size === 0) gate.end();
         return passed(entry.id);
       },
       hasRoom: () => Promise.resolve(true),
@@ -305,60 +317,6 @@ describe('runControls', () => {
     expect([...where.keys()]).toEqual(['control:c1', 'control:c2']);
   });
 
-  it.each([
-    ['moved right before the preparation read it', 'before'],
-    ["holding another commit's files once it was prepared", 'after'],
-  ])('runs no control of this gate in a spare workspace %s', async (_when, which) => {
-    const wrong = new FireForgeError('gate-tree-moved', 'The checkout moved.');
-    const ran = new Map<string, string>();
-    const asked: string[] = [];
-    await runControls([control('c1', 'X'), control('c2', 'Y')], {
-      project: project(2),
-      workspace: workspace('w1'),
-      waitMs: undefined,
-      greens: [],
-      guard: {
-        before: () => {
-          asked.push('before');
-          return which === 'before' ? Promise.reject(wrong) : Promise.resolve();
-        },
-        after: () => {
-          asked.push('after');
-          return which === 'after' ? Promise.reject(wrong) : Promise.resolve();
-        },
-      },
-      run: (entry, ws) => {
-        ran.set(entry.id, ws.name);
-        return Promise.resolve(passed(entry.id));
-      },
-      hasRoom: () => Promise.resolve(true),
-      reference: 'tree',
-      engineTree: () => Promise.resolve('tree'),
-    });
-    expect([...ran.values()]).toEqual(['w1', 'w1']);
-    // The preparation of the spare is not read at all once the checkout is known to have moved.
-    expect(asked).toEqual(which === 'before' ? ['before'] : ['before', 'after']);
-  });
-
-  it('works in a spare workspace both checks passed for', async () => {
-    const ran = new Set<string>();
-    await runControls([control('c1', 'X'), control('c2', 'Y')], {
-      project: project(2),
-      workspace: workspace('w1'),
-      waitMs: undefined,
-      greens: [],
-      guard: { before: () => Promise.resolve(), after: () => Promise.resolve() },
-      run: (entry, ws) => {
-        ran.add(ws.name);
-        return Promise.resolve(passed(entry.id));
-      },
-      hasRoom: () => Promise.resolve(true),
-      reference: 'tree',
-      engineTree: () => Promise.resolve('tree'),
-    });
-    expect([...ran].sort()).toEqual(['w1', 'w2']);
-  });
-
   it("runs no control in a spare whose unmutated engine is not the gate's own", async () => {
     const ran = new Map<string, string>();
     await runControls([control('c1', 'X'), control('c2', 'Y')], {
@@ -434,7 +392,7 @@ describe('runControls', () => {
     'lets an interrupt while %s end the gate before any control runs',
     async (_when, set, lanes) => {
       set();
-      const interrupting: Declared = {
+      const interrupting = {
         id: 'control:c1',
         plan: () => Promise.reject(interrupt()),
       } as unknown as Declared;
@@ -475,17 +433,6 @@ describe('runControls with controls laid over clones of the application', () => 
       config: { gate: { controlWorkers: 1, controlOverlay: 'on', browsers } },
     }) as unknown as Project;
 
-  /** A promise and the calls that settle it. */
-  function held(): { done: Promise<void>; pass: () => void; fail: (error: Error) => void } {
-    let pass: () => void = () => undefined;
-    let fail: (error: Error) => void = () => undefined;
-    const done = new Promise<void>((resolve, reject) => {
-      pass = resolve;
-      fail = reject;
-    });
-    return { done, pass, fail };
-  }
-
   /** Runs the controls in the gate's own workspace; `body` is what running one does. */
   function start(
     controls: Declared[],
@@ -513,17 +460,17 @@ describe('runControls with controls laid over clones of the application', () => 
     const holds = new Map(['control:c1', 'control:c2', 'control:c3'].map((id) => [id, held()]));
     const run = start([control('c1', 'X'), control('c2', 'X'), control('c3', 'Y')], 2, (id) => {
       started.push(id);
-      return holds.get(id)?.done ?? Promise.resolve();
+      return holds.get(id)?.until ?? Promise.resolve();
     });
     await waitUntil(() => started.length >= 2, 'two controls at work');
     expect(started).toEqual(['control:c1', 'control:c2']);
     // The third waits for one of the two browsers: nothing but the end of a control starts it.
     await new Promise((resolve) => setImmediate(resolve));
     expect(started).toEqual(['control:c1', 'control:c2']);
-    holds.get('control:c1')?.pass();
+    holds.get('control:c1')?.end();
     await waitUntil(() => started.length >= 3, 'the third control');
-    holds.get('control:c2')?.pass();
-    holds.get('control:c3')?.pass();
+    holds.get('control:c2')?.end();
+    holds.get('control:c3')?.end();
     expect([...(await run).keys()].sort()).toEqual(['control:c1', 'control:c2', 'control:c3']);
   });
 
@@ -555,7 +502,7 @@ describe('runControls with controls laid over clones of the application', () => 
         atWork += 1;
         events.push(`${id} starts`);
         // The first stays over its clone; the others ask for the engine.
-        await (id === 'control:c1' ? clone.done : engine(id, session));
+        await (id === 'control:c1' ? clone.until : engine(id, session));
         atWork -= 1;
       }
     );
@@ -564,7 +511,7 @@ describe('runControls with controls laid over clones of the application', () => 
     await new Promise((resolve) => setImmediate(resolve));
     expect(events).toEqual(['control:c1 starts', 'control:c2 starts', 'control:c3 starts']);
     expect(state.settled).toEqual([]);
-    clone.pass();
+    clone.end();
     await run;
     expect(events.slice(3)).toEqual([
       'control:c2 takes the engine beside 0 at work, 0 in the engine',
@@ -580,11 +527,11 @@ describe('runControls with controls laid over clones of the application', () => 
     const engine = vi.fn(() => Promise.resolve());
     const waiting = held();
     const run = start([control('c1', 'X'), control('c2', 'X')], 2, async (id, session) => {
-      if (id === 'control:c1') return clone.done;
-      waiting.pass();
+      if (id === 'control:c1') return clone.until;
+      waiting.end();
       await session.engineTurn?.(engine);
     });
-    await waiting.done;
+    await waiting.until;
     clone.fail(interrupt());
     await expect(run).rejects.toMatchObject({ exitCode: ExitCode.USER_CANCELLED });
     expect(engine).not.toHaveBeenCalled();
@@ -649,7 +596,7 @@ describe('runControls with controls laid over clones of the application', () => 
     state.spare = false;
     const spareGate = held();
     const firstControl = held();
-    state.delayedSpare = { release: spareGate.done };
+    state.delayedSpare = { release: spareGate.until };
     const where: Record<string, string> = {};
     const running = runControls([control('c1', 'X'), control('c2', 'Y')], {
       project: { mode: 'source', config: { gate: { controlWorkers: 2 } } } as unknown as Project,
@@ -659,7 +606,7 @@ describe('runControls with controls laid over clones of the application', () => 
       greens: [],
       run: async (entry, ws) => {
         where[entry.id] = ws.name;
-        if (entry.id === 'control:c1') await firstControl.done;
+        if (entry.id === 'control:c1') await firstControl.until;
         return passed(entry.id);
       },
       hasRoom: () => Promise.resolve(true),
@@ -667,10 +614,52 @@ describe('runControls with controls laid over clones of the application', () => 
       engineTree: () => Promise.resolve('tree'),
     });
     await waitUntil(() => where['control:c1'] === 'w1', 'the first control');
-    spareGate.pass();
+    spareGate.end();
     await waitUntil(() => where['control:c2'] === 'w2', 'the late spare');
-    firstControl.pass();
+    firstControl.end();
     await running;
     expect(where).toEqual({ 'control:c1': 'w1', 'control:c2': 'w2' });
+  });
+
+  it('ends with the interrupt of a spare that was joining when the last control ended', async () => {
+    const spareGate = held();
+    const firstControl = held();
+    const planned = held();
+    state.delayedSpare = { release: spareGate.until };
+    let joining = false;
+    const ended: string[] = [];
+    const second = {
+      id: 'control:c2',
+      plan: async ({ name }: Workspace) => {
+        if (name === 'w2') {
+          joining = true;
+          await planned.until;
+        }
+        return plan('Y');
+      },
+    } as unknown as Declared;
+    const running = runControls([control('c1', 'X'), second], {
+      project: { mode: 'source', config: { gate: { controlWorkers: 2 } } } as unknown as Project,
+      workspace: workspace('w1'),
+      waitMs: undefined,
+      spareWaitMs: 60_000,
+      greens: [green('w1')],
+      run: async (entry) => {
+        if (entry.id === 'control:c1') await firstControl.until;
+        ended.push(entry.id);
+        return passed(entry.id);
+      },
+      hasRoom: () => Promise.resolve(true),
+      reference: 'tree',
+      engineTree: () => Promise.resolve('tree'),
+    });
+    const outcome = expect(running).rejects.toMatchObject({ exitCode: ExitCode.USER_CANCELLED });
+    spareGate.end();
+    await waitUntil(() => joining, 'the spare to join');
+    firstControl.end();
+    await waitUntil(() => ended.length === 2, 'both controls');
+    await sleep(20);
+    planned.fail(interrupt());
+    await outcome;
   });
 });

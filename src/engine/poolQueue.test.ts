@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdir, readdir, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -8,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { ownIdentity } from '../kernel/process/identity.js';
 import { arrivedBefore } from '../kernel/tickets.js';
+import { deadPid } from '../testing/script.js';
 import { useTempDir } from '../testing/temp.js';
 import { joinPoolQueue, readPoolQueue, readPoolWaiters } from './poolQueue.js';
 
@@ -15,13 +14,6 @@ const dir = useTempDir();
 const host = (): { locks: string } => ({ locks: join(dir(), 'locks') });
 const PIN = 'firefox-esr-140.9.0esr';
 const queueDir = (): string => join(host().locks, `pool-queue-${PIN}`);
-
-/** A pid that existed a moment ago and is certainly gone now. */
-async function deadPid(): Promise<number> {
-  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
-  await once(child, 'exit');
-  return child.pid ?? 0;
-}
 
 const forge = async (ticket: string, pid: number): Promise<string> => {
   await mkdir(queueDir(), { recursive: true });
@@ -88,7 +80,8 @@ describe('the line for a workspace', () => {
   });
 
   it('removes the ticket of a waiter that died', async () => {
-    await forge(`1-${await deadPid()}-crashed`, await deadPid());
+    const pid = await deadPid();
+    await forge(`1-${pid}-crashed`, pid);
     expect(await readPoolQueue(host(), PIN)).toEqual([]);
     expect(await readdir(queueDir())).toEqual([]);
   });

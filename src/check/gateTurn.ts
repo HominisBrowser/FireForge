@@ -14,7 +14,7 @@ import { join } from 'node:path';
 
 import { isAncestor, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError, invariant, toError } from '../kernel/errors.js';
-import { realPath } from '../kernel/fs.js';
+import { realPathIfExists } from '../kernel/fs.js';
 import {
   acquireLock,
   COMMAND_WAIT_MS,
@@ -91,19 +91,23 @@ export async function landingGates(project: Project): Promise<LockHolder[]> {
 }
 
 /**
- * Whether another process holds a gate turn of the repository, or, where the
- * verified ref's counts, a landing gate runs anywhere on the host.
+ * Whether another process runs a gate that can move one of `refs`: the
+ * verified ref from anywhere on the host, the deep ref from this repository.
+ * A gate that can land a commit counts by its landing mark and not by its
+ * turn, which it holds while it still waits in line for the deep one.
  *
  * @param project - The project
- * @param refs - Whose turns count: the verified ref's alone names the gates that can land a commit
+ * @param refs - The refs that count
  */
 export async function hasActiveFullGate(
   project: Project,
   refs: readonly GateRef[] = [VERIFIED_REF, DEEP_REF]
 ): Promise<boolean> {
   const paths = [
-    ...(project.checkout.commonDir === undefined ? [] : refs.map((ref) => turnPath(project, ref))),
     ...(refs.includes(VERIFIED_REF) ? [landingPath(project)] : []),
+    ...(refs.includes(DEEP_REF) && project.checkout.commonDir !== undefined
+      ? [turnPath(project, DEEP_REF)]
+      : []),
   ];
   for (const path of paths) {
     const { holders, unidentified } = await otherHolders(path);
@@ -184,7 +188,7 @@ export async function withGateTurn<T>(
   const top = project.checkout.worktree ?? project.root;
   const lockInfo = {
     command: 'gate',
-    checkout: await realPath(top).catch(() => top),
+    checkout: await realPathIfExists(top),
     project: project.root,
     commit: head.commit,
   };

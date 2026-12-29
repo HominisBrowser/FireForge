@@ -6,12 +6,12 @@
  * is emptied first, so nothing an earlier build left reaches it and the
  * development build stays untouched.
  */
-import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 
 import { cliVersion } from '../cli/version.js';
 import { dirtyPaths } from '../git/dirty.js';
 import { resolveRevision } from '../git/repo.js';
-import { ExitCode, FireForgeError } from '../kernel/errors.js';
+import { errnoCode, ExitCode, FireForgeError } from '../kernel/errors.js';
 import {
   cloneTree,
   ensureDir,
@@ -117,15 +117,22 @@ function refusal(code: string, message: string, hint?: string): FireForgeError {
   });
 }
 
-/** The path as the file system has it, or lexically when it does not exist yet. */
+/** An absolute path as the file system has it, also when its last parts do not exist yet. */
 async function settled(path: string): Promise<string> {
-  const absolute = resolve(path);
-  return (await exists(absolute)) ? realPath(absolute) : absolute;
+  try {
+    return await realPath(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(await settled(parent), basename(path));
+  }
 }
 
 /** Refuses an output directory that holds the object directory or lies inside it. */
 async function requireSeparate(objDir: string, outputDir: string): Promise<void> {
-  const [build, output] = await Promise.all([settled(objDir), settled(outputDir)]);
+  const [build, output] = await Promise.all([
+    settled(resolve(objDir)),
+    settled(resolve(outputDir)),
+  ]);
   if (isInside(build, output) || isInside(output, build)) {
     throw new FireForgeError(
       'release-output-overlaps-build',
@@ -269,7 +276,15 @@ export async function settleLinks(
   let real: string;
   try {
     real = await realPath(target);
-  } catch {
+  } catch (error: unknown) {
+    const code = errnoCode(error);
+    if (code === 'ELOOP') {
+      throw refusal(
+        'release-output-link-loop',
+        `The release output ${scope.path} is a symbolic link to ${written}, which leads back to itself`
+      );
+    }
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
     throw refusal(
       'release-output-dangling-link',
       `The release output ${scope.path} is a symbolic link to ${written}, which does not exist`,

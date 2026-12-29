@@ -24,6 +24,7 @@ const STATE_REF = 'refs/fireforge/deep-state';
 
 const hook = vi.hoisted(() => ({
   blobsFail: false,
+  readFails: false,
 }));
 
 vi.mock('../git/objects.js', async (original) => {
@@ -32,6 +33,8 @@ vi.mock('../git/objects.js', async (original) => {
     ...real,
     writeBlobs: (...args: Parameters<typeof real.writeBlobs>) =>
       hook.blobsFail ? Promise.reject(new Error('no space')) : real.writeBlobs(...args),
+    readBlobs: (...args: Parameters<typeof real.readBlobs>) =>
+      hook.readFails ? Promise.reject(new Error('git was killed')) : real.readBlobs(...args),
   };
 });
 
@@ -39,6 +42,7 @@ const dir = useTempDir();
 
 beforeEach(() => {
   hook.blobsFail = false;
+  hook.readFails = false;
 });
 
 const project = (repo: string): Project =>
@@ -110,6 +114,23 @@ describe('the record of the deep run', () => {
     expect(await recordDeepPass(head, undefined)).toBe(true);
     const status = await deepStatus(project(repo), head);
     expect(status).toMatchObject({ commit: head.commit, owed: false });
+  });
+
+  it('is left as it is by a deep run that was red', async () => {
+    const { repo, head } = await setup();
+    const blob = await stateRef(repo, JSON.stringify({ version: 2 }));
+    await recordDeepFailure(head, ['lane:perf']);
+    expect(await resolveRevision(repo, STATE_REF)).toBe(blob);
+  });
+
+  it('is left as it is, with the deep ref, by a deep pass whose git call failed', async () => {
+    const { repo, head } = await setup();
+    await recordDeepFailure(head, ['lane:perf']);
+    const blob = await resolveRevision(repo, STATE_REF);
+    hook.readFails = true;
+    await expect(recordDeepPass(head, undefined)).rejects.toThrow('git was killed');
+    expect(await resolveRevision(repo, STATE_REF)).toBe(blob);
+    expect(await resolveRevision(repo, DEEP_REF)).toBeUndefined();
   });
 });
 

@@ -8,11 +8,10 @@ import { join } from 'node:path';
 
 import { isRepository } from '../git/repo.js';
 import { FireForgeError } from '../kernel/errors.js';
-import { listDir } from '../kernel/fs.js';
 import type { PatchProject } from '../project/project.js';
 import { patchProblems } from './apply.js';
 import { classifyEngine, type EnginePath, projectQueue } from './baseline.js';
-import { type Queue, readQueue } from './queue.js';
+import { patchFiles, type Queue, readQueue } from './queue.js';
 
 /** How the engine compares with the patch queue. */
 export interface QueueStatus {
@@ -45,13 +44,12 @@ export interface QueueProblem {
 
 async function strayFiles(queue: Queue): Promise<QueueProblem[]> {
   const known = new Set(queue.patches.map((patch) => patch.path));
-  return (await listDir(queue.dir))
-    .filter((entry) => entry.kind === 'file' && entry.name.endsWith('.patch'))
-    .filter((entry) => !known.has(join(queue.dir, entry.name)))
-    .map((entry) => ({
+  return (await patchFiles(queue.dir))
+    .filter((name) => !known.has(join(queue.dir, name)))
+    .map((name) => ({
       code: 'stray-patch-file',
-      patch: entry.name,
-      message: `${entry.name} is not listed in patches.json; add it to the manifest or delete it.`,
+      patch: name,
+      message: `${name} is not listed in patches.json; add it to the manifest or delete it.`,
     }));
 }
 
@@ -80,7 +78,6 @@ function bodyProblems(queue: Queue): QueueProblem[] {
  * sections, and (with an engine) the queue replays onto the engine's HEAD
  * without any patch replacing an upstream file.
  *
- * @param project - A patch-mode project
  * @returns The problems; empty when the queue is sound
  */
 export async function verifyQueue(project: PatchProject): Promise<QueueProblem[]> {

@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { exists, walkFiles } from '../kernel/fs.js';
 import { findExecutable } from '../kernel/process/spawn.js';
+import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import { commitAll, git, initRepo } from '../testing/git.js';
 import { countScans, replaceScanner } from '../testing/scanner.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -346,7 +347,9 @@ describe.runIf(process.platform === 'darwin')('the scanner of a host', () => {
   it('is done without, silently, where there is no compiler', async () => {
     const repo = await captured();
     const bin = join(parent(), 'bin');
-    await writeTree(bin, { git: `#!/bin/sh\nexec '${await which('git')}' "$@"\n` });
+    await writeTree(bin, {
+      git: `#!/bin/sh\nexec '${(await findExecutable('git')) ?? 'git'}' "$@"\n`,
+    });
     await chmod(join(bin, 'git'), 0o755);
     await newHost();
     vi.stubEnv('PATH', bin);
@@ -385,6 +388,20 @@ describe.runIf(process.platform === 'darwin')('the scanner of a host', () => {
     expect(await exists('program' in scanner ? scanner.program : '')).toBe(stays);
   });
 
+  it('stays when the command that wants it is interrupted, and the capture ends', async () => {
+    const repo = await captured();
+    const scanner = await findScanner();
+    await runShutdown('SIGINT');
+    try {
+      await expect(
+        scanWorktree(repo, { skip: [], after: join(parent(), 'snapshot') })
+      ).rejects.toMatchObject({ code: 'interrupted' });
+    } finally {
+      resetShutdown();
+    }
+    expect(await exists('program' in scanner ? scanner.program : '')).toBe(true);
+  });
+
   it('is not needed for a capture to stand: one whose snapshot cannot be kept is git`s', async () => {
     const repo = await captured();
     await rm(join(repo, '.git', 'fireforge', 'scan.json'));
@@ -400,7 +417,7 @@ describe.runIf(process.platform === 'darwin')('the scanner of a host', () => {
     const scans = await countScans(parent());
     const first = captureWorktree(repo);
     // One is at work. All the others start after this edit, as one.
-    await scansStarted(scans);
+    await waitUntil(async () => (await scans()) > 0, 'a scan');
     await writeFile(join(repo, 'a.txt'), 'edited\n');
     const rest = await Promise.all(Array.from({ length: 5 }, () => captureWorktree(repo)));
     await first;
@@ -465,15 +482,6 @@ describe.runIf(process.platform === 'darwin')('the audit of the scanner', () => 
     });
   });
 });
-
-/** Waits until the scanner has started since the last reading of `scans`. */
-async function scansStarted(scans: () => Promise<number>): Promise<void> {
-  await waitUntil(async () => (await scans()) > 0, 'a scan');
-}
-
-async function which(name: string): Promise<string> {
-  return (await findExecutable(name)) ?? name;
-}
 
 /** A small deterministic generator of whole numbers below `limit`. */
 function generator(seed: number): (limit: number) => number {

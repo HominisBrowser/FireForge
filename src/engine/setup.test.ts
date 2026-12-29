@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -67,6 +67,8 @@ describe('workspace setup', () => {
     await writeFile(join(workspace.engineDir, 'package-lock.json'), '{"a":2}\n');
     expect(await setUpWorkspace(workspace)).toEqual(['tools']);
     await writeFile(join(workspace.engineDir, 'missing.json'), '{}\n');
+    expect(await setUpWorkspace(workspace)).toEqual(['tools']);
+    await rm(join(workspace.engineDir, 'missing.json'));
     expect(await setUpWorkspace(workspace)).toEqual(['tools']);
     expect(await setUpWorkspace(workspace)).toEqual([]);
   });

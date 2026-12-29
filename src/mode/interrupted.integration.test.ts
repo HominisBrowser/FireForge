@@ -5,58 +5,28 @@
  * is taken back by the next command that takes the workspace, before anything
  * judges or builds the engine.
  */
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import type { Workspace } from '../engine/workspace.js';
 import { exists } from '../kernel/fs.js';
-import { transaction } from '../kernel/journal.js';
-import * as log from '../kernel/log.js';
 import {
   makeEngineProject,
   makeProjectEngine,
   makeSourceProject,
   useMachSandbox,
 } from '../testing/engine.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { CONTROL_JOURNAL, leaveMutation } from '../testing/source.js';
+import { useTempDir } from '../testing/temp.js';
 import { withWorkspace } from './workspace.js';
 
 const dir = useTempDir();
-useMachSandbox();
+const logged = useMachSandbox();
 
-/** The journals of a negative control's mutation, an import and a component deployment in a workspace's state directory. */
-const CONTROL = { file: 'journals/negative-control', label: 'a negative control' };
+/** The journals of an import and a component deployment in a workspace's state directory. */
 const IMPORT = { file: 'engine.journal', label: 'the patch queue import' };
 const DEPLOYMENT = { file: 'furnace-deployment.journal', label: 'the component deployment' };
-
-/**
- * Mutates `path` in the workspace's engine inside the journal a negative
- * control uses (or the one `kind` names), then leaves the journal and the
- * mutation as a process killed before its undo would have.
- */
-async function leaveMutation(
-  workspace: Workspace,
-  path: string,
-  mutated: string,
-  kind = CONTROL
-): Promise<void> {
-  const journal = join(workspace.stateDir, kind.file);
-  const file = join(workspace.engineDir, path);
-  let snapshot = '';
-  const copies = new Map<string, Buffer>();
-  await transaction(journal, kind.label, async (tx) => {
-    await tx.write(file, mutated);
-    snapshot = await readFile(journal, 'utf8');
-    for (const name of await readdir(`${journal}.d`).catch(() => [])) {
-      copies.set(name, await readFile(join(`${journal}.d`, name)));
-    }
-  });
-  for (const [name, bytes] of copies) await writeTree(`${journal}.d`, { [name]: bytes });
-  await writeFile(journal, snapshot);
-  await writeFile(file, mutated);
-}
 
 describe('a mutation left applied in a workspace', () => {
   it('is put back by the next lease of a pool workspace instead of reading as drift', async () => {
@@ -71,7 +41,7 @@ describe('a mutation left applied in a workspace', () => {
     });
   });
 
-  it.each([CONTROL, IMPORT])(
+  it.each([CONTROL_JOURNAL, IMPORT])(
     'is put back before a command works in a patch-mode engine: $label',
     async (kind) => {
       const project = await makeEngineProject(dir());
@@ -109,18 +79,12 @@ describe('a component deployment cut short in a pool workspace', () => {
     const left = await leaveDeployment(project);
     expect(left.before).toBe('owned\n');
     expect(await readFile(left.file, 'utf8')).toBe('half deployed\n');
-    const lines: string[] = [];
-    const previous = log.configureLog({ write: (text) => lines.push(text) });
-    try {
-      await withWorkspace(project, { command: 'check' }, async (workspace) => {
-        expect(await readFile(join(workspace.engineDir, JAR), 'utf8')).toBe(left.before);
-        expect(await readFile(join(workspace.engineDir, 'browser/new.js'), 'utf8')).toBe('A\n');
-      });
-    } finally {
-      log.configureLog(previous);
-    }
+    await withWorkspace(project, { command: 'check' }, async (workspace) => {
+      expect(await readFile(join(workspace.engineDir, JAR), 'utf8')).toBe(left.before);
+      expect(await readFile(join(workspace.engineDir, 'browser/new.js'), 'utf8')).toBe('A\n');
+    });
     expect(await exists(left.journal)).toBe(false);
-    expect(lines.join('')).toContain('Undid an interrupted run of the component deployment');
+    expect(logged()).toContain('Undid an interrupted run of the component deployment');
   });
 
   it('keeps the journal and names "doctor --recover" when a file it wrote was edited since', async () => {

@@ -12,7 +12,7 @@
  */
 import { join } from 'node:path';
 
-import { readTextIfExists } from '../kernel/fs.js';
+import { isInside, readTextIfExists } from '../kernel/fs.js';
 import {
   fragmentEnd,
   fragmentExpansions,
@@ -31,12 +31,15 @@ function stripExpansions(css: string): string[] {
   return lines.filter((_, at) => !dropped.has(at));
 }
 
+/** A fragment's text; a name that leads out of `sharedDir` names no fragment. */
 async function fragmentText(
   name: string,
   sharedDir: string,
   instead: ReadonlyMap<string, string> | undefined
 ): Promise<string | undefined> {
-  return instead?.get(name) ?? (await readTextIfExists(join(sharedDir, name)));
+  const path = join(sharedDir, name);
+  if (!isInside(sharedDir, path)) return undefined;
+  return instead?.get(name) ?? (await readTextIfExists(path));
 }
 
 /**
@@ -117,10 +120,6 @@ export async function expandFragments(
  * What a component's file deploys as: a stylesheet with its fragments
  * inlined, any other file as it is.
  *
- * @param file - The file's name
- * @param source - Its bytes
- * @param sharedDir - The fragments directory
- * @param instead - See {@link expandFragments}
  * @throws `furnace-fragment-missing`
  */
 export async function deployedContent<T extends Uint8Array>(

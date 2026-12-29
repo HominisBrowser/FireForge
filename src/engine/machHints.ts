@@ -27,8 +27,6 @@ const BOOTSTRAP_OPTION =
 /**
  * Whether a mozconfig turns bootstrap off: the last `--enable-bootstrap` or
  * `--disable-bootstrap` wins, as in any shell-evaluated mozconfig.
- *
- * @param mozconfig - The mozconfig text
  */
 export function disablesBootstrap(mozconfig: string): boolean {
   return [...mozconfig.matchAll(BOOTSTRAP_OPTION)].at(-1)?.[1] === 'disable';
@@ -132,8 +130,6 @@ const SUGGESTS_BOOTSTRAP = /\bmach bootstrap\b/;
  * advice to run `mach bootstrap`, is replaced by one paragraph saying why
  * bootstrap cannot help and what does.
  *
- * @param output - Everything mach wrote
- * @param context - See {@link MachHintContext}
  * @returns One paragraph per recognised failure; empty when none is recognised
  */
 export function machErrorHints(output: string, context: MachHintContext = {}): string[] {

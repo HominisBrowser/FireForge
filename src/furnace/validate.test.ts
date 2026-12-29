@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { makeFurnaceFixture } from '../testing/furnace.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { applyComponents } from './deploy.js';
-import { validateComponents, validationPasses, type ValidationReport } from './validate.js';
-import { hasHardcodedText } from './validate.js';
+import {
+  hasHardcodedText,
+  validateComponents,
+  validationPasses,
+  type ValidationReport,
+} from './validate.js';
 
 const dir = useTempDir();
 
@@ -19,6 +26,7 @@ export default class MozAcmeX extends MozLitElement {
 }
 customElements.define("moz-acme-x", MozAcmeX);
 `;
+const withCode = (code: string): string => `${CLEAN_MJS}${code}\n`;
 const CLEAN_CSS = ':host { color: var(--acme-text); }\n';
 
 const entry = {
@@ -133,7 +141,67 @@ describe('validateComponents', () => {
     [
       'a label with text naming the input id by for',
       {
-        'moz-acme-x.mjs': `${CLEAN_MJS}export const a = html\`<label for="a"><span data-l10n-id="x-name">.</span></label><input id="a">\`;\n`,
+        'moz-acme-x.mjs': `${CLEAN_MJS}export const a = html\`<label for="a"><span data-l10n-id="x-name"></span></label><input id="a">\`;\n`,
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      [],
+    ],
+    [
+      'a localized label around its input',
+      {
+        'moz-acme-x.mjs': `${CLEAN_MJS}export const a = html\`<label data-l10n-id="x-name"><input></label>\`;\n`,
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      [],
+    ],
+    [
+      'clicks on native controls behind other expressions, and markup in comments',
+      {
+        'moz-acme-x.mjs': withCode(
+          'html`<button .go=${() => a > b} @click=${this.go}></button><a @click=${() => this.go()} href="x:y"></a>`;\n// html`<p @click=${this.go}></p>`; el.textContent = "Delete all";'
+        ),
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      [],
+    ],
+    [
+      'a click on an element without a keyboard handler',
+      {
+        'moz-acme-x.mjs': withCode('html`<p .on=${() => 1} @click=${this.go}></p>`;'),
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      ['no-keyboard-handler'],
+    ],
+    [
+      'a click on a shape of an svg template',
+      {
+        'moz-acme-x.mjs': withCode('svg`<g @click=${this.go}></g>`;'),
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      ['no-keyboard-handler'],
+    ],
+    [
+      'an input in a label where only the input is localized',
+      {
+        'moz-acme-x.mjs': withCode('html`<label><input data-l10n-id="x-name"></label>`;'),
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      ['unlabelled-form-input'],
+    ],
+    [
+      'a definition and a base class that only comments hold',
+      {
+        'moz-acme-x.mjs':
+          '// class MozAcmeX extends MozLitElement\nclass MozAcmeX extends HTMLElement {}\n// customElements.define("moz-acme-x", MozAcmeX);\n',
+        'moz-acme-x.css': CLEAN_CSS,
+      },
+      ['no-custom-element-define', 'not-moz-lit-element'],
+    ],
+    [
+      'a customized built-in whose class argument is a call',
+      {
+        'moz-acme-x.mjs':
+          'class X extends HTMLButtonElement {}\ncustomElements.define("moz-acme-x", mixin(X), { extends: "button" });\n',
         'moz-acme-x.css': CLEAN_CSS,
       },
       [],
@@ -236,6 +304,20 @@ describe('validateComponents', () => {
     expect(
       (await validateComponents(f.project, f.tracked, { workspace: f.workspace })).findings
     ).toEqual([]);
+
+    // Every line is there, and a deployment would still move one.
+    const jar = join(f.engineDir, 'toolkit/content/jar.mn');
+    const rows = (await readFile(jar, 'utf8')).split('\n');
+    const [moved = ''] = rows.splice(
+      rows.findIndex((row) => row.includes('moz-acme-x.css')),
+      1
+    );
+    rows.splice(rows.findIndex((row) => row.includes('moz-acme-x.mjs')) + 1, 0, moved);
+    await writeFile(jar, rows.join('\n'));
+    const reordered = await validateComponents(f.project, f.tracked, { workspace: f.workspace });
+    expect(reordered.findings).toEqual([
+      expect.objectContaining({ component: 'furnace', check: 'deployment-stale' }),
+    ]);
   });
 
   it.each(['toolkit/content/widgets/moz-card', 'toolkit/content/widgets/moz-card/'])(
@@ -447,10 +529,16 @@ describe('validateComponents', () => {
 describe('hasHardcodedText', () => {
   it.each([
     ['html`<span>Save</span>`', true],
+    ['html`<button>\n  Delete all data\n</button>`', true],
+    ['html`<button data-l10n-id="x">\n  Delete all data\n</button>`', false],
+    ['html`<style>\n  .a { gap: 0; }\n</style>`', false],
+    ['// el.textContent = "Delete all data";', false],
     ['html`<span data-l10n-id="save">Save</span>`', false],
     ['html`<span>→</span><span>⚙️</span><span>ℹ️</span>`', false],
     ['html`<span>保存</span>`', true],
     ['html`<span>${label}</span>`', false],
+    ['html`<!-- maps a -> b here --><div title="a > b is so"></div>`', false],
+    ['html`<!-- shown at once -->\n<b>Save</b>`', true],
     ['if (a > 0 && b < 10) {}', false],
     ['node.setAttribute("label", "Close");', true],
     ['// furnace-ignore: hardcoded-text\nhtml`<b>Text</b>`', false],

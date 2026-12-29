@@ -425,6 +425,30 @@ describe('planTests', () => {
     });
     expect(headedPlan.tests).toHaveLength(3);
     expect(headedPlan.leftOut).toBeUndefined();
+    // The standalone mode hands each file over alone, too; one browser for all reads the manifest.
+    const planned = async (dispatch: 'standalone' | 'one-browser'): Promise<number> =>
+      (await planTests(root, { paths: ['browser/headless-mix'], dispatch })).tests.length;
+    expect(await planned('standalone')).toBe(1);
+    expect(await planned('one-browser')).toBe(3);
+    // Of one browser for all, the files that get one of their own are handed over alone.
+    const isolated = await planTests(root, {
+      paths: ['browser/headless-mix'],
+      dispatch: 'one-browser',
+      runAlone: ['browser/headless-mix/browser_native_only.js'],
+    });
+    expect(isolated.leftOut).toEqual(['browser/headless-mix/browser_native_only.js']);
+    expect(isolated.dispatches.map(({ paths }) => paths)).toEqual([
+      ['browser/headless-mix/browser_ok.js', 'browser/headless-mix/browser_runif_headed.js'],
+    ]);
+    // So are those that are alone in their directory when several browsers share the directories.
+    await writeTree(root, {
+      'browser/many/browser.toml': '["browser_a.js"]\n["browser_b.js"]\n',
+      'browser/many/browser_a.js': '',
+      'browser/many/browser_b.js': '',
+    });
+    const lone = 'browser/headless-mix/browser_native_only.js';
+    const shared = { paths: ['browser/many', lone], dispatch: 'one-browser' as const };
+    expect((await planTests(root, { ...shared, browsers: 2 })).leftOut).toEqual([lone]);
     // With nothing else to run they are run: the harness runs a file it is given alone.
     const alone = await planTests(root, {
       paths: headlessPlan.leftOut ?? [],
@@ -435,6 +459,102 @@ describe('planTests', () => {
     expect(alone.leftOut).toBeUndefined();
   });
 
+  describe('files for another system', () => {
+    const HERE = 'browser/systems/browser_here.js';
+    const MAC = 'browser/systems/browser_mac.js';
+    const NOT_LINUX = 'browser/systems/browser_not_linux.js';
+    const VERSION = 'browser/systems/browser_version.js';
+    const WINDOW = 'browser/systems/browser_window.js';
+    const layOut = async (os: string): Promise<string> => {
+      const root = await engine();
+      await writeTree(root, {
+        'obj-fireforge/mozinfo.json': JSON.stringify({ os, debug: false, crashreporter: true }),
+        'browser/systems/browser.toml': [
+          '["browser_here.js"]',
+          'skip-if = ["crashreporter"]',
+          '["browser_mac.js"]',
+          'run-if = ["os == \'mac\'"]',
+          '["browser_not_linux.js"]',
+          'skip-if = ["debug", "os == \'linux\'"]',
+          '["browser_version.js"]',
+          'run-if = ["os_version == \'15.30\'"]',
+          '["browser_window.js"]',
+          'skip-if = ["headless"]',
+          '',
+        ].join('\n'),
+        'browser/only-mac/browser.toml':
+          '[DEFAULT]\nrun-if = ["os == \'mac\'"]\n\n["browser_lone.js"]\n',
+        'browser/only-mac/browser_lone.js': '',
+        ...Object.fromEntries([HERE, MAC, NOT_LINUX, VERSION, WINDOW].map((path) => [path, ''])),
+      });
+      return root;
+    };
+    const ran = (plan: { tests: { path: string }[] }): string[] =>
+      plan.tests.map(({ path }) => path);
+
+    it('leaves out what the manifest rules out here, and leaves to the harness what it cannot judge', async () => {
+      const root = await layOut('linux');
+      const headless = await planTests(root, { paths: ['browser/systems'] });
+      expect(ran(headless)).toEqual([HERE, VERSION]);
+      expect(headless.leftOut).toEqual([MAC, NOT_LINUX, WINDOW]);
+      expect(headless.elsewhere).toEqual([MAC, NOT_LINUX]);
+      const headed = await planTests(root, { paths: ['browser/systems'], headed: true });
+      expect(ran(headed)).toEqual([HERE, VERSION, WINDOW]);
+      expect(headed.leftOut).toEqual([MAC, NOT_LINUX]);
+    });
+
+    it('runs them where they belong', async () => {
+      const plan = await planTests(await layOut('mac'), { paths: ['browser/systems'] });
+      expect(ran(plan)).toEqual([HERE, MAC, NOT_LINUX, VERSION]);
+      expect(plan.elsewhere).toBeUndefined();
+    });
+
+    it('runs a file that is only for headless runs, with others and alone', async () => {
+      const root = await layOut('linux');
+      const only = ['run-if.js', 'skip-if.js', 'either.js'].map((name) => `browser/only/${name}`);
+      await writeTree(root, {
+        'browser/only/browser.toml': [
+          '["run-if.js"]',
+          'run-if = ["headless"]',
+          '["skip-if.js"]',
+          'skip-if = ["os == \'linux\' && !headless"]',
+          '["either.js"]',
+          'run-if = ["os == \'mac\'", "headless"]',
+          '',
+        ].join('\n'),
+        ...Object.fromEntries(only.map((path) => [path, ''])),
+      });
+      const alone = await planTests(root, { paths: ['browser/only'] });
+      expect(ran(alone).sort()).toEqual([...only].sort());
+      expect(alone.leftOut).toBeUndefined();
+      const beside = await planTests(root, { paths: ['browser/only', HERE] });
+      expect(beside.tests).toHaveLength(4);
+    });
+
+    it('refuses a directory that holds nothing else, and runs a file named by itself', async () => {
+      const root = await layOut('linux');
+      await expect(planTests(root, { paths: ['browser/only-mac'] })).rejects.toMatchObject({
+        code: 'no-tests',
+        message: expect.stringContaining('browser/only-mac/browser_lone.js') as string,
+      });
+      const lone = await planTests(root, { paths: ['browser/only-mac/browser_lone.js'] });
+      expect(ran(lone)).toEqual(['browser/only-mac/browser_lone.js']);
+      expect(lone.leftOut).toBeUndefined();
+      const both = await planTests(root, { paths: [MAC, NOT_LINUX] });
+      expect(ran(both)).toEqual([MAC, NOT_LINUX]);
+      await writeTree(root, {
+        'browser/only-mac/browser.toml':
+          '[DEFAULT]\nrun-if = ["os == \'mac\'"]\n\n["browser_lone.js"]\n["browser_other.js"]\n',
+        'browser/only-mac/browser_other.js': '',
+      });
+      const named = await planTests(root, {
+        paths: ['browser/only-mac/browser_lone.js', 'browser/only-mac'],
+      });
+      expect(ran(named)).toEqual(['browser/only-mac/browser_lone.js']);
+      expect(named.elsewhere).toEqual(['browser/only-mac/browser_other.js']);
+    });
+  });
+
   it('retains compound INI skip-if expressions and ORed multi-item run-if expressions in headless sharded plans', async () => {
     const root = await engine();
     await writeTree(root, {
@@ -443,9 +563,14 @@ describe('planTests', () => {
         "skip-if = os == 'win' && headless",
         '[browser_always_headed.js]',
         'skip-if = headless',
+        '[browser_either.js]',
+        'skip-if =',
+        "  os == 'win' # not yet",
+        '  headless',
         '',
       ].join('\n'),
       'browser/headless-compound/browser_win_only.js': '',
+      'browser/headless-compound/browser_either.js': '',
       'browser/headless-compound/browser_always_headed.js': '',
       'browser/headless-or/browser.toml': [
         '[DEFAULT]',
@@ -455,6 +580,7 @@ describe('planTests', () => {
         '["browser_inherited.js"]',
         '',
       ].join('\n'),
+      'obj-fireforge/mozinfo.json': '{"os": "mac"}',
       'browser/headless-or/browser_or_mac.js': '',
       'browser/headless-or/browser_inherited.js': '',
     });

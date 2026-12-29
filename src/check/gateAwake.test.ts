@@ -40,11 +40,6 @@ vi.mock('./gateHead.js', async (original) => ({
   ...(await original<typeof import('./gateHead.js')>()),
   cleanHead: () => Promise.resolve({ repository: '/r', commit: 'a'.repeat(40), tree: 'b' }),
 }));
-vi.mock('./gateRun.js', async (original) => ({
-  ...(await original<typeof import('./gateRun.js')>()),
-  lowDisk: () => Promise.resolve(undefined),
-}));
-vi.mock('./hostSpeed.js', () => ({ slowHost: () => Promise.resolve(undefined) }));
 
 const project = {
   config: { gate: { lanes: [{ id: 'a', deep: false, files: ['browser/a.js'] }] } },

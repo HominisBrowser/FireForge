@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { busiestOutsider, parseBusiest, sampleLoad } from './hostLoad.js';
+import { loadReader, parseBusiest } from './hostLoad.js';
 import { attributeLoad, type LoadSources, renderLoad, watchPeakLoad } from './load.js';
 
 const row = (
@@ -186,7 +186,12 @@ describe('attributeLoad', () => {
 });
 
 describe('watchPeakLoad', () => {
-  it('samples peak mid-entry load, survives throwing samplers, and stops cleanly', async () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('samples peak mid-entry load, survives throwing samplers, and stops cleanly', () => {
+    vi.useFakeTimers();
     const startedAt = 1_000;
     const readings: Array<{ load: number; cpus: number } | 'throw' | undefined> = [
       { load: 4.5, cpus: 8 },
@@ -206,11 +211,10 @@ describe('watchPeakLoad', () => {
       },
       now: () => times[Math.min(index - 1, times.length - 1)] ?? startedAt,
     });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    vi.advanceTimersByTime(60);
     const peak = watcher.stop();
-    const afterStop = index;
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(index).toBe(afterStop);
+    vi.advanceTimersByTime(30);
+    expect(index).toBe(6);
     expect(peak).toEqual({ load: 14.2, at: 45 });
   });
 });
@@ -226,12 +230,15 @@ describe('renderLoad on a slow host', () => {
   });
 });
 
+/** The host's own reader, taken before the setup puts one with a fixed answer in its place. */
+const host = { ...loadReader };
+
 describe('the host samples', () => {
   it('answer or stay silent, and never throw', async () => {
-    const sample = sampleLoad();
+    const sample = host.sample();
     if (process.platform === 'win32') expect(sample).toBeUndefined();
     else expect(sample?.cpus).toBeGreaterThanOrEqual(1);
-    const busiest = await busiestOutsider();
+    const busiest = await host.busiest();
     expect(busiest === undefined || busiest.pid !== process.pid).toBe(true);
   });
 });

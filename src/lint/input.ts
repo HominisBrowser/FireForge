@@ -14,7 +14,7 @@ import { textContent } from '../project/changes.js';
 export interface OwnedFile {
   readonly path: string;
   /** The net change: a create or a modify. */
-  readonly change: OwnedChange;
+  readonly change: CreateChange | ModifyChange;
   /** The project created the path; otherwise it modifies an upstream file. */
   readonly created: boolean;
   /** Final content as text, or undefined when it is binary. */
@@ -90,23 +90,19 @@ export class OwnedFiles {
   }
 }
 
-/**
- * Reads the final text of every live owned path.
- *
- * @param changes - The owned changes
- */
+/** Reads the final text of every live owned path. */
 export async function loadOwnedFiles(changes: ChangeSet): Promise<OwnedFiles> {
   const live = changes
     .net()
     .filter((change): change is CreateChange | ModifyChange => change.kind !== 'delete');
   const files = await Promise.all(
     live.map(async (change): Promise<OwnedFile> => {
-      const bytes = await change.after();
+      const isText = !change.binary && change.mode !== '120000';
       return {
         path: change.path,
         change,
         created: change.kind === 'create',
-        text: change.binary || change.mode === '120000' ? undefined : textContent(bytes),
+        text: isText ? textContent(await change.after()) : undefined,
         group: change.group,
       };
     })

@@ -8,13 +8,7 @@ import { readHostConfig, readHostLocks } from '../engine/hostLocks.js';
 import { listWorkspaces } from '../engine/pool.js';
 import type { HostPaths } from '../project/project.js';
 import { listTestCopies } from '../test/testCopy.js';
-import {
-  type Busiest,
-  busiestOutsider,
-  type LoadSample,
-  type PeakLoad,
-  sampleLoad,
-} from './hostLoad.js';
+import { type Busiest, loadReader, type LoadSample, type PeakLoad } from './hostLoad.js';
 import { readCallMs } from './hostSpeed.js';
 import type { GateLoad } from './record.js';
 
@@ -23,26 +17,36 @@ export type OtherRun = NonNullable<GateLoad['others']>[number];
 
 const KEPT_OTHERS = 8;
 
+/** The commands other than `own` that hold pool workspaces or test copies, each by its process. */
+export async function workspaceRuns(
+  host: HostPaths,
+  own: number = process.pid
+): Promise<Map<number, OtherRun>> {
+  const found = new Map<number, OtherRun>();
+  for (const workspace of [...(await listWorkspaces(host)), ...(await listTestCopies(host))]) {
+    for (const { pid, info } of workspace.holders) {
+      if (pid === own) continue;
+      const entry = found.get(pid) ?? { pid };
+      found.set(pid, entry);
+      entry.workspace =
+        entry.workspace === undefined ? workspace.name : `${entry.workspace}, ${workspace.name}`;
+      const { command, checkout } = info;
+      if (command !== undefined) entry.command = command;
+      if (checkout !== undefined) entry.checkout = checkout;
+    }
+  }
+  return found;
+}
+
 /** Commands other than `own` that currently hold a pool workspace, a test copy, the display, or a build slot. */
 export async function otherRuns(host: HostPaths, own: number = process.pid): Promise<OtherRun[]> {
-  const found = new Map<number, OtherRun>();
+  const found = await workspaceRuns(host, own).catch(() => new Map<number, OtherRun>());
   const other = (pid: number): OtherRun => {
     const known = found.get(pid) ?? { pid };
     found.set(pid, known);
     return known;
   };
   try {
-    for (const workspace of [...(await listWorkspaces(host)), ...(await listTestCopies(host))]) {
-      for (const holder of workspace.holders) {
-        if (holder.pid === own) continue;
-        const entry = other(holder.pid);
-        entry.workspace =
-          entry.workspace === undefined ? workspace.name : `${entry.workspace}, ${workspace.name}`;
-        const { command, checkout } = holder.info;
-        if (command !== undefined) entry.command = command;
-        if (checkout !== undefined) entry.checkout = checkout;
-      }
-    }
     const locks = await readHostLocks(host);
     for (const holder of locks.display.holders) {
       if (holder.pid !== own) other(holder.pid).display = true;
@@ -88,8 +92,8 @@ export interface LoadSources {
  */
 export function hostLoad(host: HostPaths): LoadSources {
   return {
-    sample: sampleLoad,
-    busiest: busiestOutsider,
+    sample: loadReader.sample,
+    busiest: loadReader.busiest,
     others: () => otherRuns(host),
     speed: async () => {
       const { slowCallMs } = await readHostConfig(host);
@@ -114,7 +118,7 @@ export function watchPeakLoad(
   startedAt: number,
   options: { intervalMs?: number; sample?: () => LoadSample | undefined; now?: () => number } = {}
 ): { current: () => PeakLoad | undefined; stop: () => PeakLoad | undefined } {
-  const read = options.sample ?? sampleLoad;
+  const read = options.sample ?? loadReader.sample;
   const now = options.now ?? Date.now;
   let peak: PeakLoad | undefined;
   const tick = (): void => {

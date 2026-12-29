@@ -10,18 +10,21 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
-import { exists } from '../kernel/fs.js';
+import { exists, listDir } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
 import type { Project } from '../project/project.js';
 import { makeEngineProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir } from '../testing/temp.js';
+import { waitUntil } from '../testing/wait.js';
 import { build } from './build.js';
 import {
   addWorkspace,
+  createWorkspace,
   listWorkspaces,
   readPool,
   removeWorkspace,
   repairWorkspace,
+  withPoolLock,
   workspaceLockPath,
 } from './pool.js';
 import { leaseWorkspace } from './poolLease.js';
@@ -113,6 +116,23 @@ describe('a workspace whose record this FireForge cannot read', () => {
       code: 'workspace-unreadable',
       message: expect.stringContaining('"alpha"') as string,
     });
+    expect(await exists(join(project.host.workspaces, 'w1'))).toBe(false);
+  });
+
+  it('is not joined by a new workspace when it was created while the command waited to create one', async () => {
+    const project = await seeded();
+    let waiting: Promise<string> | undefined;
+    await withPoolLock(project.host, async () => {
+      waiting = leaseWorkspace(project, {}, (workspace) => Promise.resolve(workspace.name));
+      waiting.catch(() => undefined);
+      await waitUntil(
+        async () => (await listDir(join(project.host.locks, 'pool', 'waiters'))).length > 0,
+        'the command to wait for the pool lock'
+      );
+      await createWorkspace(project.host, 'alpha', { pin: pin(project) });
+      await newerKey(project, 'alpha');
+    });
+    await expect(waiting).rejects.toMatchObject({ code: 'workspace-unreadable' });
     expect(await exists(join(project.host.workspaces, 'w1'))).toBe(false);
   });
 

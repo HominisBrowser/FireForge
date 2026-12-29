@@ -97,7 +97,7 @@ type AnySchema = Schema<unknown, boolean>;
 
 /** The keys inside a value, for an object or an array of objects, as the tables write them. */
 function keysIn(schema: AnySchema, path: string): [string, AnySchema][] {
-  const item = schema.type.startsWith('an array') ? schema.structure.element : undefined;
+  const { item } = schema.structure;
   const prefix = path === '' ? '' : `${path}${item === undefined ? '' : '[]'}.`;
   return Object.entries((item ?? schema).structure.shape ?? {}).flatMap(([name, child]) => [
     [`${prefix}${name}`, child] as [string, AnySchema],
@@ -107,8 +107,6 @@ function keysIn(schema: AnySchema, path: string): [string, AnySchema][] {
 
 describe('docs/configuration.md', () => {
   const keys = new Map(keysIn(configSchema, ''));
-  /** Required by a refinement of the entry, which the key's own schema does not show. */
-  const refined = 'gate.controls[].assertions';
   const page = async (): Promise<string> =>
     (await doc('configuration.md')).split('\n## `furnace.json`')[0] ?? '';
 
@@ -119,7 +117,7 @@ describe('docs/configuration.md', () => {
       const schema = keys.get(key);
       if (schema === undefined) return [`${key} is no key`];
       const required = !schema.isOptional && schema.fallback === undefined;
-      if ((stated === 'required') !== (required || key === refined)) {
+      if ((stated === 'required') !== required) {
         return [`${key} is ${required ? '' : 'not '}required`];
       }
       const value = schema.fallback?.value;

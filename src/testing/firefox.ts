@@ -5,10 +5,11 @@
  * Tests add the files their scenario needs on top.
  */
 import { execFile } from 'node:child_process';
-import { chmod, readFile } from 'node:fs/promises';
+import { chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
+import { readTextIfExists } from '../kernel/fs.js';
 import { type FileTree, writeTree } from './temp.js';
 
 const execFileAsync = promisify(execFile);
@@ -19,22 +20,10 @@ export const SYNTHETIC_FIREFOX_PATHS = {
   serviceModule: 'toolkit/components/example/service.sys.mjs',
   mozbuild: 'browser/modules/moz.build',
   jarManifest: 'browser/base/jar.mn',
-  mozConfigure: 'browser/moz.configure',
-  brandingPng: 'browser/branding/unofficial/default16.png',
   /** The jar manifest component files are packaged by. */
   widgetsJar: 'toolkit/content/jar.mn',
-  /** The lazy custom-element registry, with a subscript list and a module list. */
-  customElements: 'toolkit/content/customElements.js',
-  /** A stock widget's directory (`moz-card.mjs`, `moz-card.css`). */
-  stockWidget: 'toolkit/content/widgets/moz-card',
-  /** The moz.build that registers browser-chrome test manifests. */
-  browserBaseMozbuild: 'browser/base/moz.build',
   /** Every `mach` call, one JSON object per line; read it with `readMachLog`. */
   machLog: '.mach-state/commands.jsonl',
-  /** Written by `mach build`. */
-  buildStamp: 'obj-fireforge/dist/bin/.built',
-  /** Written by `mach configure` and `mach build`. */
-  mozinfo: 'obj-fireforge/mozinfo.json',
 } as const;
 
 /** The Python 3 a test runs the stand-in `mach` with directly: Windows installs it as `python`. */
@@ -56,8 +45,6 @@ export interface MachScript {
   sleep?: number;
   /** Files written after the output, by absolute path, as a program writes what it was asked for. */
   writes?: Readonly<Record<string, string>>;
-  /** Skip what the command would write into the object directory. */
-  noArtifacts?: boolean;
   /** Scripts used instead when an argument equals their key, such as one test file per call. */
   byArg?: Readonly<Record<string, MachScript>>;
   /**
@@ -421,8 +408,7 @@ def run():
     script = json.loads(script_file.read_text(encoding="utf-8")) if script_file.exists() else None
     by_arg = (script or {}).get("byArg") or {}
     script = next((by_arg[arg] for arg in args if arg in by_arg), script)
-    if script is None or not script.get("noArtifacts"):
-        write_artifacts(engine, state, command, args)
+    write_artifacts(engine, state, command, args)
     if script is None:
         print(f"{command} complete")
         return 0, None
@@ -594,13 +580,8 @@ interface MachCall {
  * @param engineDir - The synthetic tree
  */
 export async function readMachLog(engineDir: string): Promise<MachCall[]> {
-  let text: string;
-  try {
-    text = await readFile(join(engineDir, SYNTHETIC_FIREFOX_PATHS.machLog), 'utf8');
-  } catch {
-    return [];
-  }
-  return text
+  const text = await readTextIfExists(join(engineDir, SYNTHETIC_FIREFOX_PATHS.machLog));
+  return (text ?? '')
     .split('\n')
     .filter((line) => line.length > 0)
     .map((line) => JSON.parse(line) as MachCall);

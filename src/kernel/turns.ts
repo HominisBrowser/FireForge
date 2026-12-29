@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
  * Work inside one process that must happen one piece at a time, or a few at a
- * time, in the order it was asked for.
+ * time, in the order it was asked for, and reads that are cheaper together.
  */
+import { setImmediate } from 'node:timers/promises';
 
 /** Runs `body` once every body asked for before it has ended. */
 export type InTurn = <T>(body: () => Promise<T>) => Promise<T>;
@@ -55,5 +56,28 @@ export function inSlots(limit: number): () => Promise<Slot> {
         else next();
       },
     };
+  };
+}
+
+/**
+ * Turns a reader of many things into one of single things: what is asked for
+ * in one turn of the event loop is read at once. When that fails, each key is
+ * read alone, so one that cannot be read fails nobody else's request.
+ */
+export function inBatches<T>(
+  readAll: (keys: readonly string[]) => Promise<ReadonlyMap<string, T>>
+): (key: string) => Promise<T | undefined> {
+  let open: { keys: string[]; read: Promise<ReadonlyMap<string, T>> } | undefined;
+  return async (key) => {
+    if (open === undefined) {
+      const keys: string[] = [];
+      const read = setImmediate().then(() => {
+        open = undefined;
+        return readAll(keys);
+      });
+      open = { keys, read };
+    }
+    open.keys.push(key);
+    return (await open.read.catch(() => readAll([key]))).get(key);
   };
 }

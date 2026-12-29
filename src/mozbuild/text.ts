@@ -4,8 +4,6 @@
  * file is a list of lines that each remember their own line ending, so an
  * edit that does not touch a line leaves its bytes alone.
  */
-import { FireForgeError } from '../kernel/errors.js';
-
 /** One source line: its text without the line ending, and the ending it had (`''` on an unterminated last line). */
 export interface SourceLine {
   text: string;
@@ -62,16 +60,6 @@ export function spliceLines(
   }));
 }
 
-/**
- * A manifest edit that its file's structure does not allow.
- *
- * @param message - What is wrong
- * @param hint - What to do about it
- */
-export function manifestError(message: string, hint?: string): FireForgeError {
-  return new FireForgeError('manifest-edit', message, hint === undefined ? {} : { hint });
-}
-
 /** Mozbuild's list order: case-insensitive, ties broken by bytes. */
 export function compareInsensitive(a: string, b: string): number {
   const x = a.toLowerCase();
@@ -119,11 +107,10 @@ export interface StringListScan {
   /** The column of the closing bracket on `endLine`. */
   endColumn: number;
   /**
-   * The first thing in the list that is not a plain string item (a name, a
-   * call, a nested list, a concatenation, adjacent strings): where it starts
-   * and its text. Undefined when every element is a quoted string.
+   * Whether the list holds anything but plain string items (a name, a call, a
+   * nested list, a concatenation, adjacent strings).
    */
-  unrecognised?: { line: number; text: string };
+  unrecognised: boolean;
 }
 
 /** The column of the quote closing the literal that opens at `start`, or undefined when the line ends first. */
@@ -149,19 +136,13 @@ export function scanStringList(
   column: number
 ): StringListScan | undefined {
   const items: ListItem[] = [];
-  let unrecognised: StringListScan['unrecognised'];
+  let unrecognised = false;
   // Open brackets of any kind: the list itself is the first.
   let depth = 1;
   // A string was the last token at the list's own level, so only `,` or `]` may follow.
   let afterString = false;
   for (let at = line; at < lines.length; at++) {
     const text = lines[at]?.text ?? '';
-    const refuse = (c: number, char = text.charAt(c)): void => {
-      unrecognised ??= {
-        line: at,
-        text: /^[^\s,\]]+/.exec(text.slice(c))?.[0].slice(0, 40) ?? char,
-      };
-    };
     for (let c = at === line ? column : 0; c < text.length; c++) {
       const char = text.charAt(c);
       if (char === '#') break;
@@ -169,30 +150,25 @@ export function scanStringList(
         const end = literalEnd(text, c);
         if (end === undefined) return undefined;
         if (depth === 1) {
-          if (afterString) refuse(c);
+          if (afterString) unrecognised = true;
           afterString = true;
           items.push({ value: text.slice(c + 1, end), line: at });
         }
         c = end;
       } else if ('([{'.includes(char)) {
-        if (depth === 1) refuse(c);
+        if (depth === 1) unrecognised = true;
         depth++;
       } else if (depth === 1 && ')}'.includes(char)) {
-        refuse(c);
+        unrecognised = true;
       } else if (')]}'.includes(char)) {
         if (--depth === 0) {
-          return {
-            items,
-            endLine: at,
-            endColumn: c,
-            ...(unrecognised === undefined ? {} : { unrecognised }),
-          };
+          return { items, endLine: at, endColumn: c, unrecognised };
         }
         if (depth === 1) afterString = false;
       } else if (char === ',') {
         if (depth === 1) afterString = false;
       } else if (depth === 1 && !/\s/.test(char)) {
-        refuse(c);
+        unrecognised = true;
       }
     }
   }

@@ -2,11 +2,13 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { escapeRegExp } from '../kernel/text.js';
-import { useTempDir } from '../testing/temp.js';
+import { git, initRepo } from '../testing/git.js';
+import { useTempDir, writeTree } from '../testing/temp.js';
 import {
+  checkoutIdentity,
   cliVersion,
   formatVersion,
   packageName,
@@ -16,6 +18,10 @@ import {
 } from './version.js';
 
 const dir = useTempDir();
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe('version', () => {
   it.each([
@@ -58,6 +64,34 @@ describe('version', () => {
     expect(await pinnedVersion(dir())).toBe('1.2.4');
     await lock({ resolved: '../fireforge', link: true });
     expect(await pinnedVersion(dir())).toBeUndefined();
+  });
+
+  it('tells apart whatever a checkout holds that is not committed', async () => {
+    const root = join(dir(), 'checkout');
+    const commit = await initRepo(root, { 'a.txt': 'a\n' });
+    expect(await checkoutIdentity(root)).toEqual({ commit, dirtyHash: undefined });
+    const seen = new Set<string | undefined>();
+    for (const files of [{ 'a.txt': 'b\n' }, { 'new.txt': 'one\n' }, { 'new.txt': 'two\n' }]) {
+      await writeTree(root, files);
+      seen.add((await checkoutIdentity(root)).dirtyHash);
+    }
+    // Another repository inside it is a directory git names, not a file to read.
+    await initRepo(join(root, 'nested'), { 'b.txt': 'b\n' });
+    seen.add((await checkoutIdentity(root)).dirtyHash);
+    expect(seen.size).toBe(4);
+    expect(seen).not.toContain(undefined);
+  });
+
+  it('reads its own checkout under a git hook of another repository, and fails where it cannot', async () => {
+    const root = join(dir(), 'checkout');
+    const commit = await initRepo(root, { 'a.txt': 'a\n' });
+    const other = join(dir(), 'other');
+    await initRepo(other, { 'c.txt': 'c\n' });
+    await git(other, ['commit', '--allow-empty', '-m', 'second']);
+    vi.stubEnv('GIT_DIR', join(other, '.git'));
+    vi.stubEnv('GIT_WORK_TREE', other);
+    expect(await checkoutIdentity(root)).toEqual({ commit, dirtyHash: undefined });
+    await expect(checkoutIdentity(join(dir(), 'missing'))).rejects.toThrow();
   });
 
   it('finds the package this code belongs to', async () => {

@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FireForgeError } from '../kernel/errors.js';
 import { readLockStatus } from '../kernel/lock.js';
 import { isProcessAlive, terminateByIdentity } from '../kernel/process/identity.js';
+import { resetShutdown, runShutdown } from '../kernel/signals.js';
 import { sleep } from '../kernel/time.js';
 import { useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -294,6 +295,18 @@ describe.skipIf(process.platform === 'win32' || !hasLsof)('ports held by a proce
     });
 
     expect(isProcessAlive(pid)).toBe(true);
+  });
+
+  it('takes no port for free once an interrupt keeps it from looking', async () => {
+    const port = (await ownRange(1)).first;
+    try {
+      await runShutdown('SIGTERM');
+      await expect(preparePorts(workspaceOf(dir()), [port], options(0))).rejects.toMatchObject({
+        code: 'interrupted',
+      });
+    } finally {
+      resetShutdown();
+    }
   });
 
   it('refuses at once when a leftover cannot be terminated, whatever the budget', async () => {

@@ -18,11 +18,11 @@
  */
 import { networkInterfaces } from 'node:os';
 
-import { ExitCode, FireForgeError } from '../kernel/errors.js';
+import type { FireForgeError } from '../kernel/errors.js';
 import { info } from '../kernel/log.js';
 import { wakeDisplay } from '../kernel/process/awake.js';
 import { run } from '../kernel/process/spawn.js';
-import { isShuttingDown } from '../kernel/signals.js';
+import { interruptedError, isShuttingDown } from '../kernel/signals.js';
 import { formatDuration, sleep } from '../kernel/time.js';
 import type { GateEntry } from './record.js';
 
@@ -252,16 +252,19 @@ export function watchHost(headed: boolean, sources: WatchSources = HOST): HostWa
   return {
     async stop(thorough = false) {
       clearInterval(timer);
+      // A reading that begins from here on covers the end of the run. The input goes first: what
+      // reaches the host while the display is read came after the run.
+      const ended = sources.now();
       sample();
-      await reading;
-      if (headed && thorough && sources.now() > displayRead) {
-        readDisplay();
-        await reading;
-      }
       await inputReading;
-      if (idleOf !== undefined && sources.now() > inputRead) {
+      if (inputRead < ended) {
         readInput();
         await inputReading;
+      }
+      await reading;
+      if (headed && thorough && displayRead < ended) {
+        readDisplay();
+        await reading;
       }
       return [...seen].sort((a, b) => a.after - b.after);
     },
@@ -394,9 +397,7 @@ export const hostReaders = (headed: boolean): HostReaders => ({
 
 /** The error of an entry whose work a signal ended: an interrupt, not a result. */
 export const interrupted = (): FireForgeError =>
-  new FireForgeError('interrupted', 'The command was interrupted while an entry ran.', {
-    exitCode: ExitCode.TERMINATED,
-  });
+  interruptedError('The command was interrupted while an entry ran.');
 
 /** What to do about an entry the host kept from judging the commit. */
 const HOST_HINT = 'Run it again on a host that stays awake and online.';
@@ -634,14 +635,6 @@ export async function readInputIdle(
   platform: NodeJS.Platform = process.platform
 ): Promise<number | undefined> {
   if (platform !== 'darwin') return undefined;
-  try {
-    const result = await run('/usr/sbin/ioreg', ['-r', '-d', '4', '-c', 'IOHIDSystem'], {
-      timeoutMs: READ_TIMEOUT_MS,
-      timeoutIsResult: true,
-    });
-    if (result.exitCode !== 0 || result.timedOut || result.truncated) return undefined;
-    return parseIdleSeconds(result.stdout);
-  } catch {
-    return undefined;
-  }
+  const listing = await reading('/usr/sbin/ioreg', ['-r', '-d', '4', '-c', 'IOHIDSystem']);
+  return listing === undefined ? undefined : parseIdleSeconds(listing);
 }

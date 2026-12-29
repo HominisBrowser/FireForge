@@ -1,29 +1,16 @@
 // SPDX-License-Identifier: EUPL-1.2
 /**
- * CSS: a stylesheet read just far enough to judge and edit it. The rule
- * blocks (with their selectors and positions), the comments, the property
- * declarations, `var()` references and raw colours in values. Comments and
- * string contents never count as structure. Lines and columns are
- * zero-based. The text is never regenerated: edits splice lines.
+ * CSS: a stylesheet read just far enough to judge it. The rule blocks with
+ * their selectors, the property declarations, `var()` references and raw
+ * colours in values. Comments and string contents never count as structure.
+ * Lines are zero-based.
  */
 
 /** One `selector { ... }` rule or at-rule block. */
 export interface CssBlock {
   /** Selector or at-rule prelude, comments removed and whitespace collapsed. */
   selector: string;
-  open: number;
-  openCol: number;
-  /** Line of the closing brace, or -1 when the block never closes. */
-  close: number;
-  closeCol: number;
   parent: CssBlock | undefined;
-}
-
-/** A block comment: the lines it starts and ends on, and its text between `/*` and `*\/`. */
-export interface CssComment {
-  text: string;
-  start: number;
-  end: number;
 }
 
 /** One `name: value` declaration inside a block. */
@@ -43,11 +30,9 @@ export interface CssDeclaration {
 
 /** A parsed stylesheet. */
 export interface Stylesheet {
-  lines: string[];
-  /** The text with comments and string contents blanked, split into the same lines. */
-  code: string[];
+  /** The text with comments and string contents blanked, same length and line structure. */
+  code: string;
   blocks: CssBlock[];
-  comments: CssComment[];
   /** Property and custom-property declarations, in file order. */
   declarations: CssDeclaration[];
   /** The line of a character offset. */
@@ -59,7 +44,6 @@ interface Masked {
   code: string;
   /** The text with only the comments blanked. */
   plain: string;
-  comments: { start: number; end: number }[];
 }
 
 function blank(text: string): string {
@@ -67,13 +51,13 @@ function blank(text: string): string {
 }
 
 /**
- * Blanks comments and string contents, remembering where the comments
- * were. A linear scan; an unclosed `/*` runs to the end of the text.
+ * Blanks comments and string contents. A linear scan: an unclosed `/*` runs
+ * to the end of the text, and an unclosed string, which is kept, to the end
+ * of its line.
  */
 function mask(text: string): Masked {
   const parts: string[] = [];
   const plain: string[] = [];
-  const comments: { start: number; end: number }[] = [];
   let copied = 0;
   let plainCopied = 0;
   let i = 0;
@@ -84,7 +68,6 @@ function mask(text: string): Masked {
       const end = close === -1 ? text.length : close + 2;
       parts.push(text.slice(copied, i), blank(text.slice(i, end)));
       plain.push(text.slice(plainCopied, i), blank(text.slice(i, end)));
-      comments.push({ start: i, end });
       copied = plainCopied = i = end;
     } else if (char === '"' || char === "'") {
       let end = i + 1;
@@ -96,7 +79,7 @@ function mask(text: string): Masked {
         copied = end;
         i = end + 1;
       } else {
-        i++;
+        i = end;
       }
     } else {
       i++;
@@ -104,14 +87,12 @@ function mask(text: string): Masked {
   }
   parts.push(text.slice(copied));
   plain.push(text.slice(plainCopied));
-  return { code: parts.join(''), plain: plain.join(''), comments };
+  return { code: parts.join(''), plain: plain.join('') };
 }
 
 /**
  * Blanks block comments with spaces, keeping newlines and offsets. A `/*`
  * inside a string is not a comment; an unclosed one runs to the end.
- *
- * @param text - Stylesheet text
  */
 export function blankCssComments(text: string): string {
   return mask(text).plain;
@@ -120,15 +101,13 @@ export function blankCssComments(text: string): string {
 const DECLARATION = /^\s*(--[\w-]+|-?[a-zA-Z][\w-]*)\s*:/;
 
 /**
- * Parses a stylesheet. Never throws: a block that never closes has `close`
- * -1, and text it does not understand is skipped. A statement inside a block
+ * Parses a stylesheet. Never throws: a block may never close, and text it
+ * does not understand is skipped. A statement inside a block
  * ended by `;` or `}` is a declaration; one ended by `{` is a selector or
  * an at-rule prelude, so `a:hover { … }` is never read as a declaration.
- *
- * @param text - CSS text
  */
 export function parseCss(text: string): Stylesheet {
-  const { code, plain, comments: spans } = mask(text);
+  const { code, plain } = mask(text);
   const starts = [0];
   for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
   const lineOf = (offset: number): number => {
@@ -141,7 +120,6 @@ export function parseCss(text: string): Stylesheet {
     }
     return low;
   };
-  const column = (offset: number): number => offset - (starts[lineOf(offset)] ?? 0);
 
   const blocks: CssBlock[] = [];
   const declarations: CssDeclaration[] = [];
@@ -171,10 +149,6 @@ export function parseCss(text: string): Stylesheet {
     else if (char === '{') {
       const block: CssBlock = {
         selector: plain.slice(statement, i).replace(/\s+/g, ' ').trim(),
-        open: lineOf(i),
-        openCol: column(i),
-        close: -1,
-        closeCol: -1,
         parent: stack.at(-1),
       };
       blocks.push(block);
@@ -185,32 +159,15 @@ export function parseCss(text: string): Stylesheet {
       statement = i + 1;
     } else if (char === '}') {
       flush(i);
-      const block = stack.pop();
-      if (block !== undefined) {
-        block.close = lineOf(i);
-        block.closeCol = column(i);
-      }
+      stack.pop();
       statement = i + 1;
     }
   }
-  return {
-    lines: text.split('\n'),
-    code: code.split('\n'),
-    blocks,
-    declarations,
-    comments: spans.map((span) => ({
-      text: text.slice(span.start + 2, Math.max(span.start + 2, span.end - 2)),
-      start: lineOf(span.start),
-      end: lineOf(span.end - 1),
-    })),
-    lineOf,
-  };
+  return { code, blocks, declarations, lineOf };
 }
 
 /**
  * The custom-property declarations of a stylesheet (`--name: value`).
- *
- * @param sheet - A parsed stylesheet
  */
 export function customProperties(sheet: Stylesheet): CssDeclaration[] {
   return sheet.declarations.filter((declaration) => declaration.name.startsWith('--'));
@@ -226,17 +183,13 @@ export interface CssVarReference {
 
 /**
  * The `var()` references of a stylesheet, outside comments and strings.
- *
- * @param sheet - A parsed stylesheet
  */
 export function cssVarReferences(sheet: Stylesheet): CssVarReference[] {
-  return [...sheet.code.join('\n').matchAll(/(?<![\w-])var\(\s*(--[\w-]+)\s*(,)?/g)].map(
-    (match) => ({
-      name: match[1] ?? '',
-      line: sheet.lineOf(match.index + match[0].indexOf('--')),
-      fallback: match[2] !== undefined,
-    })
-  );
+  return [...sheet.code.matchAll(/(?<![\w-])var\(\s*(--[\w-]+)\s*(,)?/g)].map((match) => ({
+    name: match[1] ?? '',
+    line: sheet.lineOf(match.index + match[0].indexOf('--')),
+    fallback: match[2] !== undefined,
+  }));
 }
 
 /**
@@ -257,15 +210,6 @@ export function foreignVariables(
   return cssVarReferences(sheet).filter(
     ({ name }) => !name.startsWith(prefix) && !accepted.has(name) && !declared.has(name)
   );
-}
-
-/**
- * A pattern for text whose parentheses balance.
- *
- * @param depth - How deep they may nest
- */
-export function balanced(depth: number): string {
-  return depth === 0 ? '[^()]*' : `(?:[^()]|\\(${balanced(depth - 1)}\\))*`;
 }
 
 /** A hex colour, or the start of a colour function with its name. */
@@ -328,14 +272,11 @@ function isDerived(name: string, args: readonly string[]): boolean {
  * selector (`#add-button`), a string, a comment or a `url()` is not a
  * colour, and neither is a function that takes its colour from custom
  * properties: `rgb(from var(--x) r g b / 0.5)`, `oklch(var(--l) var(--c) var(--h) / 0.5)`.
- *
- * @param sheet - A parsed stylesheet
  */
 export function rawColors(sheet: Stylesheet): { line: number; text: string }[] {
-  const code = sheet.code.join('\n');
   const found: { line: number; text: string }[] = [];
   for (const declaration of sheet.declarations) {
-    const value = code
+    const value = sheet.code
       .slice(declaration.valueStart, declaration.valueEnd)
       .replace(/\burl\([^)]*\)/gi, (url) => blank(url));
     for (const { 0: text, 1: name, index } of value.matchAll(COLOR)) {

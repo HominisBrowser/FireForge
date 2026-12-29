@@ -16,6 +16,7 @@ import {
   type ParsedProgram,
   parseJs,
   type Positioned,
+  walkJs,
 } from '../../syntax/js.js';
 
 /** One JSDoc problem; `classMethod` marks those of `jsdoc-class-method`. */
@@ -47,8 +48,11 @@ function attachedJsDoc(
   return undefined;
 }
 
-/** Skips a balanced `{ … }` type expression; quoted runs may hold braces. */
-function skipType(doc: string, start: number): number | undefined {
+/**
+ * The offset behind the balanced `{ … }` type expression that opens at
+ * `start`, or undefined when it never closes. Quoted runs may hold braces.
+ */
+export function skipType(doc: string, start: number): number | undefined {
   let depth = 0;
   let quote: string | undefined;
   for (let i = start; i < doc.length; i++) {
@@ -82,26 +86,14 @@ export function documentedParams(doc: string): string[] {
   return names;
 }
 
-function isNode(value: unknown): value is estree.Node {
-  return typeof value === 'object' && value !== null && 'type' in value;
-}
-
-/** Whether a direct `return` (not one in a nested function) carries a value. */
-function returnsValue(node: estree.Node): boolean {
-  if (node.type === 'ReturnStatement') return node.argument != null;
-  if (
-    node.type === 'FunctionDeclaration' ||
-    node.type === 'FunctionExpression' ||
-    node.type === 'ArrowFunctionExpression'
-  ) {
-    return false;
-  }
-  for (const [key, value] of Object.entries(node) as [string, unknown][]) {
-    if (key === 'type') continue;
-    const children: unknown[] = Array.isArray(value) ? value : [value];
-    if (children.some((child) => isNode(child) && returnsValue(child))) return true;
-  }
-  return false;
+/** Whether a body has a `return` with a value, those of nested functions left out. */
+function returnsValue(body: estree.BlockStatement): boolean {
+  let found = false;
+  walkJs(body, (node) => {
+    if (node.type === 'ReturnStatement' && node.argument != null) found = true;
+    return !found && !/Function/.test(node.type);
+  });
+  return found;
 }
 
 interface Walk {
@@ -229,18 +221,14 @@ function checkDeclaration(
   else checkVariable(walk, declaration, start, listed);
 }
 
-function localDeclaration(
-  body: readonly estree.Node[],
-  name: string
-): Positioned<estree.FunctionDeclaration | estree.ClassDeclaration | estree.VariableDeclaration> {
-  const found = body.find(
+function localDeclaration(body: readonly estree.Node[], name: string): TopLevel | undefined {
+  return body.find(
     (statement) =>
       ((statement.type === 'FunctionDeclaration' || statement.type === 'ClassDeclaration') &&
         statement.id.name === name) ||
       (statement.type === 'VariableDeclaration' &&
         statement.declarations.some((d) => d.id.type === 'Identifier' && d.id.name === name))
-  );
-  return found as TopLevel;
+  ) as TopLevel | undefined;
 }
 
 /**
@@ -276,7 +264,7 @@ export function moduleJsDocProblems(source: string, known?: ParsedProgram): JsDo
     for (const specifier of node.specifiers) {
       if (specifier.local.type !== 'Identifier') continue;
       const { name } = specifier.local;
-      const local = localDeclaration(body, name) as TopLevel | undefined;
+      const local = localDeclaration(body, name);
       if (local !== undefined) checkDeclaration(walk, local, local.start, name);
     }
   }
@@ -285,7 +273,7 @@ export function moduleJsDocProblems(source: string, known?: ParsedProgram): JsDo
 
 /**
  * JSDoc problems on the top-level functions and classes of a chrome
- * subscript.
+ * subscript, the methods of the classes left out.
  *
  * @param source - The script source
  * @returns The problems, or undefined when the source does not parse as a script
@@ -303,5 +291,5 @@ export function scriptJsDocProblems(source: string): JsDocProblem[] | undefined 
       checkDeclaration(walk, node);
     }
   }
-  return walk.problems;
+  return walk.problems.filter((problem) => !problem.classMethod);
 }

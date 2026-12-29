@@ -47,7 +47,6 @@ async function ignore(root: string, entries: readonly string[]): Promise<void> {
 /**
  * Refuses a directory that already holds a project: setup only ever creates one.
  *
- * @param root - The directory
  * @throws `project-exists` (exit code 2)
  */
 export async function refuseExistingProject(root: string): Promise<void> {

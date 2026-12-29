@@ -10,28 +10,10 @@ import type { Workspace } from '../engine/workspace.js';
 import { deployedDigests, unaccountedByDeployment } from '../furnace/deploy.js';
 import { changedPaths } from '../git/diff.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import {
-  type MaterializeTarget,
-  readMaterialized,
-  unaccountedByLedger,
-} from '../source/materialize.js';
+import { readMaterialized, unaccountedByLedger } from '../source/materialize.js';
 
 /** How many files a message names. */
 const NAMED = 20;
-
-/**
- * Which of the engine paths are neither what materialization wrote (its
- * ledger) nor what a component deployment wrote.
- *
- * @param target - The engine and where its records live
- * @param paths - Engine paths that differ from the pinned commit
- */
-export async function unaccounted(
-  target: MaterializeTarget,
-  paths: readonly string[]
-): Promise<string[]> {
-  return unaccountedByDeployment(target, await unaccountedByLedger(target, paths));
-}
 
 /**
  * The files of a workspace's engine that nobody accounts for. Always none in
@@ -78,8 +60,6 @@ export function describeForeign(workspace: Workspace, files: readonly string[]):
  * Refuses an engine with files nobody accounts for, for a run whose result
  * stands for a commit.
  *
- * @param workspace - The workspace
- * @param tree - The engine's tree
  * @throws `engine-foreign-files` (exit code 14)
  */
 export async function refuseForeignFiles(workspace: Workspace, tree: string): Promise<void> {

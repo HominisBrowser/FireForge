@@ -20,8 +20,6 @@ const DEFAULT_RANGE: PythonRange = { major: 3, min: 8, max: 12 };
 /**
  * The range a `mach` script declares with `MIN_PYTHON_VERSION` and
  * `MAX_PYTHON_VERSION_TO_CONSIDER`, or the default when it declares none.
- *
- * @param machSource - The text of `mach`
  */
 export function machPythonRange(machSource: string): PythonRange {
   const min = /MIN_PYTHON_VERSION\s*=\s*\((\d+),\s*(\d+)\)/.exec(machSource);
@@ -52,9 +50,9 @@ async function minorOf(candidate: string, major: number): Promise<number | undef
  * The Python to run an engine's `mach` with: `python3.<n>` from the newest
  * minor the engine accepts downwards, then `python3`, then `python`.
  *
- * @param engineDir - The engine
  * @throws `python-not-found` (exit code 7) when no installed Python is in range;
- *   `python-unanswered` (exit code 14) when one could not be asked, so it may be
+ *   `python-unanswered` (exit code 14) when one could not be
+ *   asked for its version, so it may be in range
  */
 export async function machPython(engineDir: string): Promise<string> {
   const range = machPythonRange((await readTextIfExists(join(engineDir, 'mach'))) ?? '');

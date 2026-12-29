@@ -22,6 +22,7 @@ import {
 const dir = useTempDir();
 const A = 'browser/base/content/test/fork/browser_a.js';
 const B = 'browser/base/content/test/fork/browser_b.js';
+const C = 'browser/base/content/test/fork/browser_c.js';
 
 function dispatch(
   paths: string[],
@@ -149,6 +150,11 @@ describe('runReport', () => {
     });
     expect(report.lines.at(-2)).toMatch(/^1 requested file\(s\) were skipped .*browser_b\.js$/);
     expect(report.lines.at(-1)).toBe('1 of them need a window: --headed runs them.');
+    const elsewhere = runReport({ ...ran, plan: { ...ran.plan, leftOut: [B], elsewhere: [B] } });
+    expect(elsewhere.document).toMatchObject({ leftOut: [B], elsewhere: [B] });
+    expect(elsewhere.lines.at(-1)).toBe(
+      '1 of them are for another build or system, as their manifest says.'
+    );
   });
 
   it('reports files= and says so when xpcshell ran several files in parallel and counted no assertion', () => {
@@ -173,6 +179,14 @@ describe('runReport', () => {
       expect(report.fields['files']).toBeUndefined();
       expect(report.lines).toHaveLength(1);
     }
+  });
+
+  it('counts no shard as passed whose browser ended early, though the rest of it passed', () => {
+    const cut = dispatch([A, B], { kind: 'test-failures' });
+    const rest = dispatch([B], { kind: 'pass' }, { rest: true });
+    const other = dispatch([C], { kind: 'pass' }, { index: 2 });
+    const { plan } = result([cut, other]);
+    expect(runReport(result([cut, rest, other], { plan })).fields['shards']).toBe('1/2');
   });
 
   it('counts shards and repetitions, and names the deciding dispatch of a red', () => {

@@ -54,7 +54,6 @@ const KILL_SETTLE_MS = 500;
 /** A descendant that left the group and was left alone. */
 export interface DetachedProcess {
   pid: number;
-  group: number;
   /** Its command line, when it could be read. */
   command?: string;
 }
@@ -230,16 +229,12 @@ class TreeSampler {
 /**
  * Splits a live tree by signalling authority: group members are owned, and a
  * process outside the group only when its command line names an owned root.
- *
- * @param group - The leader's group id
- * @param known - The live tree
- * @param roots - Absolute directories this run owns
  */
-async function partitionByAuthority<T extends { pid: number; group: number }>(
+async function partitionByAuthority(
   group: number,
-  known: readonly T[],
+  known: readonly ProcessObservation[],
   roots: readonly string[]
-): Promise<{ owned: T[]; detached: DetachedProcess[] }> {
+): Promise<{ owned: ProcessObservation[]; detached: DetachedProcess[] }> {
   const owned = known.filter((entry) => entry.group === group || entry.pid === group);
   const others = known.filter((entry) => entry.group !== group && entry.pid !== group);
   if (others.length === 0) return { owned, detached: [] };
@@ -253,7 +248,6 @@ async function partitionByAuthority<T extends { pid: number; group: number }>(
     } else {
       detached.push({
         pid: entry.pid,
-        group: entry.group,
         ...(command === undefined ? {} : { command }),
       });
     }
@@ -281,7 +275,6 @@ export function signalChild(child: ChildProcess, signal: NodeJS.Signals): boolea
 /**
  * Starts observing a spawned detached group leader.
  *
- * @param child - The spawned leader
  * @returns The ownership token, or undefined where there is no group or no pid
  */
 export function ownProcessTree(child: ChildProcess): ProcessOwnership | undefined {
@@ -291,7 +284,7 @@ export function ownProcessTree(child: ChildProcess): ProcessOwnership | undefine
   const sampler = new TreeSampler(pid, isRunning);
   const roots: string[] = [];
   let ended = false;
-  const partition = (): ReturnType<typeof partitionByAuthority<ProcessObservation>> =>
+  const partition = (): ReturnType<typeof partitionByAuthority> =>
     partitionByAuthority(pid, sampler.owned(), roots);
 
   const signalOwned = (
@@ -322,20 +315,18 @@ export function ownProcessTree(child: ChildProcess): ProcessOwnership | undefine
   const teardown = async (graceMs: number): Promise<ProcessTeardown> => {
     sampler.stop();
     const signalled = new Map<number, ProcessObservation>();
-    const first = await sampler.sampleForDecision();
-    if (first !== undefined) {
-      const { owned } = await partition();
-      if (owned.length > 0) {
-        signalOwned(first, owned, 'SIGTERM', signalled);
-        await waitForExit(graceMs);
-        const afterGrace = await sampler.sampleForDecision();
-        const remaining = await partition();
-        signalOwned(afterGrace, remaining.owned, 'SIGKILL', signalled);
-        if (remaining.owned.length > 0) await waitForExit(KILL_SETTLE_MS);
-      }
+    let last = await sampler.sampleForDecision();
+    let { owned, detached } = await partition();
+    for (const [signal, waitMs] of [
+      ['SIGTERM', graceMs],
+      ['SIGKILL', KILL_SETTLE_MS],
+    ] as const) {
+      if (last === undefined || owned.length === 0) break;
+      signalOwned(last, owned, signal, signalled);
+      await waitForExit(waitMs);
+      last = await sampler.sampleForDecision();
+      ({ owned, detached } = await partition());
     }
-    const last = first === undefined ? undefined : await sampler.sampleForDecision();
-    const { owned, detached } = await partition();
     const base = { signalled: [...signalled.values()], detached, ended };
     if (last === undefined) {
       return { ...base, stillAlive: [], uncertain: 'the process table could not be read' };

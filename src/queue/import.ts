@@ -3,6 +3,7 @@
  * Applies a patch queue to a patch-mode project's `engine/` checkout so a
  * consumer of an exported patch repository can build and run Firefox.
  */
+import { recoverInterrupted } from '../engine/pool.js';
 import { saveRecoverySnapshot } from '../git/refs.js';
 import { ExitCode } from '../kernel/errors.js';
 import { transaction } from '../kernel/journal.js';
@@ -14,12 +15,10 @@ import {
   engineStates,
   readApplied,
   recordApplied,
-  recoverInterrupted,
   sameState,
-  unaccountedPaths,
   writeStates,
 } from './baseline.js';
-import { loadQueue, pathsOf, queueError } from './queue.js';
+import { pathsOf, queueError, readQueue } from './queue.js';
 
 /** Options for {@link importQueue}. */
 export interface ImportOptions {
@@ -43,14 +42,17 @@ export interface ImportResult {
 
 /**
  * Replays the project's patch queue onto `engine/` HEAD and writes the
- * resulting files in one journaled transaction.
+ * resulting files in one journaled transaction. The caller holds the engine
+ * lock exclusively; what an interrupted command left in the engine is undone
+ * first.
  */
 export async function importQueue(
   project: PatchProject,
   options: ImportOptions = {}
 ): Promise<ImportResult> {
-  await recoverInterrupted(project);
-  const queue = await loadQueue(project);
+  // Before anything is read: a half-made change may not validate, or reads as an edit.
+  await recoverInterrupted(project.paths.stateDir);
+  const queue = await readQueue(project.paths.patches);
   const base = await engineHead(project);
   const engine = project.paths.engine;
   const applied = await readApplied(project, base);
@@ -73,14 +75,16 @@ export async function importQueue(
   const head = await statesIn(engine, start, allPaths);
   const target = await statesIn(engine, replayed.tree, allPaths);
   const current = await engineStates(engine, start, allPaths);
-  const unaccounted = unaccountedPaths(current, (path) => [
-    head.get(path) ?? null,
-    target.get(path) ?? null,
-    ...(applied.has(path) ? [applied.get(path) ?? null] : []),
-  ]);
-  const clobbered = unaccounted.filter(
-    (path) => queueSet.has(path) && !sameState(current.get(path), target.get(path))
-  );
+  const accounted = (path: string): boolean => {
+    const state = current.get(path);
+    return (
+      sameState(state, head.get(path)) ||
+      sameState(state, target.get(path)) ||
+      (applied.has(path) && sameState(state, applied.get(path)))
+    );
+  };
+  const unaccounted = new Set(allPaths.filter((path) => !accounted(path)));
+  const clobbered = queuePaths.filter((path) => unaccounted.has(path));
   if (clobbered.length > 0) {
     if (options.force !== true) {
       throw queueError(
@@ -93,10 +97,9 @@ export async function importQueue(
     await saveRecoverySnapshot(engine, 'import');
   }
 
-  const unaccountedSet = new Set(unaccounted);
   const next = new Map<string, TreeState | null>();
   for (const path of allPaths) {
-    if (!queueSet.has(path) && unaccountedSet.has(path)) continue;
+    if (!queueSet.has(path) && unaccounted.has(path)) continue;
     next.set(path, target.get(path) ?? null);
   }
 

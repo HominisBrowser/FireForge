@@ -14,7 +14,7 @@ import { basename, delimiter, join } from 'node:path';
 import { installTestSymlinks } from '../engine/installManifests.js';
 import type { Workspace } from '../engine/workspace.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { exists, listDir, realPath } from '../kernel/fs.js';
+import { listDir, realPath, realPathIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import type { ServerPorts } from './host.js';
 import type { RunApp } from './overlay.js';
@@ -27,15 +27,37 @@ export interface DirectLaunch {
   readonly env: Readonly<Record<string, string>>;
 }
 
+/** Whether a path leads to something: false for a missing file and for a link whose target is gone. */
+const leadsSomewhere = (path: string): Promise<boolean> =>
+  realPath(path).then(
+    () => true,
+    () => false
+  );
+
+/** The first of these paths that leads to something. */
+async function firstPresent(paths: readonly string[]): Promise<string | undefined> {
+  for (const path of paths) {
+    if (await leadsSomewhere(path)) return path;
+  }
+  return undefined;
+}
+
+/** The first of these paths that leads nowhere. */
+async function firstMissing(paths: readonly string[]): Promise<string | undefined> {
+  for (const path of paths) {
+    if (!(await leadsSomewhere(path))) return path;
+  }
+  return undefined;
+}
+
 /**
  * Locates the mach common virtualenv Python, checking both Mozilla's srcdir
  * state directory (`$MOZBUILD_STATE_PATH/srcdirs/<name>-<sha256[:12]>/_virtualenvs/common`)
- * and `<objDir>/_virtualenvs/common` (legacy / synthetic layouts).
+ * and `<objDir>/_virtualenvs/common` (where a test copy has its own).
  */
 export async function venvPython(engineDir: string, objDir: string): Promise<string | undefined> {
-  const candidates: string[] = [];
   const stateBase = process.env['MOZBUILD_STATE_PATH'] ?? join(homedir(), '.mozbuild');
-  const resolvedEngine = await realPath(engineDir).catch(() => engineDir);
+  const resolvedEngine = await realPathIfExists(engineDir);
   const srcdirHash = hash(resolvedEngine).slice(0, 12);
   const srcdirVenv = join(
     stateBase,
@@ -45,44 +67,35 @@ export async function venvPython(engineDir: string, objDir: string): Promise<str
     'common',
     'bin'
   );
-  for (const binDir of [srcdirVenv, join(objDir, '_virtualenvs', 'common', 'bin')]) {
-    for (const name of ['python3', 'python']) {
-      candidates.push(join(binDir, name));
-    }
-  }
-  for (const candidate of candidates) {
-    if (await exists(candidate)) return candidate;
-  }
-  return undefined;
+  return firstPresent(
+    [srcdirVenv, join(objDir, '_virtualenvs', 'common', 'bin')].flatMap((binDir) => [
+      join(binDir, 'python3'),
+      join(binDir, 'python'),
+    ])
+  );
 }
 
-/** Finds the built Firefox executable when no overlay `app` was supplied. */
+/** Finds the executable of the overlay `app`, or of the build when there is none. */
 export async function builtBinary(
   workspace: Workspace,
   app: RunApp | undefined
 ): Promise<string | undefined> {
   if (app !== undefined) {
-    const mac = join(app.dir, 'Contents', 'MacOS', app.binary);
-    if (await exists(mac)) return mac;
-    const flat = join(app.dir, app.binary);
-    if (await exists(flat)) return flat;
-    return undefined;
+    return firstPresent([join(app.dir, 'Contents', 'MacOS', app.binary)]);
   }
   const binaryName = workspace.project.config.binaryName;
   const dist = join(workspace.objDir, 'dist');
-  for (const entry of await listDir(dist)) {
-    if (entry.kind === 'directory' && entry.name.endsWith('.app')) {
-      for (const name of [binaryName, `${binaryName}-bin`, 'firefox', 'firefox-bin']) {
-        const candidate = join(dist, entry.name, 'Contents', 'MacOS', name);
-        if (await exists(candidate)) return candidate;
-      }
-    }
-  }
-  for (const name of [binaryName, 'firefox']) {
-    const candidate = join(dist, 'bin', name);
-    if (await exists(candidate)) return candidate;
-  }
-  return undefined;
+  const bundles = (await listDir(dist)).filter(
+    (entry) => entry.kind === 'directory' && entry.name.endsWith('.app')
+  );
+  return firstPresent([
+    ...bundles.flatMap((bundle) =>
+      [binaryName, `${binaryName}-bin`, 'firefox', 'firefox-bin'].map((name) =>
+        join(dist, bundle.name, 'Contents', 'MacOS', name)
+      )
+    ),
+    ...[binaryName, 'firefox'].map((name) => join(dist, 'bin', name)),
+  ]);
 }
 
 /** Collects Python package paths from the engine and objdir for direct harness execution. */
@@ -102,7 +115,7 @@ async function harnessPythonPath(engineDir: string, objDir: string): Promise<str
   }
   const present: string[] = [];
   for (const dir of roots) {
-    if (await exists(dir)) present.push(dir);
+    if (await leadsSomewhere(dir)) present.push(dir);
   }
   const existing = process.env['PYTHONPATH'];
   return existing === undefined || existing === ''
@@ -117,18 +130,6 @@ interface DirectContext {
   serverPorts?: ServerPorts | undefined;
   testListFile?: string | undefined;
   xpcshellAppArgs?: readonly string[] | undefined;
-}
-
-/** The first of these paths that leads nowhere: a missing file, or a link whose target is gone. */
-async function firstMissing(paths: readonly string[]): Promise<string | undefined> {
-  for (const path of paths) {
-    const there = await realPath(path).then(
-      () => true,
-      () => false
-    );
-    if (!there) return path;
-  }
-  return undefined;
 }
 
 /**
@@ -159,8 +160,7 @@ function lacks(workspace: Workspace, what: string): DirectLaunch | undefined {
 
 /**
  * Inline Python bootstrap that injects FireForge-leased server ports into
- * `mozprofile.DEFAULT_PORTS` and `mochitest_options` before executing
- * `runtests.py`, so desktop mochitest (whose CLI parser has no `--http-port`
+ * `mozprofile.DEFAULT_PORTS` before executing `runtests.py`, so desktop mochitest (whose CLI parser has no `--http-port`
  * flag) uses dedicated ports across every manifest restart in the dispatch.
  */
 const MOCHITEST_PORT_BOOTSTRAP = [
@@ -199,7 +199,7 @@ async function resolveMochitest(
   const test = await firstMissing(dispatch.paths.map((path) => join(browserRoot, path)));
   if (test !== undefined) return lacks(workspace, test);
   const testingModulesDir = join(workspace.objDir, '_tests', 'modules');
-  const hasTestingModules = await exists(testingModulesDir);
+  const hasTestingModules = await leadsSomewhere(testingModulesDir);
   const pythonPath = await harnessPythonPath(workspace.engineDir, workspace.objDir);
   const runnerArgs = [
     runner,
@@ -248,11 +248,7 @@ async function resolveXpcshell(
 ): Promise<DirectLaunch | undefined> {
   const engineRunner = join(workspace.engineDir, 'testing', 'xpcshell', 'runxpcshelltests.py');
   const objRunner = join(workspace.objDir, '_tests', 'xpcshell', 'runxpcshelltests.py');
-  const runner = (await exists(engineRunner))
-    ? engineRunner
-    : (await exists(objRunner))
-      ? objRunner
-      : undefined;
+  const runner = await firstPresent([engineRunner, objRunner]);
   const manifest = join(workspace.objDir, '_tests', 'xpcshell', 'xpcshell.toml');
   const xpcshellBin =
     context.app === undefined
@@ -279,12 +275,14 @@ async function resolveXpcshell(
       runner,
       `--xpcshell=${xpcshellBin}`,
       `--manifest=${manifest}`,
-      ...((await exists(mozinfo)) ? [`--build-info-json=${mozinfo}`] : []),
+      ...((await leadsSomewhere(mozinfo)) ? [`--build-info-json=${mozinfo}`] : []),
       ...((plan.machArgs ?? []).some((arg) => arg.startsWith('--app-path='))
         ? []
         : (context.xpcshellAppArgs ?? [])),
-      ...((await exists(testingModulesDir)) ? [`--testing-modules-dir=${testingModulesDir}`] : []),
-      ...((await exists(utilityPath)) ? [`--utility-path=${utilityPath}`] : []),
+      ...((await leadsSomewhere(testingModulesDir))
+        ? [`--testing-modules-dir=${testingModulesDir}`]
+        : []),
+      ...((await leadsSomewhere(utilityPath)) ? [`--utility-path=${utilityPath}`] : []),
       '--no-logfiles',
       // Like mach: a file run by itself logs each assertion as it is made. A
       // green one would otherwise leave one result and no output at all.

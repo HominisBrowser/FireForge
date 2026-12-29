@@ -10,10 +10,12 @@
  * other. What changes the engine waits until no clone is at work, because a clone links into the
  * engine source.
  */
+import type { GateConfig } from '../config/schema/gate.js';
 import type { Workspace } from '../engine/workspace.js';
 import { toError } from '../kernel/errors.js';
 import { captureWait } from '../kernel/lock.js';
 import { info, logWhole, verbose } from '../kernel/log.js';
+import { isInterrupt } from '../kernel/signals.js';
 import type { InTurn } from '../kernel/turns.js';
 import type { Project } from '../project/project.js';
 import {
@@ -26,17 +28,21 @@ import {
 } from '../test/control.js';
 import { reapLeftovers } from '../test/host.js';
 import type { TestPlan } from '../test/plan.js';
-import { planKey } from '../test/run.js';
+import { planKey } from '../test/runDirectory.js';
 import type { Declared } from './gateEntries.js';
-import { isInterrupt, type SpareRun, withSpares } from './gateSpares.js';
+import { type SpareRun, withSpares } from './gateSpares.js';
 import type { GateEntry } from './record.js';
 
 /** What {@link runControls} needs from the run it is part of. */
 export interface ControlRun extends SpareRun {
   /** The workspace the gate holds. */
   workspace: Workspace;
-  /** What the lanes of this gate passed; empty for a run that takes no baseline from them. */
+  /** The browser slots of the host, when it sets them. */
+  browserSlots?: number | undefined;
+  /** What lanes passed on the gate's commit, in this gate or an earlier one; empty for a run that takes no baseline from them. */
   greens: readonly GreenRun[];
+  /** Take no green a workspace has on record from before: the gate starts over (`--fresh`). */
+  fresh?: boolean | undefined;
   /** Runs one control in a workspace and gives its entry. It throws only an interrupt. */
   run: (entry: Declared, workspace: Workspace, session: ControlSession) => Promise<GateEntry>;
   /** Why the run starts nothing further, or undefined while it does. */
@@ -60,9 +66,12 @@ interface Worker {
 }
 
 /** A worker of a workspace, with nothing dealt to it. */
-const newWorker = (workspace: Workspace, session: ControlSession): Worker => ({
+const newWorker = (workspace: Workspace, { project, fresh }: ControlRun): Worker => ({
   workspace,
-  session,
+  session: controlSession(workspace, {
+    // A workspace does not say which run left a green: it can be a lane's, which "run" takes none of.
+    takesRecorded: fresh !== true && project.config.gate?.controlBaseline !== 'run',
+  }),
   groups: [],
   current: [],
 });
@@ -165,7 +174,7 @@ async function deal(
   const count = [...adopted].reduce((sum, group) => sum + group.controls.length, 0);
   if (count > 0) {
     info(
-      `Gate: ${count} control(s) take the result of a lane of this gate as their baseline: the lane passed their test file on the same engine tree.`
+      `Gate: ${count} control(s) take the result of a lane as their baseline: the lane passed their test file on the same engine tree.`
     );
   }
   const size = (worker: Worker): number =>
@@ -346,14 +355,31 @@ async function runBeside(worker: Worker, shared: Shared): Promise<void> {
   await whole(() => settle(worker, options));
 }
 
+/** How many controls laid over clones one workspace has at work at once. */
+const besideEachOther = (gate: GateConfig): number => gate.controlBrowsers ?? gate.browsers;
+
 /**
- * How many workspaces the controls may run in.
+ * How many workspaces the controls may run in. Controls laid over clones wait
+ * for the browser slots of the host, so they get only the workspaces it takes
+ * to fill the slots: a further one would repeat the unmutated runs of the
+ * tests it takes over. A control that cannot be planned ahead, such as one on
+ * a native test, may use a workspace of its own.
  *
  * @param project - The project
  * @param controls - The controls to run
+ * @param browserSlots - The browser slots of the host, when it sets them
  */
-export const controlWorkers = (project: Project, controls: readonly Declared[]): number =>
-  Math.min(project.config.gate?.controlWorkers ?? 2, controls.length);
+export function controlWorkers(
+  project: Project,
+  controls: readonly Declared[],
+  browserSlots: number | undefined
+): number {
+  const gate = project.config.gate;
+  const most = Math.min(gate?.controlWorkers ?? 2, controls.length);
+  if (gate?.controlOverlay !== 'on' || browserSlots === undefined) return most;
+  const alone = controls.filter((control) => control.plan === undefined).length;
+  return Math.min(most, Math.max(alone, Math.ceil(browserSlots / besideEachOther(gate))));
+}
 
 /**
  * Runs the controls of a gate, each to its own entry, in as many workspaces
@@ -371,15 +397,15 @@ export async function runControls(
 ): Promise<Map<string, GateEntry>> {
   const done = new Map<string, GateEntry>();
   if (controls.length === 0) return done;
-  const wanted = controlWorkers(options.project, controls);
-  const own = newWorker(options.workspace, controlSession(options.workspace));
+  const wanted = controlWorkers(options.project, controls, options.browserSlots);
+  const own = newWorker(options.workspace, options);
   await withSpares(options, wanted - 1, 'controls', async (spares, late) => {
-    const workers = [own, ...spares.map((spare) => newWorker(spare, controlSession(spare)))];
+    const workers = [own, ...spares.map((spare) => newWorker(spare, options))];
     const mayGrow = late.waiting;
     const gate = options.project.config.gate;
     const overlay = gate?.controlOverlay === 'on';
     const groups = await deal(controls, workers, options, mayGrow);
-    const browsers = overlay ? (gate.controlBrowsers ?? gate.browsers) : 1;
+    const browsers = overlay ? besideEachOther(gate) : 1;
     // A control laid over a clone may wait for its turn at the engine while others run: its output is kept whole too.
     const together = workers.length > 1 || mayGrow || overlay;
     if (workers.length > 1) {
@@ -422,35 +448,37 @@ export async function runControls(
     const phase = { done: false };
     const canJoin = (): boolean =>
       !halt.stopped && !phase.done && workers.some((worker) => worker.groups.length > 0);
-    const launch = (worker: Worker): Promise<void> => {
-      const task = work(worker)
+    /** Has the phase wait for `job` and end with its failure. */
+    const track = (job: Promise<void>): Promise<void> => {
+      const task = job
         .catch((error: unknown) => {
           failure ??= error;
         })
-        .finally(async () => {
-          await worker.session.overlayPool?.close().catch(() => undefined);
+        .finally(() => {
           running.delete(task);
         });
       running.add(task);
       return task;
     };
-    late.onSpare(async (spare) => {
+    const launch = (worker: Worker): Promise<void> =>
+      work(worker).finally(() => worker.session.overlayPool?.close().catch(() => undefined));
+    const join = async (spare: Workspace): Promise<void> => {
       if (!canJoin()) return;
-      const joined = newWorker(spare, controlSession(spare));
+      const joined = newWorker(spare, options);
       try {
         if (options.greens.length > 0) await adopt(joined, groups, options);
       } catch (error: unknown) {
         halt.stopped = true;
         halt.error ??= error;
-        failure ??= error;
-        return;
+        throw error;
       }
       if (!canJoin()) return;
       info(`Gate: workspace "${spare.name}" joined the controls.`);
       workers.push(joined);
       await launch(joined);
-    });
-    for (const worker of workers) void launch(worker);
+    };
+    late.onSpare((spare) => track(join(spare)));
+    for (const worker of workers) void track(launch(worker));
     try {
       while (running.size > 0) await Promise.all([...running]);
     } finally {

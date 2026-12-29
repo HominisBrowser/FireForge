@@ -26,11 +26,11 @@ import { toError } from '../kernel/errors.js';
 import { ensureDir, readTextIfExists } from '../kernel/fs.js';
 import { info } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { isInterrupt } from '../kernel/signals.js';
 import { testTags } from '../mozbuild/testManifest.js';
 import type { Project } from '../project/project.js';
 import { findCrashMarkerLine } from '../test/classify.js';
-import type { TestPlan } from '../test/plan.js';
-import { listingManifests } from '../test/prefPins.js';
+import { Manifests, type TestPlan } from '../test/plan.js';
 import { parseRecord } from '../test/rawLog.js';
 import {
   type DispatchResult,
@@ -39,8 +39,7 @@ import {
   runTests,
   type TestRunResult,
 } from '../test/run.js';
-import { isInterrupt } from './gateSpares.js';
-import { type PeakLoad, sampleLoad } from './hostLoad.js';
+import { loadReader, type PeakLoad } from './hostLoad.js';
 
 /** How often a red file is run by itself. */
 const RUNS_ALONE = 3;
@@ -82,8 +81,10 @@ const excuseSchema = s.object({
   log: s.string(),
 });
 
+const FLAKES_REF = 'refs/fireforge/flakes';
+
 const excuses = createRefStore<Infer<typeof excuseSchema>>({
-  ref: 'refs/fireforge/flakes',
+  ref: FLAKES_REF,
   field: 'flakes',
   version: 1,
   itemSchema: excuseSchema,
@@ -100,8 +101,6 @@ export interface RerunBudget {
 /**
  * The budget of a gate that takes over entries of an earlier run of its
  * commit: what was excused there counts.
- *
- * @param reused - The entries taken over
  */
 export function rerunBudget(reused: Iterable<{ flaky?: string[] | undefined }> = []): RerunBudget {
   const spent = [...reused].reduce((sum, entry) => sum + (entry.flaky?.length ?? 0), 0);
@@ -230,18 +229,16 @@ async function whatToRerun({ workspace, plan, result }: RedLane): Promise<Rerun[
   const browserTests = plan.tests
     .filter(({ suite }) => suite === 'mochitest')
     .map(({ path }) => path);
-  const texts = new Map<string, string | undefined>();
+  const manifests = new Manifests(workspace.engineDir);
   const reruns: Rerun[] = [];
   for (const test of new Set([...checks.keys(), ...filesOfCutFolders(result.dispatches)])) {
     const check = checks.get(test);
     let judges = false;
     if (browserTests.includes(test)) {
-      const manifests = await listingManifests(workspace.engineDir, test, texts);
+      const listing = await manifests.listing(test);
       // Without its manifest, nothing says whether the file judges others.
-      if (manifests.length === 0) return undefined;
-      judges = manifests.some(({ path, text }) =>
-        testTags(path, text, test).includes(JUDGES_FOLDER)
-      );
+      if (listing.length === 0) return undefined;
+      judges = listing.some(({ path, text }) => testTags(path, text, test).includes(JUDGES_FOLDER));
     }
     if (judges) {
       const folder = browserTests.filter((path) => posix.dirname(path) === posix.dirname(test));
@@ -259,8 +256,13 @@ async function wornOut(
   reruns: readonly Rerun[],
   most: number
 ): Promise<string | undefined> {
-  const { entries, unreadable, foreign } = await excuses.read(repository);
+  const { entries, unreadable, foreign, malformed } = await excuses.read(repository);
   if (foreign) throw new Error('another version of FireForge wrote it');
+  if (malformed) {
+    throw new Error(
+      `${FLAKES_REF} holds no record of excused files; "git update-ref -d ${FLAKES_REF}" removes it`
+    );
+  }
   const since = new Date(Date.now() - EXCUSE_DAYS * 86_400_000).toISOString();
   const worn = reruns.find(({ test, check }) => {
     if (check === undefined) return false;
@@ -292,6 +294,8 @@ async function passesAlone(
       ...options,
       toTheLastFile: false,
       knownEngineTree: result.tree,
+      // Its passes excuse a red; a test that was red on this engine is no baseline of a control.
+      unrecorded: true,
       keepLog: join(output, 'output.log'),
     });
     // A run passes with a skipped file in it, and one that skips the file says nothing of its red.
@@ -322,7 +326,7 @@ async function rerunAll(lane: RedLane, reruns: readonly Rerun[]): Promise<Stands
     if (!Array.isArray(passed)) return passed;
     passes.set(rerun.test, passed);
   }
-  const { load = 0, cpus } = sampleLoad() ?? {};
+  const { load = 0, cpus } = loadReader.sample() ?? {};
   const excused = {
     at: new Date().toISOString(),
     commit,
@@ -347,7 +351,6 @@ async function rerunAll(lane: RedLane, reruns: readonly Rerun[]): Promise<Stands
  * excused. Nothing is run when the lane is red in anything but a few named
  * files, or when one of them has used up its excuses.
  *
- * @param lane - The lane that ended red
  * @returns The files when their red is excused, what the lane's line says of them, and what its
  *   validator found when it rejected one of their runs
  */

@@ -272,7 +272,7 @@ A lane is a group of tests the gate runs in one way. Keys under `gate.lanes[]`:
 | `gate.lanes[].files`             | array                                     | required | Engine paths or globs of the tests                                     |
 | `gate.lanes[].exclude`           | array                                     |          | Tests left out of `files`                                              |
 | `gate.lanes[].paths`             | array                                     |          | Repository globs (any depth): a changed match owes the lane a run      |
-| `gate.lanes[].dispatch`          | `shards` \| `one-browser` \| `standalone` | `shards` | A browser per file, one for all, or a restart between files            |
+| `gate.lanes[].dispatch`          | `shards` \| `one-browser` \| `standalone` | `shards` | A browser per file, one for all, or one per file in standalone mode    |
 | `gate.lanes[].browsers`          | integer ≥ 1                               |          | Most browsers the lane is spread over (below)                          |
 | `gate.lanes[].headed`            | boolean                                   | `false`  | Runs with a visible window                                             |
 | `gate.lanes[].quiet`             | boolean                                   | `false`  | Runs while nothing compiles on the host                                |
@@ -300,19 +300,19 @@ A lane is a group of tests the gate runs in one way. Keys under `gate.lanes[]`:
 
 A scene is a screenshot a lane writes. The gate compares it with the one of the verified commit ([gate.md](gate.md#scenes)). Keys under `gate.lanes[].scenes`:
 
-| Key                                     | Type             | Default  | Meaning                                                                           |
-| --------------------------------------- | ---------------- | -------- | --------------------------------------------------------------------------------- |
-| `gate.lanes[].scenes.dir`               | string           | required | Directory of the PNG files, starting with `{artifacts}` or `{lane}`               |
-| `gate.lanes[].scenes.acceptance`        | string           |          | The acceptance a changed scene asks for                                           |
-| `gate.lanes[].scenes.tolerance.channel` | integer 0 to 255 | `24`     | A pixel differs when a colour channel differs by more                             |
-| `gate.lanes[].scenes.tolerance.ratio`   | number 0 to 1    | `0.0005` | A scene changed when a larger share of its pixels differs                         |
-| `gate.lanes[].scenes.masks[].scene`     | string           | required | Glob of scene names                                                               |
-| `gate.lanes[].scenes.masks[].rect`      | array            | required | `[x, y, width, height]` in pixels: an area that never counts                      |
-| `gate.lanes[].scenes.volatile`          | array            |          | Globs of scenes that vary from run to run; they never count as changed            |
-| `gate.lanes[].scenes.variants`          | array            |          | Name suffixes shown in one row: `<scene>-<variant>` beside `<scene>`              |
-| `gate.lanes[].scenes.renames`           | map              |          | Old scene name to new one                                                         |
-| `gate.lanes[].scenes.recheckChanged`    | boolean          | `false`  | Run the lane once more when only the pixels of scenes differ, to rule out a flake |
-| `gate.lanes[].scenes.recheckChangedMax` | integer ≥ 0      | `15`     | Most changed scenes it does so for; `0` is no limit                               |
+| Key                                     | Type             | Default  | Meaning                                                                    |
+| --------------------------------------- | ---------------- | -------- | -------------------------------------------------------------------------- |
+| `gate.lanes[].scenes.dir`               | string           | required | Directory of the PNG files, starting with `{artifacts}` or `{lane}`        |
+| `gate.lanes[].scenes.acceptance`        | string           |          | The acceptance a changed scene asks for                                    |
+| `gate.lanes[].scenes.tolerance.channel` | integer 0 to 255 | `24`     | A pixel differs when a colour channel differs by more                      |
+| `gate.lanes[].scenes.tolerance.ratio`   | number 0 to 1    | `0.0005` | A scene changed when a larger share of its pixels differs                  |
+| `gate.lanes[].scenes.masks[].scene`     | string           | required | Glob of scene names                                                        |
+| `gate.lanes[].scenes.masks[].rect`      | array            | required | `[x, y, width, height]` in pixels: an area that never counts               |
+| `gate.lanes[].scenes.volatile`          | array            |          | Globs of scenes that vary from run to run; they never count as changed     |
+| `gate.lanes[].scenes.variants`          | array            |          | Name suffixes shown in one row: `<scene>-<variant>` beside `<scene>`       |
+| `gate.lanes[].scenes.renames`           | map              |          | Old scene name to new one                                                  |
+| `gate.lanes[].scenes.recheckChanged`    | boolean          | `false`  | Take changed scenes once more when only pixels differ, to rule out a flake |
+| `gate.lanes[].scenes.recheckChangedMax` | integer ≥ 0      | `15`     | Most changed scenes it does so for; `0` is no limit                        |
 
 A lane that sets `browsers` above 1 must start `dir` with `{lane}`.
 

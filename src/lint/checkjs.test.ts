@@ -401,9 +401,13 @@ describe('checkJs over created test scripts', () => {
     await writeTree(dir(), {
       'types/tests.d.ts': [
         'declare function same<const ok>(value: ok): ok;',
+        'declare var gTriple: Triple<string, ok, Map<string, is>>',
+        'type Pair<T, ok = string> = [T, ok];',
         'type Both<T, const is> = T | is;',
         'declare const first = 1, todo = 2;',
         'declare var second: Map<string, number>, info, third: 3, executeSoon',
+        'interface Both2 extends First, isnot {}',
+        'declare var last: string',
       ].join('\n'),
     });
     const source =
@@ -823,7 +827,7 @@ describe('the result cache', () => {
 describe('a cache that cannot be used', () => {
   it('is a miss with one warning, and the check still reports', async () => {
     const cacheDir = join(dir(), 'cache');
-    // The cache directory is a file, so every read, write and prune of it fails.
+    // The cache directory is a file, so nothing can be written to it.
     await writeTree(dir(), { cache: 'not a directory' });
     const config = testConfig(checkJs());
     const changes = textChangeSet([

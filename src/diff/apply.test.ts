@@ -9,7 +9,6 @@ import { useTempDir, writeTree } from '../testing/temp.js';
 import { applyFileDiff } from './apply.js';
 import { type FileDiff, parsePatch } from './model.js';
 
-/** The one section of a diff for `path`, built from its hunk lines. */
 function section(body: string[], header: string[] = []): FileDiff {
   const text = ['diff --git a/f b/f', ...header, '--- a/f', '+++ b/f', ...body, ''].join('\n');
   const file = parsePatch(text).files[0];
@@ -64,6 +63,8 @@ describe('applyFileDiff', () => {
   it('refuses content whose end-of-file newline the hunk does not expect', () => {
     const file = section(['@@ -1 +1 @@', '-old', '+new']);
     expect(() => applyText(file, 'old')).toThrow(/newline at the end/);
+    const ends = section(['@@ -1 +1 @@', '-old', '+new', '\\ No newline at end of file']);
+    expect(() => applyText(ends, 'old\nmore\n')).toThrow(/newline at the end/);
   });
 
   it('places a hunk by its context when lines above it moved', () => {
@@ -91,6 +92,9 @@ describe('applyFileDiff', () => {
     expect(applyText(section(['@@ -1,0 +2 @@', '+second']), 'a\nb\n')).toBe('a\nsecond\nb\n');
     expect(applyText(section(['@@ -2,0 +3 @@', '+third']), 'a\nb\n')).toBe('a\nb\nthird\n');
     expect(applyText(section(['@@ -0,0 +1 @@', '+only']), '')).toBe('only\n');
+    expect(() => applyText(section(['@@ -50,0 +51 @@', '+far']), 'a\nb\n')).toThrow(
+      /does not apply/
+    );
   });
 
   it('verifies hunk counts against the body', () => {

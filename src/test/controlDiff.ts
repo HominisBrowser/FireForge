@@ -287,29 +287,22 @@ async function prepareSourceEntry(
       PATH_FORMS
     );
   }
+  const source = { written, form, file, hunks, original };
+  let changed: Uint8Array | undefined;
   try {
-    const changed = applied(hunks, original);
-    if (changed === undefined) {
-      throw refusal(
-        'negative-control',
-        `${diff} removes ${written}; a control changes a component source in place.`,
-        SOURCE_FORMS
-      );
-    }
-    if (original !== undefined) refuseUnparseable(written, original, changed);
-    return { written, form, file, hunks, original, changed, misfit: undefined };
+    changed = applied(hunks, original);
   } catch (error: unknown) {
-    if (error instanceof Error && 'code' in error && error.code === 'negative-control') throw error;
-    return {
-      written,
-      form,
-      file,
-      hunks,
-      original,
-      changed: undefined,
-      misfit: toError(error).message,
-    };
+    return { ...source, changed: undefined, misfit: toError(error).message };
   }
+  if (changed === undefined) {
+    throw refusal(
+      'negative-control',
+      `${diff} removes ${written}; a control changes a component source in place.`,
+      SOURCE_FORMS
+    );
+  }
+  if (original !== undefined) refuseUnparseable(written, original, changed);
+  return { ...source, changed, misfit: undefined };
 }
 
 /** Deduplicates a shared-fragment target when identical bytes were already composed for `path`, refusing mismatched results. */
@@ -421,25 +414,24 @@ async function sourceTargets(diff: string, sections: readonly Section[]): Promis
     if (now.length !== 1 || only === undefined) {
       return refuse(`The control does not apply to ${written}: ${misfit ?? ''}`);
     }
+    let content: Uint8Array | undefined;
     try {
-      const content = applied(hunks, only.content);
-      if (content === undefined) {
-        return refuse(`${diff} removes ${only.path}; a control changes a component file in place.`);
-      }
-      targets.push({
-        path: only.path,
-        written,
-        sections: hunks,
-        deployed: { content: Buffer.from(content) },
-      });
+      content = applied(hunks, only.content);
     } catch (error: unknown) {
-      if (error instanceof Error && 'code' in error && error.code === 'negative-control')
-        throw error;
-      refuse(
+      return refuse(
         `The control does not apply to ${written}: its hunks fit neither the component source (${misfit ?? ''}) ` +
           `nor the file as deployed, ${only.path} (${toError(error).message}).`
       );
     }
+    if (content === undefined) {
+      return refuse(`${diff} removes ${only.path}; a control changes a component file in place.`);
+    }
+    targets.push({
+      path: only.path,
+      written,
+      sections: hunks,
+      deployed: { content: Buffer.from(content) },
+    });
   }
   return targets;
 }
@@ -511,7 +503,6 @@ export function mutated(target: DiffTarget, original: Uint8Array | undefined): B
  * the diff touches. A section that reads two ways gives both paths.
  *
  * @param bytes - The diff's content
- * @param places - See {@link DiffPlaces}
  * @returns Undefined when the diff cannot be read as a control
  */
 export function controlDiffPaths(bytes: Uint8Array, places: DiffPlaces): string[] | undefined {
@@ -530,20 +521,27 @@ export function controlDiffPaths(bytes: Uint8Array, places: DiffPlaces): string[
 }
 
 /**
- * Why a control's two lists of labels contradict each other, or undefined
- * when they do not: a label cannot be both required and merely allowed.
+ * Refuses labels a control cannot be judged by: none that must go red, unless
+ * the tests must stay `green`, or one that is both required and merely allowed.
  *
- * @param expected - The labels that must go red
- * @param allowed - The labels a red may also carry
+ * @throws `negative-control`
  */
-export function labelOverlap(
-  expected: readonly string[],
-  allowed: readonly string[]
-): string | undefined {
-  const both = allowed.filter((label) => expected.includes(label));
-  return both.length === 0
-    ? undefined
-    : `A label is either expected or allowed, not both: ${[...new Set(both)].map((label) => JSON.stringify(label)).join(', ')}.`;
+export function refuseLabels(labels: {
+  expect: readonly string[];
+  allow?: readonly string[] | undefined;
+  green?: boolean | undefined;
+}): void {
+  const { expect, allow = [], green } = labels;
+  if (expect.length === 0 && green !== true) {
+    throw refusal('negative-control', 'A control names at least one expected assertion.');
+  }
+  const both = new Set(allow.filter((label) => expect.includes(label)));
+  if (both.size > 0) {
+    throw refusal(
+      'negative-control',
+      `A label is either expected or allowed, not both: ${[...both].map((label) => JSON.stringify(label)).join(', ')}.`
+    );
+  }
 }
 
 /** What {@link preflightControl} judges. */
@@ -636,8 +634,6 @@ async function verifyTargetsAgainstEngine(
  * A file a component deployment writes or edits in the engine is not judged
  * here: only a workspace holds it as deployed.
  *
- * @param project - The project
- * @param request - See {@link ControlPreflight}
  * @returns The engine paths the control changes
  * @throws `negative-control` or `test-path-missing`
  */
@@ -645,11 +641,7 @@ export async function preflightControl(
   project: Pick<Project, 'root' | 'host'>,
   request: ControlPreflight
 ): Promise<string[]> {
-  if (request.expect.length === 0 && request.green !== true) {
-    throw refusal('negative-control', 'A control names at least one expected assertion.');
-  }
-  const both = labelOverlap(request.expect, request.allow ?? []);
-  if (both !== undefined) throw refusal('negative-control', both);
+  refuseLabels(request);
   const diff = resolve(project.root, request.diff);
   const roots = request.roots ?? [];
   const { engine } = request;

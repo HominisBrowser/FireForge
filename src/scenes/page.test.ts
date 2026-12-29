@@ -65,6 +65,11 @@ describe('renderScenesPage', () => {
     expect(page).not.toContain('src="captures/gone.png"');
   });
 
+  it('names a picture relative to itself in a directory whose name starts with dots', () => {
+    const hidden = document({ after: join(OUT, '..captures') });
+    expect(renderScenesPage(hidden, OUT)).toContain('src="..captures/fresh.png"');
+  });
+
   it('shows changed scenes first with their figures, and the volatile ones folded away last', () => {
     expect(page).toContain(
       '6 scenes compared with 7750c016a7f8: 2 changed, 1 resized, 1 added, 1 removed, 0 renamed, 0 small, 1 volatile, 1 the same.'

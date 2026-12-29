@@ -18,23 +18,16 @@ import type { Pristine } from '../engine/pristine.js';
 import { listTree } from '../git/objects.js';
 import { objectFormat, resolveRevision } from '../git/repo.js';
 import { defined, ExitCode, FireForgeError } from '../kernel/errors.js';
-import {
-  type FileWrite,
-  listDir,
-  pathInfo,
-  readBytes,
-  walkFiles,
-  writeFile,
-} from '../kernel/fs.js';
+import { type FileWrite, pathInfo, readBytes, walkFiles, writeFile } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
-import { recoverJournal, transaction } from '../kernel/journal.js';
+import { recoverJournal, removeEmptied, transaction } from '../kernel/journal.js';
 import { readJsonIfExists, stringifyJson } from '../kernel/json.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { foldCase } from '../kernel/text.js';
 import { JOURNALS, type SourceProject } from '../project/project.js';
 import { blobId, type ObjectFormat, readPristineBlobs } from './objects.js';
 import { compareText, type RegularMode } from './records.js';
-import { readSourceTree, type SourceEntry, type SourceTree } from './tree.js';
+import { readSourceTree, regularMode, type SourceEntry, type SourceTree } from './tree.js';
 
 const signatureSchema = s.object({
   size: s.int({ min: 0 }),
@@ -179,14 +172,19 @@ class Planner {
 
   /**
    * The engine's image at a path and whether a deployment left it, or what is
-   * there instead of a file. `known` is the ledger's entry for the file.
+   * there instead of a file. `known` is the ledger's entry for the file. At a
+   * path that was `deleted` and stays so, a directory of created files counts
+   * as no file.
    */
   async actual(
     path: string,
-    known: LedgerEntry | undefined
+    known: LedgerEntry | undefined,
+    deleted: boolean
   ): Promise<{ image: Image; deployed: boolean; signature?: Signature } | 'directory' | 'other'> {
     const info = await pathInfo(join(this.engine, path));
-    if (info === undefined) return { image: null, deployed: false };
+    if (info === undefined || (deleted && info.kind === 'directory')) {
+      return { image: null, deployed: false };
+    }
     if (info.kind === 'directory') return 'directory';
     if (info.kind !== 'file') return 'other';
     const signature = signatureOf(info);
@@ -240,9 +238,8 @@ async function pristineImages(
     paths,
     recursive: false,
   })) {
-    if (entry.type === 'blob' && (entry.mode === '100644' || entry.mode === '100755')) {
-      images.set(entry.path, { blob: entry.oid, mode: entry.mode });
-    }
+    const mode = regularMode(entry);
+    if (mode !== undefined) images.set(entry.path, { blob: entry.oid, mode });
   }
   return images;
 }
@@ -299,7 +296,7 @@ async function planPath(
   });
   const known = planner.previous.files[former ?? path];
   const before = known === undefined ? pristine : ledgerImage(known);
-  const actual = await planner.actual(path, known);
+  const actual = await planner.actual(path, known, before === null && target === null);
   if (actual === 'other') return step(change, true);
   if (actual === 'directory') {
     // A directory gives way to a file only when everything in it leaves in this run.
@@ -328,26 +325,6 @@ async function planPath(
     });
   }
   return step('keep', false);
-}
-
-/** Removes the directories a removal left empty, deepest first, up to the engine root. */
-async function emptiedDirectories(
-  engineDir: string,
-  removed: readonly string[]
-): Promise<string[]> {
-  const candidates = new Set<string>();
-  for (const path of removed) {
-    const parts = path.split('/');
-    for (let depth = parts.length - 1; depth > 0; depth--)
-      candidates.add(parts.slice(0, depth).join('/'));
-  }
-  const empty = new Set<string>();
-  const ordered = [...candidates].sort((a, b) => b.split('/').length - a.split('/').length);
-  for (const directory of ordered) {
-    const entries = await listDir(join(engineDir, directory));
-    if (entries.every((entry) => empty.has(`${directory}/${entry.name}`))) empty.add(directory);
-  }
-  return ordered.filter((directory) => empty.has(directory));
 }
 
 /** Plans materialization steps without modifying the workspace or ledger. */
@@ -467,12 +444,11 @@ async function apply(
   const writes = changing.filter((step) => step.target !== null);
   await transaction(join(stateDir, JOURNAL), 'the materialization', async (tx) => {
     for (const step of removals) await tx.remove(join(engineDir, step.path));
-    for (const directory of await emptiedDirectories(
+    await removeEmptied(
+      tx,
       engineDir,
       removals.map((step) => step.path)
-    )) {
-      await tx.remove(join(engineDir, directory));
-    }
+    );
     const files: FileWrite[] = [];
     for (const step of writes) {
       const path = join(engineDir, step.path);
@@ -537,8 +513,8 @@ export async function readMaterialized(target: MaterializeTarget): Promise<
 /**
  * Which of the engine paths the ledger does not account for. A path is
  * accounted for when the ledger records it and the engine holds what
- * materialization wrote there or a deployment left on top of it (or nothing,
- * where the ledger records a deletion), in the recorded executable mode. A
+ * materialization wrote there or a deployment left on top of it, in the
+ * recorded executable mode, or no file where the ledger records a deletion. A
  * ledger that cannot be read accounts for nothing.
  *
  * @param target - The engine and where its ledger lives
@@ -562,12 +538,13 @@ export async function unaccountedByLedger(
     const entry = ledger.files[path];
     const info = entry === undefined ? undefined : await pathInfo(join(target.engineDir, path));
     let accounted = false;
-    if (entry !== undefined && entry.blob === null) accounted = info === undefined;
-    else if (entry?.blob !== undefined && info?.kind === 'file') {
+    if (entry !== undefined && info?.kind === 'file') {
       const mode = (info.mode & 0o111) !== 0 ? '100755' : '100644';
       const blob = blobId(await readBytes(join(target.engineDir, path)), format);
-      accounted = mode === entry.mode && (blob === entry.blob || blob === entry.deployed);
-    }
+      accounted =
+        (blob === entry.blob || blob === entry.deployed) &&
+        (entry.blob === null || mode === entry.mode);
+    } else if (info === undefined || info.kind === 'directory') accounted = entry?.blob === null;
     if (!accounted) unaccounted.push(path);
   }
   return unaccounted;

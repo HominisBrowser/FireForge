@@ -12,13 +12,11 @@ import { describe, expect, it } from 'vitest';
 import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { cliJson as json } from '../testing/cli.js';
-import { makeEngineProject, seedPristine } from '../testing/engine.js';
-import { type MachScript, SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
+import { SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
 import { entries, refAt, useGateHost, verdict } from '../testing/gate.js';
-import { initRepo } from '../testing/git.js';
-import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
+import { harnessScript, TEST_PATHS } from '../testing/harness.js';
 
-const { dir, host, cli } = useGateHost();
+const { dir, cli, patchProject } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 
@@ -45,43 +43,27 @@ const SEES_A_LANE = [
   '',
 ].join('\n');
 
-/** A committed patch-mode project on a pin whose harness plays `script`. */
-async function project(
-  gate: Record<string, unknown>,
-  check: Record<string, unknown>,
-  script: MachScript,
-  files: Record<string, string> = {}
-): Promise<{ root: string; engine: string }> {
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify(script),
-  });
-  const made = await makeEngineProject(dir(), {
-    config: { test: { mochitestPorts: 'auto' }, gate, check },
-    files: { '.gitignore': 'engine/\n.fireforge/\n', ...files },
-  });
-  expect((await cli(made, 'download')).exitCode).toBe(ExitCode.SUCCESS);
-  await initRepo(made.root);
-  return { root: made.root, engine: join(made.root, 'engine') };
-}
-
 describe('fireforge gate and its check', () => {
   it('has the check and a lane at work at the same time', async () => {
     const go = join(dir(), 'the-check-saw-the-lane');
     const log = join(dir(), 'project', 'engine', SYNTHETIC_FIREFOX_PATHS.machLog);
-    const made = await project(
+    const made = await patchProject(
       { lanes: [{ id: 'a', files: [A] }] },
       {
-        extraSteps: [
-          {
-            name: 'sees-a-lane',
-            command: [process.execPath, 'tools/sees-a-lane.mjs', log, go, '60'],
+        config: {
+          check: {
+            extraSteps: [
+              {
+                name: 'sees-a-lane',
+                command: [process.execPath, 'tools/sees-a-lane.mjs', log, go, '60'],
+              },
+            ],
           },
-        ],
-      },
-      // The lane's harness stays at work until the step of the check has seen it.
-      { ...harnessScript([A]), waitFor: go },
-      { 'tools/sees-a-lane.mjs': SEES_A_LANE }
+        },
+        // The lane's harness stays at work until the step of the check has seen it.
+        script: { ...harnessScript([A]), waitFor: go },
+        files: { 'tools/sees-a-lane.mjs': SEES_A_LANE },
+      }
     );
     expect(log).toBe(join(made.engine, SYNTHETIC_FIREFOX_PATHS.machLog));
 
@@ -104,15 +86,20 @@ describe('fireforge gate and its check', () => {
   }, 400_000);
 
   it('reports a red check as the gate`s red and verifies nothing, with the lanes run and green', async () => {
-    const made = await project(
+    const made = await patchProject(
       {
         lanes: [
           { id: 'a', files: [A] },
           { id: 'b', files: [B] },
         ],
       },
-      { extraSteps: [{ name: 'policy', command: [process.execPath, '-e', 'process.exit(1)'] }] },
-      { byArg: { [A]: harnessScript([A]), [B]: harnessScript([B]) } }
+      {
+        config: {
+          check: {
+            extraSteps: [{ name: 'policy', command: [process.execPath, '-e', 'process.exit(1)'] }],
+          },
+        },
+      }
     );
     const ran = await cli(made, 'gate');
     expect(ran.exitCode).toBe(ExitCode.GENERAL_ERROR);

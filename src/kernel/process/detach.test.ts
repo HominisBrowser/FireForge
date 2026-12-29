@@ -30,7 +30,6 @@ describe('startDetached', () => {
         expect(await readFile(output, 'utf8')).toBe('before\nstdin ended\non stderr\n');
         const [row] = await listProcesses(['pid', 'pgid'], { pids: [pid] });
         expect(row?.pgid).toBe(pid);
-        expect(row?.pgid).not.toBe(process.pid);
       } finally {
         process.kill(pid, 'SIGKILL');
       }

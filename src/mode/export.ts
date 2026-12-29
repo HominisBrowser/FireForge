@@ -9,12 +9,10 @@ import type { Pristine } from '../engine/pristine.js';
 import { changedPaths } from '../git/diff.js';
 import { writeTree } from '../git/objects.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { listDir, move, pathInfo, remove, tempPathFor } from '../kernel/fs.js';
-import { warn } from '../kernel/log.js';
+import { listDir, pathInfo, remove, replaceDirectory, tempPathFor } from '../kernel/fs.js';
 import type { ChangeSet } from '../project/changes.js';
 import type { Project, SourceProject } from '../project/project.js';
 import { replayQueue } from '../queue/apply.js';
-import type { LintIgnoreEntry } from '../queue/manifest.js';
 import { readQueue, writeQueue } from '../queue/queue.js';
 import { requireSourceMode } from '../source/edit.js';
 import { planQueueExport } from '../source/export.js';
@@ -33,9 +31,6 @@ export type QueueExport = {
 /**
  * The tree an engine at the pristine commit holds with the owned changes
  * applied, written into the pristine repository's object store.
- *
- * @param pristine - The pinned pristine repository
- * @param changes - The owned changes, one step per path
  */
 async function ownedTree(pristine: Pristine, changes: ChangeSet): Promise<string> {
   const edits = await Promise.all(
@@ -49,14 +44,22 @@ async function ownedTree(pristine: Pristine, changes: ChangeSet): Promise<string
 }
 
 /**
- * Refuses to replace a directory that holds anything but a generated queue,
- * or that holds entries of its own beside one (notes, assets): replacing it
- * would delete them.
+ * Refuses to replace anything but a directory that is empty or holds a
+ * generated queue without entries of its own beside it (notes, assets):
+ * replacing it would delete them.
  *
- * @param out - The directory an export replaces
+ * @param out - What an export replaces
  * @param staging - The new queue; what it holds beside its patches are the files every generated queue has
  */
 async function assertReplaceable(out: string, staging: string): Promise<void> {
+  const present = await pathInfo(out);
+  if (present === undefined) return;
+  if (present.kind !== 'directory') {
+    throw new FireForgeError('export-target-not-generated', `${out} is not a directory.`, {
+      exitCode: ExitCode.INVALID_ARGUMENT,
+      hint: 'Name a directory with --out, or move what is there elsewhere.',
+    });
+  }
   const entries = await listDir(out);
   if (entries.length === 0) return;
   const earlier = await readQueue(out).then(
@@ -96,34 +99,6 @@ async function assertReplaceable(out: string, staging: string): Promise<void> {
 }
 
 /**
- * Puts a staged directory in place of `target`. The previous one is moved
- * aside next to it first and removed only after the new one is in place; if
- * the new one cannot be moved in, the previous one is put back.
- *
- * @param staging - The finished replacement, on the same filesystem as `target`
- * @param target - The directory to replace
- */
-export async function replaceDirectory(staging: string, target: string): Promise<void> {
-  if ((await pathInfo(target)) === undefined) {
-    await move(staging, target);
-    return;
-  }
-  const aside = tempPathFor(target);
-  await move(target, aside);
-  try {
-    await move(staging, target);
-  } catch (error) {
-    await move(aside, target).catch(() => {
-      warn(`The previous export was left at ${aside}.`);
-    });
-    throw error;
-  }
-  await remove(aside).catch(() => {
-    warn(`The previous export could not be removed from ${aside}.`);
-  });
-}
-
-/**
  * Writes the patch queue a source-mode checkout's owned changes export as:
  * the planned patches with a manifest carrying each group's tier and
  * waivers. The queue is first replayed onto the pristine commit and compared
@@ -131,8 +106,6 @@ export async function replaceDirectory(staging: string, target: string): Promise
  * reproduce them is refused and nothing is written. An earlier generated
  * queue at `out` is replaced, and kept until the new one is in place.
  *
- * @param project - A source-mode project
- * @param out - The queue directory
  * @throws `export-queue-mismatch` (exit code 6), `export-target-not-generated`
  *   or `export-target-has-other-files` (exit code 8)
  */
@@ -153,9 +126,7 @@ async function writeVerified(project: SourceProject, out: string): Promise<Queue
           description: patch.description,
           firefox: { product, version },
           ...(group?.tier === undefined ? {} : { tier: group.tier }),
-          ...(group?.lintIgnore === undefined
-            ? {}
-            : { lintIgnore: group.lintIgnore as LintIgnoreEntry[] }),
+          ...(group?.lintIgnore === undefined ? {} : { lintIgnore: group.lintIgnore }),
           body: patch.body,
         };
       }),

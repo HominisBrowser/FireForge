@@ -3,6 +3,7 @@
  * Token conventions and read-only helpers for inspecting the project's
  * design-token stylesheet.
  */
+import { plainPath } from '../config/schema/sections.js';
 import { FireForgeError } from '../kernel/errors.js';
 import { type Infer, s } from '../kernel/schema.js';
 import { type CssBlock, customProperties, parseCss, type Stylesheet } from '../syntax/css.js';
@@ -31,11 +32,6 @@ export interface OwnedFiles {
   packaged?: ReadonlyMap<string, string>;
 }
 
-/** The engine path of the project's token file. */
-export function tokenFilePath(binaryName: string, keys?: TokenSettingsKeys): string {
-  return keys?.tokenFile ?? `browser/themes/shared/${binaryName}-tokens.css`;
-}
-
 /** Reads the token file's text, throwing `token-file-missing` when absent. */
 export async function readTokenFile(
   files: Pick<OwnedFiles, 'read'>,
@@ -54,14 +50,10 @@ const cssVariable = s.string({
   pattern: /^--[\w-]+$/,
   format: 'a custom property such as --x',
 });
-const relativePath = s.string({
-  pattern: /^(?!\/)(?![A-Za-z]:)(?!.*\.\.)[^\0\\]+$/,
-  format: 'a relative path without ".." or backslashes',
-});
 
 /** The token keys of `furnace.json`, for its schema to spread in. */
 export const tokenSettingsKeys = {
-  tokenFile: relativePath
+  tokenFile: plainPath
     .describe(
       'Engine path of the token file (default browser/themes/shared/<binaryName>-tokens.css)'
     )
@@ -83,7 +75,7 @@ export const tokenSettingsKeys = {
     .describe('Runtime state channels set from script')
     .optional(),
   tokenSiblingSheets: s
-    .record(s.array(relativePath, { min: 1 }))
+    .record(s.array(plainPath, { min: 1 }))
     .describe('Sheet glob to the sheets that load beside it')
     .optional(),
 };
@@ -99,7 +91,7 @@ export function tokenSettings(
   binaryName: string
 ): TokenSettings {
   return {
-    file: tokenFilePath(binaryName, keys),
+    file: keys?.tokenFile ?? `browser/themes/shared/${binaryName}-tokens.css`,
     prefix: keys?.tokenPrefix ?? `--${binaryName}-`,
     exempt: new Set([...(keys?.tokenAllowlist ?? []), ...(keys?.runtimeVariables ?? [])]),
     platformPrefixes: keys?.platformPrefixes ?? ['--moz-'],

@@ -22,9 +22,7 @@ import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { exists, makeTempDir, remove } from '../kernel/fs.js';
 import { findExecutable, runBytes } from '../kernel/process/spawn.js';
 import { tailLines } from '../kernel/text.js';
-import { GIT_NULL, isolatedGitEnvironment } from './env.js';
-
-export { GIT_NULL };
+import { isolatedGitEnvironment } from './env.js';
 
 /** How one git call runs. */
 export interface GitOptions {
@@ -84,6 +82,23 @@ function notARepository(cwd: string, cause?: unknown): FireForgeError {
 }
 
 /**
+ * The version of the git on PATH.
+ *
+ * @param cwd - Any directory git can run in
+ * @param needed - The oldest major and minor version that will do
+ * @returns What git calls itself, and whether it is at least `needed`
+ */
+export async function gitVersion(
+  cwd: string,
+  needed: readonly [number, number]
+): Promise<{ text: string; suffices: boolean }> {
+  const text = (await git(['version'], { cwd })).trim();
+  const [, major, minor] = /(\d+)\.(\d+)/.exec(text) ?? [];
+  const newer = Number(major) - needed[0];
+  return { text, suffices: newer > 0 || (newer === 0 && Number(minor) >= needed[1]) };
+}
+
+/**
  * The error for a failed git call: `git-not-a-repository`, `git-index-locked`
  * or `git-failed`, with git's stderr in the message and the cause.
  *
@@ -122,7 +137,6 @@ export function gitFailure(
  * whose exit code is an answer (`check-ignore`, `merge-base --is-ancestor`).
  *
  * @param args - The arguments after `git`
- * @param options - See {@link GitOptions}
  */
 export async function gitResult(args: readonly string[], options: GitOptions): Promise<GitResult> {
   const config = Object.entries(options.config ?? {}).flatMap(([key, value]) => [
@@ -142,24 +156,14 @@ export async function gitResult(args: readonly string[], options: GitOptions): P
   }
 }
 
-/**
- * Runs git and returns stdout as bytes; a non-zero exit throws.
- *
- * @param args - The arguments after `git`
- * @param options - See {@link GitOptions}
- */
+/** Runs git and returns stdout as bytes; a non-zero exit throws. */
 export async function gitBytes(args: readonly string[], options: GitOptions): Promise<Buffer> {
   const result = await gitResult(args, options);
   if (result.exitCode !== 0) throw gitFailure(args, result, options.cwd);
   return result.stdout;
 }
 
-/**
- * Runs git and returns stdout as text; a non-zero exit throws.
- *
- * @param args - The arguments after `git`
- * @param options - See {@link GitOptions}
- */
+/** Runs git and returns stdout as text; a non-zero exit throws. */
 export async function git(args: readonly string[], options: GitOptions): Promise<string> {
   return (await gitBytes(args, options)).toString('utf8');
 }
@@ -167,8 +171,6 @@ export async function git(args: readonly string[], options: GitOptions): Promise
 /**
  * Splits NUL-terminated `-z` output into paths. Git paths are bytes; one
  * that is not UTF-8 is refused rather than silently renamed.
- *
- * @param output - The output
  */
 export function nulFields(output: Buffer): string[] {
   if (!isUtf8(output)) {
@@ -213,7 +215,6 @@ export function chunkPaths(paths: readonly string[], budget = 96_000): string[][
  *
  * @param args - The command, without `--` and paths
  * @param paths - Pathspecs, or undefined for the whole repository
- * @param options - See {@link GitOptions}
  */
 export async function listPaths(
   args: readonly string[],

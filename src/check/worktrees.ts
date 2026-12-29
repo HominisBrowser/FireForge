@@ -15,8 +15,10 @@ import { listWorkspaces } from '../engine/pool.js';
 import { engineLockPath } from '../engine/workspace.js';
 import { dirtyPaths } from '../git/dirty.js';
 import { countAhead, isAncestor, listWorktrees, resolveRevision } from '../git/repo.js';
-import { exists, isInside, realPath } from '../kernel/fs.js';
+import { FireForgeError } from '../kernel/errors.js';
+import { exists, isInside, realPathIfExists } from '../kernel/fs.js';
 import { type LockHolder, readLockStatus } from '../kernel/lock.js';
+import { warn } from '../kernel/log.js';
 import { mapLimit } from '../kernel/time.js';
 import { loadProject, type Project } from '../project/project.js';
 import { listTestCopies } from '../test/testCopy.js';
@@ -78,8 +80,14 @@ export interface WorktreeListing {
   worktrees: WorktreeRow[];
 }
 
-const real = async (path: string): Promise<string> =>
-  (await exists(path)) ? realPath(path).catch(() => path) : path;
+/** The one of `worktrees` a checkout path belongs to: the deepest holding it, since worktrees nest. */
+export async function worktreeOf(
+  worktrees: readonly string[],
+  checkout: string
+): Promise<string | undefined> {
+  const settled = await realPathIfExists(checkout);
+  return worktrees.filter((path) => isInside(path, settled)).sort((a, b) => b.length - a.length)[0];
+}
 
 type Environment = Readonly<Record<string, string | undefined>>;
 
@@ -87,6 +95,8 @@ type Environment = Readonly<Record<string, string | undefined>>;
  * The project as a worktree holds it, or undefined when that worktree has
  * none this version reads. A worktree nested inside another one and holding
  * no project of its own does not borrow the outer one's.
+ *
+ * @throws When a file of the project is there and the system does not let it be read
  */
 async function projectIn(
   project: Project,
@@ -96,9 +106,12 @@ async function projectIn(
 ): Promise<Project | undefined> {
   if (worktree === here) return project;
   const offset = relative(project.checkout.worktree ?? project.root, project.root);
-  const found = await loadProject(join(worktree, offset), env).catch(() => undefined);
+  const found = await loadProject(join(worktree, offset), env).catch((error: unknown) => {
+    if (error instanceof FireForgeError) return undefined;
+    throw error;
+  });
   const top = found?.checkout.worktree;
-  return top !== undefined && (await real(top)) === worktree ? found : undefined;
+  return top !== undefined && (await realPathIfExists(top)) === worktree ? found : undefined;
 }
 
 /** The commands running from each worktree, by the worktree's path and the command's PID. */
@@ -128,30 +141,29 @@ function note(
 
 /**
  * The FireForge commands running from each of `paths`, read from the pool
- * leases, the engine lock and the gate locks of each worktree in `read`, and
- * the host's display and build locks.
+ * leases, the engine lock and the gate locks of each worktree, and the host's
+ * display and build locks. What cannot be read is left out. With `only`, the
+ * locks of that worktree alone are read, and a read that fails is thrown:
+ * whoever asks about one acts on the answer.
  */
 async function runningCommands(
   project: Project,
   here: string,
   paths: readonly string[],
   env: Environment,
-  read: readonly string[] = paths
+  only?: string
 ): Promise<Running> {
   const running: Running = new Map();
-  /** The worktree a checkout path belongs to: the deepest one holding it, since worktrees nest. */
-  const owner = async (checkout: string | undefined): Promise<string | undefined> => {
-    if (checkout === undefined) return undefined;
-    const settled = await real(checkout);
-    return paths.filter((path) => isInside(path, settled)).sort((a, b) => b.length - a.length)[0];
-  };
+  const readable = <T>(reading: Promise<T>, nothing: T): Promise<T> =>
+    only === undefined ? reading.catch(() => nothing) : reading;
   const places = [
-    ...(await listWorkspaces(project.host).catch(() => [])),
-    ...(await listTestCopies(project.host).catch(() => [])),
+    ...(await readable(listWorkspaces(project.host), [])),
+    ...(await readable(listTestCopies(project.host), [])),
   ];
   for (const workspace of places) {
     for (const holder of workspace.holders) {
-      const worktree = await owner(holder.info['checkout']);
+      const checkout = holder.info['checkout'];
+      const worktree = checkout === undefined ? undefined : await worktreeOf(paths, checkout);
       if (worktree === undefined) continue;
       note(running, worktree, holder, (command) => {
         // A gate holds one workspace per worker of its lanes or its controls.
@@ -162,18 +174,21 @@ async function runningCommands(
       });
     }
   }
-  for (const path of read) {
-    const inside = (await exists(path)) ? await projectIn(project, here, path, env) : undefined;
+  for (const path of only === undefined ? paths : [only]) {
+    const inside = await readable(projectIn(project, here, path, env), undefined);
     if (inside === undefined) continue;
     if (inside.mode === 'patches') {
-      const engine = await readLockStatus(engineLockPath(inside)).catch(() => undefined);
+      const engine = await readable(readLockStatus(engineLockPath(inside)), undefined);
       for (const holder of engine?.holders ?? []) {
         note(running, path, holder, (command) => {
           command.workspace = 'engine';
         });
       }
     }
-    for (const gate of await readRunningGates(inside).catch(() => [])) {
+    for (const gate of await readable(
+      readRunningGates(inside, only === undefined ? warnUnreadable : undefined),
+      []
+    )) {
       const holder = { pid: gate.pid, requestedAt: gate.since, info: { command: 'gate' } };
       note(running, path, holder, (command) => {
         command.gate = {
@@ -193,6 +208,11 @@ async function runningCommands(
     }
   }
   return running;
+}
+
+/** Names a lock that does not say who holds it; the other gates of its worktree are still listed. */
+function warnUnreadable(error: FireForgeError): void {
+  warn(error.message);
 }
 
 /** A gate running from another worktree of the repository. */
@@ -216,15 +236,15 @@ export async function gatesElsewhere(
 ): Promise<WorktreeGate[]> {
   const repository = project.checkout.worktree;
   if (repository === undefined) return [];
-  const here = await real(repository);
+  const here = await realPathIfExists(repository);
   const found: WorktreeGate[] = [];
   for (const entry of await listWorktrees(repository)) {
     if (entry.bare || entry.prunable) continue;
-    const path = await real(entry.path);
+    const path = await realPathIfExists(entry.path);
     if (path === here || !(await exists(path))) continue;
-    const inside = await projectIn(project, here, path, env);
+    const inside = await projectIn(project, here, path, env).catch(() => undefined);
     if (inside === undefined) continue;
-    for (const gate of await readRunningGates(inside).catch(() => [])) {
+    for (const gate of await readRunningGates(inside, warnUnreadable).catch(() => [])) {
       found.push({ ...gate, checkout: path });
     }
   }
@@ -249,7 +269,7 @@ async function listed(repository: string, here: string): Promise<ListedWorktree[
   const found = (await listWorktrees(repository)).filter((entry) => !entry.bare);
   return Promise.all(
     found.map(async (entry, index) => {
-      const path = await real(entry.path);
+      const path = await realPathIfExists(entry.path);
       return {
         path,
         ...(entry.branch === undefined
@@ -265,14 +285,15 @@ async function listed(repository: string, here: string): Promise<ListedWorktree[
   );
 }
 
-/** Reads a listed worktree: where its HEAD is, its working tree and the commands running from it. */
-async function rowOf(
-  repository: string,
+/** A worktree with its working tree and the commands running from it, not measured against the verified commit. */
+export type WorktreeState = Omit<WorktreeRow, 'landed' | 'ahead'>;
+
+/** Reads a listed worktree: its working tree and the commands running from it. */
+async function stateOf(
   entry: ListedWorktree,
   running: Running,
-  verified: string | undefined,
   env: Environment
-): Promise<WorktreeRow> {
+): Promise<WorktreeState> {
   const clean = entry.prunable
     ? undefined
     : await dirtyPaths(entry.path, env).then(
@@ -281,7 +302,6 @@ async function rowOf(
       );
   return {
     ...entry,
-    ...(await landing(repository, entry.head, verified)),
     ...(clean === undefined ? {} : { clean }),
     running: [...(running.get(entry.path)?.values() ?? [])].sort((a, b) =>
       a.since < b.since ? -1 : a.since > b.since ? 1 : a.pid - b.pid
@@ -306,13 +326,14 @@ export async function listProjectWorktrees(
   const repository = project.checkout.worktree;
   if (repository === undefined) return { worktrees: [] };
   const verified = await resolveRevision(repository, VERIFIED_REF, 'commit');
-  const here = await real(repository);
+  const here = await realPathIfExists(repository);
   const entries = await listed(repository, here);
   const paths = entries.map((entry) => entry.path);
   const running = await runningCommands(project, here, paths, env);
-  const worktrees = await mapLimit(entries, READ_AT_ONCE, (entry) =>
-    rowOf(repository, entry, running, verified, env)
-  );
+  const worktrees = await mapLimit(entries, READ_AT_ONCE, async (entry) => ({
+    ...(await stateOf(entry, running, env)),
+    ...(await landing(repository, entry.head, verified)),
+  }));
   return { ...(verified === undefined ? {} : { verified }), worktrees };
 }
 
@@ -325,20 +346,20 @@ export async function listProjectWorktrees(
  * @param env - The environment the project was loaded with
  * @returns The worktree as it is now, undefined when git lists it no more,
  *   and every worktree git lists
+ * @throws When what could name a command running from it cannot be read
  */
 export async function rereadWorktree(
   project: Project,
   path: string,
   env: Environment = process.env
-): Promise<{ row: WorktreeRow | undefined; listed: readonly ListedWorktree[] }> {
+): Promise<{ row: WorktreeState | undefined; listed: readonly ListedWorktree[] }> {
   const repository = project.checkout.worktree;
   if (repository === undefined) return { row: undefined, listed: [] };
-  const here = await real(repository);
+  const here = await realPathIfExists(repository);
   const entries = await listed(repository, here);
   const entry = entries.find((candidate) => candidate.path === path);
   if (entry === undefined) return { row: undefined, listed: entries };
   const paths = entries.map((candidate) => candidate.path);
-  const running = await runningCommands(project, here, paths, env, [path]);
-  const verified = await resolveRevision(repository, VERIFIED_REF, 'commit');
-  return { row: await rowOf(repository, entry, running, verified, env), listed: entries };
+  const running = await runningCommands(project, here, paths, env, path);
+  return { row: await stateOf(entry, running, env), listed: entries };
 }

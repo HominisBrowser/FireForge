@@ -38,7 +38,11 @@ type Checked<T> = T | typeof INVALID;
 type Check<T> = (value: unknown, path: string, issues: SchemaIssue[]) => Checked<T>;
 
 interface Structure {
+  /** The keys of an object. */
   shape?: Readonly<Record<string, Schema<unknown, boolean>>>;
+  /** What an array holds. */
+  item?: Schema<unknown, boolean>;
+  /** What a dictionary holds. */
   element?: Schema<unknown, boolean>;
 }
 
@@ -53,6 +57,11 @@ function show(value: unknown): string {
 function refuse(issues: SchemaIssue[], path: string, message: string): typeof INVALID {
   issues.push({ path, message });
   return INVALID;
+}
+
+/** What is wrong at a key, in words. */
+export function describeIssue({ path, message }: SchemaIssue): string {
+  return `${path === '' ? 'The document' : `"${path}"`} ${message}`;
 }
 
 function childPath(path: string, key: string | number): string {
@@ -102,9 +111,7 @@ export class Schema<T, Optional extends boolean = false> {
     const result = this.validate(value);
     if (result.ok) return result.value;
     const { source, code, ...details } = options;
-    const lines = result.issues.map(
-      (issue) => `${issue.path === '' ? 'The document' : `"${issue.path}"`} ${issue.message}`
-    );
+    const lines = result.issues.map(describeIssue);
     const prefix = source === undefined ? '' : `${source}: `;
     const message =
       lines.length === 1 ? `${prefix}${lines[0]}` : `${prefix}\n  ${lines.join('\n  ')}`;
@@ -262,7 +269,7 @@ function array<T>(
     const checked = value.map((entry, index) => item.check(entry, childPath(path, index), issues));
     return checked.includes(INVALID) ? INVALID : (checked as T[]);
   };
-  return new Schema(type, check, { element: item });
+  return new Schema(type, check, { item });
 }
 
 function record<T>(
@@ -367,14 +374,7 @@ export const s = {
 export interface KeyInfo {
   /** Dotted path from the document root. */
   path: string;
-  /** What the key accepts, in words. */
-  type: string;
   doc: string | undefined;
-  required: boolean;
-  /** Whether the key holds further keys rather than a value. */
-  container: boolean;
-  /** The key's own schema, for validating a single edited value. */
-  schema: Schema<unknown, boolean>;
 }
 
 /**
@@ -388,15 +388,7 @@ export function describeKeys(schema: Schema<unknown, boolean>, prefix = ''): Key
   const keys: KeyInfo[] = [];
   for (const [name, child] of Object.entries(schema.structure.shape ?? {})) {
     const path = childPath(prefix, name);
-    keys.push({
-      path,
-      type: child.type,
-      doc: child.doc,
-      required: !child.isOptional && child.fallback === undefined,
-      container: child.structure.shape !== undefined,
-      schema: child,
-    });
-    keys.push(...describeKeys(child, path));
+    keys.push({ path, doc: child.doc }, ...describeKeys(child, path));
   }
   return keys;
 }
@@ -415,9 +407,9 @@ export function schemaAt(
   let current: Schema<unknown, boolean> | undefined = schema;
   for (const segment of segments) {
     if (current === undefined) return undefined;
-    const { shape, element }: Structure = current.structure;
-    current =
-      shape === undefined ? element : Object.hasOwn(shape, segment) ? shape[segment] : undefined;
+    const { shape, item, element }: Structure = current.structure;
+    if (shape !== undefined) current = Object.hasOwn(shape, segment) ? shape[segment] : undefined;
+    else current = item !== undefined && /^\d+$/.test(segment) ? item : element;
   }
   return current;
 }

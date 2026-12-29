@@ -17,6 +17,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { forgetBuild } from '../engine/appRecords.js';
 import { build } from '../engine/build.js';
 import type { Workspace } from '../engine/workspace.js';
 import { captureWorktree } from '../git/capture.js';
@@ -42,7 +43,8 @@ import { waitUntil } from '../testing/wait.js';
 import { readTestDurations, saveDispatchDurations } from './durations.js';
 import { ENGINE_MARKER } from './host.js';
 import { planDispatches, planTests, type TestPlan, type TestRequest } from './plan.js';
-import { isRecordedGreen, type RunOptions, runTests, type TestRunResult } from './run.js';
+import { type RunOptions, runTests, type TestRunResult } from './run.js';
+import { isRecordedGreen } from './runDirectory.js';
 import {
   clearDeadCopies,
   copyRefusal,
@@ -54,6 +56,10 @@ import {
 } from './testCopy.js';
 import { runReport } from './verdict.js';
 
+vi.mock('../engine/appRecords.js', async (importActual) => {
+  const actual = await importActual<typeof import('../engine/appRecords.js')>();
+  return { ...actual, forgetBuild: vi.fn(actual.forgetBuild) };
+});
 vi.mock('../git/capture.js', async (importActual) => {
   const actual = await importActual<typeof import('../git/capture.js')>();
   return { ...actual, captureWorktree: vi.fn(actual.captureWorktree) };
@@ -98,12 +104,6 @@ async function copyOf(ws: Workspace, ...plans: TestPlan[]): Promise<TestCopy | u
   return makeTestCopy(ws, plans.length === 0 ? [await plan(ws)] : plans, { tree, command: 'test' });
 }
 
-/** Captures the engine as the module itself does. */
-const capture = async (engineDir: string): Promise<string> => {
-  const actual = await vi.importActual<typeof import('../git/capture.js')>('../git/capture.js');
-  return actual.captureWorktree(engineDir);
-};
-
 /** Makes both files take a minute each, so that a run of them is worth a copy. */
 const slow = (ws: Workspace): Promise<void> =>
   saveDispatchDurations(ws.project, [
@@ -138,6 +138,12 @@ describe.skipIf(process.platform !== 'darwin')('what a test copy holds', () => {
     // The flat folder leads into the copy's own bundle.
     expect(await readlink(join(objDir, 'dist/bin/xpcshell'))).toBe(
       '../Synthetic.app/Contents/MacOS/xpcshell'
+    );
+    // A helper bundle is no link there: macOS registers none that is.
+    const flat = join(objDir, 'dist/bin/helper.app');
+    expect((await lstat(flat)).isDirectory()).toBe(true);
+    expect(await readFile(join(flat, 'Contents/Info.plist'), 'utf8')).toBe(
+      `<string>${engineDir}</string>\n`
     );
     expect(await exists(join(objDir, 'dist/bin/components/httpd.sys.mjs'))).toBe(true);
     // The tests' folders and the manifests above them, and nothing else of the source.
@@ -197,7 +203,7 @@ describe.skipIf(process.platform !== 'darwin')('what a test copy holds', () => {
     const now = await captureWorktree(ws.engineDir);
     vi.mocked(captureWorktree).mockImplementationOnce(async (engineDir) => {
       await build(ws);
-      return capture(engineDir);
+      return captureWorktree(engineDir);
     });
     await expect(makeTestCopy(ws, [planned], { tree: now, command: 'test' })).rejects.toMatchObject(
       moved('build')
@@ -214,7 +220,7 @@ describe.skipIf(process.platform !== 'darwin')('what a test copy holds', () => {
       // What is under way when the signal comes still ends, some time after it.
       await sleep(300);
       await writeTree(join(copiesDir(ws), '1/engine'), { late: '' });
-      return capture(engineDir);
+      return captureWorktree(engineDir);
     });
     try {
       await expect(makeTestCopy(ws, [planned], { tree, command: 'test' })).rejects.toMatchObject({
@@ -346,6 +352,23 @@ describe('when a run is made from a copy', () => {
     }
   );
 });
+
+it.skipIf(process.platform !== 'darwin')(
+  'a copy leaves no record of its applications, which go by its path while it is there',
+  async () => {
+    const ws = await built();
+    const copy = await copyOf(ws);
+    if (copy === undefined) throw new Error('no copy was made');
+    const there: boolean[] = [];
+    vi.mocked(forgetBuild).mockImplementationOnce(async (dist) => {
+      there.push(await exists(join(dist, 'Synthetic.app')));
+    });
+    vi.mocked(forgetBuild).mockClear();
+    await copy.remove();
+    expect(vi.mocked(forgetBuild).mock.calls).toEqual([[join(copy.workspace.objDir, 'dist')]]);
+    expect(there).toEqual([true]);
+  }
+);
 
 describe('copies of killed commands', () => {
   let child: StartedProcess | undefined;

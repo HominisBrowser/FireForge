@@ -24,6 +24,7 @@ import { COMMAND_WAIT_MS, withLock } from '../kernel/lock.js';
 import { info, verbose } from '../kernel/log.js';
 import { run } from '../kernel/process/spawn.js';
 import { s } from '../kernel/schema.js';
+import { isInterrupt } from '../kernel/signals.js';
 import { formatDuration } from '../kernel/time.js';
 import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
 import type { Workspace } from './workspace.js';
@@ -50,21 +51,14 @@ async function fingerprint(workspace: Workspace, step: WorkspaceSetupStep): Prom
   return hash(JSON.stringify({ command: step.command, inputs }));
 }
 
-/**
- * The fingerprint a step is owed a run for, or undefined when its record was
- * made for the command and the inputs the engine holds now.
- */
-async function owedRun(
-  workspace: Workspace,
-  step: WorkspaceSetupStep
-): Promise<string | undefined> {
+/** Whether a step's record was made for another command or other inputs than the engine holds. */
+async function owesRun(workspace: Workspace, step: WorkspaceSetupStep): Promise<boolean> {
   // A record another FireForge version wrote in a form this one cannot read says nothing: the step runs.
   const recorded =
     (await readStateIfReadable(workspace, setupSection, (reason) => {
       verbose(`The setup record of workspace "${workspace.name}" was not read: ${reason}`);
     })) ?? {};
-  const wanted = await fingerprint(workspace, step);
-  return recorded[step.name]?.fingerprint === wanted ? undefined : wanted;
+  return recorded[step.name]?.fingerprint !== (await fingerprint(workspace, step));
 }
 
 /** Whether any declared step is owed a run as the engine stands. */
@@ -73,7 +67,7 @@ async function owesAny(
   steps: readonly WorkspaceSetupStep[]
 ): Promise<boolean> {
   for (const step of steps) {
-    if ((await owedRun(workspace, step)) !== undefined) return true;
+    if (await owesRun(workspace, step)) return true;
   }
   return false;
 }
@@ -117,12 +111,7 @@ async function runStep(workspace: Workspace, step: WorkspaceSetupStep): Promise<
     });
   } catch (error: unknown) {
     // An interrupt ends the command; anything else is the step's failure.
-    if (
-      error instanceof FireForgeError &&
-      (error.exitCode === ExitCode.USER_CANCELLED || error.exitCode === ExitCode.TERMINATED)
-    ) {
-      throw error;
-    }
+    if (isInterrupt(error)) throw error;
     throw failed(`could not run (${toError(error).message})`);
   }
   if (result.timedOut) throw failed(`did not finish within ${formatDuration(step.timeout * 1000)}`);
@@ -136,7 +125,6 @@ async function runStep(workspace: Workspace, step: WorkspaceSetupStep): Promise<
  * after its engine holds the checkout's source and before components are
  * deployed into it: a step's inputs are read from the engine as materialized.
  *
- * @param workspace - The workspace
  * @returns The names of the steps that ran
  * @throws `workspace-setup-failed` (exit code 14) naming the step and the end of its output
  */
@@ -153,7 +141,7 @@ export async function setUpWorkspace(workspace: Workspace): Promise<string[]> {
       // Each step is judged right before it would run: an earlier step may
       // have written one of its inputs.
       for (const step of steps) {
-        if ((await owedRun(workspace, step)) === undefined) continue;
+        if (!(await owesRun(workspace, step))) continue;
         await runStep(workspace, step);
         // What the step wrote may be one of its own inputs.
         const done = await fingerprint(workspace, step);

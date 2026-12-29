@@ -14,7 +14,7 @@ import { exists, readTextIfExists } from '../kernel/fs.js';
 import { matchesAnyGlob } from '../kernel/glob.js';
 import { manifestReferencesFile } from '../mozbuild/references.js';
 import { deliveryOf, readInstallIndex } from './installManifests.js';
-import { buildInputClass, isTestPath } from './staleness.js';
+import { buildInputClass, isOutsideBrowser } from './staleness.js';
 import type { Workspace } from './workspace.js';
 
 /** Files a registered document pulls in itself, and files only a development tool reads. */
@@ -60,7 +60,8 @@ export async function unpackagedChanges(
   };
   const unpackaged: string[] = [];
   for (const path of await changedPaths(engineDir, base, built)) {
-    if (buildInputClass(path) !== 'ui' || isTestPath(path) || NEVER_PACKAGED.test(path)) continue;
+    if (buildInputClass(path) !== 'ui' || isOutsideBrowser(path) || NEVER_PACKAGED.test(path))
+      continue;
     if (matchesAnyGlob(path, declared)) continue;
     if (!(await exists(join(engineDir, path)))) continue;
     if (index !== undefined && (await deliveryOf(index, engineDir, path)) !== 'unlisted') continue;

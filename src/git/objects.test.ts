@@ -147,14 +147,6 @@ describe('trees', () => {
     expect(await status(repo)).toEqual(statusBefore);
     expect((await readFile(join(repo, '.git', 'index'))).equals(index)).toBe(true);
   });
-
-  it('captures an unborn repository from nothing', async () => {
-    const repo = dir();
-    await initRepository(repo);
-    await writeTree(repo, { 'a.txt': 'a\n' });
-    const tree = await captureWorktree(repo);
-    expect((await listTree(repo, tree)).map((entry) => entry.path)).toEqual(['a.txt']);
-  });
 });
 
 describe('commits', () => {

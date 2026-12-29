@@ -11,14 +11,8 @@
  * manifest that includes it is not read, so a pref this reports as lost is
  * lost, and one it does not report may still be.
  */
-import { join, posix } from 'node:path';
-
-import { listDir, readTextIfExists } from '../kernel/fs.js';
-import { testManifestFlavor } from '../mozbuild/paths.js';
-import { listTests, manifestPrefs } from '../mozbuild/testManifest.js';
-
-/** How far above a test its manifest may sit, as the planner reads them. */
-const MANIFEST_DEPTH = 4;
+import { manifestPrefs } from '../mozbuild/testManifest.js';
+import { Manifests } from './plan.js';
 
 /** A command-line pref that a manifest overrides. */
 export interface LostPref {
@@ -47,34 +41,6 @@ function givenPrefs(machArgs: readonly string[]): Map<string, string> {
 }
 
 /**
- * The mochitest manifests in a test's directory and the few above it that list the test.
- *
- * @param engineDir - The workspace's engine
- * @param test - The engine-relative test file
- * @param texts - The manifests read so far, which it adds to
- */
-export async function listingManifests(
-  engineDir: string,
-  test: string,
-  texts: Map<string, string | undefined>
-): Promise<{ path: string; text: string }[]> {
-  const found: { path: string; text: string }[] = [];
-  let dir = posix.dirname(test);
-  for (let depth = 0; depth < MANIFEST_DEPTH && dir !== '.' && dir !== ''; depth += 1) {
-    for (const entry of await listDir(join(engineDir, dir))) {
-      const path = `${dir}/${entry.name}`;
-      const flavor = testManifestFlavor(path);
-      if (entry.kind !== 'file' || flavor === undefined || flavor === 'xpcshell') continue;
-      if (!texts.has(path)) texts.set(path, await readTextIfExists(join(engineDir, path)));
-      const text = texts.get(path);
-      if (text !== undefined && listTests(path, text).includes(test)) found.push({ path, text });
-    }
-    dir = posix.dirname(dir);
-  }
-  return found;
-}
-
-/**
  * The `--setpref` arguments a selected mochitest's manifest pins to another
  * value. A pin to the value the command line gives is no conflict.
  *
@@ -90,15 +56,15 @@ export async function lostPrefs(
 ): Promise<LostPref[]> {
   const given = givenPrefs(machArgs);
   if (given.size === 0) return [];
-  const texts = new Map<string, string | undefined>();
+  const manifests = new Manifests(engineDir);
   const lost = new Map<string, LostPref>();
   for (const test of tests.filter((entry) => entry.suite === 'mochitest')) {
-    for (const manifest of await listingManifests(engineDir, test.path, texts)) {
+    for (const manifest of await manifests.listing(test.path)) {
       for (const pin of manifestPrefs(manifest.path, manifest.text)) {
         const value = given.get(pin.name);
         if (value === undefined || value === pin.value) continue;
         if (pin.test !== undefined && pin.test !== test.path) continue;
-        lost.set(`${manifest.path}:${pin.line}`, {
+        lost.set(`${manifest.path}:${pin.line}:${pin.name}`, {
           name: pin.name,
           given: value,
           pinned: pin.value,

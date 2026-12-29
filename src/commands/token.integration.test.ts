@@ -103,8 +103,9 @@ describe('fireforge token lint and coverage', () => {
 
   it('leaves the engine untouched', async () => {
     const before = await readTree(join(dir(), 'engine'));
-    await runCli(['token', 'lint'], { cwd: dir() });
-    await runCli(['token', 'coverage'], { cwd: dir() });
+    for (const command of ['lint', 'coverage']) {
+      expect((await runCli(['token', command], { cwd: dir() })).exitCode).toBe(0);
+    }
     expect(await readTree(join(dir(), 'engine'))).toEqual(before);
   });
 });

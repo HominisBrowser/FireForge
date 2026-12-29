@@ -14,12 +14,13 @@ import { join, posix as posixPath, relative } from 'node:path';
 
 import { proofSemanticsVersion } from '../cli/version.js';
 import { controlTarget, type GateConfig, type GateLane } from '../config/schema/gate.js';
-import { ftlDir, loadFurnaceConfig } from '../furnace/config.js';
+import { ftlDir, loadFurnaceConfigIfExists } from '../furnace/config.js';
 import { changedPaths } from '../git/diff.js';
 import { readBlobs } from '../git/objects.js';
 import { isAncestor, resolveRevision } from '../git/repo.js';
-import { exists, readBytesIfExists } from '../kernel/fs.js';
+import { readBytesIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
+import { firstFew } from '../kernel/text.js';
 import { mapLimit } from '../kernel/time.js';
 import { mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
@@ -30,6 +31,7 @@ import {
   type ControlRun,
   normalizeControlTarget,
   readControlRuns,
+  sameDeclaration,
   sameLabels,
 } from '../test/controlRecord.js';
 import {
@@ -53,7 +55,6 @@ import {
 } from './proofMapping.js';
 import { countedInputs } from './proofReach.js';
 import { type Selection, selectionOf } from './testDirectory.js';
-export type { InputChange, StandingHead } from './proofContext.js';
 
 type Control = NonNullable<GateConfig['controls']>[number];
 
@@ -76,8 +77,6 @@ export interface OwedControl {
 /**
  * Whether a control is owed because its last run did not catch the mutation:
  * a defect to look at, not only a run to catch up on.
- *
- * @param owed - The owed control
  */
 export const notCaught = ({ reason }: OwedControl): boolean =>
   reason === 'missed' || reason === 'wrong-red' || reason === 'not-caught';
@@ -121,9 +120,6 @@ export interface ControlWay {
  * How the gate runs a declared control's test: with a window or not, and
  * with the dispatch, environment, mach arguments and upload directory of the
  * lane it names.
- *
- * @param gate - The project's gate section
- * @param control - The declared control
  */
 export function controlWay(gate: GateConfig | undefined, control: Control): ControlWay {
   const lane = gate?.lanes?.find(({ id }) => id === control.lane);
@@ -133,15 +129,6 @@ export function controlWay(gate: GateConfig | undefined, control: Control): Cont
   const sorted = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return { headed, lane, key: hash(JSON.stringify({ dispatch, sorted, machArgs, uploadDir })) };
 }
-
-/** Whether a recorded run is of the control as declared: same diff file, tests and labels, required and allowed. */
-const sameDeclaration = (run: ControlRun, control: Control): boolean =>
-  run.diff.path === posix(control.diff) &&
-  sameLabels(run.tests.map(normalizeControlTarget), [
-    normalizeControlTarget(controlTarget(control)),
-  ]) &&
-  sameLabels(run.expect, control.assertions ?? []) &&
-  sameLabels(run.allow ?? [], control.allowed ?? []);
 
 /**
  * The runs that count for a declared control: its ID's, or an ad hoc run of
@@ -332,8 +319,8 @@ function fromShared(proof: ControlProof, control: Control, way: ControlWay): Can
     commit: proof.commit,
     diff: proof.diff,
     declared:
-      proof.test === controlTarget(control) &&
-      sameLabels(proof.assertions, control.assertions ?? []) &&
+      normalizeControlTarget(proof.test) === normalizeControlTarget(controlTarget(control)) &&
+      sameLabels(proof.assertions, control.assertions) &&
       sameLabels(proof.allowed ?? [], control.allowed ?? []) &&
       proof.headed === way.headed &&
       proof.lane === way.key,
@@ -529,14 +516,12 @@ async function refusal(
     }
   }
   if (counted.length === 0) return undefined;
-  const rest = counted.length - NAMED_PATHS;
   return {
     reason: 'tree-changed',
-    detail:
-      `its inputs changed since it was last seen caught: ${counted
-        .slice(0, NAMED_PATHS)
-        .map((change) => change.path)
-        .join(', ')}` + (rest > 0 ? ` and ${rest} more` : ''),
+    detail: `its inputs changed since it was last seen caught: ${firstFew(
+      counted.map((change) => change.path),
+      NAMED_PATHS
+    )}`,
     inputs: counted.slice(0, LISTED_INPUTS),
     inputCount: counted.length,
   };
@@ -617,25 +602,27 @@ async function standingOf(
   const settled = candidates.some(({ declared, diff }) => declared && diff === identity);
   if (failing !== undefined && !settled) return owed(failed(failing));
   if (first !== undefined) return owed(first);
+  const sameDiff = last?.diff.hash === identity;
+  // A run that ended before it had a plan, as on a full disk, never recorded its window.
+  if (sameDiff && last.plain === undefined && sameDeclaration(last, control)) {
+    return owed(failed(last));
+  }
   // Only runs that were not caught, of the control as it was declared before.
-  const what =
-    last !== undefined && last.diff.hash === identity
-      ? 'its declaration (test, assertions, allowed labels, window or lane)'
-      : 'its diff';
+  const what = sameDiff
+    ? 'its declaration (test, assertions, allowed labels, window or lane)'
+    : 'its diff';
   return owed({ reason: 'changed', detail: `${what} changed since it last ran` });
 }
 
 /** What the judgement of a project's controls shares. */
 async function contextOf(project: Project, head: StandingHead | undefined): Promise<Context> {
   const repository = project.checkout.worktree;
-  const fluent = (await exists(project.paths.furnace))
-    ? ftlDir(await loadFurnaceConfig(project))
-    : undefined;
+  const furnace = await loadFurnaceConfigIfExists(project);
   return {
     project,
     repository,
     prefix: repository === undefined ? '' : posix(relative(repository, project.root)),
-    mapping: { roots: await mutationRoots(project), fluent },
+    mapping: { roots: await mutationRoots(project), fluent: furnace && ftlDir(furnace) },
     tool: await proofSemanticsVersion(),
     pin: controlPin(project),
     head,

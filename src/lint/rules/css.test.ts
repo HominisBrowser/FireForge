@@ -180,7 +180,9 @@ describe('token scales', () => {
   it('fails a floored scale that governs too few files, and names stale excludes', async () => {
     const config = {
       patchLint: {
-        tokenScales: [{ ...space, minFiles: 2, exclude: ['gone/**', 'browser/a.css'] }],
+        tokenScales: [
+          { ...space, minFiles: 2, exclude: ['gone/**', 'browser/a.css', 'browser/deleted.css'] },
+        ],
       },
     };
     const findings = await lintSteps(
@@ -188,10 +190,12 @@ describe('token scales', () => {
       [
         { path: 'browser/b.css', after: '.a { gap: 0; }\n' },
         { path: 'browser/a.css', after: '' },
+        { path: 'browser/deleted.css', before: '.a {}\n', after: undefined },
       ],
       { config }
     );
     expect(findings.map((f) => [f.rule, f.severity])).toEqual([
+      ['stale-token-scale-exclude', 'warning'],
       ['stale-token-scale-exclude', 'warning'],
       ['token-scale-vacuous', 'error'],
     ]);

@@ -2,14 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseCss } from '../syntax/css.js';
-import {
-  baseRoot,
-  blockPath,
-  declaredTokens,
-  readTokenFile,
-  tokenFilePath,
-  tokenSettings,
-} from './model.js';
+import { baseRoot, blockPath, declaredTokens, readTokenFile, tokenSettings } from './model.js';
 
 describe('declaredTokens and baseRoot', () => {
   it('collects the names declared in any block, not names in comments or references', () => {
@@ -21,7 +14,6 @@ describe('declaredTokens and baseRoot', () => {
       '@media (x) { :root { --a: 1; } }\n:root, :host {\n  --b: 2;\n}\n:root[a] { --c: 3; }\n'
     );
     const root = baseRoot(sheet);
-    expect(root?.open).toBe(1);
     expect(blockPath(root)).toBe(':root, :host');
     expect(blockPath(undefined)).toBe('(file scope)');
   });
@@ -36,7 +28,7 @@ describe('tokenSettings and readTokenFile', () => {
       platformPrefixes: ['--moz-'],
       siblingSheets: {},
     });
-    expect(tokenFilePath('acme', { tokenFile: 'a/t.css' })).toBe('a/t.css');
+    expect(tokenSettings({ tokenFile: 'a/t.css' }, 'acme').file).toBe('a/t.css');
     const files = {
       read: (path: string) => Promise.resolve(path === 'a.css' ? ':root {}' : undefined),
     };

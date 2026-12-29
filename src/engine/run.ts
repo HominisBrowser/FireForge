@@ -25,7 +25,7 @@ import {
 } from '../kernel/fs.js';
 import { info, verbose, warn } from '../kernel/log.js';
 import { isProcessAlive, listProcesses } from '../kernel/process/identity.js';
-import { onShutdown } from '../kernel/signals.js';
+import { interruptedError, isShuttingDown, onShutdown } from '../kernel/signals.js';
 import { withDisplay } from './hostLocks.js';
 import { runMach } from './mach.js';
 import { requireBuilt } from './objdir.js';
@@ -64,8 +64,7 @@ export interface RunOptions {
   captureConsole?: string;
   /**
    * Take a screenshot into this file and exit; implies no window. The page is
-   * the first of `args` that is not an option, else about:blank
-   * ({@link screenshotArguments}).
+   * the one `args` names, else about:blank ({@link screenshotArguments}).
    */
   screenshot?: string;
   /** How long to wait for the display, in milliseconds. */
@@ -248,14 +247,15 @@ const SCREENSHOT_PAGE = 'about:blank';
  * caller's `args`. Firefox's headless shell takes the argument after a bare
  * `--screenshot` for the page when no other argument names one, and then
  * writes no file; joined to the flag with `=`, the file cannot be read as the
- * page. A page is always named: the first of `args` that does not start with
- * `-` is the caller's, and without one about:blank is added.
+ * page. A page is always named: an argument that is neither an option nor a
+ * number, as `800,600` after `--window-size`, is the caller's, and without one
+ * about:blank is added.
  *
  * @param file - The absolute path of the picture
  * @param args - The arguments the caller gives the browser
  */
 function screenshotArguments(file: string, args: readonly string[]): string[] {
-  const named = args.some((argument) => !argument.startsWith('-'));
+  const named = args.some((argument) => !/^(?:-|\d+(?:,\d+)?$)/.test(argument));
   return [`--screenshot=${file}`, ...(named ? [] : [SCREENSHOT_PAGE])];
 }
 
@@ -338,6 +338,8 @@ async function launch(
     return { exitCode, ...kept, ...shot };
   }
 
+  // The browser was ended by the interrupt, which says nothing about its start.
+  if (isShuttingDown()) throw interruptedError('The smoke start was interrupted.');
   const smoke = { ...scan.report(), elapsedMs: Date.now() - startedAt, timedOut: exit.timedOut };
   reportSmoke(smoke, smokeExit);
   const failure = smokeFailure(smoke, exit);
@@ -356,7 +358,6 @@ async function launch(
  * never put a browser on screen at once.
  *
  * @param workspace - The workspace holding the build
- * @param options - See {@link RunOptions}
  * @throws `build-missing` when nothing is built; `smoke-console-errors` (exit
  *   code 12) when a smoke start saw unallowed errors; `smoke-launch-failed`
  *   (exit code 13) when its browser left before the window elapsed;

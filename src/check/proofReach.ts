@@ -13,37 +13,25 @@ import { resolveManifestPath } from '../mozbuild/paths.js';
 import { installedPaths, listTests } from '../mozbuild/testManifest.js';
 import { fragmentIncludes } from '../syntax/fragments.js';
 import {
-  add,
   asText,
   blobsAt,
-  componentsDir,
   type Context,
-  filesAt,
   type InputCause,
   type InputChange,
   type Inputs,
   inRepository,
-  landing,
   type Listing,
   type Narrow,
-  type Root,
   type ScriptReading,
   type Side,
   type TestPlace,
   under,
 } from './proofContext.js';
-import { heldFiles } from './proofMapping.js';
+import { componentsDir, filesAt, heldFiles, landing, type Root } from './proofMapping.js';
 import { matters } from './proofMatters.js';
-import {
-  installedBy,
-  installedFrom,
-  isTestFile,
-  namesFile,
-  withoutHeaders,
-} from './testDirectory.js';
+import { installedFrom, isTestFile, withoutHeaders } from './testDirectory.js';
 import {
   harnessPaths,
-  isScript,
   type Load,
   manifestShare,
   namesAFile,
@@ -52,6 +40,9 @@ import {
   scriptConstants,
   scriptLoads,
 } from './testLoads.js';
+
+/** Whether a file is a script another may load. */
+const isScript = (path: string): boolean => /\.m?js$/.test(path);
 
 /** Whether a test lies in a directory that holds the one test a control runs alone. */
 const alone = (place: TestPlace, path: string): boolean =>
@@ -213,7 +204,8 @@ async function reachOf(
       continue;
     }
     const manifest = engineOf(place, path);
-    const installed = installedBy(manifest, text);
+    const { paths, unread } = installedPaths(manifest, text);
+    const installed = installedFrom(manifest, paths, unread);
     everything ||= installed.everything;
     for (const prefix of installed.prefixes) {
       const within =
@@ -227,7 +219,7 @@ async function reachOf(
   }
   if (everything) for (const root of inputs.roots) prefixes.add(root.directory);
   return {
-    names: (path) => unreadable || texts.some((text) => namesFile(text, basename(path))),
+    names: (path) => unreadable || texts.some((text) => text.includes(basename(path))),
     prefixes: [...prefixes],
   };
 }
@@ -390,13 +382,12 @@ function placed(load: Load, where: LoadPlace): string[] | undefined {
   if (load.kind === 'exact' && SCHEME.test(load.value)) {
     return harnessPaths(load.value).flatMap((engine) => filesAt(where.roots, engine));
   }
-  const tail = posixPath.normalize(load.value).replace(/^(?:\.\/)+/, '');
+  // The slash after a directory found at run time is no root: `${dir}/helper.js`.
+  const written = load.kind === 'tail' ? load.value.replace(/^\/+/, '') : load.value;
+  const tail = posixPath.normalize(written).replace(/^(?:\.\/)+/, '');
   if (!namesAFile(tail) || tail.startsWith('../')) return undefined;
-  const { directory } = where.place;
   const found = [
-    ...[...where.files].filter(
-      (file) => file === `${directory}/${tail}` || file.endsWith(`/${tail}`)
-    ),
+    ...[...where.files].filter((file) => file.endsWith(`/${tail}`)),
     ...(where.beside.get(tail) ?? []),
   ];
   return found.length === 0 ? undefined : found;
@@ -447,14 +438,12 @@ async function scanTransitiveFixtures(
   counted: Narrow['files'],
   alreadyLoaded: ReadonlySet<string>
 ): Promise<void> {
-  const scanned = new Set<string>(alreadyLoaded);
-  let queue = [...counted].filter((path) => !scanned.has(path) && SCANNABLE_FIXTURE.test(path));
+  let queue = [...counted].filter(
+    (path) => !alreadyLoaded.has(path) && SCANNABLE_FIXTURE.test(path)
+  );
   while (queue.length > 0) {
-    const batch = queue.filter((path) => !scanned.has(path));
-    for (const path of batch) scanned.add(path);
-    if (batch.length === 0) break;
     const blobs = await Promise.all(
-      [trees.proof, trees.head].map((tree) => blobsAt(context, tree, batch))
+      [trees.proof, trees.head].map((tree) => blobsAt(context, tree, queue))
     );
     const discovered: string[] = [];
     for (const map of blobs) {
@@ -462,7 +451,7 @@ async function scanTransitiveFixtures(
         const text = bytes === undefined ? null : asText(bytes);
         if (text === null) continue;
         for (const candidate of where.files) {
-          if (!counted.has(candidate) && namesFile(text, basename(candidate))) {
+          if (!counted.has(candidate) && text.includes(basename(candidate))) {
             counted.add(candidate);
             if (SCANNABLE_FIXTURE.test(candidate)) discovered.push(candidate);
           }
@@ -501,7 +490,7 @@ async function loadReach(
   const named = (reading: ScriptReading, text: string): void => {
     let found = reading.named.get(listed);
     if (found === undefined) {
-      found = [...where.files].filter((file) => namesFile(text, basename(file)));
+      found = [...where.files].filter((file) => text.includes(basename(file)));
       for (const engine of harnessPaths(text)) found.push(...filesAt(where.roots, engine));
       reading.named.set(listed, found);
     }
@@ -545,6 +534,7 @@ async function loadReach(
       for (const load of loads) {
         const files = placed(load, where);
         if (files === undefined) return undefined;
+        for (const file of files) counted.add(file);
         next.push(...files);
       }
     }
@@ -609,7 +599,7 @@ async function componentReach(
       for (let text = pending.shift(); text !== undefined; text = pending.shift()) {
         if (followComponents) {
           for (const other of others) {
-            if (!seen.has(other) && namesFile(text, basename(other))) queue.push(other);
+            if (!seen.has(other) && text.includes(basename(other))) queue.push(other);
           }
         }
         const fragments = fragmentIncludes(text)
@@ -675,14 +665,12 @@ export async function countedInputs(
     for (const path of held?.manifests ?? []) manifests.add(path);
   }
   const open = changed.filter((path) => whole(inputs, manifests, path) === undefined);
-  const reached = new Map<string, InputCause>();
+  const reached = new Set<string>();
   const components = inRepository(context, componentsDir(context.project));
   if (inputs.components.size > 0 && open.some((path) => under([components], path))) {
     const reach = await componentsReached(context, inputs, trees);
     for (const path of open) {
-      if (reach === undefined ? under([components], path) : under(reach, path)) {
-        reached.set(path, reach === undefined ? 'components-all' : 'other');
-      }
+      if (under(reach ?? [components], path)) reached.add(path);
     }
   }
   // What is read of a place is read only when something that could be one of its inputs changed.
@@ -692,13 +680,13 @@ export async function countedInputs(
       for (const path of open) {
         // A place that cannot be read: whatever lies in its root could be an input.
         const counted = counts === undefined ? under([place.root], path) : counts(path);
-        if (counted) add(reached, path, 'other');
+        if (counted) reached.add(path);
       }
     }
   }
   const counted: InputChange[] = [];
   for (const path of changed) {
-    const cause = whole(inputs, manifests, path) ?? reached.get(path);
+    const cause = whole(inputs, manifests, path) ?? (reached.has(path) ? 'other' : undefined);
     if (cause === undefined) continue;
     // Some inputs are read for whether their change can reach the test at all.
     const reach = (): Promise<string[] | undefined> => componentsReached(context, inputs, trees);

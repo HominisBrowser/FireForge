@@ -18,6 +18,9 @@ import { status } from './status.js';
 
 const dir = useTempDir();
 
+/** How long a test's other writer holds a lock: longer than the tenth of a second git waits by itself. */
+const HELD_MS = 300;
+
 describe('updateRefs', () => {
   it('moves several refs together, and none when one expectation fails', async () => {
     const repo = dir();
@@ -26,17 +29,12 @@ describe('updateRefs', () => {
     const second = await commitAll(repo, 'second');
     const a = 'refs/fireforge/a';
     const b = 'refs/fireforge/b';
-    const c = 'refs/fireforge/c';
 
     expect(
-      await updateRefs(
-        repo,
-        [
-          { ref: a, value: first, expect: null },
-          { ref: b, value: first, expect: null },
-        ],
-        [{ ref: c, expect: null }]
-      )
+      await updateRefs(repo, [
+        { ref: a, value: first, expect: null },
+        { ref: b, value: first, expect: null },
+      ])
     ).toBe(true);
     expect([await resolveRevision(repo, a), await resolveRevision(repo, b)]).toEqual([
       first,
@@ -54,34 +52,6 @@ describe('updateRefs', () => {
       first,
       first,
     ]);
-
-    // A check that fails stops the moves, and a check that holds changes nothing.
-    expect(
-      await updateRefs(
-        repo,
-        [{ ref: a, value: second, expect: first }],
-        [{ ref: b, expect: second }]
-      )
-    ).toBe(false);
-    expect(await resolveRevision(repo, a)).toBe(first);
-    expect(
-      await updateRefs(
-        repo,
-        [{ ref: a, value: second, expect: first }],
-        [{ ref: b, expect: first }]
-      )
-    ).toBe(true);
-    expect(await resolveRevision(repo, a)).toBe(second);
-    expect(await resolveRevision(repo, b)).toBe(first);
-
-    // A check that the ref does not exist, and a delete.
-    expect(
-      await updateRefs(repo, [{ ref: b, value: null, expect: first }], [{ ref: c, expect: first }])
-    ).toBe(false);
-    expect(
-      await updateRefs(repo, [{ ref: b, value: null, expect: first }], [{ ref: c, expect: null }])
-    ).toBe(true);
-    expect(await resolveRevision(repo, b)).toBeUndefined();
   });
 
   it('waits for a ref lock another writer holds, and throws for a failure that is no expectation', async () => {
@@ -91,13 +61,20 @@ describe('updateRefs', () => {
     const lock = join(repo, '.git', `${ref}.lock`);
     await mkdir(join(repo, '.git', 'refs', 'fireforge'), { recursive: true });
     await writeFile(lock, '');
-    setTimeout(() => void rm(lock), 60);
+    setTimeout(() => void rm(lock), HELD_MS);
     expect(await updateRefs(repo, [{ ref, value: first, expect: null }])).toBe(true);
     await expect(updateRefs(repo, [{ ref: 'refs/bad..name', value: first }])).rejects.toMatchObject(
       {
         code: 'git-failed',
       }
     );
+    // Nor is it one when a ref it names holds something else as well.
+    await expect(
+      updateRefs(repo, [
+        { ref: 'refs/bad..name', value: first },
+        { ref, value: first, expect: null },
+      ])
+    ).rejects.toMatchObject({ code: 'git-failed' });
   });
 });
 
@@ -113,14 +90,14 @@ describe('updateRef', () => {
 
     // The other writer only held the lock: this update goes through once it is gone.
     await writeFile(lock, '');
-    setTimeout(() => void rm(lock), 60);
+    setTimeout(() => void rm(lock), HELD_MS);
     expect(await updateRef(repo, ref, second, { expect: first })).toBe(true);
 
     // The other writer moved the ref before letting go: this update lost, and says so.
     await writeFile(lock, '');
     setTimeout(() => {
       void writeFile(join(repo, '.git', ref), `${first}\n`).then(() => rm(lock));
-    });
+    }, HELD_MS);
     expect(await updateRef(repo, ref, null, { expect: second })).toBe(false);
     expect(await resolveRevision(repo, ref)).toBe(first);
   });
@@ -140,6 +117,7 @@ describe('updateRef', () => {
     expect(await updateRef(repo, ref, null, { expect: first })).toBe(false);
     expect(await updateRef(repo, ref, null, { expect: second })).toBe(true);
     expect(await resolveRevision(repo, ref)).toBeUndefined();
+    expect(await updateRef(repo, ref, first, { expect: second })).toBe(false);
     expect(await updateRef(repo, ref, first)).toBe(true);
     await expect(updateRef(repo, 'refs/bad..name', first)).rejects.toMatchObject({
       code: 'git-failed',

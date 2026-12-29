@@ -30,8 +30,8 @@ describe('parseProcessListing', () => {
 
   it('keeps the rest of the line for a command column', () => {
     expect(
-      parseProcessListing('  9 00:01 /bin/a b  c\r\n', ['pid', 'etime', 'command'] as const)
-    ).toEqual([{ pid: 9, etime: '00:01', command: '/bin/a b  c' }]);
+      parseProcessListing('  9 Ss /bin/a b  c\r\n', ['pid', 'stat', 'command'] as const)
+    ).toEqual([{ pid: 9, stat: 'Ss', command: '/bin/a b  c' }]);
   });
 
   it('reads the CPU share and the executable name, which may hold spaces', () => {
@@ -52,7 +52,7 @@ describe('parseProcessListing', () => {
 
 describe('psArguments', () => {
   it('lists every process or only the given ones', () => {
-    expect(psArguments(['pid', 'args'])).toEqual(['-axo', 'pid=,args=']);
+    expect(psArguments(['pid', 'command'])).toEqual(['-axo', 'pid=,command=']);
     expect(psArguments(['pid'], [1, 2])).toEqual(['-o', 'pid=', '-p', '1,2']);
   });
 
@@ -73,10 +73,11 @@ describe('commandNamesRoot', () => {
     expect(commandNamesRoot('x "/a/obj"', '/a/obj')).toBe(true);
   });
 
-  it('does not match a sibling, a longer name, a relative root or no root', () => {
+  it('does not match a sibling, a longer name, a relative root, the file system or no root', () => {
     expect(commandNamesRoot('x /sibling/a/obj/y', '/a/obj')).toBe(false);
     expect(commandNamesRoot('x /a/obj2/y', '/a/obj')).toBe(false);
     expect(commandNamesRoot('x a/obj/y', 'a/obj')).toBe(false);
+    expect(commandNamesRoot('/a/obj/y', '/')).toBe(false);
     expect(commandNamesRoot('x /a/obj/y', undefined)).toBe(false);
   });
 });

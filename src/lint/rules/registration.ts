@@ -15,11 +15,16 @@ import { posix } from 'node:path';
 
 import { isRecord } from '../../kernel/json.js';
 import { mozBuildInstalls, mozBuildSortViolations } from '../../mozbuild/mozbuild.js';
-import { manifestKind } from '../../mozbuild/paths.js';
+import { manifestKind, type ManifestReference } from '../../mozbuild/paths.js';
 import { manifestReferences } from '../../mozbuild/references.js';
-import type { ChangeGroup, OwnedChange } from '../../project/changes.js';
+import type {
+  ChangeGroup,
+  CreateChange,
+  ModifyChange,
+  OwnedChange,
+} from '../../project/changes.js';
 import { textContent } from '../../project/changes.js';
-import { importSpecifiers } from '../../syntax/js.js';
+import { importSpecifiers, type Specifier } from '../../syntax/js.js';
 import { basename, type Draft, isJsFile, type Rule, type RuleContext } from '../rule.js';
 import { jsFacts } from './javascript.js';
 
@@ -56,15 +61,41 @@ function moduleList(directory: string): string {
   return `EXTRA_JS_MODULES${keys.join('')}`;
 }
 
-/** The text a change introduces: a created file whole, a modified file's added lines. */
-async function introducedText(
+/** The module specifiers in the text a change introduces: a created file whole, else the added lines. */
+async function introducedSpecifiers(
   context: RuleContext,
-  change: OwnedChange
-): Promise<string | undefined> {
-  if (change.kind === 'delete' || change.binary) return undefined;
-  if (change.kind === 'create') return textContent(await change.after());
+  change: CreateChange | ModifyChange
+): Promise<readonly Specifier[]> {
+  if (change.binary) return [];
+  if (change.kind === 'create') return importSpecifiers(textContent(await change.after()) ?? '');
   const added = await context.owned.added(change);
-  return added.map((entry) => entry.text).join('\n');
+  return importSpecifiers(added.map((entry) => entry.text).join('\n')).map(
+    ({ specifier, line }) => ({ specifier, line: added[line - 1]?.line ?? line })
+  );
+}
+
+/** The manifest entries on the lines a change introduces, read from the whole manifest it results in. */
+async function introducedReferences(
+  context: RuleContext,
+  change: OwnedChange,
+  text: string
+): Promise<ManifestReference[]> {
+  const references = manifestReferences(change.path, text);
+  if (change.kind === 'create' || references.length === 0) return references;
+  const added = new Set((await context.owned.added(change)).map((entry) => entry.line));
+  return references.filter((reference) => added.has(reference.line + 1));
+}
+
+/**
+ * Whether a source file is likely the one an install path names: it lies at
+ * that path, or at the path below the module directory with `modules/` left
+ * out, as `components/mine/Thing.sys.mjs` does for `modules/mine/Thing.sys.mjs`.
+ * A bare file name is no such match, since Firefox has a module of its own there.
+ */
+function suppliesModule(file: string, installed: string): boolean {
+  if (file.endsWith(`/${installed}`)) return true;
+  const named = installed.slice('modules/'.length);
+  return named.includes('/') && file.replaceAll('/modules/', '/').endsWith(`/${named}`);
 }
 
 const unregisteredModule: Rule = {
@@ -76,7 +107,7 @@ const unregisteredModule: Rule = {
       if (!isJsFile(file.path) || file.text === undefined) continue;
       const specifiers = file.created
         ? jsFacts(context, file).specifiers
-        : importSpecifiers((await introducedText(context, file.change)) ?? '');
+        : await introducedSpecifiers(context, file.change);
       for (const { specifier } of specifiers) {
         const installed = installedModulePath(specifier);
         if (installed !== undefined) imported.add(installed);
@@ -88,7 +119,9 @@ const unregisteredModule: Rule = {
       .flatMap((file) => mozBuildInstalls(file.path, file.text ?? ''));
     return context.owned.all().flatMap((file): Draft[] => {
       if (!file.created || !file.path.endsWith('.sys.mjs')) return [];
-      const wanted = [...imported].find((path) => file.path.endsWith(`/${path}`));
+      const [wanted] = [...imported]
+        .filter((path) => suppliesModule(file.path, path))
+        .sort((a, b) => b.length - a.length);
       if (wanted === undefined) return [];
       const installed = installs.some(
         ({ directory, files }) =>
@@ -121,14 +154,9 @@ const danglingRegistration: Rule = {
   async check(context) {
     const drafts: Draft[] = [];
     for (const file of context.owned.all()) {
-      if (manifestKind(file.path) === undefined) continue;
-      const added = file.created
-        ? undefined
-        : new Set((await context.owned.added(file.change)).map((entry) => entry.line));
-      for (const reference of manifestReferences(file.path, file.text ?? '')) {
+      for (const reference of await introducedReferences(context, file.change, file.text ?? '')) {
         const target = reference.matcher.exact;
         if (target === undefined || !FILE_REFERENCES.has(reference.kind)) continue;
-        if (added !== undefined && !added.has(reference.line + 1)) continue;
         if (context.owned.get(target) !== undefined) continue;
         if (!context.owned.deletes(target) && (await context.engine.read(target)) !== undefined)
           continue;
@@ -197,12 +225,9 @@ async function collectForwardEdges(context: RuleContext): Promise<ForwardEdge[]>
     const later = creations.filter((creation) => creation.index > index);
     if (later.length === 0) continue;
     for (const step of context.changes.inGroup(group.id)) {
-      const text = await introducedText(context, step);
-      if (text === undefined) continue;
-      const lineOf =
-        step.kind === 'create' ? (line: number) => line : await addedLineMap(context, step);
+      if (step.kind === 'delete') continue;
       if (isJsFile(step.path)) {
-        for (const { specifier, line } of importSpecifiers(text)) {
+        for (const { specifier, line } of await introducedSpecifiers(context, step)) {
           const leaf = basename(specifier.split(/[?#]/)[0] ?? specifier);
           if (!isJsFile(leaf)) continue;
           for (const creation of later.filter((candidate) => basename(candidate.path) === leaf)) {
@@ -210,7 +235,7 @@ async function collectForwardEdges(context: RuleContext): Promise<ForwardEdge[]>
               kind: 'import',
               group: group.id,
               site: step.path,
-              line: lineOf(line),
+              line,
               token: specifier,
               creates: creation.path,
               creator: creation.group,
@@ -219,7 +244,8 @@ async function collectForwardEdges(context: RuleContext): Promise<ForwardEdge[]>
         }
       }
       if (manifestKind(step.path) !== undefined) {
-        for (const reference of manifestReferences(step.path, text)) {
+        const text = textContent(await step.after()) ?? '';
+        for (const reference of await introducedReferences(context, step, text)) {
           for (const creation of later.filter((candidate) =>
             reference.matcher.matches(candidate.path)
           )) {
@@ -227,7 +253,7 @@ async function collectForwardEdges(context: RuleContext): Promise<ForwardEdge[]>
               kind: 'registration',
               group: group.id,
               site: step.path,
-              line: lineOf(reference.line + 1),
+              line: reference.line + 1,
               token: reference.token,
               creates: creation.path,
               creator: creation.group,
@@ -238,15 +264,6 @@ async function collectForwardEdges(context: RuleContext): Promise<ForwardEdge[]>
     }
   }
   return edges;
-}
-
-/** Maps a line of the joined added lines to its line in the step's result. */
-async function addedLineMap(
-  context: RuleContext,
-  step: OwnedChange
-): Promise<(line: number) => number> {
-  const added = await context.owned.added(step);
-  return (line) => added[line - 1]?.line ?? line;
 }
 
 function isDeclared(context: RuleContext, edge: ForwardEdge): boolean {
@@ -308,7 +325,6 @@ const unusedStaged: Rule = {
   },
 };
 
-/** The build-manifest and reference rules. */
 export const registrationRules: readonly Rule[] = [
   sortedLists,
   unregisteredModule,

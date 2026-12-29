@@ -29,6 +29,7 @@ import {
   patternNames,
   walkJs,
 } from '../syntax/js.js';
+import { skipType } from './rules/jsdoc.js';
 
 const WORD = /[\p{ID_Start}$_][\p{ID_Continue}$]*/gu;
 
@@ -54,15 +55,9 @@ const TELLTALE_COMMENT = /^\/\s*<|@import\b|\btypeof\s+this\b|@ts-(?:ignore|expe
 /** The names a comment's `@typedef` and `@callback` tags declare; undefined where one cannot be read. */
 function typeNames(comment: string): (string | undefined)[] {
   return [...comment.matchAll(/@(?:typedef|callback)\b[\s*]*/g)].map((tag) => {
-    let at = tag.index + tag[0].length;
-    let depth = 0;
-    if (comment[at] === '{') {
-      do {
-        if (comment[at] === '{') depth++;
-        if (comment[at] === '}') depth--;
-        at++;
-      } while (depth > 0 && at < comment.length);
-    }
+    const start = tag.index + tag[0].length;
+    const at = comment[start] === '{' ? skipType(comment, start) : start;
+    if (at === undefined) return undefined;
     return /^[\s*]*([\p{ID_Start}$_][\p{ID_Continue}$]*)/u.exec(comment.slice(at))?.[1];
   });
 }

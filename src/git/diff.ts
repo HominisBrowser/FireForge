@@ -19,8 +19,9 @@ import { isUtf8 } from 'node:buffer';
 import { join } from 'node:path';
 
 import { makeTempDir, remove, writeFile } from '../kernel/fs.js';
+import { GIT_NULL } from './env.js';
 import { readBlobs } from './objects.js';
-import { chunkPaths, GIT_NULL, gitBytes, listPaths } from './run.js';
+import { gitBytes, listPaths } from './run.js';
 
 const DIFF_FORMAT = [
   '-p',
@@ -58,28 +59,16 @@ async function runDiffTree(
   cwd: string,
   from: string,
   to: string,
-  paths: readonly string[] | undefined,
   config: Record<string, string> = {}
 ): Promise<Buffer> {
-  const args = ['diff-tree', '-r', ...DIFF_FORMAT, from, to];
-  if (paths === undefined) return gitBytes(args, { cwd, config });
-  const sorted = [...paths].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-  const chunks: Buffer[] = [];
-  for (const chunk of chunkPaths(sorted))
-    chunks.push(await gitBytes([...args, '--', ...chunk], { cwd, config }));
-  return Buffer.concat(chunks);
+  return gitBytes(['diff-tree', '-r', ...DIFF_FORMAT, from, to], { cwd, config });
 }
 
 /** Changed paths between two trees one of whose versions is not valid UTF-8. */
-async function nonUtf8Paths(
-  cwd: string,
-  from: string,
-  to: string,
-  paths: readonly string[] | undefined
-): Promise<string[]> {
+async function nonUtf8Paths(cwd: string, from: string, to: string): Promise<string[]> {
   const changed = await listPaths(
     ['diff-tree', '-r', '--no-renames', '--name-only', '-z', from, to],
-    paths,
+    undefined,
     { cwd }
   );
   const blobs = await readBlobs(
@@ -100,18 +89,12 @@ async function nonUtf8Paths(
  * @param cwd - The repository holding both trees
  * @param from - The old tree-ish
  * @param to - The new tree-ish
- * @param options - `paths` limits the diff
  * @returns The patch bytes; empty when the trees agree
  */
-export async function diffTrees(
-  cwd: string,
-  from: string,
-  to: string,
-  options: { paths?: readonly string[] } = {}
-): Promise<Buffer> {
-  const output = await runDiffTree(cwd, from, to, options.paths);
+export async function diffTrees(cwd: string, from: string, to: string): Promise<Buffer> {
+  const output = await runDiffTree(cwd, from, to);
   if (isUtf8(output)) return output;
-  const binary = await nonUtf8Paths(cwd, from, to, options.paths);
+  const binary = await nonUtf8Paths(cwd, from, to);
   if (binary.length === 0) return output;
   const directory = await makeTempDir('fireforge-attributes-');
   try {
@@ -121,7 +104,7 @@ export async function diffTrees(
       binary.map((path) => `${literalAttributePattern(path)} -diff\n`).join(''),
       { durable: false }
     );
-    return await runDiffTree(cwd, from, to, options.paths, { 'core.attributesFile': attributes });
+    return await runDiffTree(cwd, from, to, { 'core.attributesFile': attributes });
   } finally {
     await remove(directory);
   }
@@ -130,10 +113,6 @@ export async function diffTrees(
 /**
  * The paths that differ between two tree-ishes, or between a tree-ish and
  * the working tree (untracked files aside) when `to` is omitted.
- *
- * @param cwd - The repository
- * @param from - The old tree-ish
- * @param to - The new tree-ish
  */
 export async function changedPaths(cwd: string, from: string, to?: string): Promise<string[]> {
   const args = [

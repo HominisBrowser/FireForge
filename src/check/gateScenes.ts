@@ -31,6 +31,7 @@ import type { Project } from '../project/project.js';
 import {
   compareScenes,
   describeCounts,
+  emptyComparison,
   sceneFile,
   sceneNames,
   type ScenesDocument,
@@ -50,15 +51,13 @@ const DOCUMENT_FILE = 'scenes.json';
 const PAGE_FILE = 'scenes.html';
 
 /** A lane with the scenes it declares. */
-interface ScenesLane {
+export interface ScenesLane {
   id: string;
   scenes: GateScenes;
 }
 
 /**
  * The lanes of the project's gate that declare scenes, in the order declared.
- *
- * @param project - The project
  */
 export function scenesLanes(project: Project): ScenesLane[] {
   return (project.config.gate?.lanes ?? []).flatMap((lane) =>
@@ -168,17 +167,6 @@ export async function validateAgainstBaseline(
   }
 }
 
-const NO_COUNTS = {
-  same: 0,
-  changed: 0,
-  resized: 0,
-  added: 0,
-  removed: 0,
-  renamed: 0,
-  small: 0,
-  volatile: 0,
-};
-
 /** A document for scenes that were compared with nothing. */
 const uncompared = (
   after: string,
@@ -186,19 +174,9 @@ const uncompared = (
 ): Omit<ScenesDocument, 'lane' | 'commit' | 'tree'> => ({
   schemaVersion: 1,
   baseline: null,
+  ...emptyComparison({ before: 0, after: count }, DEFAULT_SCENE_TOLERANCE),
   before: null,
   after,
-  tolerance: { ...DEFAULT_SCENE_TOLERANCE },
-  counts: { before: 0, after: count, ...NO_COUNTS },
-  differing: 0,
-  changed: [],
-  resized: [],
-  added: [],
-  removed: [],
-  renamed: [],
-  small: [],
-  findings: [],
-  volatile: [],
   page: null,
 });
 
@@ -353,9 +331,6 @@ export interface HeadScenes {
 /**
  * The scene comparisons the gate of a commit wrote in this checkout, one per
  * lane that declares scenes and has one for this commit and tree.
- *
- * @param project - The project
- * @param head - The commit and its tree
  */
 export async function headScenes(
   project: Project,
@@ -374,6 +349,10 @@ export async function headScenes(
   }
   return found;
 }
+
+/** The comparison {@link compareLaneScenes} wrote into a lane's output directory, when it can be read. */
+export const laneScenesDocument = (artifacts: string): Promise<ScenesDocument | undefined> =>
+  readJsonIfExists(join(artifacts, DOCUMENT_FILE), scenesDocument).catch(() => undefined);
 
 /** What a lane's entry says about its scenes, as {@link compareLaneScenes} returns it. */
 function summaryOf(document: ScenesDocument, artifacts: string): GateEntry['scenes'] {
@@ -398,9 +377,9 @@ export function sceneSuffix(scenes: GateEntry['scenes']): string {
         (scenes.counts.small === 0 ? '' : `, scenes-small=${scenes.counts.small}`);
 }
 
-/** The ending of a lane's detail that its scenes decide. */
-const SCENE_SUFFIX =
-  /, (?:scenes not compared|no scene baseline|scenes-changed=\d+(?:, scenes-renamed=\d+)?(?:, scenes-small=\d+)?)$/;
+/** The ending of a lane's detail that its scenes decide; it captures the note of a second look at them. */
+export const SCENE_SUFFIX =
+  /, (?:scenes not compared|no scene baseline|scenes-changed=\d+(?:, scenes-renamed=\d+)?(?:, scenes-small=\d+)?)(, scenes-unsteady=.*)?$/;
 
 /** What {@link refreshScenes} made of the comparisons. */
 export interface RefreshedScenes {
@@ -445,8 +424,12 @@ export async function refreshScenes(
     if (kept?.commit !== head.commit || kept.tree !== head.tree) continue;
     const captures = scenesDir(lane, artifacts);
     let document = kept;
-    const baseline = await findBaseline(project, lane.id).catch(() => undefined);
-    if (kept.error !== undefined || (baseline?.commit ?? null) !== kept.baseline) {
+    // Undefined when it cannot be told: the comparison made again then says why.
+    const baseline = await findBaseline(project, lane.id).then(
+      (found) => found?.commit ?? null,
+      () => undefined
+    );
+    if (kept.error !== undefined || baseline !== kept.baseline) {
       let saveError: string | undefined;
       if (kept.counts.after > 0 && (await sceneNames(captures)).length === 0) {
         // The captures the comparison was made from are gone: nothing can say what changed.
@@ -477,7 +460,11 @@ export async function refreshScenes(
     const scenes = summaryOf(document, artifacts);
     const updated: GateEntry = {
       ...entry,
-      detail: entry.detail.replace(SCENE_SUFFIX, sceneSuffix(scenes)),
+      // The note is about the baseline of that comparison, and holds for no other.
+      detail: entry.detail.replace(
+        SCENE_SUFFIX,
+        (_ending, note = '') => `${sceneSuffix(scenes)}${document === kept ? note : ''}`
+      ),
     };
     if (scenes === undefined) delete updated.scenes;
     else updated.scenes = scenes;
@@ -508,9 +495,6 @@ export const UNREADABLE_CAPTURE = 'unreadable';
 /**
  * What a comparison shows a person: the baseline, the scenes that differ and
  * a digest of each capture that exists to be looked at.
- *
- * @param lane - The lane's ID
- * @param document - Its comparison
  */
 export async function reviewedScenes(
   lane: string,
@@ -609,10 +593,6 @@ export function scenesDifference(
  * Stores the scenes of every lane that passed in the gate of a commit that
  * was just verified. A set that cannot be stored is one warning: the verdict
  * stands, and later commits compare with an older set.
- *
- * @param project - The project
- * @param commit - The verified commit
- * @param entries - The entries of its gate
  */
 export async function storeVerifiedScenes(
   project: Project,
@@ -733,8 +713,6 @@ export async function diffScenes(
 /**
  * A comparison as the lines a person reads: the counts, then every scene
  * that differs with its figures.
- *
- * @param document - The comparison
  */
 export function renderScenes(document: ScenesDocument): string[] {
   const share = (ratio: number): string => `${(ratio * 100).toFixed(3)}%`;

@@ -22,7 +22,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { errnoCode } from '../errors.js';
-import { sleep } from '../time.js';
+import { mapLimit, sleep } from '../time.js';
 import {
   countListingLines,
   parseProcessListing,
@@ -54,6 +54,10 @@ const SNAPSHOT_COLUMNS = ['pid', 'ppid', 'pgid', 'lstart', 'stat'] as const;
 const PS_TIMEOUT_MS = 5_000;
 const PS_MAX_BUFFER = 16 * 1024 * 1024;
 const PROC_ROOT = '/proc';
+/** Files of procfs open at once, far below any limit on open files. */
+const PROC_READS = 32;
+/** What a read of `/proc/<pid>/stat` answers for a process that ended, or that another user hides. */
+const NOT_OURS = new Set(['ENOENT', 'ESRCH', 'EACCES', 'EPERM']);
 
 /**
  * Reads `/proc/<pid>/stat`. `comm` (field 2) is parenthesised and may contain
@@ -111,18 +115,17 @@ export async function snapshotFromProcfs(
     const bootId = (await readFile(join(procRoot, 'sys/kernel/random/boot_id'), 'utf8')).trim();
     const pids = (await readdir(procRoot)).filter((name) => /^\d+$/.test(name)).map(Number);
     const snapshot = new Map<number, ProcessObservation>();
-    await Promise.all(
-      pids.map(async (pid) => {
-        let stat: string;
-        try {
-          stat = await readFile(join(procRoot, String(pid), 'stat'), 'utf8');
-        } catch {
-          return; // Exited between the listing and this read.
-        }
-        const observation = fromProcStat(pid, stat, bootId);
-        if (observation !== undefined) snapshot.set(pid, observation);
-      })
-    );
+    await mapLimit(pids, PROC_READS, async (pid) => {
+      let stat: string;
+      try {
+        stat = await readFile(join(procRoot, String(pid), 'stat'), 'utf8');
+      } catch (error: unknown) {
+        if (NOT_OURS.has(errnoCode(error) ?? '')) return;
+        throw error;
+      }
+      const observation = fromProcStat(pid, stat, bootId);
+      if (observation !== undefined) snapshot.set(pid, observation);
+    });
     return snapshot;
   } catch {
     return undefined;
@@ -207,7 +210,6 @@ function procfsIdentity(pid: number): ProcessObservation | undefined {
 /**
  * The exact identity of a live process.
  *
- * @param pid - Process to look up
  * @returns The identity, or undefined when the pid is gone, is a zombie, or
  *   the probe failed. {@link processHasExited} separates those.
  */
@@ -243,8 +245,6 @@ export function ownIdentity(): Promise<ProcessIdentity | undefined> {
  * Whether a pid exists, by `kill(pid, 0)`. Only `ESRCH` means no. `EPERM`
  * means a live process owned by another user, and any other answer is read as
  * alive: every caller uses "dead" to justify taking or deleting something.
- *
- * @param pid - Process to probe
  */
 export function isProcessAlive(pid: number): boolean {
   try {
@@ -257,8 +257,6 @@ export function isProcessAlive(pid: number): boolean {
 
 /**
  * Whether a process group still has members. A group that denies the probe exists.
- *
- * @param pgid - Group to probe
  */
 export function isProcessGroupAlive(pgid: number): boolean {
   return pgid > 1 && isProcessAlive(-pgid);
@@ -303,9 +301,6 @@ export async function processHasExited(identity: {
 
 /**
  * Whether a snapshot shows `identity` alive.
- *
- * @param snapshot - One read of the process table
- * @param identity - The recorded identity
  */
 export function isAliveIn(snapshot: ProcessSnapshot, identity: ProcessIdentity): boolean {
   return snapshot.get(identity.pid)?.start === identity.start;
@@ -364,6 +359,7 @@ export async function terminateByIdentity(
   const first = await snapshotProcesses();
   if (first === undefined) return { signalled: [], killed: [], survivors: [...targets] };
   const signalled = targets.filter((target) => signalIfAlive(first, target, 'SIGTERM'));
+  if (signalled.length === 0) return { signalled, killed: [], survivors: [] };
   const aliveIn = (snapshot: ProcessSnapshot | undefined): ProcessIdentity[] =>
     snapshot === undefined ? [...signalled] : signalled.filter((t) => isAliveIn(snapshot, t));
   let current: ProcessSnapshot | undefined = first;

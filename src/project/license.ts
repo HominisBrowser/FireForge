@@ -28,12 +28,7 @@ const HEADER_LINES: Readonly<Record<License, readonly string[]>> = {
   '0BSD': ['SPDX-License-Identifier: 0BSD'],
 };
 
-/**
- * The header the project writes at the top of a new file.
- *
- * @param license - The project license
- * @param style - The file's comment style
- */
+/** The header the project writes at the top of a new file. */
 export function licenseHeader(license: License, style: CommentStyle): string {
   const lines = HEADER_LINES[license];
   if (style === 'hash') return lines.map((line) => `# ${line}`).join('\n');
@@ -56,14 +51,15 @@ function withoutDirectives(content: string): string {
 }
 
 const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim();
-/** Upstream writes the MPL address with either scheme; headers are compared with one. */
-const oneScheme = (text: string): string =>
-  text.replace('https://mozilla.org/MPL/2.0/', 'http://mozilla.org/MPL/2.0/');
+/** Content as headers are compared: `\n` line endings, and one scheme for the MPL address, which upstream writes with either. */
+const comparable = (content: string): string =>
+  content
+    .replace(/\r\n?/g, '\n')
+    .replace('https://mozilla.org/MPL/2.0/', 'http://mozilla.org/MPL/2.0/');
 const MPL_TEXT = normalize(HEADER_LINES['MPL-2.0'].join(' '));
 
 /** The text of the leading comment, continuation markers removed, whitespace collapsed. */
-function leadingCommentText(content: string, style: CommentStyle): string {
-  const source = content.replace(/\r\n?/g, '\n');
+function leadingCommentText(source: string, style: CommentStyle): string {
   const lineRun = (marker: RegExp): string => {
     const parts: string[] = [];
     for (const line of source.split('\n')) {
@@ -85,12 +81,9 @@ function leadingCommentText(content: string, style: CommentStyle): string {
 /**
  * Whether content starts with any project license's header in the style,
  * or with the MPL text however it is wrapped, behind any editor directives.
- *
- * @param content - File content
- * @param style - The comment style to read
  */
 export function hasLicenseHeader(content: string, style: CommentStyle): boolean {
-  const text = oneScheme(content);
+  const text = comparable(content);
   return [text, withoutDirectives(text)].some(
     (candidate) =>
       PROJECT_LICENSES.some((license) => candidate.startsWith(licenseHeader(license, style))) ||
@@ -103,11 +96,9 @@ export function hasLicenseHeader(content: string, style: CommentStyle): boolean 
  * Whether content starts with the upstream MPL block header (`/* … *\/`),
  * however wrapped, behind any editor directives: what a file copied from
  * Firefox keeps for provenance.
- *
- * @param content - File content
  */
 export function hasUpstreamMplHeader(content: string): boolean {
-  const text = oneScheme(content);
+  const text = comparable(content);
   return [text, withoutDirectives(text)].some(
     (candidate) =>
       candidate.startsWith(licenseHeader('MPL-2.0', 'css')) ||
@@ -121,8 +112,6 @@ const CONTINUATION = /\n[ \t]*(?:\/\/+|[*#-])[ \t]*/g;
 /**
  * Whether a license notice is mentioned anywhere near the top of a file,
  * in any comment form and however the notice is wrapped across lines.
- *
- * @param content - File content
  */
 export function mentionsLicense(content: string): boolean {
   const head = normalize(

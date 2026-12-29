@@ -506,9 +506,7 @@ function loadedWith(
 function createdFiles(input: CheckJsInput): { sources: Map<string, string>; modules: string[] } {
   const created = input.owned.all().filter((file) => file.created && file.text !== undefined);
   const sources = new Map(created.map((file) => [file.path, file.text ?? '']));
-  const modules = created
-    .map((file) => file.path)
-    .filter((path) => path.endsWith('.mjs') && !isTestScript(path));
+  const modules = created.map((file) => file.path).filter((path) => path.endsWith('.mjs'));
   return { sources, modules };
 }
 
@@ -550,7 +548,6 @@ async function plan(
  * Type-checks the created modules and, with `checkJsTestFiles`, the created
  * test scripts. Findings carry the path and line they are on.
  *
- * @param input - See {@link CheckJsInput}
  * @throws FireForgeError when the compiler is not installed or a configured shim is missing
  */
 export async function checkOwnedJs(input: CheckJsInput): Promise<Draft[]> {

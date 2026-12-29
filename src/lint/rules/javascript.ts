@@ -34,10 +34,6 @@ function jsFiles(context: RuleContext, accept: (file: OwnedFile) => boolean): Ow
     .filter((file) => file.text !== undefined && isJsFile(file.path) && accept(file));
 }
 
-function text(file: OwnedFile): string {
-  return file.text ?? '';
-}
-
 /** What the scope of a browser test (testing/mochitest/browser-test.js) defines bare. */
 const BARE_ASSERTIONS: ReadonlySet<string> = new Set(['ok', 'is', 'isnot']);
 const NAMESPACED_ASSERTIONS: ReadonlySet<string> = new Set([
@@ -65,10 +61,10 @@ const TEXTUAL_ASSERTION = new RegExp(
   `(?<![\\w.#$-])(?:(?:Assert|SimpleTest)\\??\\.(?:${[...NAMESPACED_ASSERTIONS].join('|')})\\s*\\(|(?:window\\??\\.)?(?:${[...BARE_ASSERTIONS].join('|')})\\s*\\()`
 );
 
-function isAssertionCall(call: estree.CallExpression, local: ReadonlySet<string>): boolean {
+function isAssertionCall(call: estree.CallExpression, isLocal: (name: string) => boolean): boolean {
   const callee = call.callee;
   if (callee.type === 'Identifier')
-    return BARE_ASSERTIONS.has(callee.name) && !local.has(callee.name);
+    return BARE_ASSERTIONS.has(callee.name) && !isLocal(callee.name);
   if (callee.type !== 'MemberExpression' || callee.computed) return false;
   if (callee.property.type !== 'Identifier' || callee.object.type !== 'Identifier') return false;
   const member = callee.property.name;
@@ -81,7 +77,7 @@ function isAssertionCall(call: estree.CallExpression, local: ReadonlySet<string>
 
 /**
  * Whether a browser test makes at least one assertion: a bare `ok`, `is` or
- * `isnot` call (also `window.`-qualified) that the file does not declare
+ * `isnot` call (also `window.`-qualified) that no scope around it declares
  * itself, or an `Assert.*` / `SimpleTest.*` assertion. Optional chaining
  * changes nothing, and a call of the same name on any other object is none.
  * Strings and comments that spell a call do not count. Source acorn cannot
@@ -92,16 +88,22 @@ function isAssertionCall(call: estree.CallExpression, local: ReadonlySet<string>
  */
 export function hasAssertion(source: string, parsed = parseEither(source)): boolean {
   if (parsed === undefined) return TEXTUAL_ASSERTION.test(blankJsComments(source));
-  const local = new Set<string>();
-  walkJs(parsed.program, (node) => {
-    if (node.type === 'FunctionDeclaration') local.add(node.id.name);
-    // Not the names taken out of an object: the `ok` of a response in one function is none of another's.
-    if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier')
-      local.add(node.id.name);
+  // The names each block or the program declares.
+  const scopes = new Map<estree.Node | undefined, Set<string>>();
+  walkJs(parsed.program, (node, ancestors) => {
+    if (node.type !== 'FunctionDeclaration' && node.type !== 'VariableDeclarator') return undefined;
+    // `export default function () {}` has no name. Names taken out of an object may be assertions: `const { ok } = Assert`.
+    const id = node.id as estree.Pattern | null;
+    if (id?.type !== 'Identifier') return undefined;
+    const scope = ancestors.findLast(({ type }) => type === 'BlockStatement' || type === 'Program');
+    scopes.set(scope, (scopes.get(scope) ?? new Set()).add(id.name));
+    return undefined;
   });
   let found = false;
-  walkJs(parsed.program, (node) => {
-    if (found || (node.type === 'CallExpression' && isAssertionCall(node, local))) found = true;
+  walkJs(parsed.program, (node, ancestors) => {
+    const isLocal = (name: string): boolean =>
+      ancestors.some((ancestor) => scopes.get(ancestor)?.has(name) === true);
+    if (found || (node.type === 'CallExpression' && isAssertionCall(node, isLocal))) found = true;
     return !found;
   });
   return found;
@@ -205,7 +207,7 @@ const factsByFile = new WeakMap<OwnedFile, JsFacts>();
 export function jsFacts(context: RuleContext, file: OwnedFile): JsFacts {
   const known = factsByFile.get(file);
   if (known !== undefined) return known;
-  const source = text(file);
+  const source = file.text ?? '';
   const parsed = parseEither(source);
   const facts: JsFacts = {
     specifiers: importSpecifiers(source, parsed),
@@ -287,28 +289,26 @@ const chromeScriptJsDoc: Rule = {
   id: 'chrome-script-jsdoc',
   severity: 'off',
   check(context) {
-    return jsFiles(
-      context,
-      (file) => file.created && file.path.endsWith('.js') && !file.path.endsWith('.sys.mjs')
-    ).flatMap((file): Draft[] => {
-      const problems = scriptJsDocProblems(text(file));
-      if (problems === undefined) {
-        return [
-          {
-            path: file.path,
-            group: file.group,
-            severity: 'notice',
-            message: 'The file did not parse as a script, so its JSDoc was not checked.',
-          },
-        ];
+    return jsFiles(context, (file) => file.created && file.path.endsWith('.js')).flatMap(
+      (file): Draft[] => {
+        const problems = scriptJsDocProblems(file.text ?? '');
+        if (problems === undefined) {
+          return [
+            {
+              path: file.path,
+              group: file.group,
+              message: 'The file did not parse as a script, so its JSDoc was not checked.',
+            },
+          ];
+        }
+        return problems.map((problem) => ({
+          path: file.path,
+          line: problem.line,
+          group: file.group,
+          message: problem.message,
+        }));
       }
-      return problems.map((problem) => ({
-        path: file.path,
-        line: problem.line,
-        group: file.group,
-        message: problem.message,
-      }));
-    });
+    );
   },
 };
 
@@ -344,7 +344,6 @@ const observerTopics: Rule = {
   },
 };
 
-/** The JavaScript content rules. */
 export const javascriptRules: readonly Rule[] = [
   relativeImport,
   modificationComment,

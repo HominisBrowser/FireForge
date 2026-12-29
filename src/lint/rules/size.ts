@@ -14,10 +14,11 @@ import {
 } from '../../config/schema/lint.js';
 import type { FileDiff } from '../../diff/model.js';
 import { matchesAnyGlob } from '../../kernel/glob.js';
+import { splitLines } from '../../kernel/text.js';
 import type { OwnedChange } from '../../project/changes.js';
 import { textContent } from '../../project/changes.js';
 import { blankCssComments } from '../../syntax/css.js';
-import { fragmentExpansions } from '../../syntax/fragments.js';
+import { inFragment } from '../../syntax/fragments.js';
 import { blankJsCommentsParsed } from '../../syntax/js.js';
 import { type Draft, isJsFile, isTestFile, type Rule, type RuleContext } from '../rule.js';
 
@@ -30,23 +31,11 @@ function bandOf(count: number, bands: SizeBands): Band | undefined {
   return undefined;
 }
 
-function lines(text: string): string[] {
-  const split = text.split('\n');
-  if (split.at(-1) === '') split.pop();
-  return split;
-}
-
 const blank = (line: string): boolean => line.trim() === '';
 
 const MARKUP = /\.(?:x?html|xml|svg|xul|dtd)$/;
 const HASH_COMMENTS =
   /(?:\.(?:ftl|properties|toml|ini|mn|build|py|conf|configure|sh|ya?ml|in|cfg|mozbuild)|(?:^|\/)(?:Makefile|mozconfig))$/;
-/** Lines inside an expanded component fragment: a copy of shared CSS, not this file's code. */
-function fragmentLines(css: string[]): boolean[] {
-  const mask = css.map(() => false);
-  for (const [start, end] of fragmentExpansions(css)) mask.fill(true, start, end + 1);
-  return mask;
-}
 
 /**
  * Which lines of a file carry code, by file kind: JavaScript through acorn,
@@ -68,10 +57,11 @@ export function codeLines(path: string, text: string): { code: boolean[]; parsed
     };
   }
   if (path.endsWith('.css')) {
-    const fragments = fragmentLines(text.split('\n'));
+    // An expanded fragment is a copy of shared CSS, not this file's code.
+    const copied = inFragment(text);
     const code = blankCssComments(text)
       .split('\n')
-      .map((line, i) => !blank(line) && fragments[i] !== true);
+      .map((line, i) => !blank(line) && !copied(i + 1));
     return { code, parsed: true };
   }
   if (MARKUP.test(path)) {
@@ -91,7 +81,7 @@ export function codeLines(path: string, text: string): { code: boolean[]; parsed
   };
 }
 
-/** The code lines of each change's content, which three rules count. */
+/** The code lines of each change's content, which two rules count. */
 const codeByChange = new WeakMap<OwnedChange, ReturnType<typeof codeLines>>();
 
 function codeOf(change: OwnedChange, text: string): ReturnType<typeof codeLines> {
@@ -109,12 +99,12 @@ const fileTooLarge: Rule = {
     const drafts: Draft[] = [];
     for (const file of context.owned.all()) {
       if (!file.created || !isJsFile(file.path) || file.text === undefined) continue;
-      let count = lines(file.text).length;
+      let count = splitLines(file.text).length;
       let unit = 'lines';
       if (byCode) {
         const counted = codeOf(file.change, file.text);
         if (counted.parsed) {
-          count = lines(file.text).filter((_, i) => counted.code[i] === true).length;
+          count = splitLines(file.text).filter((_, i) => counted.code[i] === true).length;
           unit = 'code lines';
         } else {
           drafts.push({
@@ -179,9 +169,6 @@ const BRANDING_SIBLINGS: ReadonlySet<string> = new Set([
  * The tier a group is held to: `test` when every file is a test (which wins
  * over branding), `branding` when the group declares it or every file sits
  * under `browser/branding/` or is a registration sibling, else `general`.
- *
- * @param paths - The group's files
- * @param declared - The group's declared tier
  */
 export function groupTier(paths: readonly string[], declared?: 'branding'): PatchSizeTier {
   if (paths.length > 0 && paths.every(isTestFile)) return 'test';
@@ -193,7 +180,7 @@ export function groupTier(paths: readonly string[], declared?: 'branding'): Patc
 }
 
 /** What a group measures under the configured metric. */
-export interface GroupSize {
+interface GroupSize {
   readonly tier: PatchSizeTier;
   readonly addedCode: boolean;
   /** Counted lines, registration files left out. */
@@ -206,7 +193,6 @@ export interface GroupSize {
 
 function diffLineCount(diff: FileDiff | undefined): number {
   if (diff === undefined) return 0;
-  if (diff.binary !== undefined) return diff.header.length;
   return diff.hunks.reduce(
     (sum, hunk) => sum + 1 + hunk.lines.length + hunk.trailing.length,
     diff.header.length
@@ -224,12 +210,9 @@ async function addedCodeLines(context: RuleContext, step: OwnedChange): Promise<
 
 /**
  * Measures one group's own steps: under `diff`, the lines of its unified
- * diff (a binary section counts its header); under `addedCode`, the added
+ * diff (a binary change counts none); under `addedCode`, the added
  * lines that carry code in each step's result. Files matching
  * `patchSizeRegistrationFiles` count toward neither number.
- *
- * @param context - The rule context
- * @param groupId - The group
  */
 async function measureGroup(context: RuleContext, groupId: string): Promise<GroupSize> {
   const globs = context.config.patchLint.patchSizeRegistrationFiles ?? [];
@@ -355,7 +338,6 @@ function patchSizeRule(id: 'large-patch-lines' | 'large-patch-files'): Rule {
   };
 }
 
-/** The size rules. */
 export const sizeRules: readonly Rule[] = [
   fileTooLarge,
   patchSizeRule('large-patch-lines'),

@@ -31,11 +31,18 @@ import {
   renderClearing,
 } from '../check/worktreeClear.js';
 import type { WorktreeGate } from '../check/worktrees.js';
-import { arg, defineCommand, lockOptions, lockWaitMs, opt, usageError } from '../cli/command.js';
-import type { CommandContext } from '../cli/context.js';
+import {
+  arg,
+  type CommandContext,
+  defineCommand,
+  lockOptions,
+  lockWaitMs,
+  opt,
+  usageError,
+} from '../cli/command.js';
 import type { Out } from '../cli/output.js';
 import { packageVersion, pinnedVersion } from '../cli/version.js';
-import { FireForgeError } from '../kernel/errors.js';
+import { FireForgeError, toError } from '../kernel/errors.js';
 import { pathInfo } from '../kernel/fs.js';
 import type { JsonObject } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
@@ -134,8 +141,8 @@ const accept = defineCommand({
 const refMovedJson = (moved: RefMove | undefined): JsonObject | null =>
   moved === undefined ? null : { ref: moved.ref, commit: moved.now ?? null, why: moved.why };
 
-/** A gate of another worktree as the JSON documents show it. */
-function elsewhereJson(gate: WorktreeGate): JsonObject {
+/** A running gate as the JSON documents show it. */
+function runningJson(gate: WorktreeGate): JsonObject {
   return {
     checkout: gate.checkout,
     pid: gate.pid,
@@ -150,7 +157,7 @@ function elsewhereJson(gate: WorktreeGate): JsonObject {
 /** The gates of other worktrees a gate's move of the verified ref reached, as its JSON document shows them. */
 const reachedJson = (
   gates: readonly (WorktreeGate & { descends: boolean | null })[] = []
-): JsonObject[] => gates.map((gate) => ({ ...elsewhereJson(gate), descends: gate.descends }));
+): JsonObject[] => gates.map((gate) => ({ ...runningJson(gate), descends: gate.descends }));
 
 /** What the validator of a red entry found, one indented line each. */
 const findingLines = (entry: Pick<GateEntry, 'findings'>, indent: string): string[] =>
@@ -258,11 +265,15 @@ const status = defineCommand({
     'worktrees, and what the gate recorded for HEAD: reds, acceptances and the controls owed. ' +
     'It also names the lanes a gate of HEAD would run and says whether a deep run is owed. It ' +
     'changes nothing and never starts a gate. --wait first waits for the gate of HEAD or the ' +
-    'feedback run of this checkout, and ends as soon as that gate has a red entry. The gates ' +
-    'of other worktrees are listed and not waited for. See docs/gate.md.',
+    'feedback run of this checkout, and ends as soon as that gate has a red entry; with ' +
+    '--until-end it waits for the end of a red gate too. The gates of other worktrees are ' +
+    'listed and not waited for. See docs/gate.md.',
   options: {
     wait: opt.flag(
       'First wait until the gate of HEAD or the feedback run of this checkout has ended, or that gate has a red entry'
+    ),
+    untilEnd: opt.flag(
+      'Wait as with --wait, but until the gate has ended, also when it has a red entry'
     ),
     ...lockOptions,
   },
@@ -270,7 +281,8 @@ const status = defineCommand({
   run: async (ctx, _args, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
     const report = await gateStatus(project, {
-      wait: opts.wait,
+      wait: opts.wait || opts.untilEnd,
+      untilEnd: opts.untilEnd,
       waitMs: lockWaitMs(opts.waitLock),
       env: ctx.env,
     });
@@ -312,7 +324,6 @@ const status = defineCommand({
       deep: {
         ...report.deep,
         error: report.deep.error ?? null,
-        reasons: report.deep.reasons.map((entry) => ({ ...entry })),
       },
       notOwed: report.notOwed.map((entry) => ({ ...entry })),
       reopened: report.reopened.map((entry) => ({ ...entry })),
@@ -329,17 +340,11 @@ const status = defineCommand({
       ahead: report.ahead ?? null,
       result: report.result ?? null,
       running: report.running.map((entry) => ({
-        pid: entry.pid,
-        since: entry.since,
-        kind: entry.kind,
-        commit: entry.commit ?? null,
+        ...runningJson(entry),
         onHead: entry.onHead,
-        entry: entry.entry === undefined ? null : { ...entry.entry },
-        entries: entry.entries.map(runningEntryJson),
-        reds: entry.reds.map((red) => ({ ...red })),
-        checkout: entry.checkout,
+        reds: entry.reds,
       })),
-      runningElsewhere: report.runningElsewhere.map(elsewhereJson),
+      runningElsewhere: report.runningElsewhere.map(runningJson),
     });
   },
 });
@@ -361,10 +366,7 @@ const stop = defineCommand({
   json: true,
   run: async (ctx, _args, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
-    const result = await stopGate(project, {
-      ...(opts.pid === undefined ? {} : { pid: opts.pid }),
-      feedbackOnly: opts.feedback,
-    });
+    const result = await stopGate(project, { pid: opts.pid, feedbackOnly: opts.feedback });
     if (result.stopped.length === 0) {
       ctx.out.line('No gate is running in this checkout.');
     } else {
@@ -404,7 +406,7 @@ const exportProofs = defineCommand({
   json: true,
   run: async (ctx, { file }) => {
     const project = await loadProject(ctx.cwd, ctx.env);
-    const result = await exportGateProofs(project, resolve(ctx.cwd, file));
+    const result = await exportGateProofs(project, file);
     ctx.out.line(
       `Exported ${result.passCount} lane pass(es), ${result.controlProofCount} control proof(s), and ${result.acceptedTrees} accepted tree(s) to ${result.file}.`
     );
@@ -429,7 +431,7 @@ const importProofs = defineCommand({
   json: true,
   run: async (ctx, { file }, opts) => {
     const project = await loadProject(ctx.cwd, ctx.env);
-    const result = await importGateProofs(project, resolve(ctx.cwd, file), { refs: opts.refs });
+    const result = await importGateProofs(project, file, { refs: opts.refs });
     ctx.out.line(
       `Imported ${result.passesImported} lane pass(es), ${result.controlsImported} control proof(s), and ${result.acceptancesImported} acceptance(s) from ${result.file}` +
         (result.skippedMissingCommits > 0
@@ -462,10 +464,12 @@ async function resolveAgainstArg(
  * only warns.
  */
 async function requirePinned(project: Project, feedback: boolean): Promise<void> {
-  const [own, pinned] = [
-    await packageVersion(),
-    await pinnedVersion(project.root).catch(() => undefined),
-  ];
+  const own = await packageVersion();
+  const pinned = await pinnedVersion(project.root).catch((error: unknown) => {
+    if (!feedback) throw error;
+    warn(`Which FireForge ${project.root} asks for cannot be read: ${toError(error).message}`);
+    return undefined;
+  });
   if (pinned === undefined || pinned === own) return;
   const message = `This is FireForge ${own}, and ${project.root} asks for ${pinned}`;
   const hint = 'Run "npm ci" there, then this command again.';
@@ -616,7 +620,7 @@ export const gate = defineCommand({
       waited: report.waited === true,
       artifacts: report.artifacts ?? null,
       owed: owedJson(report.owed),
-      notRun: report.notRun.map((entry) => ({ ...entry })),
+      notRun: report.notRun,
       deep: {
         ran: report.deep.ran,
         commit: report.deep.commit ?? null,

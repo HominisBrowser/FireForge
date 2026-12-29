@@ -6,27 +6,34 @@
  * the control owed. And for which controls a deep run carries, and which
  * recorded results answer a gate asked for every control.
  */
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
 import { ExitCode } from '../kernel/errors.js';
 import { cliJson as json } from '../testing/cli.js';
-import { makeSourceProject, seedPristine } from '../testing/engine.js';
-import { type MachScript, readMachLog } from '../testing/firefox.js';
-import { type Entry, entry, useGateHost, verdict } from '../testing/gate.js';
+import {
+  type Entry,
+  entry,
+  guard,
+  harness,
+  head,
+  tests as testsOf,
+  useGateHost,
+  verdict,
+} from '../testing/gate.js';
 import { commitAll, git } from '../testing/git.js';
-import { harnessScript, scratchMutation, TEST_ENGINE_FILES } from '../testing/harness.js';
+import { scratchMutation } from '../testing/harness.js';
 import { writeTree } from '../testing/temp.js';
 
-const { dir, host, cli } = useGateHost();
+const { dir, host, cli, ...made } = useGateHost();
 
 /** A test directory of the project's own: upstream has none of its files. */
 const DIR = 'browser/base/content/test/own';
 const A = `${DIR}/browser_a.js`;
 const B = `${DIR}/browser_b.js`;
 const C = `${DIR}/browser_c.js`;
-const SCRIPT = '.mach-state/script-mochitest.json';
 const JS = '/* SPDX-License-Identifier: EUPL-1.2 */\n';
 const TOML = [
   '# SPDX-License-Identifier: EUPL-1.2',
@@ -44,28 +51,20 @@ const TOML = [
 const unverify = (project: { root: string }): Promise<string> =>
   git(project.root, ['update-ref', '-d', 'refs/fireforge/verified']);
 
-/** Each test file passes unless `reds` names the assertion it fails at. */
-const harness = (reds: Readonly<Record<string, string>> = {}): MachScript => ({
-  byArg: { [A]: harnessScript([A], reds), [B]: harnessScript([B], reds) },
-});
-
 /** The mochitest files the stand-in ran, in order. */
-const tests = async (engine: string): Promise<string[]> =>
-  (await readMachLog(engine)).flatMap((call) =>
-    (call.args[0] === 'mochitest' ? [A, B] : []).filter((file) => call.args.includes(file))
-  );
+const tests = (engine: string): Promise<string[]> => testsOf(engine, [A, B]);
 
 /** A control's diff: the harness reddens `file` at `label`, and a front-end file changes, so the mutation needs a build. */
 const controlDiff = (file: string, label: string): Promise<string> =>
   scratchMutation(
     join(dir(), `scratch-${label.replaceAll(' ', '-')}`),
-    harness(),
-    harness({ [file]: label }),
+    harness({}, [A, B]),
+    harness({ [file]: label }, [A, B]),
     label
   );
 
-const ONE = { id: 'one', diff: 'tools/one.diff', test: A, assertions: ['one holds'] };
-const TWO = { id: 'two', diff: 'tools/two.diff', test: B, assertions: ['two holds'] };
+const ONE = guard('one', A, 'one holds');
+const TWO = guard('two', B, 'two holds');
 
 type Owed = { id: string; reason: string; detail: string; inputs?: unknown; inputCount?: number };
 
@@ -74,8 +73,8 @@ describe('fireforge gate and what a control stands on in the directory of its te
   async function sourceProject(
     gate: Record<string, unknown> = { controls: [ONE, TWO] }
   ): Promise<{ root: string; engine: string }> {
-    await seedPristine(host(), { ...TEST_ENGINE_FILES, [SCRIPT]: JSON.stringify(harness()) });
-    const project = await makeSourceProject(dir(), {
+    const { root } = await made.sourceProject(gate, 1, {
+      script: harness({}, [A, B]),
       files: {
         'tools/one.diff': await controlDiff(A, 'one holds'),
         'tools/two.diff': await controlDiff(B, 'two holds'),
@@ -89,10 +88,8 @@ describe('fireforge gate and what a control stands on in the directory of its te
         [`src/${DIR}/head_b.js`]: `${JS}// what b loads\n`,
         [`src/${DIR}/head_lonely.js`]: `${JS}// what nothing loads\n`,
       },
-      config: { test: { mochitestPorts: 'auto' }, gate },
     });
-    expect((await cli(project, 'build')).exitCode).toBe(ExitCode.SUCCESS);
-    return { root: project.root, engine: join(host().workspaces, 'w1', 'engine') };
+    return { root, engine: join(host().workspaces, 'w1', 'engine') };
   }
 
   const owed = async (project: { root: string }): Promise<Owed[]> =>
@@ -198,17 +195,18 @@ describe('fireforge gate and what a control stands on in the directory of its te
     expect(verdict(second)).toMatch(/ carried=2 /);
 
     // A gate asked for every control does not take a result that carried them, with or without --deep.
+    const recorded = join(project.root, '.fireforge', 'gate', await head(project), 'result.json');
+    const carried = await readFile(recorded);
     for (const asked of [[], ['--deep']]) {
-      const all = await cli(project, 'gate', '--all-controls', ...asked, '--fresh', '--json');
+      await writeFile(recorded, carried);
+      const all = await cli(project, 'gate', '--all-controls', ...asked, '--json');
       expect(all.exitCode).toBe(ExitCode.SUCCESS);
-      expect(json(all)).toMatchObject({ outcome: 'verified', notRun: [] });
+      expect(json(all)).toMatchObject({ outcome: 'verified', basis: 'run', notRun: [] });
       for (const id of ['one', 'two']) {
         expect(entry(all, `control:${id}`)).toMatchObject({ status: 'pass', control: 'caught' });
         expect(entry(all, `control:${id}`)).not.toHaveProperty('carried');
       }
-      if (asked.length === 0) {
-        expect(all.stderr).toContain('does not answer this gate: not every control ran in it');
-      }
+      expect(all.stderr).toContain('does not answer this gate: not every control ran in it');
     }
     // Its result holds every control as one that ran: it answers the same question.
     await unverify(project);

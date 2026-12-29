@@ -12,19 +12,19 @@ import { readCallMs } from '../check/hostSpeed.js';
 import type { FireForgeConfig } from '../config/schema/index.js';
 import { readHostConfig, readHostLocks } from '../engine/hostLocks.js';
 import { pinKey } from '../engine/pin.js';
-import { listWorkspaces, workspaceLockPath } from '../engine/pool.js';
+import { listWorkspaces, pendingJournals, workspaceLockPath } from '../engine/pool.js';
 import { machPython } from '../engine/python.js';
 import { engineLockPath } from '../engine/workspace.js';
 import { loadFurnaceConfig } from '../furnace/config.js';
 import { typingDrift } from '../furnace/typing.js';
 import { findScanner } from '../git/scan.js';
 import { diskReader, GIB, gib } from '../kernel/disk.js';
-import { FireForgeError, toError } from '../kernel/errors.js';
-import { exists, listDir } from '../kernel/fs.js';
+import { FireForgeError } from '../kernel/errors.js';
+import { exists } from '../kernel/fs.js';
 import { inspectJournal, recoverJournal } from '../kernel/journal.js';
 import { type HeldLock, type LockStatus, readLockStatus, tryAcquireLock } from '../kernel/lock.js';
 import { findExecutable, run } from '../kernel/process/spawn.js';
-import { diagnose, type Diagnosis } from '../mode/diagnose.js';
+import { type Answer, diagnose, type Diagnosis, failed } from '../mode/diagnose.js';
 import { trackedFiles } from '../mode/tracked.js';
 import {
   type Environment,
@@ -36,12 +36,9 @@ import {
   type Project,
 } from '../project/project.js';
 
-/** One row of the report. */
-export type DoctorCheck = Diagnosis;
-
 /** What `doctor` found. */
 export interface DoctorReport {
-  checks: DoctorCheck[];
+  checks: Diagnosis[];
   /** False when any check failed; warnings do not count. */
   healthy: boolean;
 }
@@ -51,8 +48,6 @@ export interface DoctorOptions {
   /** Undo the transactions interrupted runs left unfinished. */
   recover?: boolean;
 }
-
-type Answer = Pick<Diagnosis, 'status' | 'detail' | 'fix'>;
 
 interface Context {
   host: HostPaths;
@@ -70,12 +65,6 @@ interface Check {
 
 /** A full build writes about 20 GiB; below this a build is likely to run out. */
 const LOW_DISK_BYTES = 25 * GIB;
-
-const failed = (error: unknown): Answer => ({
-  status: 'fail',
-  detail: toError(error).message,
-  ...(error instanceof FireForgeError && error.hint !== undefined ? { fix: error.hint } : {}),
-});
 
 /** The engine whose `mach` the project runs, once there is one. */
 async function machEngine({ host, project }: Context): Promise<string | undefined> {
@@ -127,8 +116,7 @@ function projectLocks(project: Project, name: string): readonly string[] {
     return [engineLockPath(project), join(stateDir, LOCKS.furnaceDeploy)];
   }
   if (name === JOURNALS.sourceEdit) return [join(stateDir, LOCKS.sourceEdit)];
-  const engineWork: readonly string[] = [JOURNALS.engine, JOURNALS.sourceMaterialize];
-  if (project.mode === 'patches' && (engineWork.includes(name) || name.startsWith('journals/'))) {
+  if (project.mode === 'patches' && (name === JOURNALS.engine || name.startsWith('journals/'))) {
     return [engineLockPath(project)];
   }
   return [];
@@ -156,18 +144,8 @@ async function journalPaths({ host, project }: Context): Promise<JournalFile[]> 
   ];
   const found: JournalFile[] = [];
   for (const { directory, locksOf } of homes) {
-    for (const entry of await listDir(directory)) {
-      if (entry.kind === 'file' && entry.name.endsWith('.journal')) {
-        found.push({ path: join(directory, entry.name), locks: locksOf(entry.name) });
-      }
-    }
-    for (const entry of await listDir(join(directory, 'journals'))) {
-      if (entry.kind === 'file') {
-        found.push({
-          path: join(directory, 'journals', entry.name),
-          locks: locksOf(`journals/${entry.name}`),
-        });
-      }
+    for (const name of await pendingJournals(directory)) {
+      found.push({ path: join(directory, name), locks: locksOf(name) });
     }
   }
   return found;
@@ -207,20 +185,27 @@ async function recoverUnderLock(file: JournalFile): Promise<boolean | string> {
   }
 }
 
+/** Judges one journal, and undoes it when asked: whether it was undone, or what is left of it. */
+async function judgeJournal(file: JournalFile, recover: boolean): Promise<boolean | string> {
+  const pending = await inspectJournal(file.path);
+  if (pending === undefined || pending.ownerAlive) return false;
+  const named = `${pending.label} (${pending.paths.length} path(s), ${file.path})`;
+  if (!recover) return named;
+  const outcome = await recoverUnderLock(file);
+  return typeof outcome === 'string' ? `${named}: ${outcome}` : outcome;
+}
+
 async function journals(context: Context): Promise<Answer> {
   const interrupted: string[] = [];
   let recovered = 0;
   for (const file of await journalPaths(context)) {
-    const pending = await inspectJournal(file.path);
-    if (pending === undefined || pending.ownerAlive) continue;
-    const named = `${pending.label} (${pending.paths.length} path(s), ${file.path})`;
-    if (!context.recover) {
-      interrupted.push(named);
-      continue;
-    }
-    const outcome = await recoverUnderLock(file);
+    // A journal that cannot be read or undone does not keep the others from it.
+    const outcome = await judgeJournal(file, context.recover).catch((error: unknown) => {
+      const { detail, fix } = failed(error);
+      return fix === undefined ? detail : `${detail} (${fix})`;
+    });
     if (outcome === true) recovered += 1;
-    else if (outcome !== false) interrupted.push(`${named}: ${outcome}`);
+    else if (outcome !== false) interrupted.push(outcome);
   }
   if (interrupted.length > 0) {
     return {
@@ -338,27 +323,34 @@ async function locateTool(project: Project, tool: DeclaredTool): Promise<string 
   }
   if (tool.xcrun !== true) return findExecutable(tool.name);
   try {
-    const found = await run('xcrun', ['-find', tool.name], { timeoutMs: XCRUN_TIMEOUT_MS });
+    const found = await run('xcrun', ['-find', tool.name], {
+      timeoutMs: XCRUN_TIMEOUT_MS,
+      timeoutIsResult: true,
+    });
     const line = found.stdout.split(/\r?\n/).find((entry) => entry.trim() !== '');
     return found.exitCode === 0 ? line?.trim() : undefined;
-  } catch {
-    // No xcrun on this host, or it did not answer: the tool has no path either way.
-    return undefined;
+  } catch (error: unknown) {
+    if (error instanceof FireForgeError && error.code === 'command-not-found') return undefined;
+    throw error;
   }
 }
 
 /** One row per tool of `externalToolchains`: found, or missing as a failure or a warning. */
-async function toolchains(project: Project): Promise<DoctorCheck[]> {
-  const rows: DoctorCheck[] = [];
+async function toolchains(project: Project): Promise<Diagnosis[]> {
+  const rows: Diagnosis[] = [];
   for (const toolchain of project.config.externalToolchains ?? []) {
     for (const tool of toolchain.tools) {
       const row = {
         id: `toolchain:${toolchain.name}/${tool.name}`,
         title: `Toolchain ${toolchain.name}: ${tool.name}`,
       };
-      const found = await locateTool(project, tool);
+      const status = tool.required ? 'fail' : 'warn';
+      const found = await locateTool(project, tool).catch(failed);
       if (found !== undefined) {
-        rows.push({ ...row, status: 'ok', detail: found });
+        rows.push({
+          ...row,
+          ...(typeof found === 'string' ? { status: 'ok', detail: found } : { ...found, status }),
+        });
         continue;
       }
       const where =
@@ -369,7 +361,7 @@ async function toolchains(project: Project): Promise<DoctorCheck[]> {
             : 'on PATH';
       rows.push({
         ...row,
-        status: tool.required ? 'fail' : 'warn',
+        status,
         detail: `${tool.name}, which toolchain "${toolchain.name}" ${tool.required ? 'requires' : 'uses'}, was not found ${where}`,
         fix: `Install ${tool.name}, or correct the "${toolchain.name}" entry of externalToolchains in fireforge.json.`,
       });
@@ -400,7 +392,7 @@ export async function runDoctor(
   env: Environment,
   options: DoctorOptions = {}
 ): Promise<DoctorReport> {
-  const checks: DoctorCheck[] = [];
+  const checks: Diagnosis[] = [];
   let project: Project | undefined;
   try {
     project = await loadProject(cwd, env);
@@ -426,8 +418,6 @@ export async function runDoctor(
 /**
  * The report for a person: one line per check, with the fix under anything
  * that is not ok.
- *
- * @param report - The report
  */
 export function renderDoctor(report: DoctorReport): string[] {
   const width = Math.max(...report.checks.map((check) => check.title.length));
@@ -436,7 +426,7 @@ export function renderDoctor(report: DoctorReport): string[] {
     lines.push(`${check.status.padEnd(4)}  ${check.title.padEnd(width)}  ${check.detail}`);
     if (check.fix !== undefined) lines.push(`      ${check.fix}`);
   }
-  const count = (status: DoctorCheck['status']): number =>
+  const count = (status: Diagnosis['status']): number =>
     report.checks.filter((check) => check.status === status).length;
   lines.push(`${count('ok')} ok, ${count('warn')} warning(s), ${count('fail')} failed.`);
   return lines;

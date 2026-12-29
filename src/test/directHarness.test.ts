@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { cp, readdir, writeFile } from 'node:fs/promises';
+import { cp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { supportsClone } from '../kernel/fs.js';
 import { hostPaths } from '../project/project.js';
 import { makeEngineProject, makeProjectEngine, useMachSandbox } from '../testing/engine.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -113,6 +114,19 @@ describe('resolveDirectHarness', () => {
       { rawLog: '/tmp/xpc.log', marionetteArgs: [] }
     );
     expect(xpcHeaded?.env['MOZ_HEADLESS']).toBeUndefined();
+
+    // A link of the environment whose interpreter is gone starts nothing: mach runs the tests.
+    const python = join(workspace.objDir, '_virtualenvs/common/bin/python3');
+    await rm(python);
+    await symlink(join(dir(), 'removed-python'), python);
+    expect(
+      await resolveDirectHarness(workspace, plan, dispatch, {
+        rawLog: '/tmp/raw.log',
+        marionetteArgs: [],
+      })
+    ).toBeUndefined();
+    await rm(python);
+    await writeTree(workspace.objDir, { '_virtualenvs/common/bin/python3': '#!/bin/sh\n' });
 
     // Respects test.directHarness = 'off'.
     const offProject = await makeEngineProject(join(dir(), 'off'), {
@@ -267,7 +281,10 @@ describe('duration-weighted chunking', () => {
 });
 
 describe('OverlayPool build-identity keying', () => {
-  it('reuses a clone for the same build identity and allocates a fresh clone when build changes', async () => {
+  it('reuses a clone for the same build identity and allocates a fresh clone when build changes', async ({
+    skip,
+  }) => {
+    skip(!(await supportsClone(dir())), 'the file system makes no clones');
     const project = await makeEngineProject(dir());
     const workspace = await makeProjectEngine(project);
     const built = join(workspace.objDir, 'dist', 'App.app');
@@ -280,19 +297,17 @@ describe('OverlayPool build-identity keying', () => {
     const pool = createOverlayPool(workspace);
     try {
       const first = await pool.acquire(built, 'build-1', cloner);
-      if ('refused' in first) return;
+      if ('refused' in first) throw new Error(first.refused);
       await pool.release(first, built, 'build-1', true);
       const reused = await pool.acquire(built, 'build-1', cloner);
-      expect('refused' in reused).toBe(false);
-      if ('refused' in reused) return;
+      if ('refused' in reused) throw new Error(reused.refused);
       expect(reused.appDir).toBe(first.appDir);
       expect(cloneCalls).toBe(1);
       await pool.release(reused, built, 'build-1', true);
 
       // Build identity changed: must NOT reuse the stale clone from build-1.
       const rebuilt = await pool.acquire(built, 'build-2', cloner);
-      expect('refused' in rebuilt).toBe(false);
-      if ('refused' in rebuilt) return;
+      if ('refused' in rebuilt) throw new Error(rebuilt.refused);
       expect(rebuilt.appDir).not.toBe(first.appDir);
       expect(cloneCalls).toBe(2);
       await pool.release(rebuilt, built, 'build-2', true);

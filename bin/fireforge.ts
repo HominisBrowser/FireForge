@@ -23,11 +23,16 @@ function exitAfterFlush(code: number): void {
   });
 }
 
+/** Ends a run on its own account. While an interrupt is undoing and releasing, the exit is its to make. */
+function finish(code: number): void {
+  if (!isShuttingDown()) exitAfterFlush(code);
+}
+
 handleBrokenPipe();
 
 process.on('unhandledRejection', (reason: unknown) => {
   console.error('Fatal error (unhandled rejection):', reason);
-  exitAfterFlush(1);
+  finish(1);
 });
 
 // The first SIGINT, SIGTERM or SIGHUP runs the interrupt pipeline (stop children, roll
@@ -51,14 +56,7 @@ async function main(): Promise<number> {
   );
 }
 
-main().then(
-  (code) => {
-    // An interrupted command also ends, usually with an error. The interrupt
-    // pipeline is still undoing and releasing, and the exit is its to make.
-    if (!isShuttingDown()) exitAfterFlush(code);
-  },
-  (error: unknown) => {
-    console.error('Fatal error:', error);
-    exitAfterFlush(1);
-  }
-);
+main().then(finish, (error: unknown) => {
+  console.error('Fatal error:', error);
+  finish(1);
+});

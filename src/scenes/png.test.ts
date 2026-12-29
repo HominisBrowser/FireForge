@@ -193,18 +193,16 @@ describe('decodePng', () => {
 });
 
 describe('sameEncoding', () => {
-  const read = (bytes: Uint8Array): ReturnType<typeof readPng> => readPng(bytes);
   const paint = (text?: string, shade = 9): Buffer =>
     paintPng(4, 4, (x, y) => [x * 10, y * 10, shade, 255], text === undefined ? {} : { text });
 
   it('holds for two files that differ only outside their image chunks', () => {
-    const [a, b] = [read(paint()), read(paint('written at noon'))];
+    const [a, b] = [readPng(paint()), readPng(paint('written at noon'))];
     expect(paint().equals(paint('written at noon'))).toBe(false);
     expect('problem' in a || 'problem' in b ? false : sameEncoding(a, b)).toBe(true);
   });
 
   it('fails for other pixels, another size, another palette or another split', () => {
-    const base = read(paint());
     const palette = (blue: number): Buffer =>
       encodePng({
         width: 1,
@@ -219,9 +217,8 @@ describe('sameEncoding', () => {
       [palette(3), palette(4)],
       [paint(), paintPng(4, 4, (x, y) => [x * 10, y * 10, 9, 255], { split: 2 })],
     ];
-    expect('problem' in base).toBe(false);
     for (const [one, other] of pairs) {
-      const [a, b] = [read(one), read(other)];
+      const [a, b] = [readPng(one), readPng(other)];
       expect('problem' in a || 'problem' in b ? true : sameEncoding(a, b)).toBe(false);
     }
   });

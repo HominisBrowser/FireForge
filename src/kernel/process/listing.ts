@@ -5,19 +5,9 @@
  * process.
  */
 
-/** Columns FireForge reads. `args`, `command` and `comm` take the rest of the line. */
+/** Columns FireForge reads. `command` and `comm` take the rest of the line. */
 export type ProcessColumn =
-  | 'pid'
-  | 'ppid'
-  | 'pgid'
-  | 'stat'
-  | 'etime'
-  | 'time'
-  | 'pcpu'
-  | 'lstart'
-  | 'args'
-  | 'command'
-  | 'comm';
+  'pid' | 'ppid' | 'pgid' | 'stat' | 'pcpu' | 'lstart' | 'command' | 'comm';
 
 type NumericColumn = 'pid' | 'ppid' | 'pgid';
 
@@ -94,7 +84,7 @@ function parseRow(
   const row: Partial<Record<ProcessColumn, number | string>> = {};
   const next = (): string | undefined => tokenizer.exec(line)?.[0];
   for (const column of columns) {
-    if (column === 'args' || column === 'command' || column === 'comm') {
+    if (column === 'command' || column === 'comm') {
       const rest = line.slice(tokenizer.lastIndex).trim();
       if (rest.length === 0) return undefined;
       row[column] = rest;
@@ -140,8 +130,6 @@ export function parseProcessListing<C extends ProcessColumn>(
 
 /**
  * Number of non-blank lines in a listing.
- *
- * @param text - Raw `ps` output
  */
 export function countListingLines(text: string): number {
   return text.split(/\r?\n/).filter((line) => line.trim().length > 0).length;
@@ -150,19 +138,16 @@ export function countListingLines(text: string): number {
 /**
  * Whether `command` names `root` as a whole absolute path token, or a path
  * under it. `<root>2` and `/sibling<root>` do not count, and a relative or
- * empty root never matches, so an unknown root grants nothing.
+ * empty root never matches, nor does the root of the file system, so an
+ * unknown root grants nothing.
  *
  * @param command - A process command line
  * @param root - Absolute directory
  */
 export function commandNamesRoot(command: string, root: string | undefined): boolean {
-  if (!root || !/^(?:\/|[A-Za-z]:[/\\])/.test(root)) return false;
-  const needle = root.replace(/[/\\]+$/, '');
-  for (
-    let at = command.indexOf(needle);
-    at !== -1;
-    at = command.indexOf(needle, at + needle.length)
-  ) {
+  const needle = (root ?? '').replace(/[/\\]+$/, '');
+  if (!/^(?:\/|[A-Za-z]:[/\\])/.test(needle)) return false;
+  for (let at = command.indexOf(needle); at !== -1; at = command.indexOf(needle, at + 1)) {
     const before = at === 0 ? ' ' : (command[at - 1] ?? ' ');
     const after = command[at + needle.length] ?? ' ';
     if (/[\s"'=]/.test(before) && /[\s"'/\\]/.test(after)) return true;

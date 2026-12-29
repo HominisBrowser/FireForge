@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { git } from '../testing/git.js';
+import { git, lineDiff } from '../testing/git.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import { affectedTests, describeReason, renderAffected, topAffectedReasons } from './affected.js';
@@ -15,9 +15,6 @@ const dir = useTempDir();
 
 const DIR = 'src/browser/test';
 const WIDE = 'src/toolkit/wide';
-
-const diffOf = (path: string, from: string, to: string): string =>
-  [`--- a/${path}`, `+++ b/${path}`, '@@ -1 +1 @@', `-${from}`, `+${to}`, ''].join('\n');
 
 const FILES = {
   [`${DIR}/browser.toml`]: [
@@ -55,7 +52,7 @@ const FILES = {
   'src/browser/mapped/browser_x.js': '// not mapped\n',
   'src/browser/other/xpcshell.toml': '["test_x.js"]\n',
   'src/browser/other/test_x.js': '// another directory\n',
-  'controls/guard.diff': diffOf(
+  'controls/guard.diff': lineDiff(
     'src/browser/modules/Product.sys.mjs',
     'export const first = 1;',
     'export const first = 2;'

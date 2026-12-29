@@ -15,7 +15,7 @@ import { join } from 'node:path';
 
 import { captureWorktree } from '../git/capture.js';
 import { changedPaths } from '../git/diff.js';
-import { commitTree, readBlobs } from '../git/objects.js';
+import { commitTree, readFilesAt } from '../git/objects.js';
 import { updateRefs } from '../git/refs.js';
 import { resolveRevision } from '../git/repo.js';
 import { exists, readTextIfExists } from '../kernel/fs.js';
@@ -152,14 +152,19 @@ export type BuildInputClass =
   | 'unrecognised';
 
 /**
- * Whether a path belongs to the test tree rather than the browser: a test
- * directory, the harness tree, or a file named like a test.
+ * Whether a path belongs to the tests, the automation or the documentation
+ * rather than the browser: by one of its directories, or by a name like a
+ * test's.
  *
  * @param path - Engine-relative path
  */
-export function isTestPath(path: string): boolean {
-  if (/(?:^|\/)(?:test|tests|testing)\//.test(path)) return true;
-  return /^(?:browser|test)_.+\.(?:js|toml|ini)$/.test(path.slice(path.lastIndexOf('/') + 1));
+export function isOutsideBrowser(path: string): boolean {
+  const directories = path.split('/');
+  const name = directories.pop() ?? '';
+  return (
+    directories.some((part) => NON_RUNTIME_SEGMENTS.has(part) || UNBUILT_SEGMENTS.has(part)) ||
+    /^(?:browser|test)_.+\.(?:js|toml|ini)$/.test(name)
+  );
 }
 
 /** Whether a path is an input of the compiler, of a generator of compiled code, or of configure. */
@@ -174,7 +179,9 @@ function isCompileInput(path: string, name: string, extension: string): boolean 
 }
 
 /**
- * How a changed engine path bears on the build, by its name alone.
+ * How a changed engine path bears on the build, by its name alone. A
+ * front-end file is `ui` in a directory of tests or documentation as well:
+ * whether the build takes it there is for the install manifests to say.
  *
  * @param path - Engine-relative path
  * @returns Undefined for a path no build consumes: a test, documentation,
@@ -196,12 +203,7 @@ export function buildInputClass(path: string): BuildInputClass | undefined {
   ) {
     return 'ui';
   }
-  if (
-    isTestPath(path) ||
-    UNBUILT_NAMES.has(name) ||
-    UNBUILT_EXTENSIONS.has(extension) ||
-    segments.some((segment) => UNBUILT_SEGMENTS.has(segment) || NON_RUNTIME_SEGMENTS.has(segment))
-  ) {
+  if (isOutsideBrowser(path) || UNBUILT_NAMES.has(name) || UNBUILT_EXTENSIONS.has(extension)) {
     return undefined;
   }
   // Icons, installer scripts and the like: read while compiling and packaging.
@@ -210,8 +212,6 @@ export function buildInputClass(path: string): BuildInputClass | undefined {
 
 /** A jar declaration that installs under another base directory: `[dir] name.jar:` at column zero. */
 const REDIRECTED_JAR = /^\[[^\]]*\]\s*[^\s[\]]+\.jar:\s*$/m;
-
-const digest = (text: string): string => hash(text);
 
 /** The engine's working tree and mozconfig as a build reads them. */
 export interface EngineSnapshot {
@@ -240,7 +240,7 @@ export async function snapshotEngine(
     message: 'fireforge build input',
     parents: head === undefined ? [] : [head],
   });
-  const mozconfig = digest((await readTextIfExists(join(engineDir, 'mozconfig'))) ?? '');
+  const mozconfig = hash((await readTextIfExists(join(engineDir, 'mozconfig'))) ?? '');
   return { tree, mozconfig };
 }
 
@@ -264,7 +264,6 @@ export async function markBuilding(workspace: Workspace, kind: BuildKind): Promi
  * The build a workspace was left owing ({@link markBuilding}). A mark this
  * FireForge cannot read counts as a full build.
  *
- * @param workspace - The workspace
  * @returns Undefined when no build is marked
  */
 export async function interruptedBuild(
@@ -348,15 +347,12 @@ async function escalatingJars(
   fullTree: string
 ): Promise<string[]> {
   if (jars.length === 0) return [];
-  const known = await readBlobs(
-    engineDir,
-    jars.map((path) => `${fullTree}:${path}`)
-  );
+  const known = await readFilesAt(engineDir, fullTree, jars);
   const escalating: string[] = [];
   for (const path of jars) {
     const text = await readTextIfExists(join(engineDir, path));
     // Removed: the backend still installs its entries. New: it has no install manifest yet.
-    if (text === undefined || !known.has(`${fullTree}:${path}`) || REDIRECTED_JAR.test(text)) {
+    if (text === undefined || !known.has(path) || REDIRECTED_JAR.test(text)) {
       escalating.push(path);
     }
   }
@@ -373,7 +369,7 @@ async function unserved(workspace: Workspace, paths: readonly string[]): Promise
   for (const path of paths) {
     if (!(await exists(join(engineDir, path)))) {
       // A deleted file is served by nothing; whether it was ever packaged is all that matters.
-      if (!isTestPath(path)) remaining.push(path);
+      if (!isOutsideBrowser(path)) remaining.push(path);
       continue;
     }
     const delivery = index === undefined ? 'unlisted' : await deliveryOf(index, engineDir, path);
@@ -382,7 +378,7 @@ async function unserved(workspace: Workspace, paths: readonly string[]): Promise
       live.push(path);
       continue;
     }
-    if (delivery === 'unlisted' && isTestPath(path)) continue;
+    if (delivery === 'unlisted' && isOutsideBrowser(path)) continue;
     remaining.push(path);
   }
   return [...remaining, ...(await generatorInputs(engineDir, objDir, live))];
@@ -435,7 +431,7 @@ async function treeStaleness(workspace: Workspace, known?: string): Promise<Buil
       'the object directory was configured at another path and cannot be used here'
     );
   }
-  if (digest(await renderMozconfig(workspace)) !== baseline.mozconfig) {
+  if (hash(await renderMozconfig(workspace)) !== baseline.mozconfig) {
     return stale('full', 'the build configuration (configs/ or the identity) changed', [
       'mozconfig',
     ]);
@@ -509,12 +505,9 @@ async function installListsOnly(
 ): Promise<Set<string>> {
   const only = new Set<string>();
   if (mozbuilds.length === 0) return only;
-  const built = await readBlobs(
-    engineDir,
-    mozbuilds.map((path) => `${fullTree}:${path}`)
-  );
+  const built = await readFilesAt(engineDir, fullTree, mozbuilds);
   for (const path of mozbuilds) {
-    const before = built.get(`${fullTree}:${path}`)?.toString('utf8');
+    const before = built.get(path)?.toString('utf8');
     const after = await readTextIfExists(join(engineDir, path));
     if (before !== undefined && after !== undefined && mozBuildChangesInstallsOnly(before, after)) {
       only.add(path);

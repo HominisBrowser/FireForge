@@ -12,10 +12,11 @@
  * it names where they are: relative to the page when they lie beside or below
  * it, by `file:` URL otherwise. Pictures load as they scroll into view.
  */
-import { isAbsolute, relative, sep } from 'node:path';
+import { relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { DENSE, sceneFile, type ScenesDocument } from './compare.js';
+import { isInside } from '../kernel/fs.js';
+import { DENSE, describeCounts, sceneFile, type ScenesDocument } from './compare.js';
 
 const escapeHtml = (text: string): string =>
   text.replace(
@@ -26,10 +27,9 @@ const escapeHtml = (text: string): string =>
 
 /** How the page names a picture: relative to its own directory when that reaches it without climbing. */
 function reference(pageDir: string, file: string): string {
-  const path = relative(pageDir, file);
-  return path === '' || path.startsWith('..') || isAbsolute(path)
-    ? pathToFileURL(file).href
-    : path.split(sep).map(encodeURIComponent).join('/');
+  return isInside(pageDir, file)
+    ? relative(pageDir, file).split(sep).map(encodeURIComponent).join('/')
+    : pathToFileURL(file).href;
 }
 
 const percent = (ratio: number): string =>
@@ -88,9 +88,6 @@ function shot(caption: string, source: string, mark?: Mark): string {
  * The scene a picture belongs to: its name without one trailing `-<variant>`,
  * the longest declared variant that fits. A name that ends in none, or that
  * would be empty without it, is its own scene's plain picture.
- *
- * @param name - The picture's name
- * @param variants - The declared variants
  */
 export function sceneOf(
   name: string,
@@ -158,7 +155,7 @@ function sceneRows(
   });
 }
 
-/** What the page shows of each class of scene, one picture card each. */
+/** What the page shows of each class of scene: one picture card each, or the row of a renamed one. */
 interface ScenePictures {
   changed: Picture[];
   resized: Picture[];
@@ -166,12 +163,16 @@ interface ScenePictures {
   removed: Picture[];
   small: Picture[];
   volatile: Picture[];
+  renamed: string[];
 }
 
 /** The picture cards of a comparison, each with its before and after named relative to the page. */
-function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures {
-  const before = (name: string): string =>
-    reference(pageDir, sceneFile(document.before ?? '', name));
+function scenePictures(
+  document: ScenesDocument,
+  beforeDir: string,
+  pageDir: string
+): ScenePictures {
+  const before = (name: string): string => reference(pageDir, sceneFile(beforeDir, name));
   const after = (name: string): string => reference(pageDir, sceneFile(document.after, name));
   const card = (name: string, figures: string, shots: string[]): Picture => ({
     name,
@@ -240,6 +241,7 @@ function scenePictures(document: ScenesDocument, pageDir: string): ScenePictures
     removed,
     small,
     volatile: volatilePictures,
+    renamed: document.renamed.map(({ from, to }) => renamedRow(from, to, after(to))),
   };
 }
 
@@ -256,34 +258,38 @@ export function renderScenesPage(
   rows?: SceneRows
 ): string {
   const { counts } = document;
-  const from = document.baseline?.slice(0, 12) ?? document.before ?? 'nothing';
-  const after = (name: string): string => reference(pageDir, sceneFile(document.after, name));
   const variantRows =
     rows?.variants === undefined ? undefined : { variants: rows.variants, names: rows.names };
+  const layout = (pictures: Picture[], listed: ReadonlySet<string>): string[] =>
+    variantRows === undefined
+      ? pictures.map((one) => `<article>${body('h3', one)}</article>`)
+      : sceneRows(pictures, variantRows, listed);
   const title = document.lane === null ? 'Scenes' : `Scenes of lane ${document.lane}`;
-  if (document.before === null && document.baseline === null) {
-    const gallery = (rows?.names ?? []).map((name): Picture => ({
-      name,
-      figures: 'captured (no baseline)',
-      shots: [shot('after', after(name))],
-    }));
-    const cards =
-      variantRows === undefined
-        ? gallery.map((one) => `<article>${body('h3', one)}</article>`)
-        : sceneRows(gallery, variantRows, new Set(rows?.names ?? []));
-    return [
+  const page = (lines: string[]): string =>
+    [
       '<!doctype html>',
       '<html lang="en"><head><meta charset="utf-8">',
       '<meta name="viewport" content="width=device-width, initial-scale=1">',
       `<title>${escapeHtml(title)}</title><style>${STYLE}</style></head><body>`,
       `<h1>${escapeHtml(title)}</h1>`,
+      ...lines,
+      '</body></html>',
+      '',
+    ].join('\n');
+  if (document.before === null) {
+    const names = rows?.names ?? [];
+    const gallery = names.map((name): Picture => ({
+      name,
+      figures: 'captured (no baseline)',
+      shots: [shot('after', reference(pageDir, sceneFile(document.after, name)))],
+    }));
+    const cards = layout(gallery, new Set(names));
+    return page([
       `<p>${counts.after} captured scene(s); no baseline to compare them with.</p>`,
       ...(cards.length === 0
         ? ['<p>No scenes captured.</p>']
         : ['<h2 id="captured">Captured</h2>', ...cards]),
-      '</body></html>',
-      '',
-    ].join('\n');
+    ]);
   }
   const {
     changed,
@@ -292,44 +298,36 @@ export function renderScenesPage(
     removed,
     small,
     volatile: volatilePictures,
-  } = scenePictures(document, pageDir);
-  const renamed = document.renamed.map(({ from, to }) => renamedRow(from, to, after(to)));
+    renamed,
+  } = scenePictures(document, document.before, pageDir);
   const differing = [...changed, ...resized, ...added, ...removed];
   const listed = new Set([
     ...[...differing, ...small, ...volatilePictures].map((picture) => picture.name),
     ...document.renamed.map((pair) => pair.to),
   ]);
-  const layout = (pictures: Picture[]): string[] =>
-    variantRows === undefined
-      ? pictures.map((one) => `<article>${body('h3', one)}</article>`)
-      : sceneRows(pictures, variantRows, listed);
-  const volatile = layout(volatilePictures);
+  const volatile = layout(volatilePictures, listed);
   // A renamed scene needs no look beyond its names: it follows what differs.
   const apart: [string, string, string[]][] = [
-    ['small', 'Small differences', layout(small)],
+    ['small', 'Small differences', layout(small, listed)],
     ['renamed', 'Renamed', renamed],
   ];
   const sections: [string, string, string[]][] =
     variantRows === undefined
       ? [
-          ['changed', 'Changed', layout(changed)],
-          ['resized', 'Resized', layout(resized)],
-          ['added', 'Added', layout(added)],
-          ['removed', 'Removed', layout(removed)],
+          ['changed', 'Changed', layout(changed, listed)],
+          ['resized', 'Resized', layout(resized, listed)],
+          ['added', 'Added', layout(added, listed)],
+          ['removed', 'Removed', layout(removed, listed)],
           ...apart,
         ]
-      : [['changed', 'Rows that differ', layout(differing)], ...apart];
+      : [['changed', 'Rows that differ', layout(differing, listed)], ...apart];
   const inRows =
     variantRows === undefined
       ? '.'
       : `; ${document.differing} differ in ${sections[0]?.[2].length ?? 0} row(s).`;
-  return [
-    '<!doctype html>',
-    '<html lang="en"><head><meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<title>${escapeHtml(title)}</title><style>${STYLE}</style></head><body>`,
-    `<h1>${escapeHtml(title)}</h1>`,
-    `<p>${counts.after} scenes compared with ${escapeHtml(from)}: ${counts.changed} changed, ${counts.resized} resized, ${counts.added} added, ${counts.removed} removed, ${counts.renamed} renamed, ${counts.small} small, ${counts.volatile} volatile, ${counts.same} the same${inRows}</p>`,
+  const from = document.baseline?.slice(0, 12) ?? document.before;
+  return page([
+    `<p>${counts.after} scenes compared with ${escapeHtml(from)}: ${describeCounts(counts)}, ${counts.same} the same${inRows}</p>`,
     `<p class="soft">A pixel differs when a channel differs by more than ${document.tolerance.channel}; a scene has changed when more than ${percent(document.tolerance.ratio)} of its pixels differ, or when at least ${DENSE.pixels} of them differ and fill ${percent(DENSE.density)} or more of the rectangle holding them; any other scene with differing pixels is a small difference.</p>`,
     ...document.findings.map((finding) => `<p class="finding">${escapeHtml(finding)}</p>`),
     '<nav>',
@@ -353,7 +351,5 @@ export function renderScenesPage(
           '</details>',
         ]
       : []),
-    '</body></html>',
-    '',
-  ].join('\n');
+  ]);
 }

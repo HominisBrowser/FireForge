@@ -16,11 +16,6 @@ import {
 import type { Draft, Rule } from '../rule.js';
 import { isJsFile } from '../rule.js';
 
-/**
- * The comment style of a file kind that carries a header, or undefined.
- *
- * @param path - Engine-relative path
- */
 function commentStyle(path: string): CommentStyle | undefined {
   if (path.endsWith('.css')) return 'css';
   if (path.endsWith('.ftl')) return 'hash';
@@ -35,8 +30,6 @@ function commentStyle(path: string): CommentStyle | undefined {
  * Firefox.
  *
  * @param path - Engine-relative path
- * @param content - File content
- * @param license - The project license
  */
 export function acceptsCreatedHeader(path: string, content: string, license: License): boolean {
   const style = commentStyle(path);
@@ -97,5 +90,4 @@ const modifiedHeader: Rule = {
   },
 };
 
-/** The license-header rules. */
 export const licenseRules: readonly Rule[] = [missingHeader, modifiedHeader];

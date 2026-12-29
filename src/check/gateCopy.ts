@@ -11,6 +11,7 @@
  */
 import { toError } from '../kernel/errors.js';
 import { info, logWhole, verbose } from '../kernel/log.js';
+import { isInterrupt } from '../kernel/signals.js';
 import { formatDuration } from '../kernel/time.js';
 import { readTestDurations } from '../test/durations.js';
 import type { TestPlan } from '../test/plan.js';
@@ -18,7 +19,6 @@ import { prepareEngine } from '../test/prepareEngine.js';
 import { COPY_WORTH_MS, expectedMs, makeTestCopy, type TestCopy } from '../test/testCopy.js';
 import type { Declared, RunContext } from './gateEntries.js';
 import { type QueueRun, runQueue } from './gateQueue.js';
-import { isInterrupt } from './gateSpares.js';
 import type { GateEntry } from './record.js';
 
 /** What the run a queue is part of says of itself, and what it may do with its workspace. */

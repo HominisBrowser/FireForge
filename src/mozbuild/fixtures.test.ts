@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: EUPL-1.2
 /** Real Firefox manifests, copied verbatim into `__fixtures__/`. */
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
 import { readText } from '../kernel/fs.js';
 import { insertJarEntry, parseJar, removeJarEntries } from './jar.js';
 import { mozBuildSortViolations, parseMozBuild } from './mozbuild.js';
-import { manifestKind } from './paths.js';
 import { listTests, parseTestManifest, supportEntries } from './testManifest.js';
 import { joinSource, splitSource } from './text.js';
 
-const dir = join(dirname(fileURLToPath(import.meta.url)), '__fixtures__');
+const dir = join(import.meta.dirname, '__fixtures__');
 const load = (name: string): Promise<string> => readText(join(dir, name));
 
 const FIXTURES = [
@@ -31,18 +29,12 @@ describe('real manifests', () => {
   it.each(FIXTURES)('%s round-trips byte for byte through every parser', async (name) => {
     const text = await load(name);
     expect(joinSource(splitSource(text))).toBe(text);
-    const kind = name.endsWith('.mn')
-      ? 'jar'
+    const { lines } = name.endsWith('.mn')
+      ? parseJar(text)
       : name.endsWith('.build')
-        ? 'moz-build'
-        : 'test-manifest';
-    expect(manifestKind(name.replace(/^[^.]+\./, ''))).toBe(
-      kind === 'test-manifest' ? undefined : kind
-    );
-    if (kind === 'jar') expect(joinSource(parseJar(text).lines)).toBe(text);
-    if (kind === 'moz-build') expect(joinSource(parseMozBuild(text).lines)).toBe(text);
-    if (kind === 'test-manifest')
-      expect(joinSource(parseTestManifest(name, text).lines)).toBe(text);
+        ? parseMozBuild(text)
+        : parseTestManifest(name, text);
+    expect(joinSource(lines)).toBe(text);
   });
 
   it('parses the locale jar: two sections, chrome manifest lines and localized sources', async () => {
@@ -59,9 +51,7 @@ describe('real manifests', () => {
     const jar = parseJar(await load('toolkit-content.jar.mn'));
     expect(jar.entries.length).toBeGreaterThan(50);
     expect(jar.entries.some((e) => e.conditional)).toBe(true);
-    expect(jar.entries.filter((e) => e.source === undefined || e.source !== '').length).toBe(
-      jar.entries.length
-    );
+    expect(jar.entries.some((e) => e.source === undefined)).toBe(true);
   });
 
   it('inserts into a real jar.mn and removing the entry restores the file exactly', async () => {

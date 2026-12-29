@@ -4,11 +4,10 @@
  * applied, and how the engine's actual state compares with it.
  *
  * The projection is the queue replayed index-only onto the engine's HEAD
- * ({@link projectQueue}). It records, for every path the queue touches, the
- * state at the base and after each patch that changes it, so a path is
- * judged against every state the queue can leave it in, binary files
- * included (states are blob ids). It is cached under `.fireforge/` by queue
- * digest and base commit.
+ * ({@link projectQueue}). It gives, for every path the queue touches, the
+ * state at the base and after the whole queue, binary files included (states
+ * are blob ids). It is cached under `.fireforge/` by queue digest and base
+ * commit.
  *
  * The engine's state is read through a private index (`captureWorktree`),
  * so judging it never writes the engine's own index.
@@ -22,13 +21,14 @@
  */
 import { basename, dirname, join } from 'node:path';
 
+import { engineMissing } from '../engine/workspace.js';
 import { captureWorktree } from '../git/capture.js';
 import { readBlobs } from '../git/objects.js';
 import { isRepository, resolveRevision } from '../git/repo.js';
 import { status } from '../git/status.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
-import { listDir, resolveContained, TEMP_PATH_PATTERN, writeLink } from '../kernel/fs.js';
-import { recoverJournal, type Transaction } from '../kernel/journal.js';
+import { resolveContained, TEMP_PATH_PATTERN, writeLink } from '../kernel/fs.js';
+import { removeEmptied, type Transaction } from '../kernel/journal.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { verbose } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
@@ -47,7 +47,6 @@ import { pathsOf, type Queue, queueError } from './queue.js';
 /**
  * The engine's HEAD commit, the pristine Firefox the queue applies to.
  *
- * @param project - A patch-mode project
  * @throws `engine-missing` (exit code 1) when `engine/` is not a git checkout with a commit
  */
 export async function engineHead(project: PatchProject): Promise<string> {
@@ -55,27 +54,14 @@ export async function engineHead(project: PatchProject): Promise<string> {
   const head = (await isRepository(engine))
     ? await resolveRevision(engine, 'HEAD', 'commit')
     : undefined;
-  if (head === undefined) {
-    throw new FireForgeError('engine-missing', `${engine} is not a Firefox checkout.`, {
-      exitCode: ExitCode.GENERAL_ERROR,
-      hint: 'Run "fireforge download" to fetch the pinned Firefox into engine/.',
-    });
-  }
+  if (head === undefined) throw engineMissing(engine);
   return head;
-}
-
-/** One state a path takes in a projection. */
-export interface PathHistoryEntry {
-  /** The patch that left this state, or undefined for the base. */
-  readonly patch: string | undefined;
-  readonly state: TreeState | null;
 }
 
 /** The queue replayed onto the engine's HEAD. */
 export interface Projection {
   /** The commit the queue was replayed onto. */
   readonly base: string;
-  readonly digest: string;
   /** The base commit cut down to the queue's paths. */
   readonly start: string;
   /** One per patch that applied, in queue order: a prefix of the queue. */
@@ -84,8 +70,8 @@ export interface Projection {
   readonly failure: ReplayFailure | undefined;
   /** Every path some patch touches, sorted. */
   readonly paths: readonly string[];
-  /** The states a path takes: at the base, then after each patch that changes it. */
-  history(path: string): readonly PathHistoryEntry[];
+  /** The state at the base. */
+  upstream(path: string): TreeState | null;
   /** The state after every patch that applied. */
   final(path: string): TreeState | null;
   /** The patches whose bodies touch a path, as filenames in apply order. */
@@ -105,32 +91,14 @@ const APPLIED = defineStateSection('queueApplied', appliedSchema);
 /**
  * The engine journal: one transaction at a time changes engine files, under
  * the engine lock.
- *
- * @param project - A patch-mode project
  */
 export function engineJournal(project: PatchProject): string {
   return join(project.paths.stateDir, JOURNALS.engine);
 }
 
 /**
- * Undoes what an interrupted run left in the engine, before anything is
- * read. A changing operation calls it first: what it would read
- * otherwise is the half-made state, which may not validate or may be about to
- * change. The caller holds the engine lock exclusively.
- *
- * @param project - A patch-mode project
- */
-export async function recoverInterrupted(project: PatchProject): Promise<void> {
-  await recoverJournal(join(project.paths.stateDir, JOURNALS.furnaceDeploy));
-  await recoverJournal(engineJournal(project));
-}
-
-/**
  * The states the last engine write left paths in, for an engine still at
  * `base`. A path not listed holds (or was left at) its HEAD state.
- *
- * @param project - A patch-mode project
- * @param base - The engine's HEAD commit
  */
 export async function readApplied(
   project: PatchProject,
@@ -209,24 +177,18 @@ function buildProjection(queue: Queue, cache: ProjectionCache): Projection {
   for (const patch of queue.patches) {
     for (const path of patch.files) owners.set(path, [...(owners.get(path) ?? []), patch.filename]);
   }
-  const histories = new Map<string, PathHistoryEntry[]>();
-  for (const path of owners.keys()) {
-    histories.set(path, [{ patch: undefined, state: cache.baseStates[path] ?? null }]);
-  }
-  for (const step of cache.steps) {
-    for (const change of step.changes) {
-      histories.get(change.path)?.push({ patch: step.patch, state: change.state });
-    }
+  const finals = new Map<string, TreeState | null>(Object.entries(cache.baseStates));
+  for (const { path, state } of cache.steps.flatMap((step) => step.changes)) {
+    finals.set(path, state);
   }
   return {
     base: cache.base,
-    digest: cache.digest,
     start: cache.start,
     steps: cache.steps,
     failure: cache.failure,
     paths: [...owners.keys()].sort(),
-    history: (path) => histories.get(path) ?? [{ patch: undefined, state: null }],
-    final: (path) => histories.get(path)?.at(-1)?.state ?? null,
+    upstream: (path) => cache.baseStates[path] ?? null,
+    final: (path) => finals.get(path) ?? null,
     owners: (path) => owners.get(path) ?? [],
   };
 }
@@ -242,10 +204,7 @@ async function readCache(project: PatchProject): Promise<ProjectionCache | undef
 
 /**
  * Replays the queue onto the engine's HEAD (exactly, no reduced context) and
- * records every state each path takes. Cached by queue digest and base.
- *
- * @param project - A patch-mode project
- * @param queue - The project's queue
+ * records what each patch changed. Cached by queue digest and base.
  */
 export async function projectQueue(project: PatchProject, queue: Queue): Promise<Projection> {
   const engine = project.paths.engine;
@@ -254,6 +213,8 @@ export async function projectQueue(project: PatchProject, queue: Queue): Promise
   if (
     cached?.digest === queue.digest &&
     cached.base === base &&
+    // A replaced engine lacks the trees. git gives an empty final tree in any repository, so both are asked for.
+    (await resolveRevision(engine, cached.start, 'tree')) !== undefined &&
     (await resolveRevision(engine, cached.steps.at(-1)?.tree ?? cached.start, 'tree')) !== undefined
   ) {
     return buildProjection(queue, cached);
@@ -336,8 +297,6 @@ export interface EnginePath {
  * Compares the engine with the queue baseline: every path the queue touches,
  * and every other path that differs from HEAD.
  *
- * @param project - A patch-mode project
- * @param projection - The queue's projection
  * @returns One entry per path, sorted by path
  */
 export async function classifyEngine(
@@ -366,7 +325,7 @@ export async function classifyEngine(
     const state = current.get(path) ?? null;
     const verdict: EngineState = sameState(state, projection.final(path))
       ? 'clean'
-      : sameState(state, projection.history(path)[0]?.state) && !deleted(path, state)
+      : sameState(state, projection.upstream(path)) && !deleted(path, state)
         ? 'unapplied'
         : outdated(path)
           ? 'outdated'
@@ -379,23 +338,6 @@ export async function classifyEngine(
     result.push({ path, state: outdated(path) ? 'outdated' : 'unmanaged', owners: [] });
   }
   return result.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-}
-
-/**
- * The paths whose current state is none the queue can leave them in, given
- * what each path may hold.
- *
- * @param current - The engine's state of each path
- * @param accepted - The states each path may hold
- */
-export function unaccountedPaths(
-  current: ReadonlyMap<string, TreeState | null>,
-  accepted: (path: string) => ReadonlyArray<TreeState | null>
-): string[] {
-  return [...current]
-    .filter(([path, state]) => !accepted(path).some((candidate) => sameState(candidate, state)))
-    .map(([path]) => path)
-    .sort();
 }
 
 /** The permission bits a regular file of git mode `mode` gets, or 'symlink'. */
@@ -413,31 +355,10 @@ function writableMode(path: string, mode: string): number | 'symlink' {
  * An engine path's absolute location, refusing one that leaves the engine
  * or passes through a symlink. The path itself may be a symlink: writes
  * replace it and the journal saves it as a link, never following it.
- *
- * @param engine - The engine checkout
- * @param path - Engine path
  */
 async function locate(engine: string, path: string): Promise<string> {
   const parent = dirname(path);
   return join(await resolveContained(engine, parent === '.' ? '' : parent), basename(path));
-}
-
-/**
- * Removes, inside the transaction, the directories above a removed path
- * that are now empty, up to the engine root.
- *
- * @param tx - The engine transaction
- * @param engine - The engine checkout
- * @param path - Engine path of what was removed
- */
-async function pruneEmptyParents(tx: Transaction, engine: string, path: string): Promise<void> {
-  const segments = path.split('/').slice(0, -1);
-  while (segments.length > 0) {
-    const directory = join(engine, ...segments);
-    if ((await listDir(directory)).length > 0) return;
-    await tx.remove(directory);
-    segments.pop();
-  }
 }
 
 const depth = (path: string): number => path.split('/').length;
@@ -446,13 +367,9 @@ const depth = (path: string): number => path.split('/').length;
  * Writes target states into the engine inside a transaction: the blob's
  * bytes and mode, a symlink, or removal (pruning directories that empties).
  * Removals are made before any write, so a path may turn from a directory
- * into a file or the reverse. Only paths whose current state differs are touched. Every mode, location
- * and blob is checked before the first write, so a refusal changes nothing.
+ * into a file or the reverse. Only paths whose current state differs are
+ * touched. A refusal undoes the transaction, so it changes nothing.
  *
- * @param tx - The engine transaction
- * @param engine - The engine checkout
- * @param target - The state each path should hold
- * @param current - The state each path holds now
  * @returns The paths written or removed, sorted
  */
 export async function writeStates(
@@ -470,13 +387,11 @@ export async function writeStates(
   );
   const plan: Array<{
     path: string;
-    absolute: string;
     write: { mode: number | 'symlink'; bytes: Buffer } | undefined;
   }> = [];
   for (const [path, state] of changed) {
-    const absolute = await locate(engine, path);
     if (state === null) {
-      plan.push({ path, absolute, write: undefined });
+      plan.push({ path, write: undefined });
       continue;
     }
     const mode = writableMode(path, state.mode);
@@ -491,21 +406,26 @@ export async function writeStates(
         }
       );
     }
-    plan.push({ path, absolute, write: { mode, bytes } });
+    plan.push({ path, write: { mode, bytes } });
   }
   // Removals come first, deepest first, and the directories they empty go before
   // anything is written, so a path can change between file and directory.
   const removals = plan
     .filter(({ write }) => write === undefined)
     .sort((a, b) => depth(b.path) - depth(a.path) || (a.path < b.path ? -1 : 1));
-  for (const { path, absolute } of removals) {
-    await tx.remove(absolute);
-    await pruneEmptyParents(tx, engine, path);
+  for (const { path } of removals) {
+    await tx.remove(await locate(engine, path));
   }
-  for (const { path, absolute, write } of plan) {
+  await removeEmptied(
+    tx,
+    engine,
+    removals.map(({ path }) => path)
+  );
+  for (const { path, write } of plan) {
     if (write === undefined) continue;
-    // Again: a link written a moment ago can be a later path's parent under another spelling.
-    await locate(engine, path);
+    // Located only now: a link in the way may have been removed above, and one
+    // written a moment ago can be this path's parent under another spelling.
+    const absolute = await locate(engine, path);
     if (write.mode === 'symlink') {
       await tx.change([absolute], () => writeLink(absolute, write.bytes.toString('utf8')));
     } else {

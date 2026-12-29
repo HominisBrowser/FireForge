@@ -44,13 +44,13 @@ The label must match exactly. It is one of:
 - the name of the test function given to `add_task`. It covers every assertion in that function.
 - the message of the assertion. Leave out the ` - <details>` that the harness appends, and any lines after the first. For an uncaught exception use its message, with the leading `Error: ` of a thrown `new Error("...")`.
 
-| Result         | What to do                                                                                  |
-| -------------- | ------------------------------------------------------------------------------------------- |
-| `caught`       | Done.                                                                                       |
-| `missed`       | The test stayed green. Strengthen the test, or make the mutation break what it guards.      |
-| `wrong-red`    | An expected label stayed green, or a file crashed or hung. The message lists what went red. |
-| `baseline-red` | The test fails without the mutation. Fix that first.                                        |
-| `inconclusive` | Nothing was judged. Run it again.                                                           |
+| Result         | What to do                                                                                                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `caught`       | Done.                                                                                                                                                        |
+| `missed`       | The test stayed green. Strengthen the test, or make the mutation break what it guards.                                                                       |
+| `wrong-red`    | An expected label stayed green, or a file crashed or hung (a native test that dies counts as red when `--expect` names it). The message lists what went red. |
+| `baseline-red` | The test fails without the mutation. Fix that first.                                                                                                         |
+| `inconclusive` | Nothing was judged. Run it again.                                                                                                                            |
 
 - Other reds do not fail a control. `--allow "<label>"` marks one as known. It may end in `*` to match a beginning.
 - A file that the mutation leaves hanging makes the control `wrong-red`, unless its label is allowed: `--allow "Test timed out"`.

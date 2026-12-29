@@ -199,7 +199,7 @@ describe('the diff of a captured working tree', () => {
 });
 
 describe('diffTrees', () => {
-  it('diffs trees built from content, scoped to paths, and lists changed paths', async () => {
+  it('diffs trees built from content, and lists changed paths', async () => {
     const repo = dir();
     await initRepo(repo, {
       'a.txt': 'a\n',
@@ -220,10 +220,6 @@ describe('diffTrees', () => {
     expect(all).toContain('-a\n+A');
     expect(all).toContain('deleted file mode');
     expect(all).toContain('GIT binary patch');
-    const scoped = (await diffTrees(repo, base, next, { paths: ['a.txt'] })).toString();
-    expect(scoped.split('\n').filter((line) => line.startsWith('diff --git'))).toEqual([
-      'diff --git a/a.txt b/a.txt',
-    ]);
     expect(await changedPaths(repo, base, next)).toEqual(['a.txt', 'b.txt', 'l.properties']);
     await writeTree(repo, { 'b.txt': 'changed\n' });
     expect(await changedPaths(repo, 'HEAD')).toEqual(['b.txt']);

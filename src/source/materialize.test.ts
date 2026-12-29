@@ -8,12 +8,13 @@ import { walkFiles } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import { configureLog } from '../kernel/log.js';
 import type { SourceProject } from '../project/project.js';
+import { failureCode } from '../testing/failure.js';
 import { git } from '../testing/git.js';
 import { sourceUrl, startScript } from '../testing/script.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { override } from './edit.js';
-import { materialize, type MaterializeResult } from './materialize.js';
+import { materialize, type MaterializeResult, unaccountedByLedger } from './materialize.js';
 
 const dir = useTempDir();
 const MANIFEST = 'browser/manifest.txt';
@@ -51,13 +52,6 @@ async function setup(): Promise<Setup> {
         deployed: new Map(Object.entries(deployed).map(([path, text]) => [path, hash(text)])),
       }),
   };
-}
-
-async function failureCode(promise: Promise<unknown>): Promise<string> {
-  return promise.then(
-    () => 'none',
-    (error: unknown) => (error as { code: string }).code
-  );
 }
 
 const read = (root: string, path: string): Promise<string> => readFile(join(root, path), 'utf8');
@@ -124,6 +118,32 @@ describe('materialize', () => {
     expect(await read(engine, MANIFEST)).toBe(PRISTINE_MANIFEST);
     expect(await read(engine, SERVICE)).toBe('export const version = 1;\n');
     await expect(read(engine, 'browser/new.js')).rejects.toThrow();
+  });
+
+  it('keeps a directory of created files in place of a deleted upstream file', async () => {
+    const { value, project, engine, state, run } = await setup();
+    const inner = `${MANIFEST}/inner.js`;
+    await override(project, value.pristine, MANIFEST, { delete: true });
+    await value.write({ [`src/${inner}`]: 'export {};\n' });
+    expect(await run()).toEqual({ written: [inner], restored: [], removed: [MANIFEST] });
+    expect(await run()).toEqual(UNCHANGED);
+    expect(await run()).toEqual(UNCHANGED);
+    const target = { engineDir: engine, stateDir: state };
+    expect(await unaccountedByLedger(target, [MANIFEST, inner])).toEqual([]);
+    await value.remove(`src/${MANIFEST}`, `.fireforge-sources/overrides/${MANIFEST}.json`);
+    expect(await run()).toEqual({ written: [], restored: [MANIFEST], removed: [inner] });
+    expect(await read(engine, MANIFEST)).toBe(PRISTINE_MANIFEST);
+  });
+
+  it('accounts for what a deployment left at a deleted path', async () => {
+    const { value, project, engine, state, run } = await setup();
+    await override(project, value.pristine, SERVICE, { delete: true });
+    await run();
+    await writeTree(engine, { [SERVICE]: 'deployed\n' });
+    const target = { engineDir: engine, stateDir: state };
+    expect(await unaccountedByLedger(target, [SERVICE])).toEqual([SERVICE]);
+    expect(await run({ [SERVICE]: 'deployed\n' })).toEqual(UNCHANGED);
+    expect(await unaccountedByLedger(target, [SERVICE])).toEqual([]);
   });
 
   it('never touches paths it does not own, and refuses to overwrite drift it cannot account for', async () => {

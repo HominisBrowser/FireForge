@@ -17,13 +17,13 @@ import { join } from 'node:path';
 import { usageError } from '../cli/command.js';
 import { CHECK_STEPS, type CheckExtraStep, type CheckStep } from '../config/schema/sections.js';
 import type { Workspace } from '../engine/workspace.js';
-import { loadFurnaceConfig } from '../furnace/config.js';
+import { loadFurnaceConfigIfExists } from '../furnace/config.js';
 import { type DeploymentResult, hasDeployment, isUndeployable } from '../furnace/deploy.js';
-import { validateComponents, validationPasses } from '../furnace/validate.js';
-import { git } from '../git/run.js';
+import { componentFindingLine, validateComponents, validationPasses } from '../furnace/validate.js';
+import { listFiles } from '../git/status.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { ensureDir, exists, writeFile } from '../kernel/fs.js';
-import { matchesAnyGlob } from '../kernel/glob.js';
+import { exists, writeFile } from '../kernel/fs.js';
+import { matchesGlob } from '../kernel/glob.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
 import { run } from '../kernel/process/spawn.js';
@@ -33,7 +33,7 @@ import { lintReportJson, lintVerdict, renderLintReport } from '../lint/report.js
 import type { Finding } from '../lint/rule.js';
 import { runLint } from '../lint/run.js';
 import { lintSubject, ownedChanges, ownedFiles, typeCacheDir } from '../mode/changes.js';
-import { status, verify } from '../mode/report.js';
+import { problemLine, status, verify } from '../mode/report.js';
 import { trackedFiles } from '../mode/tracked.js';
 import {
   deployComponents,
@@ -44,12 +44,12 @@ import {
   withWorkspaceOnDemand,
 } from '../mode/workspace.js';
 import type { Project } from '../project/project.js';
-import { lintTokens } from '../tokens/lint.js';
+import { openRunBelow } from '../test/runDirectory.js';
+import { lintTokens, tokenFindingLine } from '../tokens/lint.js';
 import { tokenSettings } from '../tokens/model.js';
 import { renderTypecheckReport, runTypecheck, typecheckVerdict } from '../typecheck/typecheck.js';
-import { type CheckLogs, checkLogs } from './checkLogs.js';
 import { judgeControls } from './controls.js';
-import { sampleLoad } from './hostLoad.js';
+import { loadReader } from './hostLoad.js';
 import { attributeLoad, hostLoad, renderLoad } from './load.js';
 
 /** Steps in flight at once. Most are bound by one thread or one disk, so more buys nothing. */
@@ -169,10 +169,7 @@ async function statusStep({ project, read }: Shared): Promise<Outcome> {
   return {
     pass: false,
     detail: [...counts].map(([code, count]) => `${count} ${code}`).join(', '),
-    output: failing.map(
-      (problem) =>
-        `${problem.code}  ${problem.subject === undefined ? '' : `${problem.subject}: `}${problem.message}`
-    ),
+    output: failing.map(problemLine),
   };
 }
 
@@ -180,12 +177,11 @@ async function warnDeadGateGlobs(project: Project): Promise<void> {
   const worktree = project.checkout.worktree;
   const lanes = project.config.gate?.lanes ?? [];
   if (worktree === undefined || lanes.length === 0) return;
-  const raw = await git(['ls-files', '-z'], { cwd: worktree }).catch(() => '');
-  const tracked = raw.split('\0').filter((line) => line.length > 0);
+  const tracked = await listFiles(worktree).catch(() => []);
   if (tracked.length === 0) return;
   for (const lane of lanes) {
     for (const glob of lane.paths ?? []) {
-      if (!tracked.some((file) => matchesAnyGlob(file, [glob], { basename: true }))) {
+      if (!tracked.some((file) => matchesGlob(file, glob, { basename: true }))) {
         warn(`fireforge.json: lane:${lane.id} path glob "${glob}" matches no tracked file.`);
       }
     }
@@ -198,10 +194,7 @@ async function verifyStep({ project, read }: Shared): Promise<Outcome> {
   return {
     pass: problems.length === 0,
     detail: problems.length === 0 ? 'sound' : plural(problems.length, 'problem'),
-    output: problems.map(
-      (problem) =>
-        `${problem.code}  ${problem.subject === undefined ? '' : `${problem.subject}: `}${problem.message}`
-    ),
+    output: problems.map(problemLine),
   };
 }
 
@@ -272,30 +265,24 @@ async function furnaceStep({ project, workspace, engine }: Shared): Promise<Outc
   return {
     pass: validationPasses(report, project.config.check.maxWarnings?.furnace),
     detail: `${plural(report.judged, 'component')}: ${plural(report.errors, 'error')}, ${plural(report.warnings, 'warning')}`,
-    output: report.findings.map(
-      (finding) => `${finding.severity} ${finding.component} [${finding.check}] ${finding.message}`
-    ),
+    output: report.findings.map(componentFindingLine),
   };
 }
 
 /** Judges the token file with the project's conventions over the owned stylesheets, held still. */
 async function tokenLintStep({ project, read }: Shared): Promise<Outcome> {
-  const furnace = (await exists(project.paths.furnace))
-    ? await loadFurnaceConfig(project)
-    : undefined;
+  const furnace = await loadFurnaceConfigIfExists(project);
   const settings = tokenSettings(furnace, project.config.binaryName);
   return read(async () => {
     const owned = await ownedFiles(project);
     if ((await owned.read(settings.file)) === undefined) {
       return { unavailable: `the project has no token file (${settings.file})` };
     }
-    const { filesScanned, findings } = await lintTokens(settings.file, owned, settings);
+    const { filesScanned, findings } = await lintTokens(owned, settings);
     return {
       pass: findings.length === 0,
       detail: `${plural(findings.length, 'finding')} in ${plural(filesScanned, 'stylesheet')}`,
-      output: findings.map(
-        (finding) => `${finding.file}:${finding.line} [${finding.check}] ${finding.message}`
-      ),
+      output: findings.map(tokenFindingLine),
     };
   });
 }
@@ -347,11 +334,10 @@ const BUILTIN: Readonly<
 async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome> {
   const { project } = shared;
   const listing = join(project.paths.stateDir, 'check', 'owned-paths.txt');
-  await ensureDir(join(project.paths.stateDir, 'check'));
   await writeFile(listing, (await shared.ownedPaths()).map((path) => `${path}\n`).join(''));
   const { lintReport } = project.config.check;
   const [program = '', ...args] = step.command;
-  const startLoad = sampleLoad();
+  const startLoad = loadReader.sample();
   const result = await run(program, args, {
     cwd: project.root,
     env: {
@@ -381,7 +367,7 @@ async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome>
       : { pass: false, detail, output: lines, full };
   }
   if (result.exitCode === ExitCode.INCONCLUSIVE) {
-    const load = await attributeLoad(startLoad, hostLoad(project.host)).catch(() => undefined);
+    const load = await attributeLoad(startLoad, hostLoad(project.host));
     const loadNote = load === undefined ? '' : `; ${renderLoad(load)}`;
     return {
       inconclusive: `exit ${ExitCode.INCONCLUSIVE} (inconclusive)${loadNote}`,
@@ -452,8 +438,35 @@ function selectSteps(
   };
 }
 
+/** Writes a step's whole output and gives the log's path, or undefined when it could not be written. */
+type WriteLog = (step: string, text: string) => Promise<string | undefined>;
+
+/**
+ * The logs of a check that is starting: `<step>.log` in the run's directory,
+ * which the first write creates. A log is a copy for a person to read, so a
+ * write that fails is reported once and the step keeps its result.
+ */
+function checkLogs(project: Project): WriteLog {
+  const root = join(project.paths.stateDir, 'check', 'runs');
+  let opened: ReturnType<typeof openRunBelow> | undefined;
+  let warned = false;
+  return async (step, text) => {
+    try {
+      const path = join((await (opened ??= openRunBelow(root, project.host))).dir, `${step}.log`);
+      await writeFile(path, text.endsWith('\n') ? text : `${text}\n`, { durable: false });
+      return path;
+    } catch (error: unknown) {
+      if (!warned) {
+        warned = true;
+        warn(`The output of a check step could not be kept: ${toError(error).message}`);
+      }
+      return undefined;
+    }
+  };
+}
+
 /** The result with the log of its whole output, for a non-passing step or a passing extra step that reported output. */
-async function withLog(result: StepResult, logs: CheckLogs, full?: string): Promise<StepResult> {
+async function withLog(result: StepResult, logs: WriteLog, full?: string): Promise<StepResult> {
   if (
     result.status !== 'fail' &&
     result.status !== 'inconclusive' &&
@@ -468,14 +481,14 @@ async function withLog(result: StepResult, logs: CheckLogs, full?: string): Prom
   }
   const text = full ?? result.output.join('\n');
   if (text.trim() === '') return result;
-  const log = await logs.write(result.name, text);
+  const log = await logs(result.name, text);
   return log === undefined ? result : { ...result, log };
 }
 
-async function runStep(step: Step, logs: CheckLogs, shared: Shared): Promise<StepResult> {
+async function runStep(step: Step, logs: WriteLog, shared: Shared): Promise<StepResult> {
   const { project } = shared;
   const startedAt = Date.now();
-  const startLoad = sampleLoad();
+  const startLoad = loadReader.sample();
   const base = { name: step.name, kind: step.kind };
   try {
     const outcome = await step.run(shared);
@@ -526,7 +539,7 @@ async function runStep(step: Step, logs: CheckLogs, shared: Shared): Promise<Ste
     const failure = toError(error);
     const hint = error instanceof FireForgeError ? error.hint : undefined;
     if (error instanceof FireForgeError && error.code === 'command-output-incomplete') {
-      const load = await attributeLoad(startLoad, hostLoad(project.host)).catch(() => undefined);
+      const load = await attributeLoad(startLoad, hostLoad(project.host));
       const loadNote = load === undefined ? '' : `; ${renderLoad(load)}`;
       return withLog(
         {
@@ -555,7 +568,7 @@ async function runStep(step: Step, logs: CheckLogs, shared: Shared): Promise<Ste
 /** Runs steps as soon as their `after` dependencies finish, bounded by {@link CONCURRENCY}. */
 async function runSteps(
   steps: readonly Step[],
-  logs: CheckLogs,
+  logs: WriteLog,
   shared: Shared,
   done: (result: StepResult) => void
 ): Promise<StepResult[]> {
@@ -743,11 +756,7 @@ function renderStep(step: StepResult, width: number, showPassingExtra = false): 
   ];
 }
 
-/**
- * The closing line of a report for a person.
- *
- * @param report - The report
- */
+/** The closing line of a report for a person. */
 export function renderCheckSummary(report: CheckReport): string {
   const count = (state: StepResult['status']): number =>
     report.steps.filter((step) => step.status === state).length;
@@ -766,19 +775,13 @@ export function renderCheckSummary(report: CheckReport): string {
 /**
  * The report for a person: one row per step, the output of each failed
  * step under its row, and a summary line.
- *
- * @param report - The report
  */
 export function renderCheck(report: CheckReport): string[] {
   const width = rowWidth(report.steps);
   return [...report.steps.flatMap((step) => renderStep(step, width)), renderCheckSummary(report)];
 }
 
-/**
- * The report as the `--json` document of `check`.
- *
- * @param report - The report
- */
+/** The report as the `--json` document of `check`. */
 export function checkJson(report: CheckReport): JsonObject {
   return {
     pass: report.pass,

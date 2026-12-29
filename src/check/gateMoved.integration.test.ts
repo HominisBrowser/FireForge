@@ -14,15 +14,9 @@ import { DEFAULT_LICENSE } from '../config/schema/sections.js';
 import { ExitCode } from '../kernel/errors.js';
 import { licenseHeader } from '../project/license.js';
 import { type CliResult } from '../testing/cli.js';
-import { makeSourceProject, seedPristine } from '../testing/engine.js';
-import { useGateHost } from '../testing/gate.js';
+import { guard, harness, refAt, useGateHost } from '../testing/gate.js';
 import { commitAll, git } from '../testing/git.js';
-import {
-  harnessScript,
-  scratchMutation,
-  TEST_ENGINE_FILES,
-  TEST_PATHS,
-} from '../testing/harness.js';
+import { scratchMutation, TEST_PATHS } from '../testing/harness.js';
 import { writeTree } from '../testing/temp.js';
 
 /** What the stand-in for materialization does around the real one, once. */
@@ -103,7 +97,7 @@ vi.mock('../source/materialize.js', async (original) => {
   };
 });
 
-const { dir, host, cli } = useGateHost();
+const { dir, host, cli, sourceProject } = useGateHost();
 
 const { browserA: A } = TEST_PATHS;
 const PANEL = 'browser/base/content/panel.mjs';
@@ -141,16 +135,8 @@ describe('fireforge gate and a checkout switched away and back during preparatio
     other: string;
     verified: () => Promise<string>;
   }> {
-    await seedPristine(host(), {
-      ...TEST_ENGINE_FILES,
-      '.mach-state/script-mochitest.json': JSON.stringify({ byArg: { [A]: harnessScript([A]) } }),
-    });
-    const project = await makeSourceProject(dir(), {
+    const project = await sourceProject({ lanes: [{ id: 'a', files: [A] }], ...gate }, 0, {
       files: { [`src/${PANEL}`]: panel(1), ...more },
-      config: {
-        test: { mochitestPorts: 'auto' },
-        gate: { lanes: [{ id: 'a', files: [A] }], ...gate },
-      },
     });
     const main = (await git(project.root, ['branch', '--show-current'])).trim();
     const commit = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
@@ -158,16 +144,7 @@ describe('fireforge gate and a checkout switched away and back during preparatio
     await writeTree(project.root, files);
     const other = await commitAll(project.root, 'the other commit');
     await git(project.root, ['checkout', '--quiet', main]);
-    const verified = async (): Promise<string> =>
-      (
-        await git(project.root, [
-          'rev-parse',
-          '--verify',
-          '--quiet',
-          'refs/fireforge/verified',
-        ]).catch(() => '')
-      ).trim();
-    return { project, main, commit, other, verified };
+    return { project, main, commit, other, verified: () => refAt(project) };
   }
 
   it('is stopped before the preparation reads a checkout that is not at the commit', async () => {
@@ -244,26 +221,27 @@ describe('fireforge gate and a checkout switched away and back during preparatio
   }, 180_000);
 
   it('takes no `test --control` run on another commit`s components as a proof for the commit', async () => {
-    const plain = { byArg: { [A]: harnessScript([A]) } };
     const { project, main, commit, other } = await twoCommits(
       { [CHIP]: chip(2) },
       {
         ...COMPONENT,
         'tools/one.diff': await scratchMutation(
           join(dir(), 'scratch'),
-          plain,
-          { byArg: { [A]: harnessScript([A], { [A]: 'one holds' }) } },
+          harness(),
+          harness({ [A]: 'one holds' }),
           'one holds'
         ),
       },
-      { controls: [{ id: 'one', diff: 'tools/one.diff', test: A, assertions: ['one holds'] }] }
+      { controls: [guard('one', A, 'one holds')] }
     );
     const control = (): Promise<CliResult> =>
       cli(project, 'test', A, '--control', 'tools/one.diff', '--expect', 'one holds');
-    // Away as the lease is prepared, and back once the run has deployed the components again.
+    // Away while the components are deployed, and back before the control runs.
     around.deployments = [
-      { before: () => git(project.root, ['checkout', '--quiet', other]).then(() => undefined) },
-      { after: () => git(project.root, ['checkout', '--quiet', main]).then(() => undefined) },
+      {
+        before: () => git(project.root, ['checkout', '--quiet', other]).then(() => undefined),
+        after: () => git(project.root, ['checkout', '--quiet', main]).then(() => undefined),
+      },
     ];
     const moved = await control();
     expect(moved.exitCode).toBe(ExitCode.SUCCESS);

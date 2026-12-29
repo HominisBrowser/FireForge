@@ -92,10 +92,8 @@ export interface HarnessVerdict extends SummaryCounts {
   incomplete?: IncompleteRun;
 }
 
-// ---------------------------------------------------------------------------
 // Markers. Each reads only at the position the harness writes it, so a test
 // that logs a marker-shaped line changes nothing.
-// ---------------------------------------------------------------------------
 
 /**
  * What may precede a marker on a line the harness wrote: an instance label
@@ -129,8 +127,6 @@ function findLine(output: string, patterns: readonly RegExp[]): string | undefin
 /**
  * Whether a line is the harness starting or skipping a test: from the first
  * such line on, it is up.
- *
- * @param line - One output line
  */
 export const showsHarnessUp = (line: string): boolean =>
   TEST_START.test(line) || TEST_SKIP.test(line);
@@ -146,8 +142,6 @@ function lastCount(output: string, pattern: RegExp): number | undefined {
 /**
  * The counts of the embedded summary. The last occurrence of each wins: a
  * multi-suite run prints one summary per suite.
- *
- * @param output - Captured harness output
  */
 export function extractSummaryCounts(output: string): SummaryCounts {
   const checks = lastCount(output, harnessLine(String.raw`Ran (\d+) checks?\b`, 'gm'));
@@ -160,10 +154,6 @@ export function extractSummaryCounts(output: string): SummaryCounts {
     ...(unexpected === undefined ? {} : { unexpected }),
   };
 }
-
-// ---------------------------------------------------------------------------
-// mach's resource monitor.
-// ---------------------------------------------------------------------------
 
 /**
  * Upstream mozsystemmonitor and psutil failing to read host statistics
@@ -239,10 +229,6 @@ function unexplainedExit(exitCode: number, output: string, raw: RawTestLog): str
   );
 }
 
-// ---------------------------------------------------------------------------
-// Failure and crash evidence.
-// ---------------------------------------------------------------------------
-
 const NO_OUTPUT_TIMEOUT = /timed out after \d+(?:\.\d+)? seconds with no output/i;
 const FOCUS_STALL = /must wait for focus/i;
 /**
@@ -280,12 +266,15 @@ const CRASH_MARKERS = [
   /Thread \d+ \(crashed\)/,
 ];
 
-const UNEXPECTED_LINES = /^.*\bTEST-UNEXPECTED-[A-Z-]+\b.*$/gm;
-/** A harness `FAIL` token; `TEST-KNOWN-FAIL` is an expected failure and prose is not a token. */
-const FAIL_LINES = /^.*\bTEST-(?!KNOWN-FAIL\b)[A-Z-]*FAIL\b.*$/gm;
-/** The three shapes Gecko prints for an assertion failure; the English word does not count. */
-const ASSERTION_LINES = /^.*(?:Assertion failure:|MOZ_ASSERT\(|###!!! ASSERTION).*$/gm;
 const UNEXPECTED_MARKER = /\bTEST-UNEXPECTED-[A-Z-]+\b/;
+/** What makes a line a concrete failure, in the order a verdict prefers them. */
+const FAILURE_MARKERS = [
+  UNEXPECTED_MARKER,
+  // A harness `FAIL` token; `TEST-KNOWN-FAIL` is an expected failure and prose is not a token.
+  /\bTEST-(?!KNOWN-FAIL\b)[A-Z-]*FAIL\b/,
+  // The three shapes Gecko prints for an assertion failure; the English word does not count.
+  /Assertion failure:|MOZ_ASSERT\(|###!!! ASSERTION/,
+];
 /** Lines the harnesses print under an unexpected line: Got/Expected, Assert text, diffs, stacks. */
 const FAILURE_CONTEXT =
   /^(?:\s*(?:Got\b|Expected\b|Actual\b|Assert\w*\b|Stack trace:|[-+]\s)|\s{2,}\S)/;
@@ -326,10 +315,7 @@ function ssltunnelRefusalDuringTimeout(output: string): string | undefined {
       continue;
     }
     const isFailure =
-      !SHUTDOWN_REENTRY.test(line) &&
-      (UNEXPECTED_MARKER.test(line) ||
-        /\bTEST-(?!KNOWN-FAIL\b)[A-Z-]*FAIL\b/.test(line) ||
-        /(?:Assertion failure:|MOZ_ASSERT\(|###!!! ASSERTION)/.test(line));
+      !SHUTDOWN_REENTRY.test(line) && FAILURE_MARKERS.some((marker) => marker.test(line));
     if (!isFailure) continue;
     sawFailure = true;
     const isHarnessTimeout =
@@ -343,21 +329,14 @@ function ssltunnelRefusalDuringTimeout(output: string): string | undefined {
 /** Harness-owned pseudo-test failure lines (never a product test assertion). */
 const HARNESS_OWN_FAILURE = /\|\s*(?:runtests\.py|automation\.py)\s*\|/;
 
-/** Whether a server startup error occurred after the last test started (e.g. manifest #2 in a multi-manifest run). */
+/** The first line of a server that did not start, unless a test started after it: a later manifest's, or the first one's before any test. */
 function trailingServerStartup(output: string): string | undefined {
-  let lastStart = -1;
-  let serverLine: string | undefined;
-  let serverIndex = -1;
-  const all = lines(output);
-  for (let i = 0; i < all.length; i += 1) {
-    const line = all[i] ?? '';
-    if (TEST_START.test(line)) lastStart = i;
-    if (SERVER_STARTUP_FAILURE.some((pattern) => pattern.test(line))) {
-      serverLine = line.trim();
-      serverIndex = i;
-    }
+  let failure: string | undefined;
+  for (const line of lines(output)) {
+    if (TEST_START.test(line)) failure = undefined;
+    else if (SERVER_STARTUP_FAILURE.some((pattern) => pattern.test(line))) failure ??= line.trim();
   }
-  return serverIndex > lastStart ? serverLine : undefined;
+  return failure;
 }
 
 /**
@@ -378,9 +357,6 @@ const HARNESS_PSEUDO_TEST = /(?:^|[\\/])automation\.py$/;
  * Whether any test started or ended, by the structured log or a start marker
  * in the output: a failure after that is never one before any test. What the
  * harness reports under its own name is no test.
- *
- * @param output - Captured harness output
- * @param raw - The dispatch's raw log
  */
 export function testsStarted(output: string, raw: RawTestLog | undefined): boolean {
   return (
@@ -396,11 +372,7 @@ const BROWSER_STARTUP_REASON = 'the browser could not start for the harness (har
 const SERVER_STARTUP_REASON = 'mochitest server failed to start (server-startup)';
 const SSLTUNNEL_REASON = 'ssltunnel could not connect to the test server (server-startup)';
 
-/**
- * The first crash-marker line, or undefined when the run shows no crash.
- *
- * @param output - Captured harness output
- */
+/** The first crash-marker line, or undefined when the run shows no crash. */
 export function findCrashMarkerLine(output: string): string | undefined {
   return findLine(output, CRASH_MARKERS);
 }
@@ -414,8 +386,6 @@ const HARNESS_FAILURE_LINE = harnessLine(
  * Whether a complete structured log reports every test passed: a suite
  * closed, at least one test recorded, none unfinished, none unexpected, no
  * browser that died of a signal and no process that leaked.
- *
- * @param raw - The dispatch's raw log
  */
 function rawLogIsGreen(raw: RawTestLog | undefined): boolean {
   return (
@@ -435,14 +405,11 @@ function rawLogIsGreen(raw: RawTestLog | undefined): boolean {
  * printed to the console does not.
  */
 function realFailureLines(output: string, harnessOnly = false): string[] {
-  const matches = harnessOnly
-    ? lines(output).filter((line) => HARNESS_FAILURE_LINE.test(line))
-    : [
-        ...(output.match(UNEXPECTED_LINES) ?? []),
-        ...(output.match(FAIL_LINES) ?? []),
-        ...(output.match(ASSERTION_LINES) ?? []),
-      ];
-  const summary = lines(output).find((line) => NONZERO_UNEXPECTED.test(line));
+  const all = lines(output);
+  const matches = (harnessOnly ? [HARNESS_FAILURE_LINE] : FAILURE_MARKERS).flatMap((marker) =>
+    all.filter((line) => marker.test(line))
+  );
+  const summary = all.find((line) => NONZERO_UNEXPECTED.test(line));
   if (summary !== undefined) matches.push(summary);
   return [...new Set(matches.map((line) => line.trim()))].filter(
     (line) => !SHUTDOWN_REENTRY.test(line)
@@ -452,9 +419,6 @@ function realFailureLines(output: string, harnessOnly = false): string[] {
 /**
  * The first `limit` unexpected lines, each with its assertion context, and a
  * final note when more were left out.
- *
- * @param output - Captured harness output
- * @param limit - How many blocks to keep
  */
 export function collectFailureBlocks(output: string, limit = 5): string[] {
   const all = lines(output);
@@ -481,10 +445,18 @@ export function collectFailureBlocks(output: string, limit = 5): string[] {
   return blocks;
 }
 
+/** Whether the structured log holds a red of a test file, whatever failed around it. */
+const holdsRed = (raw: RawTestLog | undefined): boolean =>
+  (raw?.results ?? []).some(
+    (result) => result.unexpected && !HARNESS_PSEUDO_TEST.test(result.test)
+  );
+
 /** What the signature rules read. */
 interface Evidence {
   output: string;
   ranTests: boolean;
+  /** See {@link holdsRed}. */
+  red: boolean;
   realFailures: string[];
   /** The structured log is complete and green, so nothing in the output kept the harness from its tests. */
   green: boolean;
@@ -521,22 +493,21 @@ const SIGNATURE_RULES: readonly SignatureRule[] = [
     line: (e) => findLine(e.output, BROWSER_STARTUP_FAILURE),
   },
   {
-    // Multi-manifest server restart failure: earlier manifests ran cleanly, then the next manifest's httpd failed to bind.
+    // Each manifest gets a server of its own. Behind a failure only the output shows, a later one's is no signature:
+    // it would hide that failure.
     reason: SERVER_STARTUP_REASON,
-    applies: (e) => {
-      const concrete = e.realFailures.filter((failure) => !NONZERO_UNEXPECTED.test(failure));
-      return (
-        e.ranTests &&
-        concrete.every((failure) => HARNESS_OWN_FAILURE.test(failure)) &&
-        trailingServerStartup(e.output) !== undefined
-      );
-    },
+    applies: (e) =>
+      !e.ranTests ||
+      e.red ||
+      e.realFailures.every(
+        (failure) => NONZERO_UNEXPECTED.test(failure) || HARNESS_OWN_FAILURE.test(failure)
+      ),
     line: (e) => trailingServerStartup(e.output),
   },
   {
     // ssltunnel refused to connect to the run's httpd inside the failing test's window before a harness-level timeout.
     reason: SSLTUNNEL_REASON,
-    applies: (e) => e.ranTests && ssltunnelRefusalDuringTimeout(e.output) !== undefined,
+    applies: (e) => e.ranTests,
     line: (e) => ssltunnelRefusalDuringTimeout(e.output),
   },
   {
@@ -569,9 +540,6 @@ export interface DispatchEvidence {
 /**
  * The recognized harness failure in captured output, or undefined for
  * anything that reads as a test result.
- *
- * @param output - Captured harness output
- * @param dispatch - The raw log and the configured failure patterns
  */
 export function detectCrashSignature(
   output: string,
@@ -581,6 +549,7 @@ export function detectCrashSignature(
   const evidence: Evidence = {
     output,
     ranTests: testsStarted(output, raw),
+    red: holdsRed(raw),
     realFailures: realFailureLines(output),
     green: rawLogIsGreen(raw),
     failurePatterns,
@@ -620,9 +589,6 @@ const SIGSEGV_EXITS = new Set([-11, 139]);
  * Whether a harness died on SIGSEGV without producing any evidence: no
  * started test, no failure line, no crash marker. A module loader that
  * faults on an unregistered `.sys.mjs` leaves exactly this.
- *
- * @param exitCode - The harness exit status
- * @param output - Its output
  */
 export function isSilentSegfault(exitCode: number, output: string): boolean {
   return (
@@ -632,10 +598,6 @@ export function isSilentSegfault(exitCode: number, output: string): boolean {
     findCrashMarkerLine(output) === undefined
   );
 }
-
-// ---------------------------------------------------------------------------
-// The verdict.
-// ---------------------------------------------------------------------------
 
 /** A requested reftest list, which names no test file of its own. */
 const TEST_LIST = /\.list$/;
@@ -703,16 +665,6 @@ function gatherIncomplete(
   return { started, ...(skipped === undefined ? {} : { skipped }), requested: files, ...against };
 }
 
-/** No test ran: a mochitest server that never came up is infrastructure, anything else `no-tests`. */
-function nothingRan(output: string): Pick<HarnessVerdict, 'kind' | 'signature'> {
-  const line = findLine(output, SERVER_STARTUP_FAILURE);
-  if (line === undefined) return { kind: 'no-tests' };
-  return {
-    kind: 'crash',
-    signature: { reason: SERVER_STARTUP_REASON, line, verdictReason: 'server-startup' },
-  };
-}
-
 /** The evidence a failing verdict carries. */
 function failureKeys(output: string, failureLine: string | undefined): Partial<HarnessVerdict> {
   const blocks = collectFailureBlocks(output);
@@ -736,11 +688,8 @@ function harnessFailed(
   counts: SummaryCounts,
   raw: RawTestLog | undefined
 ): HarnessVerdict {
-  const red =
-    signature.reason === SERVER_STARTUP_REASON &&
-    raw !== undefined &&
-    raw.results.some((result) => result.unexpected);
-  if (!red) return { kind: 'crash', signature, ...counts };
+  if (signature.reason !== SERVER_STARTUP_REASON || raw === undefined || !holdsRed(raw))
+    return { kind: 'crash', signature, ...counts };
   const unexpected = unexpectedOf(counts, raw);
   const failure = failureKeys(output, failureLine);
   return { kind: 'test-failures', signature, ...counts, ...failure, unexpected };
@@ -752,8 +701,7 @@ function harnessFailed(
  *  1. A recognized harness failure is a crash, whatever the exit code. Only the
  *     server of a later manifest, which failed after a file had gone red, takes
  *     nothing back: those reds are `test-failures`.
- *  2. When no test started or ended, a server that failed to start is a crash
- *     (`server-startup`), anything else `no-tests`.
+ *  2. Anything else in which no test started or ended is `no-tests`.
  *  3. A dispatch without a structured log, or with one whose last suite never
  *     ended, is a crash, with the failures the output shows.
  *  4. A log that recorded no test is `no-tests`, unless something failed.
@@ -794,7 +742,7 @@ export function judgeDispatch(
     return { ...harnessFailed(signature, output, failureLine, counts, raw), ...besides };
   }
   if (!testsStarted(output, raw) && (raw?.results.length ?? 0) === 0) {
-    return { ...nothingRan(output), ...counts, ...besides };
+    return { kind: 'no-tests', ...counts, ...besides };
   }
   const failure = { ...counts, ...failureKeys(output, failureLine), ...besides };
   if (raw === undefined) {

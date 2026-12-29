@@ -45,13 +45,12 @@ export async function removeTempDir(path: string): Promise<void> {
  * Gives each test in the enclosing `describe` (or file) a fresh temporary
  * directory, removed afterwards.
  *
- * @param prefix - Name prefix
  * @returns A getter for the current test's directory
  */
-export function useTempDir(prefix?: string): () => string {
+export function useTempDir(): () => string {
   let current = '';
   beforeEach(async () => {
-    current = await makeTempDir(prefix);
+    current = await makeTempDir();
   });
   afterEach(async () => {
     await removeTempDir(current);
@@ -74,20 +73,16 @@ export async function writeTree(root: string, files: FileTree): Promise<void> {
 }
 
 /**
- * Reads every file under a root as text, by forward-slash relative path,
+ * Reads every file under a root but `.git` as text, by forward-slash relative path,
  * for comparing a whole tree in one assertion.
  *
  * @param root - The directory
- * @param skip - Top-level names to leave out (`.git` by default)
  */
-export async function readTree(
-  root: string,
-  skip: readonly string[] = ['.git']
-): Promise<Record<string, string>> {
+export async function readTree(root: string): Promise<Record<string, string>> {
   const tree: Record<string, string> = {};
   const visit = async (directory: string, prefix: string): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (prefix === '' && skip.includes(entry.name)) continue;
+      if (prefix === '' && entry.name === '.git') continue;
       const path = join(directory, entry.name);
       if (entry.isDirectory()) await visit(path, `${prefix}${entry.name}/`);
       else if (entry.isFile()) tree[`${prefix}${entry.name}`] = await readFile(path, 'utf8');

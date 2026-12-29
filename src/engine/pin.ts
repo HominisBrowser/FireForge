@@ -2,9 +2,6 @@
 /** The pin: which Firefox release a project builds on, and the name host state files it under. */
 import type { FirefoxConfig } from '../config/schema/sections.js';
 
-/** The `firefox` section of a project's configuration. */
-export type FirefoxPin = FirefoxConfig;
-
 /**
  * The name host state is filed under for a pin, such as
  * `firefox-esr-153.7.0esr`, or `firefox-esr-153.7.0esr-build2` for a release
@@ -14,6 +11,6 @@ export type FirefoxPin = FirefoxConfig;
  *
  * @param pin - The pin
  */
-export function pinKey(pin: Pick<FirefoxPin, 'product' | 'version' | 'candidate'>): string {
+export function pinKey(pin: Pick<FirefoxConfig, 'product' | 'version' | 'candidate'>): string {
   return `${pin.product}-${pin.version}${pin.candidate === undefined ? '' : `-${pin.candidate}`}`;
 }

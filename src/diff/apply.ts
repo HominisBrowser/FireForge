@@ -88,17 +88,22 @@ function applyBlock(
   place: { offset: number; floor: number }
 ): void {
   const { lines } = content;
-  const expected = Math.min(lines.length, Math.max(place.floor, block.start + place.offset));
-  const at = block.from.length === 0 ? expected : locate(lines, block.from, expected, place.floor);
+  const named = block.start + place.offset;
+  const expected = Math.min(lines.length, Math.max(place.floor, named));
+  // A block without old lines has nothing to be found by: it fits only where its header puts it.
+  const insertsAt = named === expected ? named : undefined;
+  const at = block.from.length === 0 ? insertsAt : locate(lines, block.from, expected, place.floor);
   if (at === undefined) {
-    throw conflict(file, `hunk "${block.hunk.header}" does not apply: its lines were not found.`);
+    throw conflict(file, `hunk "${block.hunk.header}" does not apply: its place was not found.`);
   }
   const reachesEnd = at + block.from.length === lines.length;
-  const newlineMismatch =
-    block.from.length > 0
-      ? (block.fromNoNewline && !reachesEnd) ||
-        (reachesEnd && content.finalNewline === block.fromNoNewline)
-      : reachesEnd && lines.length > 0 && !content.finalNewline;
+  let newlineMismatch = block.fromNoNewline || block.toNoNewline;
+  if (reachesEnd) {
+    newlineMismatch =
+      block.from.length > 0
+        ? content.finalNewline === block.fromNoNewline
+        : lines.length > 0 && !content.finalNewline;
+  }
   if (newlineMismatch) {
     throw conflict(
       file,

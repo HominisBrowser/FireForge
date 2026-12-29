@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 
@@ -33,8 +33,8 @@ describe('log', () => {
     expect(lines).toEqual(['plain\n', '> working\n', 'warning: careful\n', 'debug: detail\n']);
   });
 
-  it('reports a failure as error[code] and its hint, also when quiet', () => {
-    const lines = capture({ quiet: true });
+  it('reports a failure as error[code] and its hint', () => {
+    const lines = capture();
     log.failure('lock-timeout', 'The engine is busy.', 'Run it again later.');
     log.failure('internal', 'No hint here.');
     expect(lines).toEqual([
@@ -49,14 +49,6 @@ describe('log', () => {
     log.verbose('detail');
     expect(lines).toEqual([]);
     expect(log.isVerbose()).toBe(false);
-  });
-
-  it('keeps warnings when quiet', () => {
-    const lines = capture({ quiet: true });
-    log.info('plain');
-    log.step('working');
-    log.warn('careful');
-    expect(lines).toEqual(['warning: careful\n']);
   });
 
   it('writes the lines of work run through logWhole as one block when the work ends', async () => {
@@ -194,5 +186,20 @@ describe('log', () => {
       }
     );
     expect(lines).toEqual(['not kept\n']);
+  });
+
+  it('writes nothing more to the file once a write to it failed', async () => {
+    capture();
+    const keep = join(dir(), 'printed.log');
+    await mkdir(keep);
+    await log.logWhole(
+      async () => {
+        log.passthrough('x'.repeat(100_000));
+        await rmdir(keep);
+        log.passthrough('the end');
+      },
+      { limit: 2, keep }
+    );
+    expect(await readdir(dir())).toEqual([]);
   });
 });

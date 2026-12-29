@@ -20,13 +20,13 @@ import { ExitCode } from '../kernel/errors.js';
 import { exists } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
 import { isProcessAlive } from '../kernel/process/identity.js';
-import { type HostPaths, hostPaths } from '../project/project.js';
-import { cliJson as json, type CliResult, runCli, startCli } from '../testing/cli.js';
-import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
+import { escapeRegExp } from '../kernel/text.js';
+import { cliJson as json, type CliResult, startCli } from '../testing/cli.js';
 import type { MachScript } from '../testing/firefox.js';
+import { HOLD, refAt, useGateHost } from '../testing/gate.js';
 import { commitAll, git } from '../testing/git.js';
-import { harnessScript, TEST_ENGINE_FILES, TEST_PATHS } from '../testing/harness.js';
-import { useTempDir, writeTree } from '../testing/temp.js';
+import { harnessScript, TEST_PATHS } from '../testing/harness.js';
+import { writeTree } from '../testing/temp.js';
 import { waitUntil } from '../testing/wait.js';
 
 /** Runs once before the next move of the verified ref by a gate, as another gate landing in that moment would. */
@@ -48,26 +48,10 @@ vi.mock('../git/refs.js', async (importOriginal) => {
   };
 });
 
-const dir = useTempDir();
-useMachSandbox();
+const { dir, host, cli, sourceProject } = useGateHost();
 
 const { browserA: A, browserB: B } = TEST_PATHS;
 const REF = 'refs/fireforge/verified';
-
-const HOLD =
-  'import { existsSync, writeFileSync } from "node:fs";\n' +
-  'const [, , ready, go] = process.argv;\n' +
-  'writeFileSync(ready, "ready");\n' +
-  'const until = Date.now() + 90000;\n' +
-  'while (!existsSync(go) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));\n';
-
-const host = (): HostPaths => hostPaths({ FIREFORGE_HOME: join(dir(), 'home') });
-
-const cli = (root: string, ...args: string[]): Promise<CliResult> =>
-  runCli(args, { cwd: root, env: { FIREFORGE_HOME: host().root } });
-
-const refAt = async (root: string): Promise<string> =>
-  (await git(root, ['rev-parse', '--verify', '--quiet', REF]).catch(() => '')).trim();
 
 /** A gate result as recorded for a commit in a checkout. */
 const recorded = async (
@@ -94,24 +78,21 @@ async function twoWorktrees(
   b: { root: string; commit: string };
   turn: string;
 }> {
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify({
-      byArg: { [A]: { ...harnessScript([A]), ...options.harness }, [B]: harnessScript([B]) },
-    }),
-  });
   const hold = {
     id: 'a',
     files: [A],
     validate: { command: ['node', 'tools/hold.mjs', '{artifacts}/ready', '{artifacts}/go'] },
   };
-  const project = await makeSourceProject(dir(), {
-    files: { 'tools/hold.mjs': HOLD },
-    config: {
-      test: { mochitestPorts: 'auto' },
-      gate: { lanes: [hold, { id: 'b', files: [B] }], documents: ['docs/**'] },
-    },
-  });
+  const project = await sourceProject(
+    { lanes: [hold, { id: 'b', files: [B] }], documents: ['docs/**'] },
+    0,
+    {
+      files: { 'tools/hold.mjs': HOLD },
+      script: {
+        byArg: { [A]: { ...harnessScript([A]), ...options.harness }, [B]: harnessScript([B]) },
+      },
+    }
+  );
   // With `parent`, the verified commit has one, for a ref rewound to it.
   if (options.parent === true) {
     await writeTree(project.root, { 'docs/start.md': 'start\n' });
@@ -142,28 +123,28 @@ async function twoWorktrees(
 describe('fireforge gate from two worktrees of one repository', () => {
   it('waits for the gate of the other worktree, naming it, and is judged against where that gate left the ref', async () => {
     const { verified, a, b, turn } = await twoWorktrees();
-    const long = cli(a.root, 'gate', '--json');
+    const long = cli(a, 'gate', '--json');
     await waitUntil(() => exists(join(a.lane, 'ready')), 'the long gate to reach its lane');
 
     // Told not to wait, the short gate says who holds the turn and runs nothing.
-    const impatient = await cli(b.root, 'gate', '--wait-lock', '0');
+    const impatient = await cli(b, 'gate', '--wait-lock', '0');
     expect(impatient.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
     expect(impatient.stderr).toMatch(
       new RegExp(
-        `A gate that can move ${REF} is running from ${a.root}: commit ${a.commit.slice(0, 12)}, ` +
+        `A gate that can move ${REF} is running from ${escapeRegExp(a.root)}: commit ${a.commit.slice(0, 12)}, ` +
           `PID ${process.pid}, since \\S+, on lane:a \\(entry 3 of 4, since \\S+\\)\\. This gate waits for it to end`
       )
     );
-    expect(await refAt(b.root)).toBe(verified);
+    expect(await refAt(b)).toBe(verified);
     expect(await exists(join(b.root, '.fireforge', 'gate', b.commit))).toBe(false);
 
     // Left to wait, it waits in line and, once the long gate has moved the ref, refuses before any work.
-    const short = cli(b.root, 'gate', '--json');
+    const short = cli(b, 'gate', '--json');
     await waitUntil(
       async () => (await readLockStatus(turn)).waiting >= 1,
       'the short gate to wait for the turn'
     );
-    expect(await refAt(b.root)).toBe(verified);
+    expect(await refAt(b)).toBe(verified);
     await writeFile(join(a.lane, 'go'), '');
     const ended = await long;
     expect(ended.exitCode).toBe(ExitCode.SUCCESS);
@@ -180,16 +161,16 @@ describe('fireforge gate from two worktrees of one repository', () => {
       code: 'gate-not-fast-forward',
       error: `${REF} is at ${a.commit}, which is not an ancestor of ${b.commit}.`,
     });
-    expect(await refAt(b.root)).toBe(a.commit);
+    expect(await refAt(b)).toBe(a.commit);
     expect(await exists(join(b.root, '.fireforge', 'gate', b.commit))).toBe(false);
   }, 180_000);
 
   it('shows the gate of the other worktree in gate status, which does not wait for it', async () => {
     const { a, b } = await twoWorktrees();
-    const long = cli(a.root, 'gate', '--json');
+    const long = cli(a, 'gate', '--json');
     await waitUntil(() => exists(join(a.lane, 'ready')), 'the long gate to reach its lane');
     try {
-      const status = await cli(b.root, 'gate', 'status', '--wait', '--wait-lock', '0', '--json');
+      const status = await cli(b, 'gate', 'status', '--wait', '--wait-lock', '0', '--json');
       expect(status.exitCode).toBe(ExitCode.SUCCESS);
       expect(json(status)).toMatchObject({
         running: [],
@@ -204,14 +185,14 @@ describe('fireforge gate from two worktrees of one repository', () => {
           },
         ],
       });
-      expect((await cli(b.root, 'gate', 'status')).stdout).toMatch(
+      expect((await cli(b, 'gate', 'status')).stdout).toMatch(
         new RegExp(
-          `^A gate of ${a.commit.slice(0, 12)} is running from ${a.root}: PID ${process.pid}, since \\S+, on lane:a \\(entry 3 of 4, since \\S+\\)\\.$`,
+          `^A gate of ${a.commit.slice(0, 12)} is running from ${escapeRegExp(a.root)}: PID ${process.pid}, since \\S+, on lane:a \\(entry 3 of 4, since \\S+\\)\\.$`,
           'm'
         )
       );
       // In its own checkout the gate is listed as before, with the checkout added.
-      expect(json(await cli(a.root, 'gate', 'status', '--json'))).toMatchObject({
+      expect(json(await cli(a, 'gate', 'status', '--json'))).toMatchObject({
         running: [{ pid: process.pid, commit: a.commit, onHead: true, checkout: a.root }],
         runningElsewhere: [],
       });
@@ -223,10 +204,10 @@ describe('fireforge gate from two worktrees of one repository', () => {
 
   it('goes ahead when allowed, names the gate it reached, and that gate starts no further entry', async () => {
     const { a, b } = await twoWorktrees();
-    const long = cli(a.root, 'gate', '--json');
+    const long = cli(a, 'gate', '--json');
     await waitUntil(() => exists(join(a.lane, 'ready')), 'the long gate to reach its lane');
 
-    const short = await cli(b.root, 'gate', '--allow-concurrent', '--json');
+    const short = await cli(b, 'gate', '--allow-concurrent', '--json');
     expect(short.exitCode).toBe(ExitCode.SUCCESS);
     expect(short.stderr).toContain(`is running from ${a.root}: commit ${a.commit.slice(0, 12)}`);
     expect(short.stderr).toContain('--allow-concurrent: this gate goes ahead beside it');
@@ -244,7 +225,7 @@ describe('fireforge gate from two worktrees of one repository', () => {
         },
       ],
     });
-    expect(await refAt(b.root)).toBe(b.commit);
+    expect(await refAt(b)).toBe(b.commit);
 
     await writeFile(join(a.lane, 'go'), '');
     const ended = await long;
@@ -256,7 +237,7 @@ describe('fireforge gate from two worktrees of one repository', () => {
     expect(ended.stderr).toContain(
       `${REF} moved to ${b.commit.slice(0, 12)} while this gate ran, and ${a.commit.slice(0, 12)} does not descend from it: no further entry starts`
     );
-    expect(await refAt(a.root)).toBe(b.commit);
+    expect(await refAt(a)).toBe(b.commit);
     // Lane b never started; what ended before the move is recorded for the commit.
     const gateDir = join(a.root, '.fireforge', 'gate', a.commit);
     expect(await exists(join(gateDir, 'lane-b'))).toBe(false);
@@ -272,10 +253,10 @@ describe('fireforge gate from two worktrees of one repository', () => {
 
   it('names the gates still running when it moves the ref, in its closing lines', async () => {
     const { a, b } = await twoWorktrees();
-    const long = cli(a.root, 'gate', '--json');
+    const long = cli(a, 'gate', '--json');
     await waitUntil(() => exists(join(a.lane, 'ready')), 'the long gate to reach its lane');
     try {
-      const short = await cli(b.root, 'gate', '--allow-concurrent');
+      const short = await cli(b, 'gate', '--allow-concurrent');
       expect(short.exitCode).toBe(ExitCode.SUCCESS);
       const lines = short.stdout.trimEnd().split('\n');
       const passed = lines.findIndex((line) => line.startsWith('Gate passed:'));
@@ -283,7 +264,7 @@ describe('fireforge gate from two worktrees of one repository', () => {
         new RegExp(
           `^Gate passed: ${REF} is now at ${b.commit.slice(0, 12)}\\.\n` +
             `1 other gate\\(s\\) of this repository were running or waiting as ${REF} moved to ${b.commit.slice(0, 12)}:\n` +
-            `  ${a.root}: the gate of ${a.commit.slice(0, 12)}, PID ${process.pid}, since \\S+, on lane:a \\(entry 3 of 4, since \\S+\\); ` +
+            `  ${escapeRegExp(a.root)}: the gate of ${a.commit.slice(0, 12)}, PID ${process.pid}, since \\S+, on lane:a \\(entry 3 of 4, since \\S+\\); ` +
             'its commit does not descend from the new verified commit, so it cannot be verified without a merge$'
         )
       );
@@ -296,7 +277,7 @@ describe('fireforge gate from two worktrees of one repository', () => {
   it('ends gate-ref-moved when the verified ref is rewound to an ancestor while it runs', async () => {
     const { verified, a } = await twoWorktrees({ parent: true });
     const parent = (await git(a.root, ['rev-parse', `${verified}~1`])).trim();
-    const long = cli(a.root, 'gate', '--json');
+    const long = cli(a, 'gate', '--json');
     await waitUntil(() => exists(join(a.lane, 'ready')), 'the gate to reach its lane');
     // The parent is an ancestor of the gated commit, but the ref went back: no landing moved it there.
     await git(a.root, ['update-ref', REF, parent]);
@@ -305,7 +286,7 @@ describe('fireforge gate from two worktrees of one repository', () => {
     expect(ended.exitCode).toBe(ExitCode.GIT_ERROR);
     expect(json(ended)).toMatchObject({ code: 'gate-ref-moved' });
     expect(ended.stderr).toContain(`${REF} moved to ${parent.slice(0, 12)} while this gate ran`);
-    expect(await refAt(a.root)).toBe(parent);
+    expect(await refAt(a)).toBe(parent);
     const result = await recorded(a.root, a.commit);
     expect(result.entries.map((entry) => [entry.id, entry.status])).toEqual([
       ['check', 'pass'],
@@ -325,11 +306,11 @@ describe('fireforge gate from two worktrees of one repository', () => {
       advanced = true;
     };
     try {
-      const gate = await cli(b.root, 'gate', '--json');
+      const gate = await cli(b, 'gate', '--json');
       expect(advanced).toBe(true);
       expect(gate.exitCode).toBe(ExitCode.SUCCESS);
       expect(json(gate)).toMatchObject({ outcome: 'verified', commit: top });
-      expect(await refAt(b.root)).toBe(top);
+      expect(await refAt(b)).toBe(top);
     } finally {
       beforeSwap.hook = undefined;
     }
@@ -346,7 +327,7 @@ describe('fireforge gate from two worktrees of one repository', () => {
       });
       const leased = async (): Promise<boolean[]> =>
         (
-          json(await cli(b.root, 'workspace', 'list', '--json')) as {
+          json(await cli(b, 'workspace', 'list', '--json')) as {
             workspaces: { leased: boolean }[];
           }
         ).workspaces.map((workspace) => workspace.leased);
@@ -359,11 +340,11 @@ describe('fireforge gate from two worktrees of one repository', () => {
         expect(await leased()).toEqual([true]);
         expect((await readLockStatus(turn)).holders).toEqual([]);
         expect((await readLockStatus(join(host().locks, 'landing'))).holders).toEqual([]);
-        const next = await cli(b.root, 'gate', '--wait-lock', '0', '--json');
+        const next = await cli(b, 'gate', '--wait-lock', '0', '--json');
         expect(next.stderr).not.toContain('is running from');
         expect(next.exitCode).toBe(ExitCode.SUCCESS);
         expect(json(next)).toMatchObject({ outcome: 'verified', commit: b.commit });
-        expect(await refAt(b.root)).toBe(b.commit);
+        expect(await refAt(b)).toBe(b.commit);
       } finally {
         child.kill('SIGKILL');
         await writeFile(go, '');
@@ -392,7 +373,7 @@ describe('fireforge gate from two worktrees of one repository', () => {
         child.kill('SIGKILL');
         await child.result;
         await writeFile(go, '');
-        const again = cli(a.root, 'gate', '--wait-lock', '30', '--json');
+        const again = cli(a, 'gate', '--wait-lock', '30', '--json');
         await Promise.race([again, waitUntil(() => exists(join(a.lane, 'ready')), 'its lane')]);
         await writeFile(join(a.lane, 'go'), '');
         const next = await again;
@@ -412,9 +393,6 @@ describe('fireforge gate from two worktrees of one repository', () => {
 
 const DEEP = 'refs/fireforge/deep';
 
-const deepAt = async (root: string): Promise<string> =>
-  (await git(root, ['rev-parse', '--verify', '--quiet', DEEP]).catch(() => '')).trim();
-
 const holding = { command: ['node', 'tools/hold.mjs', '{artifacts}/ready', '{artifacts}/go'] };
 
 /**
@@ -429,12 +407,6 @@ async function deepAndLanding(landingHolds: boolean): Promise<{
   a: { root: string; soak: string };
   b: { root: string; commit: string; lane: string };
 }> {
-  await seedPristine(host(), {
-    ...TEST_ENGINE_FILES,
-    '.mach-state/script-mochitest.json': JSON.stringify({
-      byArg: { [A]: harnessScript([A]), [B]: harnessScript([B]) },
-    }),
-  });
   const soak = { id: 'soak', files: [A], deep: true, validate: holding };
   // Lane b is owed by a tool change alone, so the deep run of the verified commit leaves it out.
   const b = {
@@ -443,12 +415,8 @@ async function deepAndLanding(landingHolds: boolean): Promise<{
     paths: ['tools/**'],
     ...(landingHolds ? { validate: holding } : {}),
   };
-  const project = await makeSourceProject(dir(), {
+  const project = await sourceProject({ lanes: [soak, b], documents: ['docs/**'] }, 0, {
     files: { 'tools/hold.mjs': HOLD },
-    config: {
-      test: { mochitestPorts: 'auto' },
-      gate: { lanes: [soak, b], documents: ['docs/**'] },
-    },
   });
   const verified = (await git(project.root, ['rev-parse', 'HEAD'])).trim();
   await git(project.root, ['update-ref', REF, verified]);
@@ -463,7 +431,7 @@ async function deepAndLanding(landingHolds: boolean): Promise<{
   const commitB = await commitAll(rootB, 'a change');
   // Two gates that build at once each take a workspace of the pool.
   for (const name of landingHolds ? ['one', 'two'] : []) {
-    expect((await cli(rootB, 'workspace', 'add', name)).exitCode).toBe(ExitCode.SUCCESS);
+    expect((await cli({ root: rootB }, 'workspace', 'add', name)).exitCode).toBe(ExitCode.SUCCESS);
   }
   return {
     verified,
@@ -482,18 +450,18 @@ async function deepAndLanding(landingHolds: boolean): Promise<{
 describe('fireforge gate from two worktrees, for the deep ref', () => {
   it('lets a landing gate verify beside a deep run of the verified commit, which then moves the deep ref alone', async () => {
     const { verified, a, b } = await deepAndLanding(false);
-    const deep = cli(a.root, 'gate', '--deep', '--json');
+    const deep = cli(a, 'gate', '--deep', '--json');
     await waitUntil(() => exists(join(a.soak, 'ready')), 'the deep run to reach its deep lane');
     try {
       // The deep run holds the deep turn alone: a landing gate told not to wait goes ahead.
-      const landing = await cli(b.root, 'gate', '--wait-lock', '0', '--json');
+      const landing = await cli(b, 'gate', '--wait-lock', '0', '--json');
       expect(landing.stderr).not.toContain('is running from');
       expect(landing.exitCode).toBe(ExitCode.SUCCESS);
       expect(json(landing)).toMatchObject({ outcome: 'verified', commit: b.commit });
       // The deep run keeps its commit in the history of the ref it moved: the move did not reach it.
       expect(json(landing)['runningElsewhere'] ?? []).toEqual([]);
       expect(landing.stdout).not.toContain('other gate(s) of this repository');
-      expect(await refAt(b.root)).toBe(b.commit);
+      expect(await refAt(b)).toBe(b.commit);
     } finally {
       await writeFile(join(a.soak, 'go'), '');
     }
@@ -505,16 +473,16 @@ describe('fireforge gate from two worktrees, for the deep ref', () => {
       commit: verified,
       deep: { ran: true, commit: verified },
     });
-    expect(await deepAt(a.root)).toBe(verified);
-    expect(await refAt(a.root)).toBe(b.commit);
+    expect(await refAt(a, DEEP)).toBe(verified);
+    expect(await refAt(a)).toBe(b.commit);
   }, 240_000);
 
   it('runs a deep run of the verified commit beside a landing gate, and keeps a deep run that can move the verified ref apart', async () => {
     const { verified, a, b } = await deepAndLanding(true);
-    const landing = cli(b.root, 'gate', '--json');
+    const landing = cli(b, 'gate', '--json');
     await waitUntil(() => exists(join(b.lane, 'ready')), 'the landing gate to reach lane b');
     // The landing gate holds the verified turn: a deep run that moves the deep ref alone does not wait for it.
-    const deep = cli(a.root, 'gate', '--deep', '--wait-lock', '0', '--json');
+    const deep = cli(a, 'gate', '--deep', '--wait-lock', '0', '--json');
     let early: CliResult | undefined;
     void deep.then((result) => (early = result));
     try {
@@ -530,7 +498,7 @@ describe('fireforge gate from two worktrees, for the deep ref', () => {
       await git(a.root, ['worktree', 'add', '--quiet', rootC, '-b', 'c', verified]);
       await writeTree(rootC, { 'tools/other.mjs': 'export {};\n' });
       await commitAll(rootC, 'another tool');
-      const apart = await cli(rootC, 'gate', '--deep', '--wait-lock', '0');
+      const apart = await cli({ root: rootC }, 'gate', '--deep', '--wait-lock', '0');
       expect(apart.exitCode).toBe(ExitCode.LOCK_TIMEOUT);
       expect(apart.stderr).toContain(`A gate that can move ${REF} is running from ${b.root}`);
     } finally {
@@ -544,9 +512,9 @@ describe('fireforge gate from two worktrees, for the deep ref', () => {
       commit: verified,
       deep: { ran: true, commit: verified },
     });
-    expect(await deepAt(a.root)).toBe(verified);
+    expect(await refAt(a, DEEP)).toBe(verified);
     expect((await landing).exitCode).toBe(ExitCode.SUCCESS);
-    expect(await refAt(b.root)).toBe(b.commit);
+    expect(await refAt(b)).toBe(b.commit);
   }, 240_000);
 });
 
@@ -565,7 +533,7 @@ describe('fireforge gate --deep and the deep ref moved while it runs', () => {
     await writeTree(a.root, { 'tools/two.mjs': 'export {};\n' });
     const top = await commitAll(a.root, 'two tools');
     const soak = join(a.root, '.fireforge', 'gate', top, 'lane-soak');
-    const run = cli(a.root, 'gate', '--deep', '--json');
+    const run = cli(a, 'gate', '--deep', '--json');
     await waitUntil(() => exists(join(soak, 'ready')), 'the deep run to reach its deep lane');
     return { verified, a: { root: a.root, middle, top, soak }, b, run };
   }
@@ -581,8 +549,8 @@ describe('fireforge gate --deep and the deep ref moved while it runs', () => {
       commit: a.top,
       deep: { ran: true, commit: a.top },
     });
-    expect(await refAt(a.root)).toBe(a.top);
-    expect(await deepAt(a.root)).toBe(a.top);
+    expect(await refAt(a)).toBe(a.top);
+    expect(await refAt(a, DEEP)).toBe(a.top);
   }, 180_000);
 
   it('starts no further entry once the deep ref moves to a commit it does not descend from', async () => {
@@ -594,8 +562,8 @@ describe('fireforge gate --deep and the deep ref moved while it runs', () => {
     expect(json(ended)).toMatchObject({ code: 'gate-ref-moved' });
     expect(ended.stderr).toContain(`${DEEP} moved to ${b.commit.slice(0, 12)} while this gate ran`);
     // Neither ref moves: the deep one stays where it was put, and the verified one is not moved without it.
-    expect(await deepAt(a.root)).toBe(b.commit);
-    expect(await refAt(a.root)).toBe(verified);
+    expect(await refAt(a, DEEP)).toBe(b.commit);
+    expect(await refAt(a)).toBe(verified);
     const result = await recorded(a.root, a.top);
     expect(result.entries.map((entry) => [entry.id, entry.status])).toEqual([
       ['check', 'pass'],

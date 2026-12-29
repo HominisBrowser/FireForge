@@ -20,7 +20,6 @@ import {
   bringStanding,
   openPassRecorder,
   passStore,
-  readStoredPasses,
   readStoredReds,
   redsSince,
   redStore,
@@ -150,6 +149,23 @@ describe('openPassRecorder', () => {
     const stood = await bringStanding(project, next, standing, dir());
     expect(stood.get('lane:a')).toMatchObject({ status: 'pass', flaky: [A] });
     expect(stood.get('lane:b')).not.toHaveProperty('flaky');
+  });
+
+  it('leaves what the comparison of the pass said of its scenes out of the gate that stands on it', async () => {
+    const { project, head } = await fixture();
+    const unsteady = 'scenes-unsteady=1 (menu: changed once, then as in the baseline)';
+    const pass = {
+      ...alike,
+      commit: head.commit,
+      tree: head.tree,
+      pin: '',
+      declaration: 'd',
+      at: new Date().toISOString(),
+      detail: `1 test file(s), scenes-changed=2, ${unsteady}`,
+    };
+    const standing = new Map([['lane:a', { id: 'lane:a', pass, why: 'unchanged', output: false }]]);
+    const stood = await bringStanding(project, head, standing, dir());
+    expect(stood.get('lane:a')?.detail).toBe('1 test file(s)');
   });
 
   it('keeps both of two passes written at once', async () => {
@@ -400,7 +416,7 @@ describe('a red among the passes', () => {
     const f = await history();
     const second = await f.commit({ 'docs/one.txt': '1\n' });
     await f.record(second, red('lane:a', 1), pass('lane:b', 1));
-    const [like] = (await readStoredPasses(f.root))['lane:b'] ?? [];
+    const [like] = (await passStore.read(f.root)).entries['lane:b'] ?? [];
     if (like === undefined) throw new Error('the pass to copy was not recorded');
     await passStore.merge(f.root, {
       'lane:a': [

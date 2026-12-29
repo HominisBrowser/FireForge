@@ -123,7 +123,7 @@ export async function sourceChanges(
     groups,
     changes: await changesOf(tree, groupOf),
     diff: async (change) => {
-      sections ??= writeDeltaTrees(tree, tree.entries).then(diffSections);
+      sections ??= writeDeltaTrees(tree).then(diffSections);
       return (await sections).get(change.path)?.toString('utf8') ?? '';
     },
   });

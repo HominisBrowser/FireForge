@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { commitAll, git as testGit, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
@@ -32,13 +32,16 @@ import {
 import { git } from './run.js';
 
 const dir = useTempDir();
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe('repositories', () => {
-  it('creates bare and sha256 repositories with the requested branch', async () => {
+  it('creates bare and sha256 repositories', async () => {
     const bare = join(dir(), 'bare');
-    await initRepository(bare, { bare: true, branch: 'trunk' });
+    await initRepository(bare, { bare: true });
     expect(await isRepository(bare)).toBe(true);
-    expect((await testGit(bare, ['symbolic-ref', '--short', 'HEAD'])).trim()).toBe('trunk');
+    expect((await testGit(bare, ['symbolic-ref', '--short', 'HEAD'])).trim()).toBe('main');
     const modern = join(dir(), 'modern');
     await initRepository(modern, { objectFormat: 'sha256' });
     expect(await objectFormat(modern)).toBe('sha256');
@@ -108,7 +111,6 @@ describe('repositories', () => {
     expect(await git(['config', '--get', 'diff.noprefix'], { cwd: linked })).toBe('false\n');
     await setConfig(repo, 'user.name', 'The Repository');
     expect(await userName(linked)).toBe('The Repository');
-    vi.unstubAllEnvs();
   });
 
   it('lists worktrees with their branch and head', async () => {
@@ -122,6 +124,14 @@ describe('repositories', () => {
       { path: linked, head, bare: false, locked: false, prunable: false },
     ]);
     expect(await gitDir(linked, { common: true })).toBe(join(repo, '.git'));
+    await testGit(linked, ['checkout', '-q', '--orphan', 'unborn']);
+    expect((await listWorktrees(repo))[1]).toEqual({
+      path: linked,
+      branch: 'refs/heads/unborn',
+      bare: false,
+      locked: false,
+      prunable: false,
+    });
   });
 
   it("names the default branch: the remote's head when a local branch has that name, else main, else master", async () => {
@@ -211,6 +221,28 @@ describe('repositories', () => {
     await deleteBranch(repo, 'also-merged', tip, { verify: { branch: 'main', commit: first } });
     expect(await resolveRevision(repo, 'refs/heads/also-merged')).toBeUndefined();
     expect(await resolveRevision(repo, 'refs/heads/merged')).toBe(tip);
+  });
+
+  it('deletes a branch without settings beside one whose name goes on after a dot', async () => {
+    const repo = dir();
+    const head = await initRepo(repo);
+    await testGit(repo, ['branch', 'release/1.0']);
+    await testGit(repo, ['config', 'branch.release/1.0.1.remote', 'origin']);
+    await deleteBranch(repo, 'release/1.0', head);
+    expect(await resolveRevision(repo, 'refs/heads/release/1.0')).toBeUndefined();
+    expect(await getConfig(repo, 'branch.release/1.0.1.remote')).toBe('origin');
+  });
+
+  it('waits for a lock another git process holds before it deletes a branch', async () => {
+    const repo = dir();
+    const head = await initRepo(repo);
+    await testGit(repo, ['branch', 'merged']);
+    const lock = join(repo, '.git', 'refs', 'heads', 'merged.lock');
+    await writeFile(lock, '');
+    // Git itself gives up after a tenth of a second.
+    setTimeout(() => void rm(lock), 300);
+    await deleteBranch(repo, 'merged', head);
+    expect(await resolveRevision(repo, 'refs/heads/merged')).toBeUndefined();
   });
 
   it('reads the operation a worktree has under way, and the branch it works on', async () => {

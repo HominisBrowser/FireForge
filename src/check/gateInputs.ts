@@ -11,14 +11,10 @@ import { resolve } from 'node:path';
 
 import { readBytesIfExists } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
+import { stringifyJson } from '../kernel/json.js';
 import type { Project } from '../project/project.js';
-import { declarationHash } from './record.js';
 
-/**
- * A hash of what the gate declares and of the files its entries read by name.
- *
- * @param project - The project
- */
+/** A hash of what the gate declares and of the files its entries read by name. */
 export async function inputsHash(project: Project): Promise<string> {
   const gate = project.config.gate;
   const named = new Set([
@@ -29,8 +25,8 @@ export async function inputsHash(project: Project): Promise<string> {
   ]);
   const files: Record<string, string | null> = {};
   for (const path of [...named].sort()) {
-    const bytes = await readBytesIfExists(resolve(project.root, path)).catch(() => undefined);
+    const bytes = await readBytesIfExists(resolve(project.root, path));
     files[path] = bytes === undefined ? null : hash(bytes);
   }
-  return declarationHash({ gate: gate ?? null, files });
+  return hash(stringifyJson({ gate: gate ?? null, files }, { sortKeys: true })).slice(0, 16);
 }

@@ -2,7 +2,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  categoryOf,
   formatManifest,
   type Manifest,
   manifestProblems,
@@ -25,14 +24,6 @@ describe('derived names', () => {
     [{ order: 1234, name: 'infra-ci-hooks' }, '1234-infra-ci-hooks.patch'],
   ])('%j is stored in %s', (input, filename) => {
     expect(patchFilename(input)).toBe(filename);
-  });
-
-  it.each([
-    ['ui-sidebar', 'ui'],
-    ['branding', 'branding'],
-    ['infra-ci-hooks', 'infra'],
-  ])('%s is in category %s', (name, category) => {
-    expect(categoryOf(name)).toBe(category);
   });
 });
 

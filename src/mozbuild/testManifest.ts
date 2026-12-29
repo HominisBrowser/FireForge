@@ -20,10 +20,12 @@ export interface ManifestKey {
   /** First and last line of the assignment (an array or `.ini` value may span several). */
   line: number;
   endLine: number;
-  /** The value text, comments removed, lines joined by a space. */
-  raw: string;
+  /** The lines of an `.ini` value that hold something, without comments; empty for TOML. */
+  lines: string[];
   /** The strings of a TOML value, or the whitespace-separated words of an `.ini` value, with their lines. */
   items: { value: string; line: number }[];
+  /** Whether the value holds something `items` leaves out: an element that is no plain string, or a list that never closes. */
+  unread: boolean;
 }
 
 /** One section, or the keys before the first header. */
@@ -34,8 +36,6 @@ export interface ManifestSection {
   kind: 'preamble' | 'default' | 'test' | 'include';
   /** Header line, or -1 for the preamble. */
   line: number;
-  /** First line of the section's block: its header and the comments directly above it. */
-  start: number;
   /** One past the last line of the block, which is where the next block starts. */
   end: number;
   keys: ManifestKey[];
@@ -59,7 +59,6 @@ function sectionKind(name: string): ManifestSection['kind'] {
 
 function words(text: string, line: number): { value: string; line: number }[] {
   return text
-    .replace(/\s[#;].*$/, '')
     .split(/\s+/)
     .filter((word) => word !== '')
     .map((value) => ({ value, line }));
@@ -77,22 +76,18 @@ function parseKey(
   const value = match[2] ?? '';
   if (format === 'toml' && value.startsWith('[')) {
     const scan = scanStringList(lines, index, text.length - value.length + 1);
-    if (scan === undefined) return { name, line: index, endLine: index, raw: value, items: [] };
-    const raw = lines
-      .slice(index, scan.endLine + 1)
-      .map((line) => line.text.trim())
-      .join(' ');
     return {
       name,
       line: index,
-      endLine: scan.endLine,
-      raw: raw.slice(raw.indexOf('[')),
-      items: scan.items.map((item) => ({ value: item.value, line: item.line })),
+      endLine: scan?.endLine ?? index,
+      lines: [],
+      items: scan?.items ?? [],
+      unread: scan?.unrecognised ?? true,
     };
   }
   // A string in triple quotes, which may span lines, is not understood: its first two are no empty string.
   if (format === 'toml' && /^(?:"""|''')/.test(value)) {
-    return { name, line: index, endLine: index, raw: value, items: [] };
+    return { name, line: index, endLine: index, lines: [], items: [], unread: true };
   }
   if (format === 'toml') {
     const quoted = /^(["'])(.*?)\1/.exec(value);
@@ -101,25 +96,26 @@ function parseKey(
       name,
       line: index,
       endLine: index,
-      raw: bare,
+      lines: [],
       items: quoted === null ? words(bare, index) : [{ value: quoted[2] ?? '', line: index }],
+      unread: false,
     };
   }
   let end = index;
   const parts = [value];
-  while (
-    /^\s+\S/.test(lines[end + 1]?.text ?? '') &&
-    !(lines[end + 1]?.text ?? '').trimStart().startsWith('#')
-  ) {
+  // Comment lines do not end a value.
+  while (/^(?:\s+\S|#)/.test(lines[end + 1]?.text ?? '')) {
     end++;
-    parts.push((lines[end]?.text ?? '').trim());
+    parts.push(lines[end]?.text ?? '');
   }
+  const read = parts.map((part) => part.replace(/(?:^|\s)[#;].*$/, '').trim());
   return {
     name,
     line: index,
     endLine: end,
-    raw: parts.join(' ').replace(/\s[#;].*$/, ''),
-    items: parts.flatMap((part, offset) => words(part, index + offset)),
+    lines: read.filter((part) => part !== ''),
+    items: read.flatMap((part, offset) => words(part, index + offset)),
+    unread: false,
   };
 }
 
@@ -133,7 +129,7 @@ export function parseTestManifest(path: string, text: string): TestManifest {
   const format = path.endsWith('.ini') ? 'ini' : 'toml';
   const lines = splitSource(text);
   const sections: ManifestSection[] = [
-    { name: undefined, kind: 'preamble', line: -1, start: 0, end: lines.length, keys: [] },
+    { name: undefined, kind: 'preamble', line: -1, end: lines.length, keys: [] },
   ];
   for (let index = 0; index < lines.length; index++) {
     const header = HEADER.exec(lines[index]?.text ?? '');
@@ -142,15 +138,8 @@ export function parseTestManifest(path: string, text: string): TestManifest {
       const name = unquote(header[1] ?? '');
       let start = index;
       while (start > 0 && (lines[start - 1]?.text ?? '').trimStart().startsWith('#')) start--;
-      if (current !== undefined) current.end = Math.max(start, current.start);
-      sections.push({
-        name,
-        kind: sectionKind(name),
-        line: index,
-        start,
-        end: lines.length,
-        keys: [],
-      });
+      if (current !== undefined) current.end = start;
+      sections.push({ name, kind: sectionKind(name), line: index, end: lines.length, keys: [] });
       continue;
     }
     const key = parseKey(lines, index, format);
@@ -181,8 +170,6 @@ export const FILE_KEYS = ['support-files', 'head', 'tail'] as const;
 /**
  * The paths one string of such a key names, split at white space: one string
  * may name several files, as `head = "head.js ../shared/head.js"` does.
- *
- * @param value - The string
  */
 export const pathsIn = (value: string): string[] =>
   value.split(/\s+/).filter((path) => path !== '');
@@ -193,8 +180,6 @@ export interface SupportEntry {
   /** The path as written. */
   entry: string;
   line: number;
-  /** The trimmed text of that line. */
-  text: string;
   /** The test it serves; undefined when it serves every test (`[DEFAULT]` or before any section). */
   test: string | undefined;
 }
@@ -204,13 +189,8 @@ export interface SupportEntry {
  *
  * @param manifestPath - Engine-relative path of the manifest
  * @param text - Manifest text
- * @param keys - Which keys to read
  */
-export function supportEntries(
-  manifestPath: string,
-  text: string,
-  keys: readonly (typeof FILE_KEYS)[number][] = FILE_KEYS
-): SupportEntry[] {
+export function supportEntries(manifestPath: string, text: string): SupportEntry[] {
   const dir = posix.dirname(manifestPath);
   const manifest = parseTestManifest(manifestPath, text);
   return manifest.sections.flatMap((section) => {
@@ -219,13 +199,12 @@ export function supportEntries(
     return section.kind === 'include'
       ? []
       : section.keys.flatMap((key) =>
-          keys.some((wanted) => wanted === key.name)
+          FILE_KEYS.some((wanted) => wanted === key.name)
             ? key.items.flatMap(({ value, line }) =>
                 pathsIn(value).map((entry) => ({
                   key: key.name as SupportEntry['key'],
                   entry,
                   line,
-                  text: (manifest.lines[line]?.text ?? '').trim(),
                   test,
                 }))
               )
@@ -234,14 +213,11 @@ export function supportEntries(
   });
 }
 
-/** What a `support-files`, `head` or `tail` value may hold and still name no path: nothing, or an empty list. */
-export const NO_PATHS = /^(?:\[\s*\])?\s*(?:#.*)?$/;
-
 /**
  * The paths a manifest installs for its tests, as written, whichever table
  * names them, and whether a `support-files`, `head` or `tail` value was
- * left unread: one that holds something but yields no path (an unterminated
- * list, say), so the manifest may install files this does not list.
+ * left partly or wholly unread (an unterminated list, say), so the manifest
+ * may install files this does not list.
  *
  * @param manifestPath - Engine-relative path of the manifest
  * @param text - Manifest text
@@ -253,12 +229,7 @@ export function installedPaths(
   const unread = parseTestManifest(manifestPath, text).sections.some(
     (section) =>
       section.kind !== 'include' &&
-      section.keys.some(
-        (key) =>
-          FILE_KEYS.some((wanted) => wanted === key.name) &&
-          key.items.length === 0 &&
-          !NO_PATHS.test(key.raw.trim())
-      )
+      section.keys.some((key) => key.unread && FILE_KEYS.some((wanted) => wanted === key.name))
   );
   return { paths: supportEntries(manifestPath, text).map(({ entry }) => entry), unread };
 }
@@ -299,13 +270,7 @@ export function testManifestReferences(manifestPath: string, text: string): Mani
   const add = (kind: string, token: string, line: number, directories: boolean): void => {
     const matcher = resolveManifestPath(manifestPath, token, { directories });
     if (matcher === undefined) return;
-    references.push({
-      kind,
-      token,
-      line,
-      text: (manifest.lines[line]?.text ?? '').trim(),
-      matcher,
-    });
+    references.push({ kind, token, line, matcher });
   };
   for (const section of manifest.sections) {
     if (section.kind === 'test') add('test', section.name ?? '', section.line, false);

@@ -12,9 +12,6 @@ import type { Project } from '../project/project.js';
 import { type heldFiles, type Mapping, repositoryPath, type Root } from './proofMapping.js';
 import type { Load, Script } from './testLoads.js';
 
-export type { Mapping, Root } from './proofMapping.js';
-export { componentsDir, filesAt, landing } from './proofMapping.js';
-
 /** An input of a control that changed. */
 export interface InputChange {
   /** The repository path. */

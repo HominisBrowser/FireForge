@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -63,6 +64,30 @@ describe('materializedFromCommit', () => {
     expect(await differs(first)).toBe(
       `${['browser/extra.js', MANIFEST, 'browser/new.js'].join(', ')} are not what the commit holds`
     );
+  });
+
+  it('excuses only the bytes of a file git attributes could change', async () => {
+    const { value, materializeHere, differs } = await setup();
+    await value.write({ 'src/.gitattributes': '* text=auto\n', 'src/browser/kept.js': 'a\r\nb\n' });
+    const first = await value.commit('first');
+    await value.remove('src/browser/new.js');
+    await value.write({ 'src/browser/extra.js': 'export {};\n' });
+    await materializeHere();
+    expect(await differs(first)).toBe(
+      'browser/extra.js, browser/new.js are not what the commit holds'
+    );
+  });
+
+  it('compares with a project repository of another object format', async () => {
+    const { value, materializeHere, differs } = await setup();
+    await rm(join(value.root, '.git'), { recursive: true });
+    await git(value.root, ['init', '--quiet', '--object-format=sha256']);
+    const first = await value.commit('first');
+    await materializeHere();
+    expect(await differs(first)).toBeUndefined();
+    await value.write({ 'src/browser/new.js': 'other\n' });
+    const second = await value.commit('second');
+    expect(await differs(second)).toBe('browser/new.js is not what the commit holds');
   });
 
   it('names a deletion no record of the commit backs, and an engine nothing was written to', async () => {

@@ -21,8 +21,8 @@ import {
   move,
   pathInfo,
   remove,
+  removeAbandoned,
   removeIfEmpty,
-  TEMP_PATH_PATTERN,
   tempPathFor,
 } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
@@ -38,9 +38,6 @@ const KEPT_SETS = 6;
 
 /** Files copied at once. */
 const IN_FLIGHT = 8;
-
-/** A staging directory this old belongs to a store that died. */
-const ABANDONED_MS = 24 * 60 * 60 * 1000;
 
 const SET_FILE = 'set.json';
 
@@ -122,28 +119,19 @@ async function discard(dir: string): Promise<void> {
  * cannot be read stays: another version of FireForge may have written it for
  * a worktree that uses that version.
  */
-async function prune(host: Store, repository: string, lane: string): Promise<string[]> {
+async function prune(host: Store, repository: string, lane: string): Promise<void> {
   const root = repositoryDir(host, repository);
-  const dropped: string[] = [];
   const sets = await completeSets(host, repository, lane, (dir) => {
     info(`scenes: the record of ${dir} cannot be read, so the set stays where it is`);
   });
-  for (const old of sets.slice(KEPT_SETS)) {
-    await discard(old.dir);
-    dropped.push(old.commit);
-  }
+  for (const old of sets.slice(KEPT_SETS)) await discard(old.dir);
   for (const commit of await listDir(root)) {
     if (commit.kind !== 'directory') continue;
     const dir = join(root, commit.name);
-    for (const entry of await listDir(dir)) {
-      if (!TEMP_PATH_PATTERN.test(entry.name)) continue;
-      const age = Date.now() - ((await pathInfo(join(dir, entry.name)))?.mtimeMs ?? Date.now());
-      if (age > ABANDONED_MS) await remove(join(dir, entry.name));
-    }
+    await removeAbandoned(dir);
     // Only when it is empty: another lane may be storing into it.
     await removeIfEmpty(dir);
   }
-  return dropped;
 }
 
 /** What {@link storeScenes} keeps. */
@@ -164,15 +152,9 @@ export interface SceneSet {
  * {@link KEPT_SETS} kept. Each file is a copy-on-write clone where the file system makes
  * them, a copy elsewhere.
  *
- * @param host - The host's locations
- * @param set - See {@link SceneSet}
- * @returns The stored set, and the commits whose sets were dropped
  * @throws `scenes-store-failed` when the directory is missing or a file cannot be copied
  */
-export async function storeScenes(
-  host: Store,
-  set: SceneSet
-): Promise<StoredSet & { dropped: string[] }> {
+export async function storeScenes(host: Store, set: SceneSet): Promise<StoredSet> {
   const { repository, commit, lane, from } = set;
   const target = join(repositoryDir(host, repository), commit, lane);
   const staging = tempPathFor(target);
@@ -183,7 +165,7 @@ export async function storeScenes(
     const names = await sceneNames(from);
     await ensureDir(staging);
     await mapLimit(names, IN_FLIGHT, (name) =>
-      copyFile(sceneFile(from, name), sceneFile(staging, name), { durable: false })
+      copyFile(sceneFile(from, name), sceneFile(staging, name))
     );
     const storedAt = new Date().toISOString();
     await writeJson(join(staging, SET_FILE), {
@@ -196,8 +178,10 @@ export async function storeScenes(
     });
     await discard(target);
     await move(staging, target);
-    const dropped = await prune(host, repository, lane).catch(() => []);
-    return { commit, lane, dir: target, storedAt, scenes: names.length, dropped };
+    await prune(host, repository, lane).catch((error: unknown) => {
+      info(`scenes: old sets of ${lane} may have stayed: ${toError(error).message}`);
+    });
+    return { commit, lane, dir: target, storedAt, scenes: names.length };
   } catch (error: unknown) {
     await remove(staging).catch(() => undefined);
     if (error instanceof FireForgeError && error.code === 'scenes-store-failed') throw error;
@@ -219,9 +203,9 @@ export interface ExportedScenes {
 
 /**
  * Copies named scenes (or all scenes when `scenes` is empty) from a commit's
- * stored set into `to`.
+ * stored set into `to`. The commit is `latest`, or a hash or the start of one.
  *
- * @throws `scenes-export-missing` when no stored set exists for the commit/lane or a named scene is absent
+ * @throws `scenes-export-missing` when not exactly one stored set of the lane has the commit, or a named scene is absent
  */
 export async function exportStoredScenes(
   host: Store,
@@ -235,15 +219,15 @@ export async function exportStoredScenes(
 ): Promise<ExportedScenes> {
   const { repository, commit, lane, scenes, to } = request;
   const sets = await storedSets(host, repository, lane);
-  const found =
-    commit === 'latest'
-      ? sets[0]
-      : sets.find((set) => set.commit === commit || set.commit.startsWith(commit));
-  if (found === undefined) {
+  const matches = commit === '' ? [] : sets.filter((set) => set.commit.startsWith(commit));
+  const found = commit === 'latest' ? sets[0] : matches[0];
+  if (found === undefined || matches.length > 1) {
     const known = sets.map((set) => set.commit.slice(0, 12)).join(', ');
     throw new FireForgeError(
       'scenes-export-missing',
-      `No stored scene set for lane "${lane}" at ${commit}.`,
+      matches.length > 1
+        ? `Several stored scene sets for lane "${lane}" begin with ${commit}.`
+        : `No stored scene set for lane "${lane}" at ${commit}.`,
       {
         hint:
           known === ''
@@ -255,7 +239,9 @@ export async function exportStoredScenes(
   const available = await sceneNames(found.dir);
   const availableSet = new Set(available);
   const wanted =
-    scenes.length === 0 ? available : scenes.map((name) => name.replace(/\.png$/i, ''));
+    scenes.length === 0
+      ? available
+      : [...new Set(scenes.map((name) => name.replace(/\.png$/i, '')))];
   const missing = wanted.filter((name) => !availableSet.has(name));
   if (missing.length > 0) {
     throw new FireForgeError(
@@ -266,7 +252,7 @@ export async function exportStoredScenes(
   }
   await ensureDir(to);
   await mapLimit(wanted, IN_FLIGHT, (name) =>
-    copyFile(sceneFile(found.dir, name), sceneFile(to, name), { durable: false })
+    copyFile(sceneFile(found.dir, name), sceneFile(to, name))
   );
   return { commit: found.commit, lane, to, exported: wanted };
 }

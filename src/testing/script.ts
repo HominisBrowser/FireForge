@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -51,16 +52,25 @@ export function startScript(
   });
   let stdout = '';
   let stderr = '';
+  // Its output is complete: an exit code alone may come before the last of it.
+  let ended = false;
   const watchers = new Set<() => void>();
+  const end = (): void => {
+    ended = true;
+    for (const watcher of watchers) watcher();
+  };
   child.stdout.on('data', (chunk: Buffer) => {
     stdout += chunk.toString('utf8');
     for (const watcher of watchers) watcher();
   });
   child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
   const result = new Promise<ProcessResult>((settle, reject) => {
-    child.on('error', reject);
+    child.on('error', (error) => {
+      end();
+      reject(error);
+    });
     child.on('close', (code, signal) => {
-      for (const watcher of watchers) watcher();
+      end();
       settle({ exitCode: code ?? (signal === null ? 1 : 128), stdout, stderr });
     });
   });
@@ -72,7 +82,7 @@ export function startScript(
       new Promise<string>((seen, missed) => {
         const check = (): void => {
           if (stdout.includes(text)) seen(stdout);
-          else if (child.exitCode !== null || child.signalCode !== null) {
+          else if (ended) {
             missed(new Error(`exited without printing "${text}":\n${stdout}\n${stderr}`));
           } else return;
           watchers.delete(check);
@@ -81,6 +91,13 @@ export function startScript(
         check();
       }),
   };
+}
+
+/** A pid that existed a moment ago and is certainly gone now. */
+export async function deadPid(): Promise<number> {
+  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await once(child, 'exit');
+  return child.pid ?? 0;
 }
 
 /**

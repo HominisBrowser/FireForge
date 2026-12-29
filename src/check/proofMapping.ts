@@ -83,6 +83,12 @@ export function landing(
   return undefined;
 }
 
+/** The key that says where a component entry deploys, by the section of `furnace.json` it is in. */
+export const DEPLOYS_TO: Readonly<Record<string, string>> = {
+  custom: 'targetPath',
+  overrides: 'basePath',
+};
+
 /** The mapping a `furnace.json` text gives, read loosely: what it names is all that is asked of it. */
 export function mappingOf(project: Project, text: string | undefined): Mapping | undefined {
   const source =
@@ -97,10 +103,7 @@ export function mappingOf(project: Project, text: string | undefined): Mapping |
   if (!isRecord(document)) return undefined;
   const components = componentsDir(project);
   const roots = [...source];
-  for (const [kind, key] of [
-    ['custom', 'targetPath'],
-    ['overrides', 'basePath'],
-  ] as const) {
+  for (const [kind, key] of Object.entries(DEPLOYS_TO)) {
     const entries = document[kind];
     if (entries === undefined) continue;
     if (!isRecord(entries)) return undefined;

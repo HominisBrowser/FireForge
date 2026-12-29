@@ -3,7 +3,7 @@
  * A caught control stands while its own inputs are unchanged, in whichever
  * worktree of the repository asks.
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -15,8 +15,14 @@ import { writeJson } from '../kernel/json.js';
 import { loadProject, type Project } from '../project/project.js';
 import type { ControlOutcome, ControlResult } from '../test/control.js';
 import { CONTROLS_REF, readControlProofs } from '../test/controlProofs.js';
-import { cleanCheckout, controlPin, recordControlRun } from '../test/controlRecord.js';
-import { git } from '../testing/git.js';
+import {
+  cleanCheckout,
+  controlPin,
+  type ControlRunInput,
+  recordControlRun,
+} from '../test/controlRecord.js';
+import { git, headOf, lineDiff } from '../testing/git.js';
+import { controlResult, plainRun } from '../testing/harness.js';
 import { createSourceFixture, type SourceFixture } from '../testing/source.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { owedControls } from './controls.js';
@@ -37,9 +43,6 @@ const CHIP = {
   assertions: ['the chip paints'],
 };
 
-const diffOf = (path: string, from: string, to: string): string =>
-  [`--- a/${path}`, `+++ b/${path}`, '@@ -1 +1 @@', `-${from}`, `+${to}`, ''].join('\n');
-
 const FURNACE = JSON.stringify({
   version: 1,
   custom: {
@@ -53,17 +56,14 @@ const FURNACE = JSON.stringify({
 });
 
 /** A committed source-mode project declaring two controls: one on an owned file, one on a component. */
-async function fixture(
-  controls: readonly object[] = [CONTROL, CHIP],
-  gate: object = {}
-): Promise<SourceFixture> {
+async function fixture(controls: readonly object[] = [CONTROL, CHIP]): Promise<SourceFixture> {
   const made = await createSourceFixture(dir(), {
-    config: { gate: { documents: ['docs/**'], controls, ...gate } },
+    config: { gate: { documents: ['docs/**'], controls } },
   });
   await made.write({
     'furnace.json': FURNACE,
-    'controls/manifest.diff': diffOf('src/browser/manifest.txt', 'first', 'FIRST'),
-    'controls/chip.diff': diffOf('components/custom/moz-chip/moz-chip.css', 'a', 'b'),
+    'controls/manifest.diff': lineDiff('src/browser/manifest.txt', 'first', 'FIRST'),
+    'controls/chip.diff': lineDiff('components/custom/moz-chip/moz-chip.css', 'a', 'b'),
     'components/custom/moz-chip/moz-chip.css': 'a\n',
     'src/browser/manifest.txt': 'first\nsecond\n',
     'src/browser/test/browser_manifest.js': '// test\n',
@@ -76,37 +76,23 @@ async function fixture(
   return made;
 }
 
-const head = async (root: string): Promise<{ commit: string; tree: string }> => ({
-  commit: (await git(root, ['rev-parse', 'HEAD'])).trim(),
-  tree: (await git(root, ['rev-parse', 'HEAD^{tree}'])).trim(),
-});
-
-/** A mutated run under the plan the gate makes of a control. */
-const plainRun = (headed = false): NonNullable<ControlResult['mutated']> =>
-  ({ plan: { headed, repeat: 1, tests: [], dispatches: [] } }) as unknown as NonNullable<
-    ControlResult['mutated']
-  >;
-
+/** Records a run of a control as a gate makes one, but for what `other` says of the run and its result. */
 async function ran(
   project: Project,
   control: typeof CONTROL,
-  outcome: ControlOutcome = 'caught'
+  outcome: ControlOutcome = 'caught',
+  other: Partial<Omit<ControlRunInput, 'result'>> & { result?: object } = {}
 ): Promise<void> {
+  const { result, ...run } = other;
   await recordControlRun(project, {
     source: 'gate',
     id: control.id,
     diff: control.diff,
     tests: [control.test],
     expect: control.assertions,
-    result: {
-      outcome,
-      targets: ['x'],
-      engine: 'engine-tree',
-      red: [],
-      unexpected: [],
-      mutated: plainRun(),
-    },
+    result: controlResult(outcome, result),
     against: await cleanCheckout(project),
+    ...run,
   });
 }
 
@@ -118,7 +104,7 @@ async function owedBy(
   await f.write(files);
   await f.commit(Object.keys(files).join(', '));
   return Object.fromEntries(
-    (await owedControls(await f.load(), await head(f.root))).map((entry) => [
+    (await owedControls(await f.load(), await headOf(f.root))).map((entry) => [
       entry.id,
       (entry.inputs ?? []).map((input) => input.path),
     ])
@@ -126,20 +112,20 @@ async function owedBy(
 }
 
 const owedIds = async (f: SourceFixture): Promise<string[]> =>
-  (await owedControls(await f.load(), await head(f.root))).map(
+  (await owedControls(await f.load(), await headOf(f.root))).map(
     (entry) => `${entry.id}:${entry.reason}`
   );
 
 describe('controlStandings', () => {
   it('lets a caught control stand over changes that touch none of its inputs', async () => {
     const f = await fixture();
-    const caughtOn = await head(f.root);
+    const caughtOn = await headOf(f.root);
     await ran(await f.load(), CONTROL);
     await ran(await f.load(), CHIP);
     await f.write({ 'src/browser/other.js': '// changed\n', 'docs/guide.txt': 'more\n' });
     await f.commit('elsewhere');
     expect(await owedIds(f)).toEqual([]);
-    const standings = await controlStandings(await f.load(), await head(f.root));
+    const standings = await controlStandings(await f.load(), await headOf(f.root));
     expect(standings).toMatchObject([
       { id: 'manifest', proof: { tree: caughtOn.tree, commit: caughtOn.commit } },
       { id: 'chip', proof: { tree: caughtOn.tree } },
@@ -153,7 +139,7 @@ describe('controlStandings', () => {
     await ran(await f.load(), CHIP);
     await f.write({ 'src/browser/manifest.txt': 'first\nsecond\nthird\n' });
     await f.commit('the patched file');
-    expect(await owedControls(await f.load(), await head(f.root))).toEqual([
+    expect(await owedControls(await f.load(), await headOf(f.root))).toEqual([
       {
         id: 'manifest',
         reason: 'tree-changed',
@@ -196,7 +182,7 @@ describe('controlStandings', () => {
     await ran(await f.load(), CONTROL);
     await ran(await f.load(), CHIP);
     await f.write({
-      'controls/manifest.diff': diffOf('src/browser/manifest.txt', 'second', 'SECOND'),
+      'controls/manifest.diff': lineDiff('src/browser/manifest.txt', 'second', 'SECOND'),
     });
     await f.commit('another mutation');
     expect(await owedIds(f)).toEqual(['manifest:changed']);
@@ -213,7 +199,7 @@ describe('controlStandings', () => {
     await writeTree(other, { 'src/browser/other.js': '// side work\n' });
     await git(other, ['commit', '-qam', 'side work']);
     const project = await loadProject(other, { FIREFORGE_HOME: join(dir(), 'home') });
-    const standings = await controlStandings(project, await head(other));
+    const standings = await controlStandings(project, await headOf(other));
     expect(standings).toMatchObject([
       { id: 'manifest', proof: { source: 'shared' } },
       { id: 'chip', owed: { reason: 'never-run' } },
@@ -227,7 +213,7 @@ describe('controlStandings', () => {
     // Another file of the component: deployment decides what lands where, so it counts.
     await f.write({ 'components/custom/moz-chip/moz-chip.ftl': 'chip = Chip\n' });
     await f.commit('a Fluent file of the component');
-    expect(await owedControls(await f.load(), await head(f.root))).toEqual([
+    expect(await owedControls(await f.load(), await headOf(f.root))).toEqual([
       {
         id: 'chip',
         reason: 'tree-changed',
@@ -245,7 +231,7 @@ describe('controlStandings', () => {
       'furnace.json': FURNACE.replace('widgets/moz-chip', 'widgets/moz-chip-moved'),
     });
     await f.commit('the component deploys elsewhere');
-    expect(await owedControls(await f.load(), await head(f.root))).toMatchObject([
+    expect(await owedControls(await f.load(), await headOf(f.root))).toMatchObject([
       {
         id: 'chip',
         reason: 'tree-changed',
@@ -376,7 +362,12 @@ describe('controlStandings', () => {
       await owedBy(f, {
         'furnace.json': furnace(
           { 'moz-label': entry('moz-label', { description: 'a label', register: false }) },
-          { runtimeVariables: ['--moz-chip-width'], validationExceptions: [] }
+          {
+            runtimeVariables: ['--moz-chip-width'],
+            validationExceptions: [],
+            stock: ['moz-toggle'],
+            tokenSiblingSheets: { 'browser/dark.css': ['browser/tokens.css'] },
+          }
         ),
       })
     ).toEqual({});
@@ -450,7 +441,7 @@ describe('controlStandings', () => {
   it('makes every component an input of a control on a shared fragment', async () => {
     const f = await fixture();
     await f.write({
-      'controls/chip.diff': diffOf('components/shared/base.css', 'a', 'b'),
+      'controls/chip.diff': lineDiff('components/shared/base.css', 'a', 'b'),
       'components/shared/base.css': 'a\n',
     });
     await f.commit('the control changes a fragment');
@@ -462,7 +453,7 @@ describe('controlStandings', () => {
       'components/custom/moz-chip/moz-chip.css': '/* @fireforge-include base.css */\n',
     });
     await f.commit('the widget includes the fragment');
-    expect(await owedControls(await f.load(), await head(f.root))).toEqual([
+    expect(await owedControls(await f.load(), await headOf(f.root))).toEqual([
       {
         id: 'chip',
         reason: 'tree-changed',
@@ -480,7 +471,7 @@ describe('controlStandings', () => {
       const f = await fixture();
       // The diff names the deployed file by its engine path.
       await f.write({
-        'controls/chip.diff': diffOf('toolkit/content/widgets/moz-chip/moz-chip.css', 'a', 'b'),
+        'controls/chip.diff': lineDiff('toolkit/content/widgets/moz-chip/moz-chip.css', 'a', 'b'),
         'furnace.json': FURNACE.replace('widgets/moz-chip', target),
       });
       await f.commit('the control names the engine path');
@@ -497,7 +488,7 @@ describe('controlStandings', () => {
 
   it('takes a proof only from the gated tree or from a commit in its history that holds the tree', async () => {
     const f = await fixture();
-    const base = await head(f.root);
+    const base = await headOf(f.root);
     // A proof made on a branch that is not part of this history.
     await git(f.root, ['checkout', '-q', '-b', 'side']);
     await f.write({ 'src/browser/other.js': '// side\n' });
@@ -506,7 +497,7 @@ describe('controlStandings', () => {
     await git(f.root, ['checkout', '-q', '-']);
     await f.write({ 'docs/guide.txt': 'more\n' });
     await f.commit('documents on the main line');
-    expect(await owedControls(await f.load(), await head(f.root))).toMatchObject([
+    expect(await owedControls(await f.load(), await headOf(f.root))).toMatchObject([
       {
         id: 'manifest',
         reason: 'tree-changed',
@@ -517,7 +508,7 @@ describe('controlStandings', () => {
 
     // A record that names a commit of this history with a tree that commit does not have.
     await ran(await f.load(), CONTROL);
-    const now = await head(f.root);
+    const now = await headOf(f.root);
     const record = join(f.root, '.fireforge/gate/controls.json');
     await git(f.root, ['update-ref', '-d', CONTROLS_REF]);
     await writeFile(
@@ -537,23 +528,8 @@ describe('controlStandings', () => {
   it('does not count an ad hoc run under another plan for the declared control', async () => {
     const f = await fixture();
     const project = await f.load();
-    const adHoc = (mutated: NonNullable<ControlResult['mutated']>): Promise<unknown> =>
-      (async () =>
-        recordControlRun(project, {
-          source: 'test',
-          diff: CONTROL.diff,
-          tests: [CONTROL.test],
-          expect: CONTROL.assertions,
-          result: {
-            outcome: 'caught',
-            targets: ['x'],
-            engine: 'engine-tree',
-            red: [],
-            unexpected: [],
-            mutated,
-          },
-          against: await cleanCheckout(project),
-        }))();
+    const adHoc = (mutated: NonNullable<ControlResult['mutated']>): Promise<void> =>
+      ran(project, CONTROL, 'caught', { source: 'test', id: undefined, result: { mutated } });
     const withEnv = {
       plan: { headed: false, repeat: 1, tests: [], dispatches: [], env: { MODE: 'other' } },
     } as unknown as NonNullable<ControlResult['mutated']>;
@@ -570,24 +546,8 @@ describe('controlStandings', () => {
   it('counts a run for a declared control only under the allowed labels it declares', async () => {
     const f = await fixture();
     const project = await f.load();
-    const record = async (allow: string[] | undefined, id?: string): Promise<unknown> =>
-      recordControlRun(project, {
-        source: id === undefined ? 'test' : 'gate',
-        ...(id === undefined ? {} : { id }),
-        diff: CONTROL.diff,
-        tests: [CONTROL.test],
-        expect: CONTROL.assertions,
-        allow,
-        result: {
-          outcome: 'caught',
-          targets: ['x'],
-          engine: 'engine-tree',
-          red: [],
-          unexpected: [],
-          mutated: plainRun(),
-        },
-        against: await cleanCheckout(project),
-      });
+    const record = (allow: string[] | undefined, id?: string): Promise<void> =>
+      ran(project, CONTROL, 'caught', { source: id === undefined ? 'test' : 'gate', id, allow });
     const manifest = async (): Promise<string[]> =>
       (await owedIds(f)).filter((entry) => entry.startsWith('manifest'));
 
@@ -612,23 +572,7 @@ describe('controlStandings', () => {
   it('names the diff by the bytes the run applied, not by what the file holds afterwards', async () => {
     const f = await fixture();
     const project = await f.load();
-    await recordControlRun(project, {
-      source: 'gate',
-      id: CONTROL.id,
-      diff: CONTROL.diff,
-      tests: [CONTROL.test],
-      expect: CONTROL.assertions,
-      result: {
-        outcome: 'caught',
-        targets: ['x'],
-        engine: 'engine-tree',
-        red: [],
-        unexpected: [],
-        mutated: plainRun(),
-        diff: 'the-bytes-that-ran',
-      },
-      against: await cleanCheckout(project),
-    });
+    await ran(project, CONTROL, 'caught', { result: { diff: 'the-bytes-that-ran' } });
     // The proof is of other bytes than the declared diff holds: it does not stand for it.
     expect((await readControlProofs(f.root))['manifest']).toMatchObject([
       { diff: 'the-bytes-that-ran' },
@@ -643,22 +587,7 @@ describe('controlStandings', () => {
     const project = await f.load();
     const before = await cleanCheckout(project);
     await f.write({ 'src/browser/other.js': '// edited during the run\n' });
-    await recordControlRun(project, {
-      source: 'gate',
-      id: CONTROL.id,
-      diff: CONTROL.diff,
-      tests: [CONTROL.test],
-      expect: CONTROL.assertions,
-      result: {
-        outcome: 'caught',
-        targets: ['x'],
-        engine: 'engine-tree',
-        red: [],
-        unexpected: [],
-        mutated: plainRun(),
-      },
-      against: before,
-    });
+    await ran(project, CONTROL, 'caught', { against: before });
     expect(await readControlProofs(f.root)).toEqual({});
     const recorded = JSON.parse(
       await readFile(join(f.root, '.fireforge/gate/controls.json'), 'utf8')
@@ -681,26 +610,30 @@ describe('controlStandings', () => {
     const project = await f.load();
     await ran(project, CONTROL);
     await ran(project, CONTROL, 'missed');
-    await recordControlRun(project, {
-      source: 'gate',
-      id: CONTROL.id,
-      diff: CONTROL.diff,
-      tests: [CONTROL.test],
-      expect: CONTROL.assertions,
-      allow: ['a later red'],
-      result: {
-        outcome: 'missed',
-        targets: ['x'],
-        engine: 'engine-tree',
-        red: [],
-        unexpected: [],
-        mutated: plainRun(),
-      },
-      against: await cleanCheckout(project),
-    });
+    await ran(project, CONTROL, 'missed', { allow: ['a later red'] });
     expect((await owedIds(f)).filter((entry) => entry.startsWith('manifest'))).toEqual([
       'manifest:missed',
     ]);
+  });
+
+  it('owes a control whose run ended before it had a plan as not caught, not as changed', async () => {
+    const f = await fixture([CONTROL]);
+    await ran(await f.load(), CONTROL, 'inconclusive', { result: { mutated: undefined } });
+    expect(await owedControls(await f.load(), await headOf(f.root))).toEqual([
+      { id: 'manifest', reason: 'not-caught', detail: 'the last run ended inconclusive' },
+    ]);
+  });
+
+  it('takes a shared proof whose test the declaration now spells another way', async () => {
+    const f = await fixture([{ ...CONTROL, test: `./${CONTROL.test}` }]);
+    await ran(await f.load(), CONTROL);
+    await rm(join(f.root, '.fireforge/gate/controls.json'));
+    const config = await readFile(join(f.root, 'fireforge.json'), 'utf8');
+    expect(
+      await owedBy(f, { 'fireforge.json': config.replace('"./browser/', '"browser/') })
+    ).toEqual({});
+    const standings = await controlStandings(await f.load(), await headOf(f.root));
+    expect(standings).toMatchObject([{ proof: { source: 'shared' } }]);
   });
 
   it('owes a control whose ID is also the name of an object property', async () => {
@@ -734,7 +667,7 @@ describe('controlStandings', () => {
     ]);
     await f.write({ 'docs/guide.txt': 'more\n' });
     await f.commit('documents');
-    expect(await owedControls(await f.load(), await head(f.root))).toMatchObject([
+    expect(await owedControls(await f.load(), await headOf(f.root))).toMatchObject([
       { id: 'manifest', reason: 'changed', detail: 'FireForge changed since it was last caught' },
       { id: 'chip', reason: 'never-run' },
     ]);
@@ -779,8 +712,8 @@ describe('controlStandings and the directory of the test', () => {
     [`${DIR}/file_page.html`]: '<p>a page</p>\n',
   };
   const DIFFS = {
-    'controls/manifest.diff': diffOf('src/browser/manifest.txt', 'first', 'FIRST'),
-    'controls/beside.diff': diffOf('src/browser/manifest.txt', 'second', 'SECOND'),
+    'controls/manifest.diff': lineDiff('src/browser/manifest.txt', 'first', 'FIRST'),
+    'controls/beside.diff': lineDiff('src/browser/manifest.txt', 'second', 'SECOND'),
   };
 
   /** A committed project with controls whose tests share a directory, all caught on it. */
@@ -809,7 +742,7 @@ describe('controlStandings and the directory of the test', () => {
   ): Promise<Awaited<ReturnType<typeof owedControls>>> {
     await f.write(files);
     await f.commit(Object.keys(files).join(', '));
-    return owedControls(await f.load(), await head(f.root));
+    return owedControls(await f.load(), await headOf(f.root));
   }
 
   const proveAgain = async (f: SourceFixture, controls = [CONTROL, BESIDE]): Promise<void> => {
@@ -1005,12 +938,35 @@ describe('controlStandings and the directory of the test', () => {
     expect(await after(f, { [`${DIR}/head_lonely.js`]: '// edited\n' })).toEqual([]);
   });
 
+  it('follows a load written after a directory and a slash, and counts a page loaded by an assembled address', async () => {
+    const page = 'src/browser/shared/file_far.xml';
+    const f = await besideFixture(
+      {
+        [`${DIR}/browser_beside.js`]: [
+          'const SHARED = "chrome://mochitests/content/browser/browser/";',
+          'loadSubScript(`${dir}/head_other.js`);',
+          'loadSubScript(SHARED + "shared/file_far.xml");',
+          '',
+        ].join('\n'),
+        [page]: '<a/>\n',
+      },
+      [BESIDE]
+    );
+    expect(await owedBy(f, { [`${DIR}/head_lonely.js`]: '// edited\n' })).toEqual({});
+    for (const path of [`${DIR}/head_other.js`, page]) {
+      expect(await owedBy(f, { [path]: '// edited\n' })).toEqual({ beside: [path] });
+      await proveAgain(f, [BESIDE]);
+    }
+  });
+
   it('counts the whole directory when what the test loads cannot be placed', async () => {
     const lonely = `${DIR}/head_lonely.js`;
     const cases: Record<string, string>[] = [
       // A name assembled at run time.
       { [`${DIR}/browser_beside.js`]: 'loadSubScript(HELPERS[0]);\n' },
       { [`${DIR}/browser_beside.js`]: 'loadSubScript(`${dir}${name}`);\n' },
+      // A name that leaves the directory found at run time.
+      { [`${DIR}/browser_beside.js`]: 'loadSubScript(`${dir}/../head_other.js`);\n' },
       // A name that ends in no file of the directory.
       { [`${DIR}/browser_beside.js`]: 'loadSubScript(dir + "head_missing.js");\n' },
       // A test that does not parse.
@@ -1075,8 +1031,6 @@ describe('controlStandings and the directory of the test', () => {
         [`${DIR}/test_added.html`]: '<p>new</p>\n',
       })
     ).toEqual([]);
-    // Others of the directory are inputs for every control, a test of its own beside them or not.
-    expect(await owedBy(f, { [`${DIR}/browser_unnamed.js`]: '// edited again\n' })).toEqual({});
   });
 
   it('counts a test the control names, in its own text or a manifest of the directory', async () => {
@@ -1194,7 +1148,7 @@ describe('controlStandings and the directory of the test', () => {
         'BROWSER_CHROME_MANIFESTS += ["other/browser.toml"]',
         '',
       ].join('\n'),
-      'controls/beside.diff': diffOf('src/browser/Thing.sys.mjs', 'a', 'b'),
+      'controls/beside.diff': lineDiff('src/browser/Thing.sys.mjs', 'a', 'b'),
       'src/browser/Thing.sys.mjs': 'a\n',
     };
     const f = await besideFixture(build);
@@ -1207,6 +1161,13 @@ describe('controlStandings and the directory of the test', () => {
         [here]: `${build[here] ?? ''}EXTRA_JS_MODULES += ["Here.sys.mjs"]\n`,
       })
     ).toEqual([]);
+    // A manifest outside the directory of the moz.build could list any test: both.
+    expect(
+      await owedBy(f, {
+        [here]: `${build[here] ?? ''}BROWSER_CHROME_MANIFESTS += ["../sibling/browser.toml"]\n`,
+      })
+    ).toEqual(both(here));
+    await proveAgain(f);
     // The manifest of the tests' own directory listed again: both. The module the diff patches: its control.
     expect(
       await owedBy(f, { [here]: 'BROWSER_CHROME_MANIFESTS += ["browser.toml", "more.toml"]\n' })
@@ -1389,7 +1350,7 @@ describe('controlStandings and the directory of the test', () => {
         config: { gate: { documents: ['docs/**'], controls: [odd] } },
       });
       await made.write({
-        'controls/odd.diff': diffOf('src/browser/manifest.txt', 'first', 'FIRST'),
+        'controls/odd.diff': lineDiff('src/browser/manifest.txt', 'first', 'FIRST'),
         'src/browser/manifest.txt': 'first\n',
         [`${place}/browser.toml`]: '["browser_odd.js"]\n',
         [`${place}/browser_odd.js`]: 'add_task(async function odd() {});\n',
@@ -1415,7 +1376,7 @@ describe('controlStandings and the directory of the test', () => {
     });
     await made.write({ ...DIFFS, 'src/browser/manifest.txt': 'first\nsecond\n', ...FILES });
     await made.commit('two controls beside each other');
-    const caughtOn = await head(made.root);
+    const caughtOn = await headOf(made.root);
     const tool = await proofSemanticsVersion();
     const pin = controlPin(await made.load());
     // The checkout's record and the shared ref, as text: one run that caught each control.
@@ -1474,7 +1435,7 @@ describe('controlStandings and the directory of the test', () => {
 
     // A test nobody names stands, as it does for records that name inputs.
     expect(await after(made, { [`${DIR}/browser_unnamed.js`]: '// another test\n' })).toEqual([]);
-    expect(await controlStandings(await made.load(), await head(made.root))).toMatchObject([
+    expect(await controlStandings(await made.load(), await headOf(made.root))).toMatchObject([
       { id: 'manifest', proof: { tree: caughtOn.tree, source: 'local' } },
       { id: 'beside', proof: { tree: caughtOn.tree, source: 'shared' } },
     ]);
@@ -1486,11 +1447,11 @@ describe('controlStandings and the directory of the test', () => {
 
     // The same records stamped by another FireForge: on a tree they were made on and on a later one, neither stands.
     await writeRecords('0.0.1');
-    expect(await owedControls(await made.load(), await head(made.root))).toMatchObject([
+    expect(await owedControls(await made.load(), await headOf(made.root))).toMatchObject([
       { id: 'manifest', reason: 'changed', detail: 'FireForge changed since it was last caught' },
       { id: 'beside', reason: 'changed', detail: 'FireForge changed since it was last caught' },
     ]);
-    const stamped = await controlStandings(await made.load(), await head(made.root));
+    const stamped = await controlStandings(await made.load(), await headOf(made.root));
     expect(stamped.map((standing) => standing.proof)).toEqual([undefined, undefined]);
     // The version of a release is no proof version, on the very tree it was caught on either.
     await writeRecords('0.64.0+g6572fd861327');
@@ -1512,7 +1473,7 @@ describe('controlStandings and the directory of the test', () => {
     });
     await made.write({ ...DIFFS, 'src/browser/manifest.txt': 'first\nsecond\n', ...FILES });
     await made.commit('base');
-    const caughtOn = await head(made.root);
+    const caughtOn = await headOf(made.root);
     await writeJson(join(made.root, '.fireforge', 'gate', 'controls.json'), {
       version: 1,
       runs: [

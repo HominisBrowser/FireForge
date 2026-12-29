@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rename, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { ExitCode, type FireForgeError } from '../kernel/errors.js';
+import { ExitCode } from '../kernel/errors.js';
+import { failure } from '../testing/failure.js';
 import { git, initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { readCheckout } from './project.js';
@@ -22,15 +23,6 @@ const CONFIG = {
 };
 
 const SOURCE = { root: 'src', metadataRoot: '.fireforge-sources', pristineCommit: 'b'.repeat(40) };
-
-async function failure(promise: Promise<unknown>): Promise<FireForgeError> {
-  return promise.then(
-    () => {
-      throw new Error('expected a failure');
-    },
-    (error: unknown) => error as FireForgeError
-  );
-}
 
 describe('findProjectRoot', () => {
   it('returns the nearest directory at or above cwd holding fireforge.json', async () => {
@@ -149,6 +141,25 @@ describe('readCheckout', () => {
 
     await git(linked, ['checkout', '-q', '-b', 'other']);
     expect((await readCheckout(linked)).key).toBe(second.key);
+  });
+
+  it('follows a .git entry that is a link to the git directory', async () => {
+    const main = join(dir(), 'main');
+    await initRepo(main, { 'fireforge.json': '{}' });
+    const before = await readCheckout(main);
+    await rename(join(main, '.git'), join(dir(), 'store'));
+    await symlink(join(dir(), 'store'), join(main, '.git'), 'junction');
+    expect(await readCheckout(main)).toMatchObject({
+      worktree: before.worktree,
+      gitDir: join(dir(), 'store'),
+      commonDir: join(dir(), 'store'),
+    });
+  });
+
+  it('refuses a linked worktree whose repository is gone', async () => {
+    await writeTree(dir(), { 'linked/.git': 'gitdir: ../meta\n', 'meta/commondir': '../gone\n' });
+    const error = await failure(readCheckout(join(dir(), 'linked')));
+    expect(error.code).toBe('checkout-broken');
   });
 
   it('refuses a .git file that points nowhere', async () => {

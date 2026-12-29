@@ -27,6 +27,17 @@ function isContainedRelative(path: string): boolean {
   );
 }
 
+/** One spelling per path: relative, normalized, forward slashes, no trailing slash. */
+function isCanonical(path: string): boolean {
+  return (
+    isContainedRelative(path) &&
+    path !== '.' &&
+    !path.includes('\\') &&
+    !path.endsWith('/') &&
+    posix.normalize(path) === path
+  );
+}
+
 /** A string with at least one non-whitespace character. */
 export const text: Schema<string> = s.string({ pattern: /\S/, format: 'a non-empty string' });
 
@@ -40,16 +51,22 @@ function relative(root: 'project' | 'engine'): Schema<string> {
 }
 
 /** A path relative to the project root that stays inside it. */
-export const projectPath: Schema<string> = relative('project');
+export const projectPath = relative('project');
 
 /** A path or glob relative to the engine root that stays inside it. */
 export const enginePath: Schema<string> = relative('engine');
+
+/** An engine path of `furnace.json`: relative, with no `..` in it anywhere and no backslash. */
+export const plainPath = s.string({
+  pattern: /^(?!\/)(?![A-Za-z]:)(?!.*\.\.)[^\0\\]+$/,
+  format: 'a relative path without ".." or backslashes',
+});
 
 /** How loudly an opt-in rule reports; `off` disables it. */
 export const severity: Schema<'off' | 'warning' | 'error'> = s.enum(['off', 'warning', 'error']);
 
 /** A whole number of at least one. */
-export const positive: Schema<number> = s.int({ min: 1 });
+export const positive = s.int({ min: 1 });
 
 /**
  * A `refine` test refusing a list in which two entries share a name.
@@ -253,14 +270,10 @@ const RESERVED_ROOTS = [
  */
 function directoryProblem(path: string): string | undefined {
   const canonical =
-    path !== '' &&
+    isCanonical(path) &&
     path.trim() === path &&
-    !posix.isAbsolute(path) &&
-    !/^[A-Za-z]:/.test(path) &&
-    !/[\\\p{Cc}]/u.test(path) &&
-    posix.normalize(path) === path &&
-    !path.endsWith('/') &&
-    !path.split('/').some((part) => part === '.' || part === '..' || foldCase(part) === '.git');
+    !/^[A-Za-z]:|\p{Cc}/u.test(path) &&
+    !path.split('/').some((part) => foldCase(part) === '.git');
   if (!canonical) return 'must be a canonical relative directory inside the project';
   const top = foldCase(path).split('/')[0] ?? '';
   return RESERVED_ROOTS.includes(top)
@@ -323,17 +336,6 @@ export function modeProblem(config: {
 }
 
 // --- build ---
-
-/** One spelling per path: relative, normalized, forward slashes, no trailing slash. */
-function isCanonical(path: string): boolean {
-  return (
-    isContainedRelative(path) &&
-    path !== '.' &&
-    !path.includes('\\') &&
-    !path.endsWith('/') &&
-    posix.normalize(path) === path
-  );
-}
 
 const releaseOutput = s
   .string({ pattern: /\S/, format: 'a path in the release object directory' })
@@ -554,9 +556,6 @@ const typecheckObject = s.object({
     .default('warning'),
   litTypes: s.boolean().describe('Type Lit in the shim with closed member lists').default(false),
 });
-
-/** The validated `typecheck` section. */
-export type TypecheckConfig = Infer<typeof typecheckObject>;
 
 /** The `typecheck` section. */
 export const typecheckSection = typecheckObject

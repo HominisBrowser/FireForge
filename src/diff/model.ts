@@ -73,7 +73,7 @@ export interface Patch {
   /** How the preamble decodes; each file records its own. */
   readonly encoding: PatchEncoding;
   /**
-   * `\r\n` when every line of the input ended so (a patch file saved with CRLF
+   * `\r\n` when every line ending of the input is that (a patch file saved with CRLF
    * line endings). That `\r` is then part of no line; a `\r` in the content of
    * a CRLF file under an LF patch stays in its line.
    */
@@ -82,7 +82,8 @@ export interface Patch {
   readonly finalNewline: boolean;
 }
 
-const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+/** The first line of a hunk, with its counts. */
+export const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function decode(input: Uint8Array): { text: string; encoding: PatchEncoding } {
@@ -98,8 +99,9 @@ function headerPath(raw: string, quoted: boolean, encoding: PatchEncoding): stri
   return (quoted ? unquoteC(raw, encoding) : Buffer.from(raw, encoding)).toString('utf8');
 }
 
-const QUOTED_HEADER =
-  /^(?:"[ab]\/((?:[^"\\]|\\.)*)"|[ab]\/(\S+)) (?:"[ab]\/((?:[^"\\]|\\.)*)"|[ab]\/(.+))$/;
+const QUOTED = String.raw`"[ab]/((?:[^"\\]|\\.)+)"`;
+/** Two paths of which git quoted at least one. It quotes each on its own, and none for a space. */
+const QUOTED_HEADER = new RegExp(`^(?:${QUOTED} (?:${QUOTED}|[ab]/(.+))|[ab]/(.+) ${QUOTED})$`);
 
 /**
  * Reads the two paths of a `diff --git` line. The quoted form is unquoted;
@@ -117,10 +119,11 @@ export function parseGitHeader(
   if (!line.startsWith('diff --git ')) return undefined;
   const body = line.slice('diff --git '.length);
   const quoted = QUOTED_HEADER.exec(body);
-  if (quoted && (quoted[1] !== undefined || quoted[3] !== undefined)) {
+  if (quoted) {
+    const [, oldQuoted, bothQuoted, newBare = '', oldBare = '', newQuoted = bothQuoted] = quoted;
     return {
-      oldPath: headerPath(quoted[1] ?? quoted[2] ?? '', quoted[1] !== undefined, encoding),
-      newPath: headerPath(quoted[3] ?? quoted[4] ?? '', quoted[3] !== undefined, encoding),
+      oldPath: headerPath(oldQuoted ?? oldBare, oldQuoted !== undefined, encoding),
+      newPath: headerPath(newQuoted ?? newBare, newQuoted !== undefined, encoding),
     };
   }
   if (!body.startsWith('a/') || /[\n\r\u2028\u2029]/.test(body)) return undefined;
@@ -209,21 +212,21 @@ class Walker {
 }
 
 /**
- * Reads a hunk body by its header counts, as `git apply` does: a line that
- * does not fit (or the end of the counts) ends it. An empty line inside the
- * counts is an empty context line.
+ * Reads the hunk whose header is `lines[start]`, its body by the header's
+ * counts, as `git apply` does: a line that does not fit (or the end of the
+ * counts) ends it. An empty line inside the counts is an empty context line.
  */
-function readHunk(walker: Walker): Hunk {
-  const header = walker.line ?? '';
+export function readHunk(lines: readonly string[], start: number): Omit<Hunk, 'trailing'> {
+  const header = lines[start] ?? '';
   const counts = hunkCounts(header) ?? { oldStart: 0, oldCount: 0, newStart: 0, newCount: 0 };
-  walker.index++;
-  const lines: string[] = [];
+  const body: string[] = [];
   let oldLeft = counts.oldCount;
   let newLeft = counts.newCount;
-  for (let line = walker.line; line !== undefined; line = walker.line) {
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index] ?? '';
     const marker = line.charAt(0);
     if (marker === '\\') {
-      if (lines.length === 0) break;
+      if (body.length === 0) break;
     } else if (oldLeft <= 0 && newLeft <= 0) break;
     else if (marker === ' ' || line === '') {
       oldLeft--;
@@ -231,11 +234,9 @@ function readHunk(walker: Walker): Hunk {
     } else if (marker === '-') oldLeft--;
     else if (marker === '+') newLeft--;
     else break;
-    lines.push(line);
-    walker.index++;
+    body.push(line);
   }
-  const trailing = walker.takeWhile(() => !walker.atHunk());
-  return { ...counts, header, lines, trailing };
+  return { ...counts, header, lines: body };
 }
 
 function readSection(walker: Walker): FileDiff {
@@ -255,7 +256,11 @@ function readSection(walker: Walker): FileDiff {
     fields.binary = 'patch';
     binaryPatch = walker.takeWhile(() => true);
   } else {
-    while (walker.atHunk()) hunks.push(readHunk(walker));
+    while (walker.atHunk()) {
+      const hunk = readHunk(walker.lines, walker.index);
+      walker.index += 1 + hunk.lines.length;
+      hunks.push({ ...hunk, trailing: walker.takeWhile(() => !walker.atHunk()) });
+    }
   }
   return {
     ...fields,
@@ -264,6 +269,22 @@ function readSection(walker: Walker): FileDiff {
     hunks,
     binaryPatch,
     encoding,
+  };
+}
+
+/** Splits a patch into lines, without the `\r` of a file in which every line ending is `\r\n`. */
+export function patchLines(text: string): Pick<Patch, 'eol' | 'finalNewline'> & {
+  lines: string[];
+} {
+  const lines = text.split('\n');
+  // What follows the last line ending: nothing, or a line without one.
+  const rest = lines.pop() ?? '';
+  const crlf = lines.length > 0 && lines.every((line) => line.endsWith('\r'));
+  const ended = crlf ? lines.map((line) => line.slice(0, -1)) : lines;
+  return {
+    lines: rest === '' ? ended : [...ended, rest],
+    eol: crlf ? '\r\n' : '\n',
+    finalNewline: rest === '',
   };
 }
 
@@ -276,15 +297,12 @@ function readSection(walker: Walker): FileDiff {
 export function parsePatch(input: string | Uint8Array): Patch {
   const { text, encoding } =
     typeof input === 'string' ? { text: input, encoding: 'utf8' as const } : decode(input);
-  const lines = text === '' ? [] : text.split('\n');
-  const finalNewline = lines.at(-1) === '' || lines.length === 0;
-  if (lines.at(-1) === '') lines.pop();
-  const crlf = finalNewline && lines.length > 0 && lines.every((line) => line.endsWith('\r'));
-  const walker = new Walker(crlf ? lines.map((line) => line.slice(0, -1)) : lines, encoding);
+  const { lines, eol, finalNewline } = patchLines(text);
+  const walker = new Walker(lines, encoding);
   const preamble = walker.takeWhile(() => true);
   const files: FileDiff[] = [];
   while (walker.atSection()) files.push(readSection(walker));
-  return { preamble, files, encoding, eol: crlf ? '\r\n' : '\n', finalNewline };
+  return { preamble, files, encoding, eol, finalNewline };
 }
 
 /** Every line of a section, in order. */
@@ -300,8 +318,6 @@ function sectionLines(file: FileDiff): string[] {
  * Writes a patch back to bytes: the exact input of {@link parsePatch} for a
  * parsed patch. A patch assembled from other patches' sections encodes each
  * section by its own `encoding`.
- *
- * @param patch - The patch
  */
 export function formatPatch(patch: Patch): Buffer {
   const groups: Array<{ lines: readonly string[]; encoding: PatchEncoding }> = [

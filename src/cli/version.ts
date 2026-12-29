@@ -10,11 +10,11 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { invariant } from '../kernel/errors.js';
-import { exists } from '../kernel/fs.js';
-import { hash } from '../kernel/hash.js';
+import { FireForgeError, invariant } from '../kernel/errors.js';
+import { exists, pathInfo, readLink } from '../kernel/fs.js';
+import { hash, hashFile } from '../kernel/hash.js';
 import { readJsonIfExists } from '../kernel/json.js';
-import { run } from '../kernel/process/spawn.js';
+import { runBytes } from '../kernel/process/spawn.js';
 import { s, type Schema } from '../kernel/schema.js';
 
 const PackageManifest = s.object(
@@ -43,7 +43,7 @@ const BuildInfo = s.object(
 export interface BuildIdentity {
   shortCommit: string;
   dirty: boolean;
-  /** Hash of the uncommitted content, known only for a stamped build. */
+  /** Hash of the uncommitted content. */
   dirtyHash?: string;
 }
 
@@ -153,17 +153,53 @@ export function formatVersion(version: string, identity: BuildIdentity | undefin
   return identity.dirtyHash === undefined ? `${base}.dirty` : `${base}.dirty.${identity.dirtyHash}`;
 }
 
+/** What git prints about the checkout at `cwd`, whatever repository the caller's environment names. */
+async function gitText(cwd: string, args: readonly string[]): Promise<string> {
+  const inherited = Object.keys(process.env).filter((name) => name.startsWith('GIT_'));
+  const env = Object.fromEntries(inherited.map((name) => [name, undefined]));
+  const { exitCode, stdout, stderr } = await runBytes('git', args, { cwd, env });
+  if (exitCode !== 0) {
+    throw new FireForgeError(
+      'version-unreadable',
+      `git ${args[0] ?? ''} failed in ${cwd}, the checkout FireForge runs from: ${stderr.trim()}`
+    );
+  }
+  return stdout.toString('latin1');
+}
+
+/**
+ * The commit a git checkout is on, and a hash of everything in it that is not
+ * committed: the same uncommitted content gives the same hash. The build
+ * stamps `dist/build-info.json` with it.
+ *
+ * @param root - The root of the checkout
+ * @throws When git cannot say, so an unknown state never reads as a clean one
+ */
+export async function checkoutIdentity(
+  root: string
+): Promise<{ commit: string; dirtyHash: string | undefined }> {
+  const commit = (await gitText(root, ['rev-parse', '--verify', 'HEAD'])).trim();
+  const status = await gitText(root, ['status', '--porcelain', '-z', '--untracked-files=all']);
+  if (status === '') return { commit, dirtyHash: undefined };
+  const content = [status, await gitText(root, ['diff', '--no-ext-diff', '--binary', 'HEAD'])];
+  const untracked = await gitText(root, ['ls-files', '-z', '--others', '--exclude-standard']);
+  for (const name of untracked.split('\0').filter(Boolean)) {
+    const path = join(root, Buffer.from(name, 'latin1').toString('utf8'));
+    const kind = (await pathInfo(path))?.kind;
+    // A directory here is another repository inside this one, of which only the name counts.
+    if (kind === 'file') content.push(await hashFile(path));
+    else if (kind === 'symlink') content.push(await readLink(path));
+  }
+  return { commit, dirtyHash: hash(content.join('\0')).slice(0, 8) };
+}
+
 async function buildIdentity(packagePath: string): Promise<BuildIdentity | undefined> {
   if (await exists(join(packagePath, '.git'))) {
-    const head = await run('git', ['rev-parse', 'HEAD'], { cwd: packagePath });
-    const commit = head.stdout.trim();
-    if (head.exitCode !== 0 || !/^[0-9a-f]{7,40}$/.test(commit)) return undefined;
-    const status = await run('git', ['status', '--porcelain'], { cwd: packagePath });
-    if (status.exitCode !== 0) return undefined;
-    if (status.stdout.length === 0) return { shortCommit: commit.slice(0, 12), dirty: false };
-    const diff = await run('git', ['diff', 'HEAD'], { cwd: packagePath });
-    const dirtyHash = hash(`${status.stdout}\0${diff.stdout}`).slice(0, 8);
-    return { shortCommit: commit.slice(0, 12), dirty: true, dirtyHash };
+    const { commit, dirtyHash } = await checkoutIdentity(packagePath);
+    const shortCommit = commit.slice(0, 12);
+    return dirtyHash === undefined
+      ? { shortCommit, dirty: false }
+      : { shortCommit, dirty: true, dirtyHash };
   }
   const info = await readJsonIfExists(join(packagePath, 'dist', 'build-info.json'), BuildInfo);
   if (typeof info?.shortCommit !== 'string' || info.shortCommit === '') return undefined;
@@ -184,9 +220,7 @@ const PROOF_SEMANTICS_VERSION = '2';
 let cachedIdentity: Promise<BuildIdentity | undefined> | undefined;
 
 function resolvedIdentity(): Promise<BuildIdentity | undefined> {
-  cachedIdentity ??= packageRoot()
-    .then((path) => buildIdentity(path))
-    .catch(() => undefined);
+  cachedIdentity ??= packageRoot().then((path) => buildIdentity(path));
   return cachedIdentity;
 }
 
@@ -194,6 +228,7 @@ function resolvedIdentity(): Promise<BuildIdentity | undefined> {
  * Proof and standing-pass tool tag: `PROOF_SEMANTICS_VERSION` on clean builds,
  * or tagged with the dirty-worktree identity + content hash on local uncommitted
  * dev builds so experimental builds never share proofs or passes with clean releases.
+ * Throws when the identity cannot be read, for the same reason.
  */
 export async function proofSemanticsVersion(): Promise<string> {
   const identity = await resolvedIdentity();
@@ -204,6 +239,6 @@ export async function proofSemanticsVersion(): Promise<string> {
 /** The string `fireforge --version` prints. Never throws: it degrades to the plain version. */
 export async function cliVersion(): Promise<string> {
   const version = await packageVersion();
-  const identity = await resolvedIdentity();
+  const identity = await resolvedIdentity().catch(() => undefined);
   return formatVersion(version, identity);
 }

@@ -62,17 +62,19 @@ export interface SideBySide {
 }
 
 /**
- * Starts the count for parts started now.
+ * Starts the count of what parts wait, from when the first of them asks for its hold.
  *
  * @returns What each part runs through, and what counts the run's wait at their end
  */
 export function sideBySide(): SideBySide {
-  const since = Date.now();
+  let since: number | undefined;
   const spans: WorkSpan[] = [];
   return {
     async part(taking, work) {
+      const asked = Date.now();
+      since ??= asked;
       const { value: held, waitedMs } = await tallyingWaits(taking);
-      const from = waitedMs > 0 ? Date.now() : since;
+      const from = waitedMs > 0 ? Date.now() : asked;
       try {
         return (await tallyingWaits(work)).value;
       } finally {
@@ -81,7 +83,7 @@ export function sideBySide(): SideBySide {
       }
     },
     ended() {
-      const idle = idleMs(since, spans);
+      const idle = since === undefined ? 0 : idleMs(since, spans);
       if (idle > 0) countWait(Date.now() - idle);
     },
   };

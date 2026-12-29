@@ -115,8 +115,7 @@ export async function takeTicket(
     async heartbeat() {
       if (Date.now() - lastBeat < HEARTBEAT_MS) return;
       lastBeat = Date.now();
-      // A rewrite, not a touch: it also recreates a ticket removed while this
-      // process was stopped long enough to look dead.
+      // A rewrite, not a touch: it also brings back a ticket whose directory was removed by hand.
       await write().catch(() => undefined);
     },
     async leave() {

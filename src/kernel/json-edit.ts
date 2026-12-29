@@ -13,6 +13,7 @@
 import { applyEdits, findNodeAtLocation, modify, type Node, parseTree } from 'jsonc-parser';
 
 import { isRecord, type JsonObject, type JsonValue, parseJson } from './json.js';
+import { lineIndent } from './text.js';
 
 type JsonPath = (string | number)[];
 
@@ -31,6 +32,11 @@ function definedKeys(object: JsonObject): string[] {
   return Object.keys(object).filter((key) => object[key] !== undefined);
 }
 
+/** The value of a key the object itself has: `constructor` and `__proto__` are keys like any other. */
+function valueOf(object: JsonObject, key: string): JsonValue | undefined {
+  return Object.hasOwn(object, key) ? object[key] : undefined;
+}
+
 function asObject(value: JsonValue | undefined): JsonObject | undefined {
   return isRecord(value) ? value : undefined;
 }
@@ -47,7 +53,7 @@ function jsonEqual(a: JsonValue | undefined, b: JsonValue | undefined): boolean 
   const keys = definedKeys(left);
   return (
     keys.length === definedKeys(right).length &&
-    keys.every((key) => jsonEqual(left[key], right[key]))
+    keys.every((key) => jsonEqual(left[key], valueOf(right, key)))
   );
 }
 
@@ -62,11 +68,12 @@ function collectChanges(
   const afterObject = asObject(after);
   if (beforeObject !== undefined && afterObject !== undefined) {
     for (const key of definedKeys(beforeObject)) {
-      if (afterObject[key] === undefined) changes.push({ kind: 'remove', path: [...path, key] });
+      if (valueOf(afterObject, key) === undefined)
+        changes.push({ kind: 'remove', path: [...path, key] });
     }
     for (const key of definedKeys(afterObject)) {
       const next = afterObject[key] as JsonValue;
-      const previous = beforeObject[key];
+      const previous = valueOf(beforeObject, key);
       if (previous === undefined) changes.push({ kind: 'set', path: [...path, key], value: next });
       else collectChanges([...path, key], previous, next, changes);
     }
@@ -106,12 +113,6 @@ function isMultiline(text: string, node: Node | undefined): boolean {
 function containerOf(node: Node): Node | undefined {
   const parent = node.parent;
   return parent?.type === 'property' ? parent.parent : parent;
-}
-
-/** Leading whitespace of the line `offset` sits on. */
-function lineIndent(text: string, offset: number): string {
-  const lineStart = text.lastIndexOf('\n', offset - 1) + 1;
-  return /^[ \t]*/.exec(text.slice(lineStart))?.[0] ?? '';
 }
 
 function renderCompact(value: JsonValue): string {
@@ -158,8 +159,8 @@ function appendEntry(
   const last = container.children?.at(-1);
   const containerIndent = lineIndent(text, container.offset);
   if (last === undefined) {
-    // An empty container opens up the way its parent is laid out.
-    const multiline = isMultiline(text, containerOf(container));
+    // An empty container opens up the way its parent is laid out, the document's own the way it is itself.
+    const multiline = isMultiline(text, containerOf(container) ?? container);
     const [open, close] = container.type === 'array' ? ['[', ']'] : ['{', '}'];
     const childIndent = containerIndent + style.indentUnit;
     const body = multiline

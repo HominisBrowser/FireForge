@@ -496,7 +496,6 @@ describe('gate', () => {
             validate: { command: ['node', 'tools/validate.mjs', '{lane}/captures'] },
             scenes: { dir: '{lane}/captures' },
           },
-          // One browser may still be headed or quiet, and read its scenes from its only directory.
           { ...lane, id: 'one', browsers: 1, quiet: true, scenes: { dir: '{artifacts}/captures' } },
         ],
       })
@@ -660,7 +659,10 @@ describe('gate', () => {
       { runs: [{ id: 'smoke', smokeExit: 1, deep: true }] },
       'gate.runs[0].deep: is not a known key.',
     ],
-    [{ controls: [{ id: 'guard', diff: 'g.diff', deep: true }] }, 'gate.controls[0].deep: is not'],
+    [
+      { controls: [{ id: 'guard', diff: 'g.diff', assertions: ['a'], deep: true }] },
+      'gate.controls[0].deep: is not',
+    ],
     [
       { runs: [{ id: 'smoke', smokeExit: 1, paths: ['a/**'] }] },
       'gate.runs[0].paths: is not a known key.',
@@ -733,7 +735,7 @@ describe('gate', () => {
           },
         ],
       },
-      'must name at least one assertion',
+      'gate.controls[0].assertions: is required',
     ],
     [
       {
@@ -746,7 +748,7 @@ describe('gate', () => {
           },
         ],
       },
-      'must name at least one assertion',
+      'gate.controls[0].assertions: must have a length of at least 1 (got 0)',
     ],
   ])('refuses %j', (fields, expected) => {
     expect(gate(fields)).toEqual([expect.stringContaining(expected) as string]);

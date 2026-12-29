@@ -37,7 +37,7 @@ import { withLock } from '../kernel/lock.js';
 import { info, warn } from '../kernel/log.js';
 import { type Infer, s } from '../kernel/schema.js';
 import type { Project } from '../project/project.js';
-import type { ControlResult } from './control.js';
+import { type ControlResult, runsPlain } from './control.js';
 import { type ControlProof, shareControlProofs } from './controlProofs.js';
 import { DEFAULT_GTEST_TIMEOUT_MS, type GtestControlResult, type GtestPlan } from './gtest.js';
 import { normalizeRequest, type TestPlan } from './plan.js';
@@ -84,7 +84,7 @@ const runSchema = s.object({
   why: s.string().optional(),
   /**
    * Where the green of the unmutated tests came from: `run`, `lane:<id>` or
-   * `stress:<id>` (that entry of the same gate passed them), or `recorded`.
+   * `stress:<id>` (that entry of a gate of the commit passed them), or `recorded`.
    */
   baseline: s.string().optional(),
   /** For a control that asked for a clone of the application: how the mutation of the judged run reached the browser. */
@@ -113,11 +113,7 @@ export type ControlRun = Infer<typeof runSchema>;
 
 const fileSchema = s.object({ version: s.int(), runs: s.array(runSchema) });
 
-/**
- * The file holding a checkout's control runs.
- *
- * @param project - The project
- */
+/** The file holding a checkout's control runs. */
 function controlRecordPath(project: Pick<Project, 'paths'>): string {
   return join(project.paths.stateDir, 'gate', 'controls.json');
 }
@@ -125,8 +121,6 @@ function controlRecordPath(project: Pick<Project, 'paths'>): string {
 /**
  * The control runs this checkout recorded, oldest first. A missing or
  * unreadable record reads as empty.
- *
- * @param project - The project
  */
 export async function readControlRuns(project: Pick<Project, 'paths'>): Promise<ControlRun[]> {
   const file = await readJsonIfExists(controlRecordPath(project), fileSchema).catch(
@@ -162,15 +156,9 @@ function isPlainPlan(plan: TestPlan): boolean {
     plainDispatch &&
     plan.chunks === undefined &&
     plan.repeat === 1 &&
-    plan.shuffle === undefined &&
     (plan.exclude ?? []).length === 0 &&
-    (plan.machArgs ?? []).length === 0 &&
-    Object.keys(plan.env ?? {}).length === 0 &&
-    plan.uploadDir === undefined &&
-    plan.coverageDir === undefined &&
     plan.validate === undefined &&
-    plan.throttle !== true &&
-    (plan.profileFiles ?? []).length === 0
+    runsPlain(plan)
   );
 }
 
@@ -178,8 +166,6 @@ function isPlainPlan(plan: TestPlan): boolean {
  * The checked-out commit and tree when the working tree equals it, judged as
  * the gate judges a clean tree: a file only the user's own ignore file
  * excludes does not count.
- *
- * @param project - The project
  */
 export async function cleanCheckout(
   project: Pick<Project, 'checkout'>
@@ -195,8 +181,6 @@ export async function cleanCheckout(
 /**
  * The Firefox a project's controls run on, as a proof names it: the pin, and
  * the pristine commit when the project pins one.
- *
- * @param project - The project
  */
 export function controlPin(project: Pick<Project, 'config'>): string {
   const commit = project.config.source?.pristineCommit;
@@ -217,6 +201,17 @@ export const normalizeControlTarget = (target: string): string => {
   }
 };
 
+type DeclaredControl = NonNullable<NonNullable<Project['config']['gate']>['controls']>[number];
+
+/** Whether a recorded run is of the control as declared: same diff file, tests and labels, required and allowed. */
+export const sameDeclaration = (run: ControlRun, control: DeclaredControl): boolean =>
+  run.diff.path === toPosixPath(control.diff).replace(/^\.\//, '') &&
+  sameLabels(run.tests.map(normalizeControlTarget), [
+    normalizeControlTarget(controlTarget(control)),
+  ]) &&
+  sameLabels(run.expect, control.assertions) &&
+  sameLabels(run.allow ?? [], control.allowed ?? []);
+
 /** Whether a gtest plan matches the default gate control plan (no extra env, timeout, or repeats). */
 const isPlainGtestPlan = (plan: GtestPlan): boolean =>
   plan.repeat === 1 &&
@@ -228,12 +223,7 @@ const isPlainGtestPlan = (plan: GtestPlan): boolean =>
  * without an ID every declared control whose diff, test, labels, window and
  * lane it repeats.
  */
-function provenControls(
-  project: Project,
-  run: ControlRun
-): NonNullable<NonNullable<Project['config']['gate']>['controls']> {
-  const [rawTest] = run.tests;
-  if (rawTest === undefined || run.tests.length !== 1) return [];
+function provenControls(project: Project, run: ControlRun): DeclaredControl[] {
   const declared = project.config.gate?.controls ?? [];
   // A run under another plan (an environment, a pref, a repetition) proves something else.
   if (run.plain !== true) return [];
@@ -241,13 +231,9 @@ function provenControls(
     const own = declared.find((control) => control.id === run.id);
     return own === undefined ? [] : [own];
   }
-  const test = normalizeControlTarget(rawTest);
   return declared.filter(
     (control) =>
-      toPosixPath(control.diff).replace(/^\.\//, '') === run.diff.path &&
-      normalizeControlTarget(controlTarget(control)) === test &&
-      sameLabels(control.assertions ?? [], run.expect) &&
-      sameLabels(control.allowed ?? [], run.allow ?? []) &&
+      sameDeclaration(run, control) &&
       control.headed === (run.headed === true) &&
       run.lane === undefined &&
       control.lane === undefined
@@ -256,10 +242,9 @@ function provenControls(
 
 function proofEntries(project: Project, run: ControlRun): { id: string; proof: ControlProof }[] {
   const { tree, commit } = run.against;
-  const [test] = run.tests;
   const { tool } = run;
   if (run.outcome !== 'caught' || tree === undefined) return [];
-  if (test === undefined || run.diff.hash === '' || tool === undefined) return [];
+  if (run.diff.hash === '' || tool === undefined) return [];
   const matched = provenControls(project, run);
   if (matched.length === 0) return [];
   return matched.map((control) => ({
@@ -293,12 +278,12 @@ export async function shareControlRuns(
   try {
     const repository = project.checkout.worktree;
     if (repository === undefined) return;
-    const grouped: Record<string, ControlProof[]> = {};
+    const grouped = new Map<string, ControlProof[]>();
     /** The declared controls a run that named none counts for. */
     const credited = new Set<string>();
     for (const run of runs) {
       for (const { id, proof } of proofEntries(project, run)) {
-        (grouped[id] ??= []).push(proof);
+        grouped.set(id, [...(grouped.get(id) ?? []), proof]);
         if (run.source === 'test' && run.id === undefined) credited.add(id);
       }
       if (run.source === 'test' && run.outcome === 'caught' && run.against.tree === undefined) {
@@ -310,10 +295,11 @@ export async function shareControlRuns(
         }
       }
     }
-    const ids = Object.keys(grouped);
-    if (ids.length === 0) return;
-    if (!(await shareControlProofs(repository, grouped))) {
-      warn(`The proof of control ${ids.join(', ')} was not shared with the other worktrees.`);
+    if (grouped.size === 0) return;
+    if (!(await shareControlProofs(repository, Object.fromEntries(grouped)))) {
+      warn(
+        `The proof of control ${[...grouped.keys()].join(', ')} was not shared with the other worktrees.`
+      );
     } else if (credited.size > 0) {
       info(`Recorded shared proof for declared control(s): ${[...credited].join(', ')}.`);
     }
@@ -385,8 +371,6 @@ function resultExtras(
  * and shares a caught run of a declared control on a clean committed tree as
  * a proof. Never throws: a record that cannot be written is a warning.
  *
- * @param project - The project
- * @param input - The run
  * @returns The run as recorded, or undefined when it could not be
  */
 export async function recordControlRun(

@@ -173,11 +173,8 @@ describe('a control that stops at its expected reds', () => {
     expect(result.stopped).toBeUndefined();
   });
 
-  it('runs an invocation of several files to its end', async () => {
-    const ws = await makeTestWorkspace(dir());
-    const plan = await planTests(ws.engineDir, { paths: [TEST_PATHS.browserDir] });
-    const both = plan.dispatches.find((dispatch) => dispatch.paths.length > 1);
-    const several = both ?? { suite: 'mochitest' as const, restart: false, paths: [A, B] };
+  it('runs an invocation of several files to its end', () => {
+    const several = { suite: 'mochitest' as const, restart: false, paths: [A, B] };
     expect(redsShown(() => true, several, join(dir(), 'raw'))).toBeUndefined();
     const xpcshell = { suite: 'xpcshell' as const, restart: false, paths: [TEST_PATHS.xpcshellX] };
     expect(redsShown(() => true, xpcshell, join(dir(), 'raw'))).toBeUndefined();
@@ -210,8 +207,11 @@ describe('redsShown', () => {
     expect(await shown?.()).toBe(false);
     await appendFile(log, `${JSON.stringify(red('test_second', 'two'))}\n`);
     expect(await shown?.()).toBe(true);
-    // A yes stays one, without another look.
+    // A yes stays one while the log does not grow, without another look.
     expect(await shown?.()).toBe(true);
     expect(asked.filter((count) => count > 0)).toEqual([1, 2]);
+    // A file that ended after all was not stopped at its reds.
+    await appendFile(log, `${JSON.stringify({ action: 'test_end', test: A, status: 'FAIL' })}\n`);
+    expect(await shown?.()).toBe(false);
   });
 });

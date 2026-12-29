@@ -30,6 +30,7 @@ import { mergeBase, resolveRevision } from '../git/repo.js';
 import { ExitCode, FireForgeError } from '../kernel/errors.js';
 import { globToRegExp, matchesGlob } from '../kernel/glob.js';
 import type { JsonObject } from '../kernel/json.js';
+import { firstFew } from '../kernel/text.js';
 import { mutationRoots } from '../mode/changes.js';
 import { listTests } from '../mozbuild/testManifest.js';
 import type { Project } from '../project/project.js';
@@ -358,10 +359,9 @@ export async function affectedTests(
     (path) => !led.has(path) && projectRoots.some((root) => path.startsWith(`${root.directory}/`))
   );
   if (alone.length > 0) {
-    const rest = alone.length - SHOWN_ALONE;
     notes.push(
-      `${alone.length} changed file(s) lead to no test: ${alone.slice(0, SHOWN_ALONE).join(', ')}` +
-        `${rest > 0 ? ` and ${rest} more` : ''}. Name their tests in test.affected, or run them yourself.`
+      `${alone.length} changed file(s) lead to no test: ${firstFew(alone, SHOWN_ALONE)}. ` +
+        `Name their tests in test.affected, or run them yourself.`
     );
   }
   return result(found);

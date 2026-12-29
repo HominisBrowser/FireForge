@@ -166,8 +166,6 @@ export interface SceneSettings {
 /**
  * The scenes of a directory: the name of every PNG file directly in it,
  * sorted. A directory that does not exist has none.
- *
- * @param dir - The directory
  */
 export async function sceneNames(dir: string): Promise<string[]> {
   return (await listDir(dir))
@@ -180,12 +178,7 @@ export async function sceneNames(dir: string): Promise<string[]> {
     .map((entry) => entry.name.slice(0, -EXTENSION.length));
 }
 
-/**
- * The file of a scene.
- *
- * @param dir - The directory of the set
- * @param name - The scene
- */
+/** The file of a scene in the directory of its set. */
 export const sceneFile = (dir: string, name: string): string => join(dir, `${name}${EXTENSION}`);
 
 /** The stretches `[from, to)` of row `y` that no mask covers. */
@@ -392,6 +385,34 @@ function planRenames(
   return { applied, findings };
 }
 
+/** A comparison that found nothing yet, of sets with `count` scenes. */
+export const emptyComparison = (
+  count: { before: number; after: number },
+  { channel, ratio }: SceneSettings['tolerance']
+): Omit<SceneComparison, 'before' | 'after'> => ({
+  tolerance: { channel, ratio },
+  counts: {
+    ...count,
+    same: 0,
+    changed: 0,
+    resized: 0,
+    added: 0,
+    removed: 0,
+    renamed: 0,
+    small: 0,
+    volatile: 0,
+  },
+  differing: 0,
+  changed: [],
+  resized: [],
+  added: [],
+  removed: [],
+  renamed: [],
+  small: [],
+  findings: [],
+  volatile: [],
+});
+
 /**
  * Compares the scenes of two directories.
  *
@@ -413,28 +434,8 @@ export async function compareScenes(
   const result: SceneComparison = {
     before,
     after,
-    tolerance: { channel: settings.tolerance.channel, ratio: settings.tolerance.ratio },
-    counts: {
-      before: old.size,
-      after: now.size,
-      same: 0,
-      changed: 0,
-      resized: 0,
-      added: 0,
-      removed: 0,
-      renamed: 0,
-      small: 0,
-      volatile: 0,
-    },
-    differing: 0,
-    changed: [],
-    resized: [],
-    added: [],
-    removed: [],
-    renamed: [],
-    small: [],
+    ...emptyComparison({ before: old.size, after: now.size }, settings.tolerance),
     findings: renames.findings,
-    volatile: [],
   };
   const findings = await mapLimit(names, IN_FLIGHT, async (name) =>
     renames.applied.has(name)
@@ -449,13 +450,14 @@ export async function compareScenes(
     const name = names[index] ?? '';
     const was = renames.applied.get(name);
     const from = was === undefined ? {} : { from: was };
-    if (was !== undefined && finding.kind === 'same') {
+    // A volatile scene is expected to differ a little: only a change worth counting is listed.
+    const same = finding.kind === 'same' || (finding.kind === 'small' && isVolatile(name));
+    if (was !== undefined && same) {
       // The picture is the same under the new name: a rename, which owes no look.
       result.renamed.push({ from: was, to: name });
       return;
     }
-    // A volatile scene is expected to differ a little: only a change worth counting is listed.
-    if (finding.kind === 'same' || (finding.kind === 'small' && isVolatile(name))) {
+    if (same) {
       result.counts.same += 1;
     } else if (finding.kind === 'small') {
       result.small.push({
@@ -514,8 +516,6 @@ export async function compareScenes(
 /**
  * The counts of a comparison as a person reads them:
  * `12 changed, 1 resized, 4 added, 0 removed, 3 renamed, 2 small, 24 volatile`.
- *
- * @param counts - From the comparison
  */
 export function describeCounts(counts: ScenesDocument['counts']): string {
   return `${counts.changed} changed, ${counts.resized} resized, ${counts.added} added, ${counts.removed} removed, ${counts.renamed} renamed, ${counts.small} small, ${counts.volatile} volatile`;

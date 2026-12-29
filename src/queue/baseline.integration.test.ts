@@ -12,7 +12,7 @@ import { useTempDir } from '../testing/temp.js';
 import { projectQueue, writeStates } from './baseline.js';
 import { engineChanges, queueChanges } from './changes.js';
 import { importQueue } from './import.js';
-import { loadQueue, writeQueue } from './queue.js';
+import { readQueue, writeQueue } from './queue.js';
 import { queueStatus, verifyQueue } from './status.js';
 
 const dir = useTempDir();
@@ -96,23 +96,31 @@ describe('projectQueue', () => {
   it('is cached by queue digest and engine commit', async () => {
     const fixture = await imported();
     const project = await fixture.project();
-    const first = await projectQueue(project, await loadQueue(project));
+    const first = await projectQueue(project, await readQueue(project.paths.patches));
     const cache = join(fixture.root, '.fireforge/queue-projection.json');
     const stamp = await readFile(cache, 'utf8');
-    const second = await projectQueue(project, await loadQueue(project));
+    const second = await projectQueue(project, await readQueue(project.paths.patches));
     expect(second.steps).toEqual(first.steps);
     expect(await readFile(cache, 'utf8')).toBe(stamp);
-    expect(first.history(NEW).map((entry) => entry.patch)).toEqual([
-      undefined,
-      '002-ui-new.patch',
-      '006-ui-new-more.patch',
-    ]);
-    const kept = (await loadQueue(project)).patches.filter((patch) => patch.name !== 'ui-new-more');
+    const kept = (await readQueue(project.paths.patches)).patches.filter(
+      (patch) => patch.name !== 'ui-new-more'
+    );
     await rm(project.paths.patches, { recursive: true, force: true });
     await writeQueue(project.paths.patches, { patches: kept });
-    const third = await projectQueue(project, await loadQueue(project));
-    expect(third.digest).not.toBe(first.digest);
+    const third = await projectQueue(project, await readQueue(project.paths.patches));
     expect(third.steps).toHaveLength(5);
+  });
+
+  it('is made again when the engine no longer holds its trees', async () => {
+    const fixture = await createPatchProject(dir());
+    // Nothing of what the queue touches is left, so its final tree is git's empty one.
+    await fixture.addPatch('ui-cleanup', { [SERVICE]: null });
+    const project = await fixture.project();
+    const clean = [{ path: SERVICE, state: 'clean', owners: ['001-ui-cleanup.patch'] }];
+    expect((await queueStatus(project)).paths).toEqual(clean);
+    await rm(join(fixture.engine, '.git', 'fireforge'), { recursive: true, force: true });
+    await git(fixture.engine, ['gc', '--quiet', '--prune=now']);
+    expect((await queueStatus(project)).paths).toEqual(clean);
   });
 });
 
@@ -130,7 +138,6 @@ describe('queueChanges', () => {
     ]);
     expect(set.group('002-ui-new.patch')).toMatchObject({
       tier: 'branding',
-      meta: { name: 'ui-new', category: 'ui' },
     });
     expect(set.group('003-ui-cleanup.patch')).toMatchObject({
       lintIgnore: ['jsdoc', { rule: 'large-patch-files', max: 3 }],
@@ -172,15 +179,13 @@ describe('engineChanges', () => {
       'browser/untracked.js': '// mine\n',
     });
     const set = await engineChanges(await fixture.project());
-    expect(
-      set.net().map((change) => [change.path, change.kind, change.group, change.meta['state']])
-    ).toEqual([
-      [BROWSER, 'modify', '001-ui-title.patch', 'modified'],
-      [PNG, 'modify', '005-branding-icon.patch', 'clean'],
-      [MOZBUILD, 'modify', '004-infra-dirs.patch', 'clean'],
-      [NEW, 'create', '002-ui-new.patch', 'clean'],
-      ['browser/untracked.js', 'create', undefined, 'unmanaged'],
-      [SERVICE, 'delete', '003-ui-cleanup.patch', 'clean'],
+    expect(set.net().map((change) => [change.path, change.kind, change.group])).toEqual([
+      [BROWSER, 'modify', '001-ui-title.patch'],
+      [PNG, 'modify', '005-branding-icon.patch'],
+      [MOZBUILD, 'modify', '004-infra-dirs.patch'],
+      [NEW, 'create', '002-ui-new.patch'],
+      ['browser/untracked.js', 'create', undefined],
+      [SERVICE, 'delete', '003-ui-cleanup.patch'],
     ]);
     expect(set.final(PNG)?.binary).toBe(true);
     const untracked = set.final('browser/untracked.js');

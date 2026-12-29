@@ -11,7 +11,7 @@ import { createSourceFixture } from '../testing/source.js';
 import { useTempDir } from '../testing/temp.js';
 import { readDeepState, recordDeepFailure, recordDeepPass, redDeepRun } from './gateDeep.js';
 import type { Head } from './gateHead.js';
-import { passStore, readStoredPasses, readStoredReds, redStore } from './gatePasses.js';
+import { passStore, readStoredReds, redStore } from './gatePasses.js';
 import { exportGateProofs, importGateProofs } from './gateProofsSync.js';
 import { DEEP_REF, readAcceptances, recordAcceptance, VERIFIED_REF } from './record.js';
 
@@ -117,7 +117,7 @@ describe('exportGateProofs and importGateProofs', () => {
       deepMoved: commit1,
     });
 
-    const restoredPasses = await readStoredPasses(f.root);
+    const restoredPasses = (await passStore.read(f.root)).entries;
     expect(restoredPasses['lane:unit']?.[0]).toMatchObject({ commit: commit2, tree: tree2 });
     // Host-local output-bearing passes are skipped on import so they never clobber valid local outputs.
     expect(restoredPasses['lane:scenes']).toBeUndefined();

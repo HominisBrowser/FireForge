@@ -40,7 +40,6 @@ describe('build', () => {
       kind: 'full',
       unpackaged: [],
     });
-    expect(result.discardedObjdirOf).toBeUndefined();
     expect(await machCalls(workspace)).toEqual(['build -j 6']);
     expect(await readFile(join(workspace.engineDir, 'mozconfig'), 'utf8')).toContain(
       'MOZ_OBJDIR=@TOPSRCDIR@/obj-fireforge'
@@ -286,7 +285,7 @@ describe('an object directory that came from another path', () => {
     const { from, to } = await moved();
     expect(await buildStaleness(to)).toMatchObject({ needs: 'full' });
     const result = await ensureBuilt(to, { build: true });
-    expect(result).toMatchObject({ kind: 'full', discardedObjdirOf: from.engineDir });
+    expect(result).toMatchObject({ kind: 'full' });
     expect(logged()).toContain(`was configured for ${from.engineDir}`);
     expect(logged()).toContain('full build from nothing');
     // No configure over the old directory: the build configures the new one itself.
@@ -300,7 +299,8 @@ describe('an object directory that came from another path', () => {
     const mozinfo = JSON.parse(await readFile(join(to.objDir, 'mozinfo.json'), 'utf8')) as object;
     expect(mozinfo).toMatchObject({ topsrcdir: to.engineDir, topobjdir: to.objDir });
     expect(await buildStaleness(to)).toMatchObject({ state: 'fresh' });
-    expect((await build(to)).discardedObjdirOf).toBeUndefined();
+    await build(to);
+    expect(logged().split('was configured for ')).toHaveLength(2);
   });
 
   it('leaves the workspace it came from untouched', async () => {
@@ -316,7 +316,6 @@ describe('an object directory that came from another path', () => {
       await readFile(join(to.engineDir, PATHS.browserScript), 'utf8')
     );
     expect(await discardMovedObjdir(from)).toBeUndefined();
-    expect((await build(from)).discardedObjdirOf).toBeUndefined();
   });
 
   it('is discarded when only the object directory was configured under another name', async () => {

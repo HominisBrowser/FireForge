@@ -87,6 +87,7 @@ describe('manifestShare', () => {
       `${TOML}skip-if = [\n  "debug",\n`,
       `${TOML}not a key\n`,
       TOML.replace('head = "head_one.js"', 'head = [\n  "head_one.js",'),
+      TOML.replace('head = "head_one.js"', 'head = ["head_one.js", OTHER]'),
     ]) {
       expect(manifestShare(MANIFEST, text, TEST).unread).toBe(true);
     }
@@ -161,6 +162,9 @@ describe('scriptLoads', () => {
       'try {} catch (HARNESS) { loadSubScript(HARNESS + "head_c.js"); }',
       'if (x) { const HARNESS = "elsewhere/"; loadSubScript(HARNESS + "head_c.js"); }',
       'const { HARNESS } = other; loadSubScript(HARNESS + "head_c.js");',
+      'import { HARNESS } from "./elsewhere.mjs"; loadSubScript(HARNESS + "head_c.js");',
+      'import HARNESS from "./elsewhere.mjs"; loadSubScript(HARNESS + "head_c.js");',
+      'import * as HARNESS from "./elsewhere.mjs"; loadSubScript(HARNESS + "head_c.js");',
       'loadSubScript(SPLIT + "head_c.js");',
       'let ROOT = "a/"; loadSubScript(ROOT + "head_c.js");',
       'const TWICE = "a/"; function f() { const TWICE = "b/"; } loadSubScript(TWICE + "head_c.js");',
@@ -189,6 +193,7 @@ describe('scriptLoads', () => {
       spawn('FACTS', 'url', 'url = pick(); loadSubScript(url);'),
       `${spawn('FACTS', 'url', 'loadSubScript(url);')}function g(url) {}\n`,
       spawn('...rest, FACTS', 'first, url', 'loadSubScript(url);'),
+      spawn('...rest, FACTS', '[first], url', 'loadSubScript(url);'),
       `${head}SpecialPowers.spawn(browser, FACTS, async (url) => { loadSubScript(url); });\n`,
       `${spawn('FACTS', 'url', '')}loadSubScript(url);\n`,
     ]) {

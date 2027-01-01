@@ -44,6 +44,8 @@ const state = vi.hoisted(() => ({
   ran: [] as { chunks?: { index: number }[] }[],
   /** What the runs of the tests say of their files. */
   files: [] as { test: string; durationMs: number; endedAt: number }[],
+  /** The chunk whose files the harness skipped, beside one that ran its own. */
+  skippedChunk: undefined as number | undefined,
   /** Why no test runs from a copy, when none does. */
   refusal: undefined as string | undefined,
 }));
@@ -60,7 +62,7 @@ vi.mock('../test/plan.js', async (original) => ({
   ...(await original<typeof import('../test/plan.js')>()),
   planTests: (engine: unknown, request: { browsers?: number }) => {
     state.planned.push(engine);
-    const chunk = { tests: [], dispatches: [] };
+    const chunk = { tests: [], dispatches: [], weight: 1 };
     return Promise.resolve({
       ...request,
       tests: [{ path: 'a.js' }],
@@ -101,7 +103,15 @@ vi.mock('../test/run.js', async (original) => ({
       ...(reason === undefined ? {} : { reason }),
       tree: 'engine-tree',
       dispatches:
-        state.files.length === 0 ? [] : [{ files: state.files, verdict: { kind: 'pass' } }],
+        state.skippedChunk !== undefined
+          ? [1, 2].map((chunk) => ({
+              chunk,
+              files: [{ planned: true, status: chunk === state.skippedChunk ? 'SKIP' : 'OK' }],
+              verdict: { kind: 'pass' },
+            }))
+          : state.files.length === 0
+            ? []
+            : [{ files: state.files, verdict: { kind: 'pass' } }],
     });
   },
 }));
@@ -168,7 +178,7 @@ const project = {
 
 const turns = { validator: inTurns(), ports: inTurns(), reruns: { left: 0 } };
 
-const run = (from: Project = project): Promise<unknown> => {
+const run = (from: Project = project, artifacts = '/artifacts'): Promise<unknown> => {
   const [lane] = declaredEntries(from);
   const context = {
     workspace: { engineDir: '/engine', project: from } as unknown as Workspace,
@@ -183,7 +193,7 @@ const run = (from: Project = project): Promise<unknown> => {
       },
     },
   } satisfies RunContext;
-  return lane?.run(context, '/artifacts') ?? Promise.resolve();
+  return lane?.run(context, artifacts) ?? Promise.resolve();
 };
 
 beforeEach(() => {
@@ -198,10 +208,12 @@ beforeEach(() => {
   state.ran = [];
   state.refusal = undefined;
   state.files = [];
+  state.skippedChunk = undefined;
 });
 
 describe('laneBrowsers', () => {
-  const gate = (browsers?: number): GateConfig => ({ browsers }) as unknown as GateConfig;
+  const gate = (browsers?: number, workers?: number): GateConfig =>
+    ({ browsers, laneWorkers: workers }) as unknown as GateConfig;
   const lane = (keys: Record<string, unknown> = {}): GateLane =>
     ({ id: 'a', files: ['a.js'], headed: false, quiet: false, ...keys }) as unknown as GateLane;
 
@@ -227,9 +239,10 @@ describe('laneBrowsers', () => {
     expect(laneBrowsers(gate(4), lane({ quiet: true }))).toBeUndefined();
     expect(laneBrowsers(gate(4), lane({ quiet: true, browsers: 1 }))).toBe(1);
     expect(laneBrowsers(gate(4), lane({ quiet: true, browsers: 2 }))).toBe(2);
-    expect(laneBrowsers(gate(4), lane({ browsers: 8 }), 1)).toBe(4);
-    expect(laneBrowsers(gate(4), lane({ browsers: 8 }), 2)).toBe(8);
-    expect(laneBrowsers(gate(4), lane({ browsers: 8 }), 3)).toBe(8);
+    expect(laneBrowsers(gate(4), lane({ browsers: 8 }))).toBe(4);
+    expect(laneBrowsers(gate(4, 2), lane({ browsers: 8 }))).toBe(8);
+    expect(laneBrowsers(gate(4, 3), lane({ browsers: 8 }))).toBe(8);
+    expect(laneBrowsers(gate(4, 3), lane({ browsers: 8 }), 5)).toBe(5);
     const declared = declaredEntries({
       config: {
         gate: {
@@ -240,10 +253,10 @@ describe('laneBrowsers', () => {
       },
     } as unknown as Project);
     // Only the lane that can share its workspace says how many browsers it takes of it.
-    expect(declared.map((entry) => [entry.id, typeof entry.browsers])).toEqual([
-      ['lane:a', 'function'],
-      ['lane:q', 'undefined'],
-      ['gtest:native', 'undefined'],
+    expect(declared.map((entry) => [entry.id, entry.browsers])).toEqual([
+      ['lane:a', 4],
+      ['lane:q', undefined],
+      ['gtest:native', undefined],
     ]);
   });
 });
@@ -263,6 +276,31 @@ describe('a declared lane', () => {
     const judged = await run();
     expect(state.validating).toBe(turns.validator);
     expect(judged).toMatchObject({ pass: true, tree: 'engine-tree' });
+  });
+
+  it('has its validator judge no chunk whose files were all skipped when another one is red', async () => {
+    const spread = {
+      ...project,
+      config: {
+        test: {},
+        gate: {
+          browsers: 2,
+          lanes: [
+            {
+              id: 'a',
+              files: ['a.js'],
+              browsers: 2,
+              validate: { command: ['node', 'judge.mjs', '{artifacts}'] },
+            },
+          ],
+        },
+      },
+    } as unknown as Project;
+    state.reason = 'test-failures';
+    state.skippedChunk = 1;
+    await run(spread, dir());
+    const judged = state.events.filter((event) => event.startsWith('node judge.mjs'));
+    expect(judged).toEqual([`node judge.mjs ${join(dir(), 'chunk-2')} OUT=`]);
   });
 
   it('runs its validator after tests that ran to their end and were red, and stays red with both named', async () => {

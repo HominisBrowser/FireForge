@@ -195,7 +195,7 @@ const laneKeys = {
   validate: validator.optional(),
   browsers: positive
     .describe(
-      'The most browsers the lane spreads its files over at once, each with a chunk of them (up to gate.browsers per workspace, or gate.browsers * workspaces when laneWorkers > 1, capped at host.browserSlots); 1 keeps it in one. Default: gate.browsers, and 1 for a quiet lane or a lane with a validator or scenes'
+      'The most browsers the lane has at work at once, each taking one chunk of its files after another (up to gate.browsers in each of gate.laneWorkers workspaces, and host.browserSlots in all); 1 keeps it in one. Default: gate.browsers, and 1 for a quiet lane or a lane with a validator or scenes'
     )
     .optional(),
   paths: s

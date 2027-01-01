@@ -8,13 +8,14 @@ import type { Workspace } from '../engine/workspace.js';
 import { git } from '../testing/git.js';
 import { useTempDir } from '../testing/temp.js';
 import {
-  type ChunkWorkspacePool,
   createHelperWorkspaces,
   detectAllEngineMoves,
-  withChunkWorkspace,
+  withUnitBrowser,
 } from './chunkWorkspaces.js';
+import type { UnitBrowsers } from './unitLine.js';
 
 const dir = useTempDir();
+const UNIT = { weight: 1, home: false };
 
 async function makeEngineWorkspace(name: string, content: string): Promise<Workspace> {
   const engineDir = join(dir(), name, 'engine');
@@ -29,14 +30,6 @@ async function makeEngineWorkspace(name: string, content: string): Promise<Works
 }
 
 describe('chunkWorkspaces', () => {
-  it('runs directly on primary when no chunk pool is supplied', async () => {
-    const primary = await makeEngineWorkspace('w1', 'const a = 1;\n');
-    const seen = await withChunkWorkspace(primary, undefined, undefined, (ws) =>
-      Promise.resolve(ws.name)
-    );
-    expect(seen).toBe('w1');
-  });
-
   it('prepares helpers per chunk, ends each harness immediately, and checks post-run drift across helpers', async () => {
     const primary = await makeEngineWorkspace('w1', 'const a = 1;\n');
     const helper = await makeEngineWorkspace('w2', 'const a = 1;\n');
@@ -56,17 +49,18 @@ describe('chunkWorkspaces', () => {
       { skipLeftovers: true }
     );
     let released = 0;
-    const pool: ChunkWorkspacePool = {
-      maxWorkspaces: 2,
+    const pool: UnitBrowsers = {
+      quarantine: () => undefined,
       acquire: () =>
         Promise.resolve({
           workspace: helper,
+          waited: false,
           release: () => {
             released += 1;
           },
         }),
     };
-    const first = await withChunkWorkspace(primary, pool, helpers, (ws) => {
+    const first = await withUnitBrowser(UNIT, primary, pool, helpers, (ws) => {
       // Harness is active while the chunk runs, not yet ended.
       expect(endedCount).toBe(0);
       return Promise.resolve(ws.name);
@@ -76,7 +70,7 @@ describe('chunkWorkspaces', () => {
     expect(released).toBe(1);
 
     // Second chunk reuses verified tree and skips redundant build staleness checks, ending again on finish.
-    await withChunkWorkspace(primary, pool, helpers, (ws) => Promise.resolve(ws.name));
+    await withUnitBrowser(UNIT, primary, pool, helpers, (ws) => Promise.resolve(ws.name));
     expect(buildFlags).toEqual([false, true]);
     expect(endedCount).toBe(2);
     expect(helpers.used().map((entry) => entry.workspace.name)).toEqual(['w2']);
@@ -110,8 +104,7 @@ describe('chunkWorkspaces', () => {
     const quarantined: string[] = [];
     const sequence = [mismatched, broken, primary];
     let leasesReleased = 0;
-    const pool: ChunkWorkspacePool = {
-      maxWorkspaces: 3,
+    const pool: UnitBrowsers = {
       quarantine: (ws) => {
         quarantined.push(ws.name);
       },
@@ -119,6 +112,7 @@ describe('chunkWorkspaces', () => {
         const workspace = sequence.shift() ?? primary;
         return Promise.resolve({
           workspace,
+          waited: false,
           release: () => {
             leasesReleased += 1;
           },
@@ -126,7 +120,7 @@ describe('chunkWorkspaces', () => {
       },
     };
     const run = vi.fn((ws: Workspace) => Promise.resolve(ws.name));
-    const ranOn = await withChunkWorkspace(primary, pool, helpers, run);
+    const ranOn = await withUnitBrowser(UNIT, primary, pool, helpers, run);
     expect(ranOn).toBe('w1');
     // Neither mismatched w2 nor broken w3 ever executed tests; both were quarantined and released.
     expect(run).toHaveBeenCalledTimes(1);

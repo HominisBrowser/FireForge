@@ -557,7 +557,7 @@ describe('what a red run shows of its failures', () => {
       exitCode: ExitCode.INCONCLUSIVE,
     });
     expect(startup.document['unstartedFile']).toBe('/runs/unstarted.txt');
-    expect(startup.lines.join('\n')).toContain('fireforge test --unstarted /runs/unstarted.txt');
+    expect(startup.lines.join('\n')).toContain("fireforge test --unstarted '/runs/unstarted.txt'");
 
     // heldReport also treats server-startup as inconclusive rather than not-held.
     const held = heldReport({

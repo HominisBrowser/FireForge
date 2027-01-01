@@ -15,6 +15,7 @@ import {
 import type { FileDiff } from '../../diff/model.js';
 import { matchesAnyGlob } from '../../kernel/glob.js';
 import { splitLines } from '../../kernel/text.js';
+import { giveTurn } from '../../kernel/turns.js';
 import type { OwnedChange } from '../../project/changes.js';
 import { textContent } from '../../project/changes.js';
 import { blankCssComments } from '../../syntax/css.js';
@@ -84,16 +85,20 @@ export function codeLines(path: string, text: string): { code: boolean[]; parsed
 /** The code lines of each change's content, which two rules count. */
 const codeByChange = new WeakMap<OwnedChange, ReturnType<typeof codeLines>>();
 
-function codeOf(change: OwnedChange, text: string): ReturnType<typeof codeLines> {
-  const known = codeByChange.get(change) ?? codeLines(change.path, text);
-  codeByChange.set(change, known);
-  return known;
+async function codeOf(change: OwnedChange, text: string): Promise<ReturnType<typeof codeLines>> {
+  let code = codeByChange.get(change);
+  if (code === undefined) {
+    await giveTurn();
+    code = codeLines(change.path, text);
+    codeByChange.set(change, code);
+  }
+  return code;
 }
 
 const fileTooLarge: Rule = {
   id: 'file-too-large',
   severity: 'warning',
-  check(context) {
+  async check(context) {
     const thresholds = context.config.patchLint.fileSizeThresholds;
     const byCode = context.config.patchLint.fileSizeMetric === 'code';
     const drafts: Draft[] = [];
@@ -102,7 +107,7 @@ const fileTooLarge: Rule = {
       let count = splitLines(file.text).length;
       let unit = 'lines';
       if (byCode) {
-        const counted = codeOf(file.change, file.text);
+        const counted = await codeOf(file.change, file.text);
         if (counted.parsed) {
           count = splitLines(file.text).filter((_, i) => counted.code[i] === true).length;
           unit = 'code lines';
@@ -202,7 +207,7 @@ function diffLineCount(diff: FileDiff | undefined): number {
 async function addedCodeLines(context: RuleContext, step: OwnedChange): Promise<number> {
   if (step.kind === 'delete' || step.binary) return 0;
   const text = textContent(await step.after());
-  const mask = text === undefined ? undefined : codeOf(step, text).code;
+  const mask = text === undefined ? undefined : (await codeOf(step, text)).code;
   const added = await context.owned.added(step);
   return added.filter((entry) => (mask ? mask[entry.line - 1] === true : !blank(entry.text)))
     .length;

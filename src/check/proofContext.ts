@@ -10,12 +10,15 @@ import { isUtf8 } from 'node:buffer';
 import { readBlobs } from '../git/objects.js';
 import type { Project } from '../project/project.js';
 import { type heldFiles, type Mapping, repositoryPath, type Root } from './proofMapping.js';
-import type { Load, Script } from './testLoads.js';
+import type { ScriptNames } from './scriptNames.js';
+import { type Load, readScript, type Script } from './testLoads.js';
 
 /** An input of a control that changed. */
 export interface InputChange {
   /** The repository path. */
   path: string;
+  /** The changed functions the test reaches, when only these count; otherwise the whole file does. */
+  functions?: string[];
 }
 
 /** A script read once, with what it loads and binds by the constants of other scripts it uses. */
@@ -27,6 +30,8 @@ export interface ScriptReading {
   constants: Map<string, Map<string, string>>;
   /** The files a script names, of a test directory or by harness address, by both trees and the directory. */
   named: Map<string, string[]>;
+  /** What the script says of names, once it was asked for. */
+  names?: ScriptNames;
 }
 
 /**
@@ -101,6 +106,8 @@ export interface Listing {
 /** What the judgement of every control of a project shares. */
 export interface Context {
   project: Project;
+  /** Whether a change inside functions of a loaded script counts only for a test that reaches one of them. */
+  byFunction: boolean;
   /** The repository's top directory; undefined outside a repository. */
   repository: string | undefined;
   /** The project directory inside the repository; empty when it is the top. */
@@ -158,6 +165,24 @@ export interface Narrow {
   prefixes: string[];
   /** Manifests whose part that applies to the test differs between the trees. */
   manifests: Set<string>;
+  /** The scripts that run in the test's scope: the test, its heads and what these load, among `files`. */
+  scripts: ReadonlySet<string>;
+  /** Whether one of those loads a script by an address that no file of the checkout is served at. */
+  unread: boolean;
+}
+
+/** A script text read once per judgement; undefined for one that does not parse. */
+export function readingOf(context: Context, text: string): ScriptReading | undefined {
+  if (!context.scripts.has(text)) {
+    const script = readScript(text);
+    context.scripts.set(
+      text,
+      script === undefined
+        ? undefined
+        : { script, loads: new Map(), constants: new Map(), named: new Map() }
+    );
+  }
+  return context.scripts.get(text);
 }
 
 /** Blobs of a tree by repository path, each read once per judgement; undefined for a path the tree does not hold. */

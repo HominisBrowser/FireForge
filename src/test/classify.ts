@@ -211,13 +211,31 @@ function raisedAfterSuites(output: string): string[] {
   return report < 0 ? [] : tracebacks(rest.slice(report));
 }
 
+/** The counts at the end of a mochitest run, in the forms of its flavours; the last of each counts. */
+const MOCHITEST_COUNTS = ['Passed', 'Failed', 'Todo'].map((name) =>
+  harnessLine(String.raw`${name}:[ \t]*(\d+)[ \t]*$`, 'gm')
+);
+
+/**
+ * Whether the harness exited 1 only because every file was skipped: mochitest
+ * does so when it counted no pass and no todo. Its own summary has to say that
+ * it counted nothing, and nothing else it fails for may have happened.
+ */
+const onlySkipped = (exitCode: number, output: string, raw: RawTestLog): boolean =>
+  exitCode === 1 &&
+  raw.fault === undefined &&
+  raw.results.every((result) => result.status === 'SKIP') &&
+  MOCHITEST_COUNTS.every((count) => lastCount(output, count) === 0) &&
+  !MACH_RAISED.test(output);
+
 /**
  * Why a non-zero exit beside a green log stands against the run, or undefined
- * when it was mach's resource monitor that ended mach and the log holds
- * nothing else the harness fails for.
+ * when every file was skipped ({@link onlySkipped}), or when it was mach's
+ * resource monitor that ended mach and the log holds nothing else the harness
+ * fails for.
  */
 function unexplainedExit(exitCode: number, output: string, raw: RawTestLog): string | undefined {
-  if (exitCode === 0) return undefined;
+  if (exitCode === 0 || onlySkipped(exitCode, output, raw)) return undefined;
   if (isSignalExit(exitCode)) return `the harness died on a signal (exit ${exitCode})`;
   const raised = raisedAfterSuites(output);
   const other = raised.find((block) => monitorLine(block) === undefined);
@@ -707,7 +725,7 @@ function harnessFailed(
  *  4. A log that recorded no test is `no-tests`, unless something failed.
  *  5. A pass is a green log that holds every requested file, with no failure,
  *     crash or shutdown in the output and an exit status of 0, or one that
- *     mach's resource monitor accounts for.
+ *     mach's resource monitor or the skipping of every file accounts for.
  *  6. Anything else is `test-failures`.
  *
  * Every failing verdict of a dispatch with a structured log names what besides
@@ -766,7 +784,9 @@ export function judgeDispatch(
     return {
       kind: 'pass',
       ...counts,
-      ...(exitCode === 0 ? {} : { note: 'exit-noise-ignored' }),
+      ...(exitCode === 0 || onlySkipped(exitCode, output, raw)
+        ? {}
+        : { note: 'exit-noise-ignored' }),
     };
   }
   const unexpected = unexpectedOf(counts, raw);

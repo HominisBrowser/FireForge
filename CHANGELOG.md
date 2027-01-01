@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.77.0
+
+Landings, checks and test runs take less time, and no check proves less than before. Passes, control proofs, stored scenes and recorded times of 0.75.0 and 0.76.0 still count.
+
+**When upgrading**: give every directory of a `one-browser` lane with `browsers` above 1 what the lane's validator asks for when its command names `{artifacts}`. The validator now judges each directory by itself, where it used to judge several that shared a browser. A directory without a memory guard, which another one in its chunk covered, turns such a lane red.
+
+### Gate and tests
+
+- **No browser stands idle while a test waits**: The chunks of all lanes wait in one line, and a browser that is free takes the one that took longest lately. A lane used to be cut into as many fixed chunks as it had browsers, and to hold them all until its validator and the comparison of its scenes had ended; a lane that did not fit beside another waited for it. A chunk is now a directory in `one-browser` mode and a file in the others, so `chunk-<k>` and its log hold less than before, and there are more of them. `fireforge test --browsers` shares its browsers out the same way. A chunk whose files were all skipped does not make a run red, though the mochitest harness exits 1 for it, and its validator does not run. An entry that runs alone starts when its workspace is idle; a workspace is no longer emptied for it ([gate.md](docs/gate.md#several-browsers-in-a-workspace)).
+- **`test --affected` follows the functions of a head file**: A change inside a top-level function of a head selects only the tests that reach the function by its name, also through other functions of the heads they load, and `--list` names it (`loads <file> <name>()`). It used to select every test that loads the head. Whatever cannot be told for certain still does ([testing.md](docs/testing.md#tests-a-change-affects)).
+- **`test --red <run>` runs only the files that were red in a recorded run**, on the source as it is now. It takes a run directory, a gate lane's directory or a results document. A file that did not end counts as red. Its pass covers only these files, and the verdict line says `only-red=<n>`. A red run prints the command. A run keeps `results.json` in its directory, which also records `headed` and `dispatchMode`. Lane results that 0.76.0 left do not record them, so their files run headless and one browser each unless you ask otherwise ([testing.md](docs/testing.md#running-the-red-files-again)).
+
+### Checks
+
+- **A check step can stand on its last green run**: A step of `check.extraSteps` with `paths` is left out while the files it reads, its command, the lock file, FireForge and Node are what they were when it was last green on this host; with `engine: true` the engine counts too. The report says `stood` and when that run was. `check --fresh` and `gate --fresh` run every step. Name every file the step reads: a missing one lets it stand wrongly ([quality.md](docs/quality.md#paths)).
+- **`lint` costs about half the processor time**: It reads each script and stylesheet once for all rules, takes the diffs of changed upstream files alone, and looks up the heads of a test once per directory. The findings are the same. Between files it lets the process do other work, where a gate could not look at its browsers for up to 10 seconds.
+- **`lint` finds the type errors in test files that `typecheck` finds**: With `checkJsTestFiles` it also asks the `typecheck.projects` about your test files and reports their errors as `checkjs-type-error`. Until then a possible `null` from `window.getComputedStyle()` passed `lint` and failed `typecheck`. `lint` by itself takes a few seconds longer for this; a `check` that runs both steps does not.
+
 ## 0.76.0
 
 Negative controls repeat fewer tests, changed scenes are taken again without their whole lane, and a test that waited never runs on source you edited meanwhile. No setting changes, and passes and control proofs of 0.75.0 still count.

@@ -179,6 +179,25 @@ describe('the owned set', () => {
 });
 
 describe('the change set', () => {
+  it('stores no created file for the diff of an upstream one', async () => {
+    const value = await fixture();
+    await override(await value.load(), value.pristine, MANIFEST);
+    await value.write({
+      [`src/${MANIFEST}`]: 'changed\n',
+      'src/browser/new.js': 'export const fresh = 1;\n',
+    });
+    const set = await sourceChanges(await value.load(), value.pristine);
+    const store = join(value.root, '.fireforge', 'source', 'objects.git');
+    const stored = async (): Promise<number> =>
+      Number(/count: (\d+)/.exec(await git(store, ['count-objects', '-v']))?.[1]);
+    const diffOf = async (path: string): Promise<string> =>
+      patchOf({ ...set, changes: set.changes.filter((change) => change.path === path) });
+    expect(await diffOf(MANIFEST)).toContain('+changed');
+    const before = await stored();
+    expect(await diffOf('browser/new.js')).toContain('+export const fresh = 1;');
+    expect(await stored()).toBeGreaterThan(before);
+  });
+
   it('groups by component and created-file group, with byte-exact replayable diffs', async () => {
     const value = await fixture();
     const project = await value.load();

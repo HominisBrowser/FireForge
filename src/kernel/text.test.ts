@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
+import { execFileSync } from 'node:child_process';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -8,10 +10,17 @@ import {
   lineSplitter,
   lineStart,
   nearest,
+  shellQuote,
   splitLines,
   tailLines,
   unquoteC,
 } from './text.js';
+
+describe('shellQuote', () => {
+  it.each(['a b', "it's", '$HOME `x` "y" \\z', ''])('gives a shell %j as it is', (word) => {
+    expect(execFileSync('sh', ['-c', `printf %s ${shellQuote(word)}`]).toString()).toBe(word);
+  });
+});
 
 describe('escapeRegExp', () => {
   it('escapes every metacharacter so the text matches itself literally', () => {

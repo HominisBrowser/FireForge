@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -86,10 +86,10 @@ describe('fireforge test', () => {
     expect(green.stderr).toContain(`The results document could not be written to ${results}`);
   });
 
-  it('cuts the files over --browsers by how long each took before', async () => {
+  it('hands the files to --browsers by how long each took before, the longest first', async () => {
     const names = ['a', 'b', 'c', 'd'].map((name) => `browser_${name}.js`);
     const files = names.map((name) => `${FORK}/${name}`);
-    const [slow = '', ...rest] = files;
+    const slow = files.at(-1) ?? '';
     const ws = await makeTestWorkspace(
       dir(),
       {},
@@ -109,7 +109,9 @@ describe('fireforge test', () => {
     const run = await inProject(ws, 'test', FORK, '--browsers', '2', '--json');
     expect(run.exitCode).toBe(0);
     const { chunks } = JSON.parse(run.stdout) as { chunks: { tests: number }[] };
-    expect(chunks.map((chunk) => chunk.tests)).toEqual([1, rest.length]);
+    expect(chunks.map((chunk) => chunk.tests)).toEqual([1, 1, 1, 1]);
+    const first = (await readMachLog(ws.engineDir)).filter(({ args }) => args[0] === 'mochitest');
+    expect(first.slice(0, 2).some(({ args }) => args.includes(slow))).toBe(true);
   });
 
   it('spreads the files over --browsers, or the project`s test.browsers, and names the red chunk on the verdict line', async () => {
@@ -379,6 +381,145 @@ describe('fireforge test', () => {
     expect(listed.stdout).toContain('lists 2 test functions (test_one, test_two)');
     expect(verdict(listed)).toBe('FIREFORGE-VERDICT: FAIL reason=preflight note=negative-control');
     expect(await readMachLog(ws.engineDir)).toHaveLength(calls);
+  });
+});
+
+describe('fireforge test --red', () => {
+  /** The run directory a red run names in the command that runs its red files again. */
+  const named = (run: CliResult): string => {
+    const dir = /^Run the red files again with: fireforge test --red '(.+)'$/m.exec(
+      run.stdout
+    )?.[1];
+    expect(dir, run.stdout).toBeDefined();
+    return dir ?? '';
+  };
+  /** The test files of each browser harness call since `from`, and whether it was headless. */
+  const browsers = async (
+    ws: Workspace,
+    from: number
+  ): Promise<{ files: string[]; headless: boolean }[]> =>
+    (await readMachLog(ws.engineDir))
+      .filter((call) => call.args[0] === 'mochitest')
+      .slice(from)
+      .map((call) => ({
+        files: call.args.filter((arg) => arg.endsWith('.js')),
+        headless: call.args.includes('--headless'),
+      }));
+
+  it('runs only the red files of a run, and says that its pass covers no more', async () => {
+    const ws = await makeTestWorkspace(dir());
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: { [A]: harnessScript([A]), [B]: harnessScript([B], { [B]: 'boom' }) },
+    });
+    const red = await inProject(ws, 'test', FORK);
+    expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
+    const run = named(red);
+
+    // Still red: the same file, and the new run names its own directory.
+    const again = await inProject(ws, 'test', '--red', run);
+    expect(again.exitCode).toBe(ExitCode.BUILD_ERROR);
+    expect(verdict(again)).toMatch(/^FIREFORGE-VERDICT: FAIL reason=test-failures .* only-red=1$/);
+    expect(named(again)).not.toBe(run);
+    expect(await browsers(ws, 2)).toEqual([{ files: [B], headless: true }]);
+
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([B]));
+    const green = await inProject(ws, 'test', '--red', join(named(again), 'results.json'));
+    expect(green.exitCode).toBe(0);
+    expect(verdict(green)).toMatch(/^FIREFORGE-VERDICT: PASS checks=3 unexpected=0 .* only-red=1$/);
+    expect(green.stdout).toContain('This covers only 1 red file(s) of ');
+    expect(green.stdout).not.toContain('Run the red files again');
+    const document = json(await inProject(ws, 'test', '--red', run, '--json'));
+    expect(document).toMatchObject({
+      verdict: 'pass',
+      tests: [{ path: B }],
+      red: { from: join(run, 'results.json'), files: [B], gone: [], besides: [] },
+    });
+  });
+
+  it('takes the files of a run that did not end, and those it never started', async () => {
+    const ws = await makeTestWorkspace(dir());
+    // The browser says that a suite started and no more, so neither file has an end.
+    const silent = harnessScript([A, B]);
+    await scriptMach(ws.engineDir, 'mochitest', {
+      ...silent,
+      rawLog: (silent.rawLog ?? []).slice(0, 1),
+    });
+    const red = await inProject(ws, 'test', FORK, '--no-shard');
+    expect(red.exitCode).toBe(ExitCode.BUILD_ERROR);
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A, B]));
+    const green = await inProject(ws, 'test', '--red', named(red));
+    expect(verdict(green)).toMatch(/^FIREFORGE-VERDICT: PASS .* only-red=2$/);
+  });
+
+  it('runs them in a window and in browsers as the run had them, unless asked otherwise', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const both = harnessScript([A, B], { [A]: 'boom', [B]: 'boom' });
+    await scriptMach(ws.engineDir, 'mochitest', both);
+    const red = await inProject(ws, 'test', FORK, '--headed', '--no-shard');
+    const run = named(red);
+    await inProject(ws, 'test', '--red', run);
+    expect(await browsers(ws, 1)).toEqual([{ files: [A, B], headless: false }]);
+    await inProject(ws, 'test', '--red', run, '--shard');
+    expect((await browsers(ws, 2)).map((call) => call.files.length)).toEqual([1, 1]);
+  });
+
+  it('names a red file that is no test any more, and refuses when none is', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const both = harnessScript([A, B], { [A]: 'boom', [B]: 'boom' });
+    await scriptMach(ws.engineDir, 'mochitest', both);
+    const run = named(await inProject(ws, 'test', FORK, '--no-shard'));
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    await writeTree(ws.engineDir, { [`${FORK}/browser.toml`]: '["browser_a.js"]\n' });
+    await rm(join(ws.engineDir, B));
+    const one = await inProject(ws, 'test', '--red', run);
+    expect(one.exitCode).toBe(0);
+    expect(one.stdout).toContain(`Not run, since they are no tests of the source any more: ${B}`);
+    expect(verdict(one)).toMatch(/^FIREFORGE-VERDICT: PASS .* only-red=1 red-gone=1$/);
+    await writeTree(ws.engineDir, { [`${FORK}/browser.toml`]: '' });
+    const none = await inProject(ws, 'test', '--red', run);
+    expect(none.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    expect(verdict(none)).toBe('FIREFORGE-VERDICT: FAIL reason=preflight note=no-tests');
+  });
+
+  it('counts no red file that this run skipped', async () => {
+    const ws = await makeTestWorkspace(dir());
+    const both = harnessScript([A, B], { [A]: 'boom', [B]: 'boom' });
+    await scriptMach(ws.engineDir, 'mochitest', both);
+    const run = named(await inProject(ws, 'test', FORK));
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    await writeTree(ws.engineDir, {
+      [`${FORK}/browser.toml`]: '["browser_a.js"]\n["browser_b.js"]\nskip-if = ["headless"]\n',
+    });
+    const one = await inProject(ws, 'test', '--red', run);
+    expect(verdict(one)).toMatch(/^FIREFORGE-VERDICT: PASS .*skipped=1 .*only-red=1$/);
+    expect(one.stdout).toContain(`Skipped by this run: ${B}`);
+  });
+
+  it('refuses a second selection, a run that passed and a directory without a document', async () => {
+    const ws = await makeTestWorkspace(dir());
+    for (const other of [
+      [A],
+      ['--affected'],
+      ['--unstarted', 'list'],
+      ['--gtest', 'A.*'],
+      ['--control', 'c.diff', '--expect', 'x'],
+    ]) {
+      const refused = await inProject(ws, 'test', '--red', 'run', ...other);
+      expect(refused.exitCode, other.join(' ')).toBe(ExitCode.INVALID_ARGUMENT);
+      expect(refused.stderr).toContain('--red');
+    }
+    await scriptMach(ws.engineDir, 'mochitest', harnessScript([A]));
+    const results = join(dir(), 'results.json');
+    await inProject(ws, 'test', A, '--results', results);
+    for (const [path, message] of [
+      [results, 'passed: it has no red file'],
+      [join(dir(), 'nowhere'), 'No results document found'],
+    ] as const) {
+      const refused = await inProject(ws, 'test', '--red', path);
+      expect(refused.exitCode).toBe(ExitCode.INVALID_ARGUMENT);
+      expect(refused.stdout).toContain(message);
+    }
+    expect(await browsers(ws, 1)).toEqual([]);
   });
 });
 

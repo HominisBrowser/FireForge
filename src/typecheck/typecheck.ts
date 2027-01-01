@@ -25,8 +25,13 @@ import {
 } from '../kernel/fs.js';
 import { hash } from '../kernel/hash.js';
 import type { JsonObject } from '../kernel/json.js';
-import { type CompilerDiagnostic, compilerFailure, withCompiler } from '../lint/compiler.js';
-import type { EngineReader, Finding } from '../lint/rule.js';
+import {
+  type CompilerDiagnostic,
+  compilerFailure,
+  type ServedDirectory,
+  withCompiler,
+} from '../lint/compiler.js';
+import type { Draft, EngineReader, Finding } from '../lint/rule.js';
 import { checkOwnedTypes } from '../lint/run.js';
 import {
   composeShim,
@@ -53,6 +58,9 @@ export interface TypecheckRequest {
   /** Owned-file checkJs findings already computed by a prior lint step in the same run. */
   readonly ownedFindings?: readonly Finding[];
 }
+
+/** What the projects read. */
+type ProjectsRequest = Pick<TypecheckRequest, 'config' | 'projectRoot' | 'engineDir' | 'engine'>;
 
 /** One diagnostic of a project. */
 export interface TypecheckIssue {
@@ -147,7 +155,7 @@ function inLayout(
  * null for none) when it has one, else `extraShim`.
  */
 function projectShim(
-  request: TypecheckRequest,
+  request: ProjectsRequest,
   layout: string,
   configFile: string
 ): string | undefined {
@@ -166,18 +174,35 @@ function fileIssue(
   return { path, line: 1, column: 1, code: 0, severity, message };
 }
 
+/** The engine for the compiler when it is not on disk. */
+function servedEngine({ engine, engineDir }: ProjectsRequest): ServedDirectory | undefined {
+  const { list } = engine;
+  return list && { root: engineDir, read: (path) => engine.read(path), list };
+}
+
 /**
  * Checks one project with its own compiler. A project without its file or its
  * shim is a result of its own, with that as its issue.
+ *
+ * @param request - What the run reads
+ * @param layout - From {@link projectLayout}
+ * @param project - The project as configured
+ * @param tests - Report on these files of the project only, named as in reports
  */
 async function checkProject(
-  request: TypecheckRequest,
+  request: ProjectsRequest,
   layout: string,
-  project: string
+  project: string,
+  tests?: ReadonlySet<string>
 ): Promise<ProjectResult> {
   const settings = request.config.typecheck;
   const configFile = inLayout(request, layout, project);
-  if (!(await exists(configFile))) {
+  const served = servedEngine(request);
+  const found =
+    served !== undefined && isInside(served.root, configFile)
+      ? (await served.read(toPosixPath(relative(served.root, configFile)))) !== undefined
+      : await exists(configFile);
+  if (!found) {
     const issue = fileIssue(project, `The project file ${project} does not exist.`);
     return { project, filesChecked: 0, issues: [issue] };
   }
@@ -217,7 +242,7 @@ async function checkProject(
     return issues;
   };
 
-  return withCompiler({ files: new Map([[shimPath, shim.source]]) }, async (compiler) => {
+  return withCompiler({ files: new Map([[shimPath, shim.source]]), served }, async (compiler) => {
     const { options, files, diagnostics } = await compiler.readProject(configFile);
     if (options === undefined) {
       const issues = diagnostics.map((diagnostic) => issueOf(diagnostic, diagnostic));
@@ -236,6 +261,10 @@ async function checkProject(
     const program = {
       roots: [...files, shimPath],
       options: { ...options, noEmit: true, allowJs, checkJs },
+      // A project also holds the files its own ones reference.
+      ...(tests === undefined
+        ? {}
+        : { report: (file: string) => tests.has(displayPath(request, layout, file)) }),
     };
     const [checked] = await compiler.check([program], (_, said) => issuesOf(said));
     issues.push(...(checked?.findings ?? []));
@@ -275,6 +304,36 @@ export async function runTypecheck(request: TypecheckRequest): Promise<Typecheck
           ...(request.cacheDir === undefined ? {} : { cacheDir: request.cacheDir }),
         });
   return { projects: results, owned };
+}
+
+/**
+ * What the configured projects say about owned test files, for `lint`: the
+ * errors {@link runTypecheck} finds there, and whatever kept a project from
+ * being judged, which names no file.
+ *
+ * @param request - `engineDir` is not read when the engine reader lists directories
+ * @param tests - Engine paths of the test files
+ */
+export async function checkTestTypes(
+  request: ProjectsRequest,
+  tests: readonly string[]
+): Promise<Draft[]> {
+  const named = new Map(tests.map((path) => [`engine/${path}`, path]));
+  const layout = await projectLayout(request);
+  const found = new Map<string, Draft>();
+  for (const project of request.config.typecheck?.projects ?? []) {
+    const { issues } = await checkProject(request, layout, project, new Set(named.keys()));
+    for (const { path: file, line, code, severity, message } of issues) {
+      if (severity !== 'error') continue;
+      const path = named.get(file);
+      const draft = {
+        ...(path === undefined ? {} : { path, line }),
+        message: `${path === undefined ? `${project}: ` : ''}${code > 0 ? `TS${code}: ` : ''}${message}`,
+      };
+      found.set(JSON.stringify(draft), draft);
+    }
+  }
+  return [...found.values()];
 }
 
 /** Counts and the judgement of a report: any error fails, warnings do not. */

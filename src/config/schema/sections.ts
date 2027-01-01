@@ -602,6 +602,12 @@ const extraStep = s.object({
     .describe('The step reads the engine: it runs holding the workspace, with FIREFORGE_ENGINE set')
     .default(false),
   after: s.array(text).describe('Steps that must finish first, whatever their outcome').optional(),
+  paths: s
+    .array(text, { min: 1 })
+    .describe(
+      'Globs of the project files the step reads (a pattern without a slash matches a file name at any depth): the step is left out while its last green run had the same content of each'
+    )
+    .optional(),
 });
 
 type ExtraStep = Infer<typeof extraStep>;
@@ -632,6 +638,22 @@ function orderingProblem(steps: ExtraStep[]): string | undefined {
   for (const step of steps) {
     const found = cycle(step.name, []);
     if (found !== undefined) return `orders its steps in a cycle: ${found}`;
+  }
+  return undefined;
+}
+
+/**
+ * A step that is left out writes nothing, so neither a step that reads what
+ * another one wrote nor the one that wrote it may be.
+ */
+function standingProblem(steps: ExtraStep[]): string | undefined {
+  for (const step of steps) {
+    for (const other of steps) {
+      if (step.after?.includes(other.name) !== true) continue;
+      const standing = [step, other].find(({ paths }) => paths !== undefined);
+      if (standing === undefined) continue;
+      return `gives step "${standing.name}" paths, but "${step.name}" runs after "${other.name}" and may read what it wrote`;
+    }
   }
   return undefined;
 }
@@ -667,7 +689,7 @@ export const checkSection = s
       .optional(),
     extraSteps: s
       .array(extraStep)
-      .refine((steps) => uniqueCheckStep(steps) ?? orderingProblem(steps))
+      .refine((steps) => uniqueCheckStep(steps) ?? orderingProblem(steps) ?? standingProblem(steps))
       .describe('Project commands run as further steps')
       .optional(),
     failOnSkipped: s

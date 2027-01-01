@@ -15,12 +15,12 @@ import type { Workspace } from '../engine/workspace.js';
 import { exists } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
 import { useMachSandbox } from '../testing/engine.js';
-import { readMachLog, scriptMach } from '../testing/firefox.js';
+import { type MachScript, readMachLog, scriptMach } from '../testing/firefox.js';
 import { harnessScript, makeTestWorkspace, runRequest, TEST_PATHS } from '../testing/harness.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import { markRunLive, portIsFree } from './host.js';
 import { planTests } from './plan.js';
-import { lastFailure, runTests } from './run.js';
+import { lastFailure, runTests, type TestRunResult } from './run.js';
 import { openRunDirectory, planKey } from './runDirectory.js';
 import { runReport } from './verdict.js';
 
@@ -198,6 +198,55 @@ describe('a run split over browsers', () => {
     );
   });
 
+  it('passes beside a chunk whose files were all skipped, which its validator does not judge, and is no-tests without another', async () => {
+    const ws = await workspace();
+    /** What the mochitest harness leaves of a file its manifest skips: exit 1, since nothing passed. */
+    const skipping = (file: string): MachScript => {
+      const script = harnessScript([file]);
+      return {
+        ...script,
+        stdout: ['\tPassed: 0', '\tFailed: 0', '\tTodo: 0', ' 0:03.00 SUITE_END'],
+        exit: 1,
+        rawLog: (script.rawLog ?? []).map((entry) => {
+          const record = entry as Record<string, unknown>;
+          return record['action'] === 'test_end' ? { ...record, status: 'SKIP' } : record;
+        }),
+      };
+    };
+    const plan = await planTests(ws.engineDir, { paths: [FORK], browsers: 2 });
+    const seen = join(dir(), 'validated');
+    const validate = {
+      command: [
+        process.execPath,
+        '-e',
+        'require("fs").appendFileSync(process.argv[1], process.env.CHUNK_DIR); process.exit(process.env.CHUNK_DIR === "2" ? 3 : 0)',
+        seen,
+      ],
+      cwd: dir(),
+    };
+    const run = (): Promise<TestRunResult> =>
+      runTests(ws, {
+        ...plan,
+        chunks: (plan.chunks ?? []).map((chunk) => ({
+          ...chunk,
+          env: { CHUNK_DIR: String(chunk.index) },
+          validate,
+        })),
+      });
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: { [A]: harnessScript([A]), [B]: skipping(B) },
+    });
+    const some = await run();
+    expect(some).toMatchObject({ pass: true, chunks: [{ pass: true }, { pass: true }] });
+    expect(runReport(some).fields).toMatchObject({ skipped: 1 });
+    expect(await readFile(seen, 'utf8')).toBe('1');
+
+    await scriptMach(ws.engineDir, 'mochitest', {
+      byArg: { [A]: skipping(A), [B]: skipping(B) },
+    });
+    expect(await run()).toMatchObject({ pass: false, reason: 'no-tests' });
+  });
+
   it('runs the chunks one after another where the harness ports cannot move', async () => {
     const ws = await workspace({ test: { mochitestPorts: 'fixed' } });
     const times = join(dir(), 'times.jsonl');
@@ -248,8 +297,15 @@ describe('a run that is not split', () => {
     expect(planKey(await planTests(ws.engineDir, { paths: [FORK], browsers: 1 }))).toBe(
       planKey(one)
     );
-    expect(planKey(await planTests(ws.engineDir, { paths: [FORK], browsers: 2 }))).not.toBe(
-      planKey(one)
+    const split = await planTests(ws.engineDir, { paths: [FORK], browsers: 2 });
+    expect(planKey(split)).not.toBe(planKey(one));
+    // More browsers than chunks is one for each; fewer is another run of the same chunks.
+    const chunks = split.chunks?.length ?? 0;
+    expect(planKey({ ...split, browsers: chunks + 1 })).toBe(
+      planKey({ ...split, browsers: chunks })
+    );
+    expect(planKey({ ...split, browsers: chunks - 1 })).not.toBe(
+      planKey({ ...split, browsers: chunks })
     );
   });
 

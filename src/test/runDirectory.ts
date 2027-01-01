@@ -26,7 +26,7 @@ import type { HostPaths } from '../project/project.js';
 import { defineStateSection, readStateIfReadable, updateState } from '../project/state.js';
 import { isRunLive, reapLeftovers } from './host.js';
 import { pruneOverlays } from './overlay.js';
-import type { TestPlan } from './plan.js';
+import { plannedBrowsers, type TestPlan } from './plan.js';
 
 /** The engine tree a run in the workspace tests: what the engine holds, or what a test copy was made from. */
 export async function engineTree(workspace: Workspace): Promise<string> {
@@ -210,6 +210,11 @@ export function planKey(plan: TestPlan): string {
       validate: plan.validate ?? null,
       uploads: plan.uploadDir !== undefined,
       coverage: plan.coverageDir !== undefined,
+      // Absent when every chunk has a browser at once, which the chunks below say.
+      browsers:
+        plan.chunks === undefined || plannedBrowsers(plan) === plan.chunks.length
+          ? undefined
+          : plannedBrowsers(plan),
       // Absent for a plan that is not split.
       chunks: plan.chunks?.map((chunk) => ({
         dispatches: chunk.dispatches.length,

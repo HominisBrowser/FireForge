@@ -13,9 +13,9 @@ import { withGateTurn } from '../check/gateTurn.js';
 import { VERIFIED_REF } from '../check/record.js';
 import { withQuiet } from '../engine/hostLocks.js';
 import { ExitCode } from '../kernel/errors.js';
-import { loadProject } from '../project/project.js';
+import { hostPaths, loadProject } from '../project/project.js';
 import { type CliResult, runCli, spawnCli } from '../testing/cli.js';
-import { makeSourceProject, useMachSandbox } from '../testing/engine.js';
+import { makeSourceProject, seedPristine, useMachSandbox } from '../testing/engine.js';
 import { SYNTHETIC_FIREFOX_PATHS } from '../testing/firefox.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 
@@ -212,6 +212,119 @@ describe('a source-mode project with Furnace components', () => {
     const validated = await cli(project.root, 'furnace', 'validate');
     expect(validated.stdout).not.toContain('deployment-stale');
     expect(validated.stdout).toContain('FIREFORGE-VERDICT: PASS');
+  });
+});
+
+describe('the typecheck projects in lint', () => {
+  const TEST = 'browser/base/content/test/mine/browser_mine.js';
+  const PROJECT = 'engine/browser/base/content/jsconfig.json';
+  const TYPES = 'tools/types/page.d.ts';
+  /** What both passes name, typed loosely as a test shim does. */
+  const LOOSE =
+    'declare function whenReady(run: (...args: any[]) => unknown): void;\n' +
+    'declare function styleOf(element: unknown): any;\n';
+  const GECKO = '/// <reference path="../../engine/tools/@types/lib.gecko.d.ts" />\n';
+
+  /** A test both passes judge, whose project also names a declaration file of Firefox. */
+  const typed = async (types: string, config: object = {}): Promise<{ root: string }> => {
+    await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
+      'tools/@types/lib.gecko.d.ts':
+        'declare function styleOf(element: object): { color: string } | null;\n',
+    });
+    return makeSourceProject(dir(), {
+      config: {
+        license: 'EUPL-1.2',
+        patchLint: {
+          checkJs: true,
+          checkJsStrict: true,
+          checkJsTestFiles: true,
+          checkJsTestShim: 'tools/types/tests.d.ts',
+          ...config,
+        },
+        typecheck: { projects: [PROJECT] },
+      },
+      files: {
+        'tools/types/tests.d.ts': LOOSE,
+        [TYPES]: types,
+        'src/browser/base/content/jsconfig.json': JSON.stringify({
+          compilerOptions: { checkJs: true, strict: true, lib: ['ES2022'] },
+          include: ['test/**/*', `../../../../${TYPES}`],
+        }),
+        'src/browser/base/content/test/other/browser_other.js': `${HEADER}add_task(async () => {});\n`,
+        [`src/${TEST}`]:
+          `${HEADER}add_task(async function mine() {\n` +
+          '  whenReady(event => event);\n' +
+          '  Assert.ok(styleOf({}).color);\n});\n',
+      },
+    });
+  };
+  const STRICT = `${GECKO}declare function whenReady(run: Function): void;\n`;
+  interface Found {
+    rule: string;
+    path: string | null;
+    line: number | null;
+    message: string;
+    group: string | null;
+  }
+  const typeErrors = (result: CliResult): Found[] =>
+    (JSON.parse(result.stdout) as { findings: Found[] }).findings.filter(
+      ({ rule }) => rule === 'checkjs-type-error'
+    );
+
+  it('reports in test files what typecheck reports there, also beside a cached pass', async () => {
+    const project = await typed(LOOSE);
+    expect(typeErrors(await cli(project.root, 'lint', '--json'))).toEqual([]);
+
+    await writeTree(project.root, { [TYPES]: STRICT });
+    const linted = await cli(project.root, 'lint', '--json');
+    expect(linted.exitCode).toBe(ExitCode.GENERAL_ERROR);
+    const found = typeErrors(linted);
+    expect(found).toMatchObject([
+      { path: TEST, line: 3, message: expect.stringContaining('TS7006: ') as string },
+      { path: TEST, line: 4, message: expect.stringContaining('TS2531: ') as string },
+    ]);
+    expect(found.every(({ group }) => group !== null)).toBe(true);
+    const checked = JSON.parse((await cli(project.root, 'typecheck', '--json')).stdout) as {
+      projects: {
+        issues: { path: string; line: number; code: number; severity: string; message: string }[];
+      }[];
+    };
+    expect(found.map(({ path, line, message }) => `${path}:${line} ${message}`)).toEqual(
+      checked.projects.flatMap(({ issues }) =>
+        issues
+          .filter(({ severity }) => severity === 'error')
+          .map(
+            ({ path, line, code, message }) =>
+              `${path.replace(/^engine\//, '')}:${line} TS${code}: ${message}`
+          )
+      )
+    );
+    const elsewhere = await cli(project.root, 'lint', 'browser/base/content/test/other', '--json');
+    expect(typeErrors(elsewhere)).toEqual([]);
+  });
+
+  it('leaves them to the typecheck step of a check that runs it', async () => {
+    const project = await typed(STRICT);
+    const steps = async (...args: string[]): Promise<Record<string, string>> => {
+      const { stdout } = await cli(project.root, 'check', '--json', ...args);
+      const report = JSON.parse(stdout) as { steps: { name: string; status: string }[] };
+      return Object.fromEntries(report.steps.map(({ name, status }) => [name, status]));
+    };
+    expect(await steps('--only', 'lint')).toEqual({ lint: 'fail' });
+    const both = await steps('--only', 'lint', '--only', 'typecheck');
+    expect(both).toEqual({ lint: 'pass', typecheck: 'fail' });
+  });
+
+  it('reports a project it cannot judge, and asks none while the rule is off for tests', async () => {
+    const project = await typed(STRICT);
+    await writeTree(project.root, { 'src/browser/base/content/jsconfig.json': '{' });
+    const found = typeErrors(await cli(project.root, 'lint', '--json'));
+    expect(found).toMatchObject([{ path: null }]);
+    expect(found[0]?.message).toContain(`${PROJECT}: TS`);
+
+    const off = { checkJsTestFiles: false, checkJsTestShim: undefined };
+    const loose = await typed(STRICT, off);
+    expect(typeErrors(await cli(loose.root, 'lint', '--json'))).toEqual([]);
   });
 });
 

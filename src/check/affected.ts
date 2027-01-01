@@ -11,7 +11,8 @@
  * - what it takes changed, by the rule a control's proof reads (`proofs.ts`):
  *   the part that applies to it of its directory's manifests and of those
  *   above that list it, what that installs, the scripts it loads, and where
- *   that cannot be read the whole directory;
+ *   that cannot be read the whole directory. A change inside functions of a
+ *   script it loads counts when it reaches one of them (`headFunctions.ts`);
  * - a file a declared negative control patches changed, and the control's
  *   `test` selects it;
  * - a path the project maps to tests (`test.affected`) changed.
@@ -45,8 +46,11 @@ import { isManifestName } from './testDirectory.js';
 export type AffectedReason =
   /** The test file itself changed. */
   | { kind: 'changed' }
-  /** A file it takes changed: the repository path, relative to the project. */
-  | { kind: 'loads'; path: string }
+  /**
+   * A file it takes changed: the repository path, relative to the project.
+   * With `function`, only functions of it changed and the test reaches this one.
+   */
+  | { kind: 'loads'; path: string; function?: string }
   /** A declared control that patches a changed file selects it. */
   | { kind: 'control'; id: string }
   /** A `test.affected` entry whose `paths` glob matched a changed path selects it. */
@@ -77,7 +81,7 @@ export function describeReason(reason: AffectedReason): string {
     case 'changed':
       return 'changed';
     case 'loads':
-      return `loads ${reason.path}`;
+      return `loads ${reason.path}${reason.function === undefined ? '' : ` ${reason.function}()`}`;
     case 'control':
       return `control ${reason.id}`;
     case 'mapped':
@@ -309,18 +313,18 @@ export async function affectedTests(
   );
   if (relevant.length > 0) {
     const tests = await ownedOnce();
-    const reach = await testReach(project, { base: base.tree, head });
+    const reach = await testReach(project, { base: base.tree, head }, true);
     const reached = await reach(relevant, [...tests.keys()]);
     for (const [test, paths] of reached) {
       const own = tests.get(test);
-      for (const { path } of paths) {
-        led.add(offset === '' ? path : path.slice(offset.length + 1));
-        if (path === own) addReason(found, test, { kind: 'changed' });
+      for (const { path: held, functions } of paths) {
+        const path = offset === '' ? held : held.slice(offset.length + 1);
+        led.add(path);
+        if (held === own) addReason(found, test, { kind: 'changed' });
+        else if (functions === undefined) addReason(found, test, { kind: 'loads', path });
         else
-          addReason(found, test, {
-            kind: 'loads',
-            path: offset === '' ? path : path.slice(offset.length + 1),
-          });
+          for (const name of functions)
+            addReason(found, test, { kind: 'loads', path, function: name });
       }
     }
   }

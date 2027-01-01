@@ -106,7 +106,7 @@ const unregisteredModule: Rule = {
     for (const file of context.owned.all()) {
       if (!isJsFile(file.path) || file.text === undefined) continue;
       const specifiers = file.created
-        ? jsFacts(context, file).specifiers
+        ? (await jsFacts(context, file)).specifiers
         : await introducedSpecifiers(context, file.change);
       for (const { specifier } of specifiers) {
         const installed = installedModulePath(specifier);

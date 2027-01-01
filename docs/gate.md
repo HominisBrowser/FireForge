@@ -208,16 +208,20 @@ A UI build is no compile and can run beside it. A quiet lane whose wait expires 
 
 A lane takes up to `gate.browsers` unless its own `browsers` says otherwise. It never takes more than the `browserSlots` of the host. These lanes differ:
 
-| Lane                        | Browsers                                                                |
-| --------------------------- | ----------------------------------------------------------------------- |
-| `headed`                    | One, alone in its workspace; more is refused                            |
-| `quiet`                     | One, alone in its workspace, unless it sets `browsers` itself           |
-| with `validate` or `scenes` | One, unless it sets `browsers` itself                                   |
-| `browsers` above the gate's | More than one workspace holds, when `laneWorkers` gives it further ones |
+| Lane                        | Browsers                                                      |
+| --------------------------- | ------------------------------------------------------------- |
+| `headed`                    | One, alone in its workspace; more is refused                  |
+| `quiet`                     | One, alone in its workspace, unless it sets `browsers` itself |
+| with `validate` or `scenes` | One, unless it sets `browsers` itself                         |
+| `browsers` above the gate's | Up to `gate.browsers` in each of the `laneWorkers` workspaces |
 
 A native test entry has its workspace to itself as well. Quiet lanes with `"browsers": 1` run beside each other in one workspace, up to `gate.browsers` of them.
 
-The part of a lane that one browser runs is a **chunk**. Each chunk writes into a directory of its own:
+A lane spread over browsers is cut into **chunks**, the smallest parts that keep what shares a browser: a directory with `"dispatch": "one-browser"`, else a file. All xpcshell files are one chunk.
+
+The chunks of all lanes wait in one line, which the quiet lanes form after the others have ended. A browser that is free takes the chunk that took longest lately, of any lane that has fewer browsers at work than it may. A lane gives its browser back when a chunk ends, so its validator and the comparison of its scenes hold none. With `gate.browsers` at 1 and one workspace, each lane ends with all of that before the next begins.
+
+Each chunk writes into a directory of its own:
 
 | Name               | In a lane spread over browsers                                        |
 | ------------------ | --------------------------------------------------------------------- |
@@ -226,6 +230,8 @@ The part of a lane that one browser runs is a **chunk**. Each chunk writes into 
 | `uploadDir`        | `chunk-<k>/upload`                                                    |
 | `validate.command` | With `{artifacts}` in it once per chunk, else once for the lane       |
 | `scenes.dir`       | Has to start with `{lane}`                                            |
+
+The validator of a lane that names `{artifacts}` judges each directory, or each file, by itself. So with `one-browser` every directory must hold what the validator asks for, such as the report of a memory guard. It does not judge a chunk whose files were all skipped.
 
 In a lane that is not spread, both placeholders name the same directory. A red in one chunk is the lane's red, and its line names the chunk and its log.
 
@@ -369,6 +375,7 @@ Three gates run no lane at all. The JSON document says which under `basis`:
 - `documents` runs `check` alone. When only documents changed, check leaves out the steps that read code.
 - A recorded pass counts only for the same FireForge build and the same `gate` declaration. `--all-lanes` and `--all-controls` take a new run only when a lane or a control did not run in it.
 - `--fresh` and `--resume` do not undo a recorded pass or a verified commit.
+- The check of a gate leaves out an extra step [whose last green run stands](quality.md#paths). `--fresh` runs it.
 - `--deep` takes a run in the first two rows while a deep entry or an owed control has not run, or when a deep run was red since.
 - A lane that was red later takes a run in all three rows.
 
@@ -478,7 +485,7 @@ A gate makes no copy when it runs controls, when `gate.laneWorkers` is above 1, 
 
 A further workspace helps only when a UI build is enough to bring it up to date and its engine then equals that of the gate. One line says why another was left out. `fireforge workspace add <name> --build` makes one more. With `"build": "full"` the lanes run in one workspace.
 
-The entry that took longest last time starts first. The output of each entry is printed whole when it ends; a very long one is in `<kind>-<id>.printed.log`.
+An entry begins when a browser is free for its longest chunk, and an entry that runs alone when a workspace is idle. The output of each entry is printed whole when it ends; a very long one is in `<kind>-<id>.printed.log`.
 
 ### Controls in several workspaces
 

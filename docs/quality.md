@@ -26,6 +26,7 @@ An `error` fails the run. A `warning` fails it only with `--max-warnings`, when 
 - **Paths** limit which findings are shown. Name engine paths (`browser/...`) or, in source mode, paths of the checkout (`src/browser/...`). A path without an owned change is refused. Findings about a whole group, such as its size, are always shown. Only `checkjs-type-error` can find more this way than in a whole run: a global name is unknown when the `/// <reference path>` that brings it in stands in a module that is neither under the paths nor imported by one that is.
 - **`--per-patch`** (patch mode) judges the stored queue patch by patch, instead of what `engine/` holds. Use it in CI, where the committed queue is what counts.
 - `lint` needs no workspace. In source mode it reads `src/` and the pristine source.
+- With `checkJsTestFiles`, `lint` also asks the `typecheck.projects` about your test files, so it finds the type errors there that `typecheck` finds ([typecheck](#typecheck)). `--per-patch` does not: the projects read `engine/`.
 - `lint` runs FireForge's own rules only. For ESLint or `mach lint`, declare an [extra step](#extra-steps) of `check`.
 
 ### Rules
@@ -61,7 +62,7 @@ An `error` fails the run. A `warning` fails it only with `--max-warnings`, when 
 | `forward-import`               | error   | Patch mode: no import names a module that only a later patch creates                            |
 | `forward-registration`         | error   | Patch mode: the same for manifest entries                                                       |
 | `staged-dependency-unused`     | warning | Patch mode: every declared staged dependency is one                                             |
-| `checkjs-type-error`           | error   | With `checkJs`, created `.sys.mjs` modules type-check ([typecheck](#typecheck))                 |
+| `checkjs-type-error`           | error   | With `checkJs`, created modules and test files type-check ([typecheck](#typecheck))             |
 | `upstream-allowlist`           | error   | Upstream files change only where the [policy](#policy) allows it                                |
 | `add-only`                     | error   | Add-only upstream files only gain marked lines                                                  |
 | `scope`                        | error   | Groups touch only the files their scope names                                                   |
@@ -174,6 +175,8 @@ npx fireforge typecheck --project engine/browser/components/mybrowser/jsconfig.j
 1. **Projects.** Each `jsconfig.json` or `tsconfig.json` of `typecheck.projects` is checked whole, with its own compiler options. A project whose `checkJs` is `false` is skipped with a warning.
 2. **Owned files.** Created `.sys.mjs` modules are checked when `patchLint.checkJs` is on, and created test scripts with `checkJsTestFiles`. This is the pass behind the lint rule `checkjs-type-error`.
 
+Neither pass finds everything the other does. A project sees Firefox's own declarations and the real scripts of the page, where `window.getComputedStyle()` may be `null`. The pass over the owned files sees each test with only its heads. `lint` therefore also reports, under `checkjs-type-error`, the errors the projects have in the owned test files they hold, by their own list or through a reference, and a project that cannot be judged. It reports no warnings of theirs, and needs the typing files Furnace generates to be current. In a `check` that runs both steps, the projects are left to `typecheck`.
+
 Both use the TypeScript compiler that is installed with FireForge, never the project's own `typescript` package. It is a program for each platform, which npm installs as an optional dependency. Without it `typecheck` and a `lint` with `checkJs` end with `typescript-missing` (exit 7); install again without `--omit=optional`.
 
 The result of the owned files is kept in `.fireforge/` and answers until one of them, a declaration file or a setting changes. Projects are checked every time. A compiler that fails on a file is an error on that file.
@@ -258,5 +261,44 @@ Do not run a FireForge command in a step that needs a workspace, or in patch mod
 | `FIREFORGE_OWNED_PATHS`       | A file that lists the owned engine paths, one per line, without deletions  |
 | `FIREFORGE_ENGINE`            | The engine directory, for a step with `engine: true`                       |
 | `FIREFORGE_CHECK_LINT_REPORT` | The lint report, when `check.lintReport` is set; needs `"after": ["lint"]` |
+
+#### `paths`
+
+A step with `paths` is left out while its last green run still stands:
+
+```json
+{
+  "name": "tooling",
+  "command": ["node", "tools/check.mjs"],
+  "paths": ["tools/**", "tsconfig.json"]
+}
+```
+
+`paths` are globs of project files. The step stands when it was green on this host, in any worktree of the repository, with the same:
+
+- content, name and executable bit of every file that matches `paths`; a symbolic link counts by its target and by the file behind it, and the step always runs when `paths` or its command name a directory behind a link,
+- files the command names, and every file below a directory it names,
+- `package.json` and lock file of npm, yarn, pnpm or bun, and what npm recorded as installed,
+- entry in `check.extraSteps`,
+- list of owned engine paths, and lint report when `check.lintReport` is set,
+- engine, with the components deployed, and `workspace.setup`, for a step with `engine: true`,
+- FireForge build, Node version, operating system and processor type.
+
+**Name every file the step reads.** FireForge does not look into your scripts. When the step imports or reads a file that `paths` does not match, a change to that file does not run the step, and it stands wrongly. These do not count either:
+
+- files that git ignores, in the project and in the engine, and files of another repository inside the project,
+- environment variables, the clock, the network and the history of the repository.
+
+A step that depends on one of these, or that writes a file something else needs, must not have `paths`. For the same reason `paths` is refused on a step that another extra step names in `after`, and on a step that names another extra step there.
+
+- A glob that matches no file ends the check with `config-invalid`.
+- Only a green run stands. A red one, also by its timeout, ends an earlier green run of the same content. An inconclusive one changes nothing.
+- A green run is not kept when something in the first list changed while the step ran.
+- When FireForge cannot tell what a step depends on, the step runs. That is so in a project outside git, and for a command that names a directory outside the project. `-v` says why.
+- `fireforge check --fresh` and `fireforge gate --fresh` run every step.
+
+The row of such a step reads `pass` and `stood on its run of <time>`.
+
+### Result
 
 `check` exits 0 when every step that ran passed, 1 when one failed, and 14 when none failed but one was inconclusive ([exit-codes.md](exit-codes.md#check)).

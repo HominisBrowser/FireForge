@@ -30,6 +30,7 @@ import { posix } from 'node:path';
 import type { PatchLintConfig } from '../config/schema/lint.js';
 import { hash } from '../kernel/hash.js';
 import { type Infer, s } from '../kernel/schema.js';
+import { giveTurn } from '../kernel/turns.js';
 import { manifestKind, resolveManifestPath } from '../mozbuild/paths.js';
 import { installedPaths } from '../mozbuild/testManifest.js';
 import { textContent } from '../project/changes.js';
@@ -347,9 +348,10 @@ async function shareTests(
     groups.set(key, [...(groups.get(key) ?? []), test]);
   }
   const library = await libraryNames();
-  return [...groups.values()].flatMap((group) => {
+  const shared: SharedProgram[] = [];
+  for (const group of groups.values()) {
     const [first] = group;
-    if (first === undefined || group.length === 1) return [];
+    if (first === undefined || group.length === 1) continue;
     const helpers = new Set(first.helpers);
     // A set visits what joins it while it is walked, so the references of a referenced file count.
     for (const path of helpers) for (const target of referencedBy(path)) helpers.add(target);
@@ -357,12 +359,14 @@ async function shareTests(
     const taken = new Set([...library, ...beside.flatMap(words)]);
     const texts = new Map<string, string>();
     for (const path of group.flatMap((test) => test.report)) {
+      await giveTurn();
       const text = sharedText(files.get(path) ?? '', taken);
       if (text !== undefined) texts.set(path, text);
     }
     const able = group.filter((test) => test.report.every((path) => texts.has(path)));
-    return able.length > 1 ? [{ tests: able, texts }] : [];
-  });
+    if (able.length > 1) shared.push({ tests: able, texts });
+  }
+  return shared;
 }
 
 /** What a run of the pass came to. */
@@ -459,20 +463,20 @@ async function runPass(
   });
 }
 
+/** What the tests of one directory are loaded with, and the files that any file names. */
+interface Loaded {
+  readonly heads: Map<string, readonly string[]>;
+  readonly named: Map<string, readonly string[]>;
+}
+
 const IMPORT_GLOBALS = /\/\*\s*import-globals-from\s+(\S+)\s*\*\//g;
 
-/**
- * The created scripts a test's program holds beside it: the heads of its
- * directory, the heads a test manifest of its directory installs from
- * elsewhere (`support-files`, `head`), and the files any of them, or the
- * test, names in an `import-globals-from` comment.
- */
-function loadedWith(
+/** The heads of a directory, and those a test manifest of it installs from elsewhere (`support-files`, `head`). */
+function headsOf(
   input: CheckJsInput,
   sources: ReadonlyMap<string, string>,
-  test: string
+  here: string
 ): string[] {
-  const here = directoryOf(test);
   const installed = input.owned
     .all()
     .flatMap(({ path, text }) =>
@@ -482,21 +486,40 @@ function loadedWith(
           )
         : []
     );
-  const loaded = new Set([test]);
-  for (const path of sources.keys()) {
-    if (
+  return [...sources.keys()].filter(
+    (path) =>
       isHeadScript(path) &&
       (directoryOf(path) === here || installed.some((matcher) => matcher.matches(path)))
-    ) {
-      loaded.add(path);
-    }
-  }
+  );
+}
+
+/** The created files that a file names in its `import-globals-from` comments. */
+function namedBy(sources: ReadonlyMap<string, string>, path: string): string[] {
+  return [...(sources.get(path) ?? '').matchAll(IMPORT_GLOBALS)]
+    .map(([, named = '']) => posix.join(directoryOf(path), named))
+    .filter((target) => sources.has(target));
+}
+
+/**
+ * The created scripts a test's program holds beside it: the heads its
+ * directory gives it, and the files any of them, or the test, names in an
+ * `import-globals-from` comment.
+ */
+function loadedWith(
+  input: CheckJsInput,
+  sources: ReadonlyMap<string, string>,
+  test: string,
+  known: Loaded
+): string[] {
+  const here = directoryOf(test);
+  const heads = known.heads.get(here) ?? headsOf(input, sources, here);
+  known.heads.set(here, heads);
+  const loaded = new Set([test, ...heads]);
   // A set visits what joins it while it is walked, so a named file's own comments are read too.
   for (const path of loaded) {
-    for (const [, named = ''] of (sources.get(path) ?? '').matchAll(IMPORT_GLOBALS)) {
-      const target = posix.join(directoryOf(path), named);
-      if (sources.has(target)) loaded.add(target);
-    }
+    const named = known.named.get(path) ?? namedBy(sources, path);
+    known.named.set(path, named);
+    for (const target of named) loaded.add(target);
   }
   loaded.delete(test);
   return [...loaded].sort();
@@ -538,8 +561,11 @@ async function plan(
       litTypes,
       testHarness: true,
     });
-    for (const test of scripts)
-      tests.push({ report: [test], helpers: loadedWith(input, sources, test), shim });
+    const known: Loaded = { heads: new Map(), named: new Map() };
+    for (const test of scripts) {
+      await giveTurn();
+      tests.push({ report: [test], helpers: loadedWith(input, sources, test, known), shim });
+    }
   }
   return { units: [...units, ...tests], tests };
 }

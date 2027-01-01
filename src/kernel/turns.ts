@@ -59,6 +59,21 @@ export function inSlots(limit: number): () => Promise<Slot> {
   };
 }
 
+/** How long work on this thread goes on before the event loop gets a turn. */
+const LONGEST_BLOCK_MS = 20;
+let lastTurn = 0;
+
+/**
+ * Gives the event loop a turn when none was given for a while. Work that
+ * keeps the processor busy calls it between its pieces, so that the output of
+ * children, timers and signals are seen meanwhile.
+ */
+export async function giveTurn(): Promise<void> {
+  if (performance.now() - lastTurn < LONGEST_BLOCK_MS) return;
+  await setImmediate();
+  lastTurn = performance.now();
+}
+
 /**
  * Turns a reader of many things into one of single things: what is asked for
  * in one turn of the event loop is read at once. When that fails, each key is

@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { held } from '../testing/wait.js';
-import { inSlots, inTurns } from './turns.js';
+import { giveTurn, inSlots, inTurns } from './turns.js';
 
 describe('inTurns', () => {
   it('runs the bodies one at a time, in the order they were asked for', async () => {
@@ -32,6 +32,18 @@ describe('inTurns', () => {
     const next = turn(() => Promise.resolve('went on'));
     await expect(failed).rejects.toThrow('boom');
     await expect(next).resolves.toBe('went on');
+  });
+});
+
+describe('giveTurn', () => {
+  it('lets what waits for the event loop run once the thread was busy for a while', async () => {
+    await giveTurn();
+    let ran = false;
+    setImmediate(() => (ran = true));
+    const since = performance.now();
+    while (performance.now() - since < 40);
+    await giveTurn();
+    expect(ran).toBe(true);
   });
 });
 

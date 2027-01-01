@@ -25,6 +25,7 @@ import { toError } from '../kernel/errors.js';
 import { readBytes, toPosixPath, writeFile } from '../kernel/fs.js';
 import { parseJson } from '../kernel/json.js';
 import { warn } from '../kernel/log.js';
+import { shellQuote } from '../kernel/text.js';
 import { textContent } from '../project/changes.js';
 import type { SourceProject } from '../project/project.js';
 import { readPristineBlobs } from './objects.js';
@@ -127,8 +128,7 @@ const DRIVER_SCRIPT = [
 export function mergeDriverCommand(project: SourceProject): string {
   const { worktree } = layoutOf(project);
   const dir = toPosixPath(relative(worktree, project.root)) || '.';
-  const quoted = `'${dir.replaceAll("'", `'\\''`)}'`;
-  return `sh -c '${DRIVER_SCRIPT}' fireforge-merge-driver ${quoted} %O %A %B %P %S`;
+  return `sh -c '${DRIVER_SCRIPT}' fireforge-merge-driver ${shellQuote(dir)} %O %A %B %P %S`;
 }
 
 /** What {@link installMergeDriver} did. */

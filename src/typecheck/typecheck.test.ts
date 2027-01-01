@@ -7,6 +7,7 @@ import { engineFiles, textChangeSet, type TextStep } from '../testing/changes.js
 import { testConfig } from '../testing/config.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
 import {
+  checkTestTypes,
   renderTypecheckReport,
   runTypecheck,
   type TypecheckReport,
@@ -340,6 +341,44 @@ describe('runTypecheck', () => {
           },
         ],
       },
+    ]);
+  });
+});
+
+describe('checkTestTypes', () => {
+  it('names the errors in the given files only, and a project that cannot be judged', async () => {
+    const wrong = '/** @type {number} */\nconst n = "x";\n';
+    await writeTree(dir(), {
+      'workspace/engine/browser/jsconfig.json': JSCONFIG,
+      'workspace/engine/browser/product.js': wrong,
+      'workspace/engine/browser/test_a.js': `{\n${wrong}missingName;\n}\n`,
+      'workspace/engine/browser/test_b.js': `{\n${wrong}}\n`,
+    });
+    const projects = ['engine/browser/jsconfig.json', 'engine/none.json'];
+    const asked = request({ typecheck: { projects } });
+    // An undefined identifier is a warning of the project, which fails no typecheck either.
+    expect(await checkTestTypes(asked, ['browser/test_a.js'])).toEqual([
+      {
+        path: 'browser/test_a.js',
+        line: 3,
+        message: "TS2322: Type 'string' is not assignable to type 'number'.",
+      },
+      { message: 'engine/none.json: The project file engine/none.json does not exist.' },
+    ]);
+  });
+
+  it('reports on a test that a file of the project references, which the project does not list', async () => {
+    await writeTree(dir(), {
+      'workspace/engine/browser/jsconfig.json': JSCONFIG.replace(
+        /\}\s*$/,
+        ', "files": ["main.d.ts"], "include": [] }'
+      ),
+      'workspace/engine/browser/main.d.ts': '/// <reference path="./test/test_a.js" />\n',
+      'workspace/engine/browser/test/test_a.js': '/** @type {number} */\nconst n = "x";\n',
+    });
+    const asked = request({ typecheck: { projects: ['engine/browser/jsconfig.json'] } });
+    expect(await checkTestTypes(asked, ['browser/test/test_a.js'])).toMatchObject([
+      { path: 'browser/test/test_a.js', line: 2 },
     ]);
   });
 });

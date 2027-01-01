@@ -239,6 +239,7 @@ The steps of `fireforge check` ([quality.md](quality.md#check)).
 | `check.extraSteps[].timeout` | integer ≥ 1  | `600`    | Seconds until the step is killed                              |
 | `check.extraSteps[].engine`  | boolean      | `false`  | The step reads the engine, so it gets a workspace             |
 | `check.extraSteps[].after`   | array        |          | Steps that must have ended first, whatever their result       |
+| `check.extraSteps[].paths`   | array        |          | Globs (any depth) of [all files it reads](quality.md#paths)   |
 
 ## `gate`
 
@@ -285,7 +286,7 @@ A lane is a group of tests the gate runs in one way. Keys under `gate.lanes[]`:
 | `gate.lanes[].neutral.env`       | array                                     |          | Names in `env` that do not change how a test runs                      |
 | `gate.lanes[].neutral.uploadDir` | boolean                                   | `false`  | The upload directory does not change it either; needs `uploadDir`      |
 
-- In `env`, `validate.command` and `scenes.dir`, `{artifacts}` stands for the output directory. A lane spread over several browsers has one directory per browser; `{lane}` then stands for the lane's own.
+- In `env`, `validate.command` and `scenes.dir`, `{artifacts}` stands for the output directory. A lane spread over several browsers has one directory per [chunk](gate.md#several-browsers-in-a-workspace); `{lane}` then stands for the lane's own.
 - `laneWorkers` above 1 keeps every lane in a workspace: none runs [from a copy](gate.md#lanes-from-a-copy).
 - Without `browsers`, a lane takes `gate.browsers`, or 1 when it is `quiet` or has `validate` or `scenes`. A `quiet` lane without `browsers` also has its workspace to itself. A `headed` lane may not set more than 1.
 - `neutral` lets a green run of the lane stand as the run without the mutation of a control.

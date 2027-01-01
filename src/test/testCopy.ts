@@ -52,7 +52,7 @@ import type { HostPaths } from '../project/project.js';
 import { builtBinary, resolveDirectHarness, venvPython } from './directHarness.js';
 import { readTestDurations } from './durations.js';
 import { reapLeftovers } from './host.js';
-import type { Suite, TestPlan } from './plan.js';
+import { plannedBrowsers, type Suite, type TestPlan } from './plan.js';
 import { buildIdentity } from './runDirectory.js';
 
 /**
@@ -109,7 +109,7 @@ export interface TestCopy {
  * its xpcshell files as many at once as the host has CPUs.
  */
 export function expectedMs(
-  plan: Pick<TestPlan, 'tests' | 'repeat' | 'chunks' | 'dispatches'>,
+  plan: Pick<TestPlan, 'tests' | 'repeat' | 'chunks' | 'browsers' | 'dispatches'>,
   durations: ReadonlyMap<string, number>,
   {
     browserSlots = Infinity,
@@ -124,7 +124,7 @@ export function expectedMs(
   const inBrowsers = [...took('mochitest'), ...starts.map(() => BROWSER_START_MS)];
   const units = took('xpcshell');
   const sum = (all: readonly number[]): number => all.reduce((total, ms) => total + ms, 0);
-  const browsers = Math.min(plan.chunks?.length ?? 1, browserSlots);
+  const browsers = Math.min(plannedBrowsers(plan) ?? 1, browserSlots);
   return plan.repeat * (sum(inBrowsers) / browsers + Math.max(sum(units) / cpus, ...units));
 }
 

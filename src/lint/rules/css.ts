@@ -16,7 +16,13 @@
 import { matchesPropertyName, type PatchLintConfig } from '../../config/schema/lint.js';
 import { matchesAnyGlob } from '../../kernel/glob.js';
 import { escapeRegExp } from '../../kernel/text.js';
-import { type CssBlock, foreignVariables, parseCss, rawColors } from '../../syntax/css.js';
+import {
+  type CssBlock,
+  foreignVariables,
+  parseCss,
+  rawColors,
+  type Stylesheet,
+} from '../../syntax/css.js';
 import { inFragment } from '../../syntax/fragments.js';
 import type { OwnedFile } from '../input.js';
 import type { Draft, Rule, RuleContext } from '../rule.js';
@@ -27,6 +33,15 @@ function cssFiles(context: RuleContext, accept: (file: OwnedFile) => boolean): O
   return context.owned
     .all()
     .filter((file) => file.path.endsWith('.css') && file.text !== undefined && accept(file));
+}
+
+/** Each stylesheet of a run, parsed once for the rules that read it. */
+const sheetByFile = new WeakMap<OwnedFile, Stylesheet>();
+
+function sheetOf(file: OwnedFile): Stylesheet {
+  const sheet = sheetByFile.get(file) ?? parseCss(file.text ?? '');
+  sheetByFile.set(file, sheet);
+  return sheet;
 }
 
 /**
@@ -59,7 +74,7 @@ const rawColor: Rule = {
       !exempt(candidate.path) && !context.component(candidate.path);
     for (const file of cssFiles(context, judged)) {
       const scanned = await scannedLines(context, file);
-      const hit = rawColors(parseCss(file.text ?? '')).find((color) => scanned(color.line + 1));
+      const hit = rawColors(sheetOf(file)).find((color) => scanned(color.line + 1));
       if (hit === undefined) continue;
       drafts.push({
         path: file.path,
@@ -83,11 +98,7 @@ const tokenPrefix: Rule = {
     for (const file of cssFiles(context, (candidate) => !context.component(candidate.path))) {
       const scanned = await scannedLines(context, file);
       const flagged = new Set<string>();
-      for (const { name, line } of foreignVariables(
-        parseCss(file.text ?? ''),
-        tokens.prefix,
-        accepted
-      )) {
+      for (const { name, line } of foreignVariables(sheetOf(file), tokens.prefix, accepted)) {
         if (!scanned(line + 1) || flagged.has(name)) continue;
         flagged.add(name);
         drafts.push({
@@ -229,11 +240,11 @@ function inDescriptor(block: CssBlock | undefined): boolean {
  * the property lower-cased, with its 1-based line. Custom properties are
  * not properties a scale governs.
  */
-export function cssDeclarations(css: string): { property: string; value: string; line: number }[] {
-  return parseCss(css)
-    .declarations.filter(
-      (declaration) => !declaration.name.startsWith('--') && !inDescriptor(declaration.block)
-    )
+export function cssDeclarations(
+  sheet: Stylesheet
+): { property: string; value: string; line: number }[] {
+  return sheet.declarations
+    .filter((declaration) => !declaration.name.startsWith('--') && !inDescriptor(declaration.block))
     .map((declaration) => ({
       property: declaration.name.toLowerCase(),
       value: declaration.value,
@@ -263,7 +274,7 @@ const tokenScale: Rule = {
     if (scales.length === 0) return [];
     return cssFiles(context, (file) => file.created).flatMap((file) => {
       const governing = scalesFor(file.path, scales);
-      return cssDeclarations(file.text ?? '').flatMap(({ property, value, line }): Draft[] => {
+      return cssDeclarations(sheetOf(file)).flatMap(({ property, value, line }): Draft[] => {
         const scale = governingScale(governing, property);
         if (scale === undefined || value === '') return [];
         const allowed = (scale.allowValues ?? []).some(
@@ -301,7 +312,7 @@ const vacuousScale: Rule = {
       if (!file.created || !file.path.endsWith('.css') || file.text === undefined) continue;
       const governing = scalesFor(file.path, scales);
       const governed = new Set(
-        cssDeclarations(file.text).map(({ property }) => governingScale(governing, property))
+        cssDeclarations(sheetOf(file)).map(({ property }) => governingScale(governing, property))
       );
       for (const scale of governed) {
         const count = scale === undefined ? undefined : counts.get(scale);

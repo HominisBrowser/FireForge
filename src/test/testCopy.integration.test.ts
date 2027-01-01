@@ -287,7 +287,7 @@ describe('when a run is made from a copy', () => {
     // Five seconds for the file nobody measured, and six for each start.
     expect(expected('mochitest', ['a.js', 'b.js', 'new.js'])).toBe(103_000);
     expect(expected('mochitest', ['b.js'], { repeat: 3 })).toBe(78_000);
-    const chunk = { index: 1, tests: [], dispatches: [] };
+    const chunk = { index: 1, weight: 1, tests: [], dispatches: [] };
     const chunks = [chunk, chunk, chunk, chunk];
     expect(expected('mochitest', ['a.js', 'b.js'], { chunks })).toBe(23_000);
     expect(expected('mochitest', ['a.js', 'b.js'], { chunks }, { browserSlots: 2 })).toBe(46_000);
@@ -344,7 +344,7 @@ describe('when a run is made from a copy', () => {
       expect(await why({ env: { DATA: join(ws.engineDir, 'x') } })).toContain(named);
       expect(await why({ profileFiles: [join(ws.stateDir, 'prefs.js')] })).toContain(named);
       expect(await why({ machArgs: [`--setpref=a=${ws.objDir}`] })).toContain(named);
-      const chunk = { index: 1, tests: [], dispatches: [], env: { DATA: ws.objDir } };
+      const chunk = { index: 1, weight: 1, tests: [], dispatches: [], env: { DATA: ws.objDir } };
       expect(await why({ chunks: [chunk] })).toContain(named);
       vi.stubEnv('SOME_TOOL', join(ws.objDir, 'tool'));
       expect(await why({})).toContain(named);

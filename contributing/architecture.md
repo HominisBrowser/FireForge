@@ -120,6 +120,7 @@ Each of these has exactly one implementation, and new code uses it:
 | Locks between processes                                     | `kernel/lock.ts`                   |
 | A line of waiting processes                                 | `kernel/tickets.ts`                |
 | Turns and slots inside one process                          | `kernel/turns.ts`                  |
+| The line in which test browsers are shared out              | `test/unitLine.ts`                 |
 | Multi-file changes that roll back                           | `kernel/journal.ts`                |
 | Which kept records may be removed                           | `kernel/retention.ts`              |
 | Validation of untrusted documents                           | `kernel/schema.ts`                 |
@@ -228,6 +229,7 @@ and when it reads as missing.
 | `cache/`              | downloaded archives, the compiled scanner, a guard mach imports |
 | `scenes/`             | screenshots of verified commits, per repository and lane        |
 | `durations/`          | how long each test file took lately, per repository             |
+| `steps/`              | green and red runs of check steps with `paths`, per repository  |
 | `host.json`           | the settings of the host                                        |
 | `builds.jsonl`        | one line per build                                              |
 
@@ -342,8 +344,9 @@ the copy is made, and run as planned in either place. The queue of the copy star
 that stays has a browser slot (`RunOptions.onBrowser`), so that the workspace is not held for a slot,
 or once a native test that comes before it has started.
 
-A red entry of the first two steps stops none of the others. The first two steps are one queue
-(`check/gateQueue.ts`), the controls are dealt out by `check/gateWorkers.ts`.
+A red entry of the first two steps stops none of the others. Each of the two steps is one line of
+chunks over all lanes and workspaces (`check/gateQueue.ts`, `test/unitLine.ts`). A lane holds a
+browser only while a chunk of it runs, not while its output is judged. The controls are dealt out by `check/gateWorkers.ts`.
 
 ### Further workspaces
 

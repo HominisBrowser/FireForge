@@ -9,11 +9,10 @@
  */
 import { join } from 'node:path';
 
-import { hash } from '../kernel/hash.js';
 import { readJsonIfExists, writeJson } from '../kernel/json.js';
 import { withLock } from '../kernel/lock.js';
 import { s } from '../kernel/schema.js';
-import type { Project } from '../project/project.js';
+import { type Project, repositoryKey } from '../project/project.js';
 
 const MAX_ENTRIES = 5_000;
 const EWMA_ALPHA = 0.4;
@@ -25,11 +24,8 @@ const storeSchema = s.object({ version: s.literal(1), files: s.record(s.unknown(
 /** What the store of a project is found by. */
 type StoreOwner = Pick<Project, 'host' | 'checkout'>;
 
-const storeId = ({ checkout }: StoreOwner): string =>
-  hash(checkout.commonDir ?? checkout.key).slice(0, 16);
-
 const storePath = (project: StoreOwner): string =>
-  join(project.host.root, 'durations', `${storeId(project)}.json`);
+  join(project.host.root, 'durations', `${repositoryKey(project)}.json`);
 
 /** How long each test file of the project's repository took lately, in milliseconds. */
 export async function readTestDurations(project: StoreOwner): Promise<Map<string, number>> {
@@ -53,7 +49,7 @@ export async function saveDispatchDurations(
   if (measured.size === 0) return;
   try {
     await withLock(
-      join(project.host.locks, `durations-${storeId(project)}`),
+      join(project.host.locks, `durations-${repositoryKey(project)}`),
       { label: 'test durations', waitMs: LOCK_WAIT_MS },
       async () => {
         const current = await readTestDurations(project);

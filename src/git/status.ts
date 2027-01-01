@@ -97,12 +97,13 @@ export async function status(
 
 const FILE_SET_ARGS = {
   tracked: ['--cached'],
+  present: ['--cached', '--others', '--exclude-standard'],
   ignored: ['--others', '--ignored', '--exclude-standard'],
 } as const;
 
 /**
  * Lists files under `paths` (or the whole repository): tracked in the index,
- * or untracked and ignored.
+ * tracked or untracked but not ignored (`present`), or untracked and ignored.
  *
  * @param cwd - The repository
  * @param options - `which` (default `tracked`) and `paths`

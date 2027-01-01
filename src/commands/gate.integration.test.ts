@@ -231,6 +231,15 @@ describe('fireforge gate in patch mode', () => {
       relation: 'unverified',
       result: { pass: false },
     });
+    // The directory of the red lane names its red files; their pass verifies nothing.
+    const lane = join(project.root, '.fireforge', 'gate', await head(project), 'lane-a');
+    const before = (await readMachLog(project.engine)).length;
+    const still = await cli(project, 'test', '--red', lane);
+    expect(verdict(still)).toMatch(/^FIREFORGE-VERDICT: FAIL reason=test-failures .* only-red=1$/);
+    expect((await readMachLog(project.engine)).slice(before).map((call) => call.args[0])).toEqual([
+      'mochitest',
+    ]);
+    expect(await refAt(project)).toBe('');
   });
 
   it('exits 1 when only the check is red, and skips every entry after a red build', async () => {

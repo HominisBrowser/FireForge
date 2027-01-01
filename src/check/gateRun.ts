@@ -30,10 +30,10 @@ import { inTurns } from '../kernel/turns.js';
 import { refuseForeignFiles } from '../mode/foreign.js';
 import { deployComponents } from '../mode/workspace.js';
 import type { HostPaths, Project } from '../project/project.js';
-import type { ChunkWorkspacePool } from '../test/chunkWorkspaces.js';
 import type { ControlSession } from '../test/control.js';
 import { engineTree } from '../test/runDirectory.js';
-import { type CheckOptions, type CheckReport, renderCheck, runCheck } from './check.js';
+import type { UnitBrowsers } from '../test/unitLine.js';
+import { type CheckOptions, type CheckReport, renderCheck, runCheck, stoodCount } from './check.js';
 import { readGreens } from './gateBaselines.js';
 import { runWithCopy } from './gateCopy.js';
 import { type Declared, type Judged, otherEngine, type RunContext } from './gateEntries.js';
@@ -421,7 +421,7 @@ function makeEntryRunner(
   entry: Declared,
   session: ControlSession | undefined,
   where?: Workspace,
-  chunkWorkspaces?: ChunkWorkspacePool
+  browsers?: UnitBrowsers
 ) => Promise<GateEntry> {
   const { workspace, recorder } = context;
   const turns = {
@@ -429,7 +429,7 @@ function makeEntryRunner(
     ports: inTurns(),
     reruns: rerunBudget(context.reuse?.values()),
   };
-  return async (entry, session, where = workspace, chunkWorkspaces) => {
+  return async (entry, session, where = workspace, browsers) => {
     const artifacts = outputName(entry);
     const output = join(dir, artifacts);
     const aside = `${DISTURBED_DIR}/${artifacts}`;
@@ -451,7 +451,7 @@ function makeEntryRunner(
               session,
               turns,
               peakLoad,
-              ...(chunkWorkspaces === undefined ? {} : { chunkWorkspaces }),
+              browsers,
               reference,
             },
             output
@@ -681,7 +681,7 @@ export async function buildAndRun(
       workspace,
       browserSlots,
       durations: await recordedDurations(project).catch(() => undefined),
-      run: (entry, where, chunkWorkspaces) => runEntry(entry, undefined, where, chunkWorkspaces),
+      run: (entry, where, browsers) => runEntry(entry, undefined, where, browsers),
       keptAt: (entry) => join(dir, `${outputName(entry)}.${PRINTED_FILE}`),
     };
     // A control needs the workspace after the lanes.
@@ -743,7 +743,11 @@ export async function runCheckEntry(
     async () => {
       check = undefined;
       check = await runCheck(project, options);
-      if (check.pass) return { pass: true, detail: `${check.steps.length} step(s)` };
+      if (check.pass) {
+        const stood = stoodCount(check);
+        const detail = `${check.steps.length} step(s)${stood === 0 ? '' : `, ${stood} stood`}`;
+        return { pass: true, detail };
+      }
       return check.failed.length === 0
         ? {
             pass: false,
@@ -796,10 +800,10 @@ export async function checkAndRun(
   },
   dir: string
 ): Promise<{ check: CheckReport | undefined; checked: GateEntry; entries: GateEntry[] }> {
-  const { workspace, waitMs, recorder, passedCheck } = context;
+  const { workspace, waitMs, recorder, passedCheck, fresh } = context;
   const checking =
     passedCheck === undefined
-      ? logWhole(() => runCheckEntry(project, { held: workspace, waitMs }, recorder))
+      ? logWhole(() => runCheckEntry(project, { held: workspace, waitMs, fresh }, recorder))
       : recorder.complete(passedCheck.checked).then(() => passedCheck);
   let ended = false;
   const settled = checking.then(

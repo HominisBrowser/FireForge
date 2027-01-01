@@ -20,12 +20,13 @@ import type { Workspace } from '../engine/workspace.js';
 import { loadFurnaceConfigIfExists } from '../furnace/config.js';
 import { type DeploymentResult, hasDeployment, isUndeployable } from '../furnace/deploy.js';
 import { componentFindingLine, validateComponents, validationPasses } from '../furnace/validate.js';
+import { captureWorktree } from '../git/capture.js';
 import { listFiles } from '../git/status.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { exists, writeFile } from '../kernel/fs.js';
 import { matchesGlob } from '../kernel/glob.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
-import { warn } from '../kernel/log.js';
+import { verbose, warn } from '../kernel/log.js';
 import { run } from '../kernel/process/spawn.js';
 import { tailLines } from '../kernel/text.js';
 import { formatDuration } from '../kernel/time.js';
@@ -51,6 +52,8 @@ import { renderTypecheckReport, runTypecheck, typecheckVerdict } from '../typech
 import { judgeControls } from './controls.js';
 import { loadReader } from './hostLoad.js';
 import { attributeLoad, hostLoad, renderLoad } from './load.js';
+import { endGreen, keepGreen, requireLivePaths, standingGreen, stepKey } from './standingSteps.js';
+import { testTypes } from './testTypes.js';
 
 /** Steps in flight at once. Most are bound by one thread or one disk, so more buys nothing. */
 const CONCURRENCY = 4;
@@ -79,6 +82,8 @@ export interface StepResult {
   durationMs: number;
   /** For a skipped step: `config` when the project or the invocation left it out, `unavailable` when it has nothing to run. */
   skipped?: 'config' | 'unavailable';
+  /** For a passed step that did not run: when the green run it stands on ended (ISO). */
+  stood?: string;
   /** What a failed step reported, for a person: all of it, but for an extra step, whose last lines. */
   output: string[];
   /** The file holding the whole output of a step that reported any; a built-in step has it only when it did not pass. */
@@ -102,6 +107,8 @@ export interface CheckOptions {
   only?: readonly string[];
   /** Leave these steps out, besides `check.skip`. */
   skip?: readonly string[];
+  /** Run every step, also one whose last green run stands. */
+  fresh?: boolean | undefined;
   /** How long to wait for the workspace, in milliseconds. */
   waitMs?: number | undefined;
   /** Source mode: lease this pool workspace. */
@@ -131,19 +138,31 @@ interface Step {
   /** Whether it works in the engine with the components deployed. */
   engine: (project: Project) => boolean | Promise<boolean>;
   run: (shared: Shared) => Promise<Outcome>;
+  /** Everything its result depends on, beside these owned paths; undefined when the step has to run. */
+  key?: (shared: Shared, owned: () => Promise<string[]>) => Promise<string | undefined>;
 }
 
 /** What the steps of one check share, each computed at most once. */
 interface Shared {
   project: Project;
+  /** Take no earlier green run of a step. */
+  fresh: boolean;
   /** Runs a read of the owned changes while nothing changes them (the engine held shared in patch mode). */
   read: <T>(body: () => Promise<T>) => Promise<T>;
   /** The workspace, with whatever components are deployed there. */
   workspace: () => Promise<Workspace>;
   /** The workspace, with the project's components deployed. */
   engine: () => Promise<Workspace>;
-  /** Engine paths the project owns and still holds. */
+  /** The git tree of that engine as it is at this moment. */
+  engineTree: () => Promise<string>;
+  /** Engine paths the project owns and still holds, as the steps of this check are told them. */
   ownedPaths: () => Promise<string[]>;
+  /** The same, as they are at this moment. */
+  ownedNow: () => Promise<string[]>;
+  /** The file that lists {@link ownedPaths} for the project's commands. Each check has its own. */
+  ownedListing: () => Promise<string>;
+  /** Whether `typecheck` is among the steps, so `lint` leaves the projects to it. */
+  typechecks: boolean;
   /** CheckJs findings computed by `lint` when it ran in this check, reused by `typecheck`. */
   ownedFindings?: readonly Finding[] | undefined;
 }
@@ -206,6 +225,8 @@ async function lintStep(shared: Shared): Promise<Outcome> {
     sequential: subject.sequential,
     components: subject.components,
     cacheDir: typeCacheDir(project),
+    testTypes:
+      shared.typechecks || project.mode === 'patches' ? undefined : testTypes(project, subject),
     ...(subject.tokens === undefined ? {} : { tokens: subject.tokens }),
   });
   if (
@@ -333,8 +354,7 @@ const BUILTIN: Readonly<
  */
 async function extraStep(shared: Shared, step: CheckExtraStep): Promise<Outcome> {
   const { project } = shared;
-  const listing = join(project.paths.stateDir, 'check', 'owned-paths.txt');
-  await writeFile(listing, (await shared.ownedPaths()).map((path) => `${path}\n`).join(''));
+  const listing = await shared.ownedListing();
   const { lintReport } = project.config.check;
   const [program = '', ...args] = step.command;
   const startLoad = loadReader.sample();
@@ -400,6 +420,11 @@ function selectSteps(
       after: step.after ?? [],
       engine: () => step.engine,
       run: (shared) => extraStep(shared, step),
+      key: (shared, owned) =>
+        stepKey(shared.project, step, async () => ({
+          owned: await owned(),
+          engine: step.engine ? await shared.engineTree() : undefined,
+        })),
     })),
   ];
   const known = new Set(all.map((step) => step.name));
@@ -446,13 +471,11 @@ type WriteLog = (step: string, text: string) => Promise<string | undefined>;
  * which the first write creates. A log is a copy for a person to read, so a
  * write that fails is reported once and the step keeps its result.
  */
-function checkLogs(project: Project): WriteLog {
-  const root = join(project.paths.stateDir, 'check', 'runs');
-  let opened: ReturnType<typeof openRunBelow> | undefined;
+function checkLogs(runDirectory: () => ReturnType<typeof openRunBelow>): WriteLog {
   let warned = false;
   return async (step, text) => {
     try {
-      const path = join((await (opened ??= openRunBelow(root, project.host))).dir, `${step}.log`);
+      const path = join((await runDirectory()).dir, `${step}.log`);
       await writeFile(path, text.endsWith('\n') ? text : `${text}\n`, { durable: false });
       return path;
     } catch (error: unknown) {
@@ -565,6 +588,43 @@ async function runStep(step: Step, logs: WriteLog, shared: Shared): Promise<Step
   }
 }
 
+/**
+ * Runs a step, unless its last green run stands for what it depends on now.
+ * A green run is kept only when nothing of that changed while it ran; a red
+ * one ends the greens of what it started on and of what it ended on.
+ */
+async function runOrStand(step: Step, logs: WriteLog, shared: Shared): Promise<StepResult> {
+  const { project } = shared;
+  const startedAt = Date.now();
+  const before = await step.key?.(shared, shared.ownedPaths);
+  const stood =
+    before === undefined || shared.fresh ? undefined : await standingGreen(project, before);
+  if (stood !== undefined) {
+    return {
+      name: step.name,
+      kind: step.kind,
+      status: 'pass',
+      detail: `stood on its run of ${stood}`,
+      durationMs: Date.now() - startedAt,
+      output: [],
+      stood,
+    };
+  }
+  const result = await runStep(step, logs, shared);
+  if (result.status !== 'pass' && result.status !== 'fail') return result;
+  const after = await step.key?.(shared, shared.ownedNow);
+  if (result.status === 'fail') {
+    for (const key of new Set([before, after])) {
+      if (key !== undefined) await endGreen(project, key);
+    }
+  } else if (before !== undefined && after === before) {
+    await keepGreen(project, before, startedAt);
+  } else if (before !== undefined) {
+    verbose(`The green run of step "${step.name}" is not kept: what it reads changed meanwhile.`);
+  }
+  return result;
+}
+
 /** Runs steps as soon as their `after` dependencies finish, bounded by {@link CONCURRENCY}. */
 async function runSteps(
   steps: readonly Step[],
@@ -587,7 +647,7 @@ async function runSteps(
       if (idx < 0) break;
       const [step] = pending.splice(idx, 1);
       if (step === undefined) break;
-      const task = runStep(step, logs, shared)
+      const task = runOrStand(step, logs, shared)
         .then(
           (result) => {
             finished.set(result.name, result);
@@ -641,7 +701,8 @@ async function deployAlone(
  * @param project - The project
  * @param options - See {@link CheckOptions}
  * @returns The report; a red step is a result, not an exception
- * @throws `invalid-argument` for an unknown step name, `lock-timeout` (exit
+ * @throws `invalid-argument` for an unknown step name, `config-invalid` when
+ *   `paths` of a step match no file, `lock-timeout` (exit
  *   code 15) when the workspace never came free, and in patch mode
  *   `engine-missing` before `download`
  */
@@ -649,18 +710,32 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
   const startedAt = Date.now();
   const { held } = options;
   const { steps, excluded } = selectSteps(project, options);
+  await requireLivePaths(
+    project,
+    steps.map((step) => step.name)
+  );
   // The check takes a patch-mode engine itself, beside other commands that read it.
   const sharesEngine = held === undefined && project.mode === 'patches';
   const body = async (workspace: () => Promise<Workspace>): Promise<CheckReport> => {
     const holdsEngine = sharesEngine && (await usesEngine(project, steps));
     const wait = { command: 'check', waitMs: options.waitMs };
+    const runDirectory = once(() =>
+      openRunBelow(join(project.paths.stateDir, 'check', 'runs'), project.host)
+    );
+    const ownedNow = async (): Promise<string[]> =>
+      (await shared.read(() => ownedChanges(project)))
+        .net()
+        .filter((change) => change.kind !== 'delete')
+        .map((change) => change.path);
     const shared: Shared = {
       project,
+      fresh: options.fresh === true,
       // Whoever holds the workspace, a caller (the gate) or this check, keeps the owned changes still. One
       // more hold of a patch-mode engine would wait behind a writer that itself waits for that one.
       read: (run) =>
         held !== undefined || holdsEngine ? run() : withOwnedRead(project, wait, run),
       workspace,
+      typechecks: steps.some((step) => step.name === 'typecheck'),
       engine: once(async () => {
         try {
           if (sharesEngine) await deployAlone(project, wait);
@@ -681,12 +756,16 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
           throw error;
         }
       }),
-      ownedPaths: once(async () =>
-        (await shared.read(() => ownedChanges(project)))
-          .net()
-          .filter((change) => change.kind !== 'delete')
-          .map((change) => change.path)
-      ),
+      engineTree: async () => captureWorktree((await shared.engine()).engineDir),
+      ownedPaths: once(ownedNow),
+      ownedNow,
+      ownedListing: once(async () => {
+        const { dir } = await runDirectory();
+        const listing = join(dir, 'owned-paths.txt');
+        const paths = await shared.ownedPaths();
+        await writeFile(listing, paths.map((path) => `${path}\n`).join(''));
+        return listing;
+      }),
     };
     const width = rowWidth([...steps, ...excluded]);
     const report = (result: StepResult): void =>
@@ -699,7 +778,10 @@ export async function runCheck(project: Project, options: CheckOptions = {}): Pr
       });
       await workspace();
     }
-    const results = [...(await runSteps(steps, checkLogs(project), shared, report)), ...excluded];
+    const results = [
+      ...(await runSteps(steps, checkLogs(runDirectory), shared, report)),
+      ...excluded,
+    ];
     const order = new Map(
       [...CHECK_STEPS, ...(project.config.check.extraSteps ?? []).map((step) => step.name)].map(
         (name, index) => [name, index]
@@ -756,18 +838,23 @@ function renderStep(step: StepResult, width: number, showPassingExtra = false): 
   ];
 }
 
+/** How many steps did not run because an earlier green run stands. */
+export const stoodCount = (report: CheckReport): number =>
+  report.steps.filter((step) => step.stood !== undefined).length;
+
 /** The closing line of a report for a person. */
 export function renderCheckSummary(report: CheckReport): string {
   const count = (state: StepResult['status']): number =>
     report.steps.filter((step) => step.status === state).length;
   const unjudged = report.inconclusive.length;
+  const stood = stoodCount(report);
   const outcome = report.pass
     ? 'passed'
     : report.failed.length === 0
       ? `inconclusive (${report.inconclusive.join(', ')})`
       : `failed (${report.failed.join(', ')})`;
   return (
-    `Check ${outcome}: ${count('pass')} passed, ${count('fail')} failed, ` +
+    `Check ${outcome}: ${count('pass')} passed${stood === 0 ? '' : ` (${stood} stood on an earlier run; --fresh runs all)`}, ${count('fail')} failed, ` +
     `${unjudged === 0 ? '' : `${unjudged} inconclusive, `}${count('skipped')} skipped in ${formatDuration(report.durationMs)}.`
   );
 }
@@ -795,6 +882,7 @@ export function checkJson(report: CheckReport): JsonObject {
       detail: step.detail,
       durationMs: step.durationMs,
       skipped: step.skipped ?? null,
+      stood: step.stood ?? null,
       output: step.output,
       log: step.log ?? null,
     })),

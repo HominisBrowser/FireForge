@@ -12,6 +12,7 @@
 import type { FireForgeConfig } from '../config/schema/index.js';
 import type { LintRuleId } from '../config/schema/lint.js';
 import type { ChangeSet } from '../project/changes.js';
+import type { DirectoryEntries } from './compiler.js';
 import type { OwnedFiles } from './input.js';
 
 /** How much a finding matters. Only `error` fails a run; `warning` fails under `--max-warnings`. */
@@ -47,6 +48,11 @@ export type Draft = Omit<Finding, 'rule' | 'severity'> & { readonly severity?: S
 export interface EngineReader {
   /** The file's bytes, or undefined when the engine has no such file. */
   read(path: string): Promise<Uint8Array | undefined>;
+  /**
+   * What a directory holds, the empty path being the engine, or undefined
+   * when it has no such directory. Left out by an engine that is on disk.
+   */
+  readonly list?: (path: string) => Promise<DirectoryEntries | undefined>;
 }
 
 /**
@@ -84,6 +90,8 @@ export interface RuleContext {
    * rule judges the whole change set and the report is filtered afterwards.
    */
   readonly selected: (path: string) => boolean;
+  /** What the `typecheck.projects` say about the selected test files, when the run asks them. */
+  readonly testTypes: Promise<readonly Draft[]> | undefined;
   /** Every path is wanted, so type-check results the run did not use are dropped. */
   readonly complete: boolean;
   /**

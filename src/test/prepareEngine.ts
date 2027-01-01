@@ -18,6 +18,17 @@ interface EngineUse {
   preparing: InTurn;
   /** One promise per run from the end of its preparation, settled when its last harness has ended. */
   harnesses: Set<Promise<void>>;
+  /** Called when the run whose turn it is begins to wait for those harnesses. */
+  refusals: Set<() => void>;
+  /** Whether it waits for them now. */
+  waiting: boolean;
+}
+
+/** What {@link prepareEngine} did. */
+interface PreparedEngine {
+  built: BuildKind | undefined;
+  ended: () => void;
+  tree: string | undefined;
 }
 
 const engineUses = new Map<string, EngineUse>();
@@ -28,7 +39,9 @@ const engineUses = new Map<string, EngineUse>();
  *
  * @param workspace - The workspace
  * @param plan - The tests that will run
- * @param options - As `RunOptions` in `run.ts` describes them
+ * @param options - As `RunOptions` in `run.ts` describes them; `helps` for a run that already holds a
+ *   browser in a workspace other than its own. It never waits there for the harnesses of another run,
+ *   which may themselves wait for that browser
  * @returns The build that ran, what the run calls once its last harness has
  *   ended, and the engine's tree as its build was judged, when it was: an edit
  *   made after that is an engine that moved
@@ -41,22 +54,35 @@ export async function prepareEngine(
     waitMs?: number | undefined;
     buildVerified?: boolean;
     knownEngineTree?: string | undefined;
+    helps?: boolean;
   }
-): Promise<{ built: BuildKind | undefined; ended: () => void; tree: string | undefined }> {
+): Promise<PreparedEngine> {
   // A test copy was made from a prepared engine, and only its own run reads it.
   if (workspace.copy !== undefined) {
     return { built: undefined, ended: () => undefined, tree: workspace.copy.tree };
   }
-  const use = engineUses.get(workspace.engineDir) ?? { preparing: inTurns(), harnesses: new Set() };
+  const use = engineUses.get(workspace.engineDir) ?? {
+    preparing: inTurns(),
+    harnesses: new Set(),
+    refusals: new Set(),
+    waiting: false,
+  };
   engineUses.set(workspace.engineDir, use);
   const idle = async (what: string): Promise<void> => {
     if (use.harnesses.size === 0) return;
+    if (options.helps === true) throw new Error(`${what} has to wait for the runs at work there`);
     info(
       `Waiting for the other test runs of this workspace to end their harnesses: ${what} changes what they read.`
     );
-    await Promise.all(use.harnesses);
+    use.waiting = true;
+    for (const refuse of use.refusals) refuse();
+    try {
+      await Promise.all(use.harnesses);
+    } finally {
+      use.waiting = false;
+    }
   };
-  return use.preparing(async () => {
+  const prepare = async (): Promise<PreparedEngine> => {
     const engine =
       options.buildVerified === true
         ? undefined
@@ -83,5 +109,25 @@ export async function prepareEngine(
         ended();
       },
     };
+  };
+  if (options.helps !== true) return use.preparing(prepare);
+  return new Promise((resolve, reject) => {
+    let refused = false;
+    const refuse = (): void => {
+      refused = true;
+      use.refusals.delete(refuse);
+      reject(new Error('another run waits there for the harnesses at work'));
+    };
+    if (use.waiting) {
+      refuse();
+      return;
+    }
+    use.refusals.add(refuse);
+    void use
+      .preparing(async () => {
+        use.refusals.delete(refuse);
+        if (!refused) resolve(await prepare());
+      })
+      .catch(reject);
   });
 }

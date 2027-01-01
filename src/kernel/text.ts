@@ -7,6 +7,11 @@ export function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/** A word as a POSIX shell takes it, whatever it holds. */
+export function shellQuote(word: string): string {
+  return `'${word.replaceAll("'", `'\\''`)}'`;
+}
+
 /** A path folded as a case-insensitive file system compares it. */
 export function foldCase(path: string): string {
   return path.normalize('NFC').toLocaleLowerCase('en-US');

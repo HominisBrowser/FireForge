@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  asScript,
   blankJsComments,
   blankJsCommentsParsed,
   importSpecifiers,
@@ -216,5 +217,39 @@ describe('relativeImportLines', () => {
     ["#ifdef X\nexport const A = 1;\nconst s = \"import './x' from './x'\";\n#endif", []],
   ])('%j -> %j', (source, lines) => {
     expect(relativeImportLines(source)).toEqual(lines);
+  });
+});
+
+describe('asScript', () => {
+  const read = (source: string): unknown => asScript(source, parseEither(source))?.program.body;
+  const alone = (source: string): unknown => {
+    try {
+      return parseJs(source, 'script').program.body;
+    } catch {
+      return undefined;
+    }
+  };
+
+  it('takes the tree of a module that a script parses to as well', () => {
+    const parsed = parseEither('async function f() { await g(); }\nclass A { b() {} }');
+    expect(parsed?.program.sourceType).toBe('module');
+    expect(asScript('async function f() { await g(); }\nclass A { b() {} }', parsed)).toBe(parsed);
+  });
+
+  it.each([
+    ['an import', 'import "x";'],
+    ['an export', 'export const a = 1;'],
+    ['await at the top', 'if (a) { await b; }'],
+    ['await in a computed key', 'class A { [await b]() {} }'],
+    ['for await at the top', 'for await (const a of b) {}'],
+    ['using at the top', 'using a = b;'],
+    ['import.meta in a function', 'function f() { return import.meta.url; }'],
+    ['import.meta with a comment in it', 'function f() { return import/**/.meta.url; }'],
+    ['an HTML-like comment', 'let a = b\n<!--c\n'],
+    ['the end of an HTML-like comment', 'let a = b\n--> c\n'],
+    ['a name only a script may use', 'var await = 1;'],
+    ['no program at all', 'function ('],
+  ])('reads %s as the script goal does', (_, source) => {
+    expect(read(source)).toEqual(alone(source));
   });
 });

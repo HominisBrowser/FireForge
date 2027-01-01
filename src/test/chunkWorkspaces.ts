@@ -8,23 +8,11 @@
 import type { Workspace } from '../engine/workspace.js';
 import { changedPaths } from '../git/diff.js';
 import { FireForgeError, toError } from '../kernel/errors.js';
+import { countWait } from '../kernel/lock.js';
 import { warn } from '../kernel/log.js';
 import { interruptedError, isInterrupt, isShuttingDown } from '../kernel/signals.js';
 import { engineTree, prepareHostAndTree } from './runDirectory.js';
-
-/**
- * Optional workspace pool supplied by `gateQueue` so a multi-chunk lane can
- * execute chunks across its owner workspace and any idle helper workspaces
- * in the same wave while respecting each workspace's browser budget.
- */
-export interface ChunkWorkspacePool {
-  /** Maximum number of workspaces that may participate in this wave. */
-  readonly maxWorkspaces: number;
-  /** Claims a workspace slot for one chunk; the caller MUST invoke `release()` when the chunk finishes. */
-  acquire: () => Promise<{ workspace: Workspace; release: () => void }>;
-  /** Stops a broken helper workspace from stealing further chunks in the current wave. */
-  quarantine?: (workspace: Workspace) => void;
-}
+import type { UnitBrowsers } from './unitLine.js';
 
 /** Verified state of one helper workspace that ran at least one chunk of a spread lane. */
 export interface HelperWorkspaceState {
@@ -134,26 +122,27 @@ export async function detectAllEngineMoves(
 }
 
 /**
- * Runs one chunk inside an acquired workspace lease (preparing helper
- * workspaces per chunk). If an optional helper fails preparation or fails
- * engine-tree verification before tests start, it is quarantined for the wave
- * and the chunk retries on another healthy workspace (falling back to the
- * owner).
+ * Runs one unit of a run in the browser it waited for. A workspace other than
+ * the run's own is prepared first. One that cannot be, or whose engine tree
+ * differs, takes no more units of other runs, and the unit waits again.
  */
-export async function withChunkWorkspace<T>(
+export async function withUnitBrowser<T>(
+  unit: Parameters<UnitBrowsers['acquire']>[0],
   primary: Workspace,
-  pool: ChunkWorkspacePool | undefined,
-  helpers: HelperWorkspaces | undefined,
+  browsers: UnitBrowsers,
+  helpers: HelperWorkspaces,
   run: (workspace: Workspace) => Promise<T>
 ): Promise<T> {
-  if (pool === undefined) return run(primary);
   for (;;) {
     if (isShuttingDown()) throw chunkInterrupted();
-    const lease = await pool.acquire();
+    const asked = Date.now();
+    const lease = await browsers.acquire(unit);
+    // Chunks side by side count their waits together (`sideBySide.ts`).
+    if (lease.waited && unit.home) countWait(asked);
     let chunkEnded: (() => void) | undefined;
     try {
       if (isShuttingDown()) throw chunkInterrupted();
-      if (lease.workspace !== primary && helpers !== undefined) {
+      if (lease.workspace !== primary) {
         try {
           chunkEnded = (await helpers.prepareChunk(lease.workspace)).ended;
         } catch (error: unknown) {
@@ -162,7 +151,7 @@ export async function withChunkWorkspace<T>(
             `Helper workspace "${lease.workspace.name}" could not prepare a chunk (${toError(error).message}); falling back to another workspace.`
           );
           helpers.quarantine(lease.workspace);
-          pool.quarantine?.(lease.workspace);
+          browsers.quarantine(lease.workspace);
           continue;
         }
       }

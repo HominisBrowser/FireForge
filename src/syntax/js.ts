@@ -58,6 +58,46 @@ export function parseEither(source: string): ParsedProgram | undefined {
   return undefined;
 }
 
+/** Text a script may read differently: an HTML-like comment, or `import.meta`, a comment in it or not. */
+const MODULE_TEXT = /<!--|-->|\bimport\s*[./]/;
+
+/**
+ * The program of a source that is read as a script, from a parse under either
+ * goal. What parses as a module parses to the same tree as a script, unless it
+ * holds one of the few things only one of the two knows.
+ *
+ * @param source - The source
+ * @param parsed - Its program, when the caller has it
+ * @returns The program, or undefined when the source does not parse as a script
+ */
+export function asScript(
+  source: string,
+  parsed: ParsedProgram | undefined
+): ParsedProgram | undefined {
+  if (parsed?.program.sourceType === 'script') return parsed;
+  if (parsed !== undefined && !MODULE_TEXT.test(source) && !hasModuleSyntax(parsed.program))
+    return parsed;
+  try {
+    return parseJs(source, 'script');
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a program imports or exports, or awaits or declares with `using` outside every function. */
+function hasModuleSyntax(program: estree.Program): boolean {
+  let found = false;
+  walkJs(program, (node) => {
+    found ||=
+      node.type === 'AwaitExpression' ||
+      (node.type === 'ForOfStatement' && node.await) ||
+      (node.type === 'VariableDeclaration' && !/^(?:var|let|const)$/.test(node.kind)) ||
+      /^(?:Import|Export).*Declaration$/.test(node.type);
+    return !found && !/Function/.test(node.type);
+  });
+  return found;
+}
+
 /**
  * Visits every node under `root`, parents first. `enter` receives the node
  * and its ancestors (outermost first); returning `false` skips the node's
@@ -131,7 +171,9 @@ export function blankJsCommentsParsed(source: string): string | undefined {
   let blanked = '';
   let copied = 0;
   for (const { start, end } of comments) {
-    blanked += source.slice(copied, start) + source.slice(start, end).replace(/[^\r\n]/g, ' ');
+    blanked +=
+      source.slice(copied, start) +
+      source.slice(start, end).replace(/[^\r\n]+/g, (text) => ' '.repeat(text.length));
     copied = end;
   }
   return blanked + source.slice(copied);
@@ -159,6 +201,17 @@ export function isStringLiteral(
   node: estree.Node | null | undefined
 ): node is Positioned<estree.SimpleLiteral & { value: string }> {
   return node?.type === 'Literal' && typeof node.value === 'string';
+}
+
+/**
+ * A node's code as text that is equal for equal code: comments, layout and
+ * positions are left out, every name and literal is kept.
+ */
+export function codeOf(node: estree.Node): string {
+  return JSON.stringify(node, (key, value: unknown) => {
+    if (key === 'start' || key === 'end') return undefined;
+    return typeof value === 'bigint' ? String(value) : value;
+  });
 }
 
 /**

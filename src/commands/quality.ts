@@ -2,9 +2,10 @@
 /** Status, lint, typecheck, verify, check, and scenes commands. */
 import { dirname } from 'node:path';
 
-import { checkJson, renderCheckSummary, runCheck } from '../check/check.js';
+import { checkJson, renderCheckSummary, runCheck, stoodCount } from '../check/check.js';
 import { diffScenes, exportScenes, renderScenes } from '../check/gateScenes.js';
 import { waitForQuietLanes } from '../check/hostBackpressure.js';
+import { testTypes } from '../check/testTypes.js';
 import {
   arg,
   type CommandContext,
@@ -138,6 +139,8 @@ export const lint = defineCommand({
         components: subject.components,
         paths,
         cacheDir: typeCacheDir(project),
+        // The projects read `engine/`, which the stored queue is judged apart from.
+        testTypes: perPatch ? undefined : testTypes(project, subject),
         ...(subject.tokens === undefined ? {} : { tokens: subject.tokens }),
       });
       const verdict = lintVerdict(report, maxWarnings);
@@ -251,6 +254,7 @@ export const check = defineCommand({
   options: {
     only: opt.list('Run only this step; repeat for several', { valueName: 'step' }),
     skip: opt.list('Leave this step out; repeat for several', { valueName: 'step' }),
+    fresh: opt.flag('Run every step, also one with "paths" whose last green run still stands'),
     ...workspaceOptions,
   },
   constraints: { exclusive: [['only', 'skip']] },
@@ -263,6 +267,7 @@ export const check = defineCommand({
     const report = await runCheck(project, {
       only: opts.only,
       skip: opts.skip,
+      fresh: opts.fresh,
       workspace: opts.workspace,
       waitMs,
       verbose: isVerbose(),
@@ -291,6 +296,7 @@ export const check = defineCommand({
       steps: report.steps.length,
       passed: count('pass'),
       skipped: count('skipped'),
+      stood: stoodCount(report) || undefined,
       // The first named step's log, as `test` names its one log; with several, their directory too.
       log: logs[0],
       logs: logs.length > 1 ? dirname(logs[0] ?? '') : undefined,

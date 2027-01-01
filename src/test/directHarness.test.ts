@@ -11,7 +11,7 @@ import { useTempDir, writeTree } from '../testing/temp.js';
 import { resolveDirectHarness } from './directHarness.js';
 import { readTestDurations, saveDispatchDurations } from './durations.js';
 import { createOverlayPool } from './overlay.js';
-import { cutChunks, type TestPlan } from './plan.js';
+import type { TestPlan } from './plan.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -224,7 +224,7 @@ describe('duration-weighted chunking', () => {
     checkout: { worktree: undefined, gitDir: undefined, commonDir, key },
   });
 
-  it('records rolling durations and balances chunks by expected run time instead of file count', async () => {
+  it('records rolling durations', async () => {
     const project = checkout('/repo-a/.git');
     await saveDispatchDurations(project, [
       {
@@ -240,17 +240,6 @@ describe('duration-weighted chunking', () => {
     const weights = await readTestDurations(project);
     expect(weights.get('a.js')).toBe(7_000);
     expect(weights.get('c.js')).toBe(1_000);
-
-    // Without weights: 4 files across 2 browsers split 2 + 2.
-    // With weights [7s, 1s, 1s, 1s]: optimal time-balanced split is [a.js] (7s) + [b.js, c.js, d.js] (3s).
-    const tests = ['a.js', 'b.js', 'c.js', 'd.js'].map((path) => ({
-      path,
-      suite: 'mochitest' as const,
-    }));
-    const unweighted = cutChunks(tests, 'shards', 2);
-    expect(unweighted.map((c) => c.length)).toEqual([2, 2]);
-    const weighted = cutChunks(tests, 'shards', 2, weights);
-    expect(weighted.map((c) => c.map((t) => t.path))).toEqual([['a.js'], ['b.js', 'c.js', 'd.js']]);
   });
 
   it('are shared by the worktrees of a repository and by no other one, and lose no update to a run beside', async () => {

@@ -7,6 +7,7 @@
 import type * as estree from 'estree';
 
 import { markerComment } from '../../config/schema/sections.js';
+import { giveTurn } from '../../kernel/turns.js';
 import {
   blankJsComments,
   importSpecifiers,
@@ -184,8 +185,18 @@ export function misnamedObserverTopics(
     .map(({ topic, offset }) => ({ topic, line: lineAt(source, offset) }));
 }
 
+/** An escape that may spell a letter, a dot or a slash, in a string or a name. */
+const ESCAPE = String.raw`\\[^nrtbfv"'\\]`;
+/** Text in which alone each kind of fact can stand: what lacks it needs no walk of the tree. */
+const MAY_HOLD = {
+  installedImport: new RegExp(`["'](?:resource:|[resouc]{0,8}${ESCAPE})`),
+  relativeImport: new RegExp(`["']\\.{0,2}(?:(?<=\\.)/|${ESCAPE})`),
+  topic: /addObserver|removeObserver|notifyObservers|\\u/,
+};
+
 /** What the rules read from one JavaScript file. */
 interface JsFacts {
+  /** The module specifiers, or none in a file that names no `resource:` URL. */
   readonly specifiers: readonly Specifier[];
   readonly relativeImports: readonly number[];
   readonly topics: readonly ObserverTopic[];
@@ -193,29 +204,39 @@ interface JsFacts {
   readonly asserts: boolean;
   /** Of a created system module; none for any other file. */
   readonly jsdoc: readonly JsDocProblem[];
+  /** Of a created script, or undefined when it does not parse as one; none for any other file. */
+  readonly scriptJsdoc: readonly JsDocProblem[] | undefined;
 }
 
 /** The facts of each file of a run. Syntax trees are not kept: over a fork they fill the memory. */
 const factsByFile = new WeakMap<OwnedFile, JsFacts>();
 
 /**
- * What the rules read from a file, from one parse of it.
+ * What the rules read from a file, from one parse of it. The event loop gets
+ * its turns between files.
  *
  * @param context - The rule context
  * @param file - A JavaScript file with text content
  */
-export function jsFacts(context: RuleContext, file: OwnedFile): JsFacts {
+export async function jsFacts(context: RuleContext, file: OwnedFile): Promise<JsFacts> {
   const known = factsByFile.get(file);
   if (known !== undefined) return known;
+  await giveTurn();
   const source = file.text ?? '';
   const parsed = parseEither(source);
   const facts: JsFacts = {
-    specifiers: importSpecifiers(source, parsed),
-    relativeImports: relativeImportLines(source, parsed),
-    topics: misnamedObserverTopics(source, context.config.binaryName.toLowerCase(), parsed),
+    specifiers: MAY_HOLD.installedImport.test(source) ? importSpecifiers(source, parsed) : [],
+    relativeImports: MAY_HOLD.relativeImport.test(source)
+      ? relativeImportLines(source, parsed)
+      : [],
+    topics: MAY_HOLD.topic.test(source)
+      ? misnamedObserverTopics(source, context.config.binaryName.toLowerCase(), parsed)
+      : [],
     asserts: !isBrowserTest(file.path) || hasAssertion(source, parsed),
     jsdoc:
       file.created && file.path.endsWith('.sys.mjs') ? moduleJsDocProblems(source, parsed) : [],
+    scriptJsdoc:
+      file.created && file.path.endsWith('.js') ? scriptJsDocProblems(source, parsed) : [],
   };
   factsByFile.set(file, facts);
   return facts;
@@ -228,7 +249,7 @@ const relativeImport: Rule = {
     const drafts: Draft[] = [];
     const binary = context.config.binaryName;
     for (const file of jsFiles(context, (candidate) => !context.component(candidate.path))) {
-      let lines = jsFacts(context, file).relativeImports;
+      let lines = (await jsFacts(context, file)).relativeImports;
       if (!file.created) {
         const added = new Set((await context.owned.added(file.change)).map((entry) => entry.line));
         lines = lines.filter((line) => added.has(line));
@@ -266,20 +287,28 @@ const modificationComment: Rule = {
   },
 };
 
+/** The drafts of a rule that judges each JavaScript file by its facts. */
+async function draftsByFacts(
+  context: RuleContext,
+  judge: (facts: JsFacts) => readonly Omit<Draft, 'path' | 'group'>[]
+): Promise<Draft[]> {
+  const drafts: Draft[] = [];
+  for (const file of jsFiles(context, () => true)) {
+    for (const draft of judge(await jsFacts(context, file)))
+      drafts.push({ path: file.path, group: file.group, ...draft });
+  }
+  return drafts;
+}
+
 function jsdocRule(id: 'jsdoc' | 'jsdoc-class-method', classMethods: boolean): Rule {
   return {
     id,
     severity: classMethods ? 'off' : 'error',
     check(context) {
-      return jsFiles(context, () => true).flatMap((file) =>
-        jsFacts(context, file)
-          .jsdoc.filter((problem) => problem.classMethod === classMethods)
-          .map((problem) => ({
-            path: file.path,
-            line: problem.line,
-            group: file.group,
-            message: problem.message,
-          }))
+      return draftsByFacts(context, ({ jsdoc }) =>
+        jsdoc
+          .filter((problem) => problem.classMethod === classMethods)
+          .map(({ line, message }) => ({ line, message }))
       );
     },
   };
@@ -289,25 +318,12 @@ const chromeScriptJsDoc: Rule = {
   id: 'chrome-script-jsdoc',
   severity: 'off',
   check(context) {
-    return jsFiles(context, (file) => file.created && file.path.endsWith('.js')).flatMap(
-      (file): Draft[] => {
-        const problems = scriptJsDocProblems(file.text ?? '');
-        if (problems === undefined) {
-          return [
-            {
-              path: file.path,
-              group: file.group,
-              message: 'The file did not parse as a script, so its JSDoc was not checked.',
-            },
-          ];
-        }
-        return problems.map((problem) => ({
-          path: file.path,
-          line: problem.line,
-          group: file.group,
-          message: problem.message,
-        }));
-      }
+    return draftsByFacts(
+      context,
+      ({ scriptJsdoc }) =>
+        scriptJsdoc?.map(({ line, message }) => ({ line, message })) ?? [
+          { message: 'The file did not parse as a script, so its JSDoc was not checked.' },
+        ]
     );
   },
 };
@@ -316,15 +332,10 @@ const testAssertion: Rule = {
   id: 'test-needs-assertion',
   severity: 'off',
   check(context) {
-    return jsFiles(context, () => true)
-      .filter((file) => !jsFacts(context, file).asserts)
-      .map((file) => ({
-        path: file.path,
-        group: file.group,
-        message:
-          'The test makes no assertion (Assert.*, ok(), is(), isnot(), SimpleTest.isDeeply()). Add one that ' +
-          'pins user-visible behaviour, or remove the test.',
-      }));
+    const message =
+      'The test makes no assertion (Assert.*, ok(), is(), isnot(), SimpleTest.isDeeply()). Add one that ' +
+      'pins user-visible behaviour, or remove the test.';
+    return draftsByFacts(context, ({ asserts }) => (asserts ? [] : [{ message }]));
   },
 };
 
@@ -333,11 +344,9 @@ const observerTopics: Rule = {
   severity: 'warning',
   check(context) {
     const name = context.config.binaryName.toLowerCase();
-    return jsFiles(context, () => true).flatMap((file) =>
-      jsFacts(context, file).topics.map(({ topic, line }) => ({
-        path: file.path,
+    return draftsByFacts(context, ({ topics }) =>
+      topics.map(({ topic, line }) => ({
         line,
-        group: file.group,
         message: `Observer topic "${topic}" should follow the "${name}-<noun>-<verb>" naming convention.`,
       }))
     );

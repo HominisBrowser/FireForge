@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { engineLockPath } from '../engine/workspace.js';
 import { acquireLock } from '../kernel/lock.js';
 import { hostPaths, JOURNALS } from '../project/project.js';
+import { override } from '../source/edit.js';
 import {
   makeEngineProject,
   makeSourceProject,
@@ -16,7 +17,14 @@ import {
 import { SYNTHETIC_FIREFOX_FILES } from '../testing/firefox.js';
 import { initRepo } from '../testing/git.js';
 import { useTempDir, writeTree } from '../testing/temp.js';
-import { checkoutEngine, checkoutLacks, mutationRoots, ownedFiles } from './changes.js';
+import {
+  checkoutEngine,
+  checkoutLacks,
+  lintSubject,
+  mutationRoots,
+  ownedFiles,
+} from './changes.js';
+import { pinnedPristine } from './pristine.js';
 
 const dir = useTempDir();
 useMachSandbox();
@@ -220,6 +228,49 @@ describe('checkoutEngine in source mode', () => {
     expect(await Promise.all(Object.keys(wanted).map(read))).toEqual(Object.values(wanted));
     const beside = await Promise.allSettled(['../outside.js', 'browser/own.js'].map(read));
     expect(beside).toMatchObject([{ status: 'rejected' }, { status: 'fulfilled', value: 'own\n' }]);
+  });
+});
+
+describe('lintSubject in source mode', () => {
+  it('lists the directories of the engine a workspace would hold', async () => {
+    await seedPristine(hostPaths({ FIREFORGE_HOME: join(dir(), 'home') }), {
+      'browser/t/gone.js': '',
+      'browser/t/kept.js': '',
+      'browser/t/deep/a.js': '',
+    });
+    const project = await makeSourceProject(dir(), {
+      files: {
+        'furnace.json': JSON.stringify({ ...(JSON.parse(FURNACE) as object), overrides: {} }),
+        'components/custom/moz-acme-chip/moz-acme-chip.css': '.chip { gap: 0; }\n',
+        'src/browser/t/own/b.js': '',
+        'src/browser/t/own.js': '',
+      },
+    });
+    await override(project, await pinnedPristine(project), 'browser/t/gone.js', {
+      component: 'cleanup',
+      delete: true,
+    });
+    const { engine } = await lintSubject(project);
+    const list = async (path: string): Promise<unknown> => {
+      const listed = await engine.list?.(path);
+      return (
+        listed && { files: [...listed.files].sort(), directories: [...listed.directories].sort() }
+      );
+    };
+    expect(await list('browser/t')).toEqual({
+      files: ['kept.js', 'own.js'],
+      directories: ['deep', 'own'],
+    });
+    expect(await list('browser/t/own')).toEqual({ files: ['b.js'], directories: [] });
+    expect(await list('toolkit/content/widgets/moz-acme-chip')).toEqual({
+      files: ['moz-acme-chip.css'],
+      directories: [],
+    });
+    expect(await list('')).toMatchObject({
+      directories: expect.arrayContaining(['browser', 'toolkit']) as string[],
+    });
+    expect(await list('browser/none')).toBeUndefined();
+    expect(await list('browser/t/kept.js')).toBeUndefined();
   });
 });
 

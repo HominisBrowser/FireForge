@@ -615,11 +615,16 @@ async function standingOf(
 }
 
 /** What the judgement of a project's controls shares. */
-async function contextOf(project: Project, head: StandingHead | undefined): Promise<Context> {
+async function contextOf(
+  project: Project,
+  head: StandingHead | undefined,
+  byFunction = false
+): Promise<Context> {
   const repository = project.checkout.worktree;
   const furnace = await loadFurnaceConfigIfExists(project);
   return {
     project,
+    byFunction,
     repository,
     prefix: repository === undefined ? '' : posix(relative(repository, project.root)),
     mapping: { roots: await mutationRoots(project), fluent: furnace && ftlDir(furnace) },
@@ -662,12 +667,14 @@ export type TestReach = (
  *
  * @param project - The project whose repository holds both trees
  * @param trees - The tree the change starts from and the tree it ends in
+ * @param byFunction - Whether a change inside functions of a loaded script counts only for a test that reaches one of them (`headFunctions.ts`)
  */
 export async function testReach(
   project: Project,
-  trees: { base: string; head: string }
+  trees: { base: string; head: string },
+  byFunction = false
 ): Promise<TestReach> {
-  const context = await contextOf(project, { tree: trees.head });
+  const context = await contextOf(project, { tree: trees.head }, byFunction);
   context.mapping = (await mappingAt(context, trees.head)) ?? context.mapping;
   const pair = { proof: trees.base, head: trees.head };
   return async (changed, tests) => {

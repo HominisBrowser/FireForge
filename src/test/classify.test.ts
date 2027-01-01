@@ -416,6 +416,54 @@ describe('the exit status beside a green log', () => {
   });
 });
 
+describe('a mochitest run whose files were all skipped', () => {
+  /** What `runtests.py` prints at its end: it exits 1 when nothing passed and nothing was a todo. */
+  const summary = (passed = 0, failed = 0): string =>
+    [
+      ' 0:00.58 TEST_START: browser/x/test/browser_a.js',
+      ' 0:00.58 TEST_END: SKIP (skip-if: !standalone)',
+      'Browser Chrome Test Summary',
+      `\tPassed: ${passed}`,
+      `\tFailed: ${failed}`,
+      '\tTodo: 0',
+      '*** End BrowserChrome Test Results ***',
+      ' 0:00.58 SUITE_END',
+      'Ran 2 checks (2 tests)',
+      'Unexpected results: 0',
+      'OK',
+    ].join('\n');
+  const PLAIN = '1 INFO Passed:  0\n2 INFO Failed:  0\n3 INFO Todo:    0\n';
+  const skipped = (...more: object[]): RawTestLog =>
+    rawOf(OPEN, ...ran(A, 'SKIP'), ...ran(B, 'SKIP'), ...more, CLOSE);
+
+  it('accounts for its exit 1, and says nothing of noise', () => {
+    for (const output of [summary(), PLAIN]) {
+      const verdict = judged(output, [A, B], skipped(), { exitCode: 1 });
+      expect(verdict.kind).toBe('pass');
+      expect(verdict).not.toHaveProperty('note');
+      expect(verdict).not.toHaveProperty('incomplete');
+    }
+  });
+
+  const ERROR = { action: 'log', level: 'ERROR', message: 'no room' };
+  it.each([
+    ['another exit', summary(), skipped(), 2],
+    ['a file that ran', summary(), rawOf(OPEN, ...ran(A), ...ran(B, 'SKIP'), CLOSE), 1],
+    ['a file it does not know of', summary(), rawOf(OPEN, ...ran(A, 'SKIP'), CLOSE), 1],
+    ['an error it logged', summary(), skipped(ERROR), 1],
+    ['a summary that counts something', summary(1), skipped(), 1],
+    ['no summary of a mochitest', 'Ran 2 checks (2 tests)\n', skipped(), 1],
+    [
+      'an exception that ended mach',
+      `${summary()}\nError running mach:\n\nTraceback (most recent call last):\n  File "x.py"\nKeyError: 'foo'\n`,
+      skipped(),
+      1,
+    ],
+  ])('stays red with %s', (_name, output, raw, exitCode) => {
+    expect(judged(output, [A, B], raw, { exitCode }).kind).toBe('test-failures');
+  });
+});
+
 describe('what the text holds beside a green log', () => {
   it.each([
     `PROCESS-CRASH | ${A} | application crashed [@ mozalloc_abort]`,

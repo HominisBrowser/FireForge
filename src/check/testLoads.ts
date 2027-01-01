@@ -19,7 +19,7 @@ import {
   pathsIn,
   type TestManifest,
 } from '../mozbuild/testManifest.js';
-import { isStringLiteral, parseEither, patternNames, walkJs } from '../syntax/js.js';
+import { asScript, isStringLiteral, parseEither, patternNames, walkJs } from '../syntax/js.js';
 
 /** What of one test manifest applies to one test. */
 export interface ManifestShare {
@@ -142,9 +142,10 @@ export type Load =
   | { kind: 'unknown' };
 
 /** The calls that load a script by its address. */
-const LOADERS = new Set(['loadSubScript', 'loadSubScriptWithOptions']);
+export const LOADERS = new Set(['loadSubScript', 'loadSubScriptWithOptions']);
 
-const calleeName = (callee: estree.Node): string | undefined => {
+/** The name a call goes by: the function's, or the method's when it is written out. */
+export const calleeName = (callee: estree.Node): string | undefined => {
   if (callee.type === 'Identifier') return callee.name;
   if (
     callee.type === 'MemberExpression' &&
@@ -198,6 +199,8 @@ function loadOf(argument: estree.Node | undefined, resolve: Resolve): Load {
 /** A script parsed once, with what its readings under any set of known constants share. */
 export interface Script {
   program: estree.Program;
+  /** Whether it parses the way a harness loads it, as a script and not only as a module. */
+  classic: () => boolean;
   /** How many times each name is bound in the script: declarations, parameters, functions, classes, catch clauses, imports. */
   bound: ReadonlyMap<string, number>;
   /** Every name the script uses and binds nowhere: the only names a constant of another script can supply. */
@@ -243,7 +246,12 @@ export function readScript(text: string): Script | undefined {
     }
     return undefined;
   });
-  return { program, bound, free: new Set([...used].filter((name) => !bound.has(name))) };
+  return {
+    program,
+    classic: () => asScript(text, parsed) !== undefined,
+    bound,
+    free: new Set([...used].filter((name) => !bound.has(name))),
+  };
 }
 
 const scriptOf = (source: string | Script): Script | undefined =>

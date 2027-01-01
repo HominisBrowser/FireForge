@@ -20,6 +20,7 @@ A build that is out of date is built first. The last line of the output says how
 | understand a red run            | [The verdict](#the-verdict)                                         |
 | run what a change can affect    | [Tests a change affects](#tests-a-change-affects)                   |
 | run many files faster           | [Several browsers at once](#several-browsers-at-once)               |
+| run only what was red           | [Running the red files again](#running-the-red-files-again)         |
 | know why it builds first        | [Build freshness](#build-freshness)                                 |
 | prove that a test can fail      | [Negative controls](#negative-controls)                             |
 | run Gecko's native unit tests   | [Native tests](#native-tests)                                       |
@@ -106,10 +107,30 @@ npx fireforge test --unstarted ~/.fireforge/workspaces/w1/test-runs/<id>
 
 `--unstarted` takes the run's directory or the file itself.
 
+### Running the red files again
+
+A red run ends with the command that runs its red files again, on your source as it is now:
+
+```sh
+npx fireforge test --red ~/.fireforge/workspaces/w1/test-runs/<id>
+```
+
+`--red` takes a run's directory or its results document: the `results.json` in the directory of a run or of a gate lane, or a file that `--results` wrote.
+
+- A file is red when it was unexpected, timed out, crashed the browser or never ended. A file that never started is one of them.
+- **A pass covers only these files.** It says nothing about the rest of that run, and nothing about a lane. The verdict line says `only-red=<n>`.
+- The files run with a window and share browsers as that run had them. `--headed`, `--shard`, `--no-shard` and `--standalone` overrule it. Give other options yourself, such as `--mach-arg`, `--env` and `--repeat`. A lane's `validate` command does not run.
+- A file that is gone or no test any more is named and counted as `red-gone=<n>`. When none is left, the run is refused.
+- A file that this run [skips](#skipped-files) is named and is not among the `only-red` ones.
+- `--red` does not go with paths, `--affected`, `--unstarted`, `--gtest` or `--control`.
+
+Some runs are red for something that no file carries, such as a validator that rejected or a leak after green files. A run that has red files too names it above the verdict. A run that has none is refused, and so are a run that passed and a run that [judged nothing](#nothing-was-judged).
+
 ### Skipped files
 
 A skipped file ran no test, so it is not a pass. The verdict line counts such files as `skipped=<n>`. A run with green files beside them still passes, and a run whose files were all skipped is `no-tests`.
 
+- The same holds for each part of a run that is spread over browsers: one whose files were all skipped takes nothing from the pass of the others, and its validator does not run.
 - The harness skips a file when a condition of its manifest entry holds, such as `skip-if = ["os == 'mac'"]`. The mochitest harness does so only when it is given several files at once. For mochitest files that get a browser each, FireForge reads the conditions itself ([below](#files-left-out)).
 - A browser test file also counts as skipped when its tasks skipped themselves (`add_task(...).skip(<condition>)`) and none ran. Setup tasks do not count. Single skipped tasks are counted as `skipped-tasks=<n>`.
 - A test that cannot judge under some condition should skip its tasks this way. One that returns early counts as green.
@@ -151,7 +172,7 @@ When a launch fails in a way FireForge knows before any test has started, FireFo
 - A crash, a leak, an error of the harness, a file that did not finish and a validator that rejected are never excused. Neither is a red of a stress run, a native test, a negative control or a lane with `scenes`.
 - A file that was excused three times within 14 days is not excused again. Repair that test.
 
-To see a lane's red again, run the lane with `npx fireforge gate --lane <id>`. It runs the files as the lane declares them, on your working tree, and repeats nothing. A file run by itself can stay green when the red came from a file before it in the same browser. `npx fireforge test <directory> --no-shard` keeps such files together.
+`npx fireforge test --red <directory of the lane>` runs the lane's red files by themselves ([above](#running-the-red-files-again); [gate.md](gate.md#where-results-live) has the directory). To see the lane's red as the lane runs it, use `npx fireforge gate --lane <id>`. It runs the files as the lane declares them, on your working tree, and repeats nothing. A file run by itself can stay green when the red came from a file before it in the same browser. `npx fireforge test <directory> --no-shard` keeps such files together.
 
 Some tests judge what the files before them left behind, such as a check of leftover memory. Run by itself, such a test always passes. Mark it in its manifest, and the gate repeats it only together with its whole folder:
 
@@ -166,7 +187,7 @@ When another file of the folder runs again by itself, such a test does not judge
 
 ### Logs and results
 
-Each run has a directory of its own, `test-runs/<id>/`, in the workspace's state directory. That is `~/.fireforge/workspaces/<name>/` in source mode and `.fireforge/` in patch mode. A run [from a copy](#runs-from-a-copy) has it in the `.fireforge/` of the checkout. `output.log` in it is the complete output.
+Each run has a directory of its own, `test-runs/<id>/`, in the workspace's state directory. That is `~/.fireforge/workspaces/<name>/` in source mode and `.fireforge/` in patch mode. A run [from a copy](#runs-from-a-copy) has it in the `.fireforge/` of the checkout. `output.log` in it is the complete output, and `results.json` its [results document](machine-output.md#the-document-of-a-test-run).
 
 To keep a run for good, name your own files:
 
@@ -235,8 +256,9 @@ npx fireforge test browser/base/content/test/ --browsers 4
 
 `--browsers <n>` spreads the files over up to `n` headless browsers that work side by side in one workspace. `test.browsers` in `fireforge.json` sets the number for every run; without either it is 1.
 
-- The files are cut into chunks, one per browser. FireForge remembers how long each file took and gives every chunk about the same time.
-- With `--no-shard` the cut falls between directories, so files that shared a browser still do. The xpcshell files stay in one chunk. A run with a reftest list is not split.
+- The files are cut into chunks: each file is one, or with `--no-shard` each directory, so files that shared a browser still do. The xpcshell files stay in one chunk. A run with a reftest list is not split.
+- A browser that is free takes the next chunk, the one that took longest lately first. With `--shuffle` the seed gives the order.
+- A run has up to `n` browsers at work.
 - Each chunk has its own control port, temporary directory and profile.
 - The run has one verdict. A red one says `browsers=<n>`, names the red chunks as `chunk=<k>` and the first one's output as `chunk-log=<path>`.
 - A run with `--headed` or `--coverage` uses one browser. It ignores `test.browsers` and refuses a higher `--browsers`.
@@ -309,14 +331,28 @@ npx fireforge test --affected browser/base/content/test/sidebar/    # and these 
 
 The files are found from the repository alone, before the command takes a workspace. `--list` prints each with its reasons:
 
-| Reason          | The test file is in because                                                                                         |
-| --------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `changed`       | It changed, or it is new                                                                                            |
-| `loads <file>`  | Something it takes changed: its part of the manifest, a support file, a head or script it loads, a file it names    |
-| `control <id>`  | It is the test of a declared negative control, and a file that control's diff patches changed                       |
-| `mapped <glob>` | A `test.affected` entry in `fireforge.json` ties the changed path to it ([configuration.md](configuration.md#test)) |
+| Reason                  | The test file is in because                                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `changed`               | It changed, or it is new                                                                                            |
+| `loads <file>`          | Something it takes changed: its part of the manifest, a support file, a head or script it loads, a file it names    |
+| `loads <file> <name>()` | Only functions of a head or script it loads changed, and it reaches this one                                        |
+| `control <id>`          | It is the test of a declared negative control, and a file that control's diff patches changed                       |
+| `mapped <glob>`         | A `test.affected` entry in `fireforge.json` ties the changed path to it ([configuration.md](configuration.md#test)) |
 
 When FireForge cannot tell what a test loads, every file beside the test counts. [gate.md](gate.md#controls-owed) has the exact rule for `loads`.
+
+**A change inside a top-level function of a head** selects only the tests that mention the function's name, or the name of a function of their heads that mentions it, and so on. Any place counts as a mention: code, a property, a word in a string, or a page the test opens. A function that was added, removed or renamed counts under each name. A change of comments or layout alone selects nothing.
+
+The change selects every test that loads the head, as `loads <file>`, when a test could reach it without that name:
+
+- Something outside the top-level functions changed, or the head does not parse.
+- Code outside the functions of a head mentions the function: it is called while the head loads, passed to `registerCleanupFunction` or `add_setup`, or put on an object.
+- The function has the name of a function in another head, of a global, or of something the test harness calls.
+- A head uses its scope without writing a name (`this[name]`, `SomeUtils.init(this)`), or uses `eval`.
+- A head loads a script that your project does not hold, or loads one into an object it then reads by a computed name.
+- The head's file name is written outside a load, so that a test may read its text.
+
+When only a test does one of the last three, that test alone is selected. A test without a `head.js` of your project beside it is selected as well, because Firefox may bring one.
 
 - Nothing affected is a pass: `PASS affected=0 note=nothing-affected`. A script that must know whether tests ran reads `affected=`.
 - From 25 files on, the command also prints the reasons that pulled in the most files. `--max <n>` refuses a run of more than `n` files with `note=affected-limit`; it does not go with `--list`.

@@ -9,6 +9,7 @@ import type { Pristine } from '../engine/pristine.js';
 import { defined } from '../kernel/errors.js';
 import { readBytes } from '../kernel/fs.js';
 import { mapLimit } from '../kernel/time.js';
+import { inTurns } from '../kernel/turns.js';
 import {
   type ChangeGroup,
   type ChangeSet,
@@ -118,13 +119,21 @@ export async function sourceChanges(
     ...(group.kind === 'created' ? { sized: false as const } : {}),
     meta: { kind: group.kind, description: group.description },
   }));
-  let sections: Promise<Map<string, Buffer>> | undefined;
+  // Most owned files are created, and hardly anybody asks for their diffs. Both kinds write into one store.
+  const turn = inTurns();
+  const sectionsOf = (created: boolean): (() => Promise<Map<string, Buffer>>) => {
+    const entries = tree.entries.filter((entry) => (entry.upstream === undefined) === created);
+    let sections: Promise<Map<string, Buffer>> | undefined;
+    return () =>
+      (sections ??= turn(async () => diffSections(await writeDeltaTrees({ ...tree, entries }))));
+  };
+  const [ofCreated, ofUpstream] = [sectionsOf(true), sectionsOf(false)];
   return createChangeSet({
     groups,
     changes: await changesOf(tree, groupOf),
     diff: async (change) => {
-      sections ??= writeDeltaTrees(tree).then(diffSections);
-      return (await sections).get(change.path)?.toString('utf8') ?? '';
+      const sections = await (change.kind === 'create' ? ofCreated() : ofUpstream());
+      return sections.get(change.path)?.toString('utf8') ?? '';
     },
   });
 }

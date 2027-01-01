@@ -265,6 +265,11 @@ function keyOf(path: string): string {
   return hash(path).slice(0, 16);
 }
 
+/** Names what the host keeps for a repository: its worktrees share it, and a project outside git has its own. */
+export function repositoryKey({ checkout }: Pick<Project, 'checkout'>): string {
+  return keyOf(checkout.commonDir ?? checkout.key);
+}
+
 /** The nearest directory at or above `start` holding a `.git` entry. */
 async function findWorktree(start: string): Promise<string | undefined> {
   for (let current = resolve(start); ; current = dirname(current)) {

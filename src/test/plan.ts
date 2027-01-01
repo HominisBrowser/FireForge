@@ -94,22 +94,24 @@ export interface TestRequest {
   /** Absolute files or directories copied into the test profile's root, each under its base name. */
   profileFiles?: readonly string[];
   /**
-   * The most browsers the tests are spread over, each working through a chunk
-   * of them while the others work through theirs. Default 1: one harness at a
-   * time, in the order planned.
+   * The most browsers at work at once, each taking one chunk of the tests
+   * after another. Default 1: one harness at a time, in the order planned.
    */
   browsers?: number;
-  /** Optional per-test-file historical duration weights (ms) used to balance browser chunks by time. */
+  /** How long each test file took lately, in milliseconds: the chunk expected to take longest goes first. */
   weights?: ReadonlyMap<string, number>;
 }
 
 /**
- * The tests one browser of a split run works through, and the invocations it
- * makes for them one after another.
+ * A unit of a run over several browsers: the tests one browser works through
+ * before it takes the next chunk, and the invocations it makes for them one
+ * after another.
  */
 export interface PlannedChunk {
   /** Its place among the chunks, from 1. */
   index: number;
+  /** How long it is expected to take, in milliseconds, or how many files it holds when no time is recorded. */
+  weight: number;
   /** The chunk's test files, sorted, with their suites. */
   tests: { path: string; suite: Suite }[];
   /** The invocations of one repetition, in order. */
@@ -137,9 +139,15 @@ export interface TestPlan extends TestRequest {
   dispatches: PlannedDispatch[];
   repeat: number;
   headed: boolean;
-  /** The chunks of a plan split over browsers: two or more, or absent. */
+  /** The chunks of a plan for several browsers: two or more, or absent. */
   chunks?: PlannedChunk[];
 }
+
+/** How many browsers a plan for several has at work at once at most; undefined for a plan for one. */
+export const plannedBrowsers = (plan: Pick<TestPlan, 'chunks' | 'browsers'>): number | undefined =>
+  plan.chunks === undefined
+    ? undefined
+    : Math.min(plan.browsers ?? plan.chunks.length, plan.chunks.length);
 
 /** A refusal before anything ran: exit code 1, its code a stable class. */
 export function refusal(code: string, message: string, hint?: string): FireForgeError {
@@ -526,17 +534,20 @@ export function planDispatches(
 }
 
 /**
- * The groups of test files a split keeps in one browser, in plan order, so
- * that cutting never changes which files share a browser where the harness
- * gives each directory one: every mochitest file by itself where the mode
- * gives each a browser of its own, the mochitest files of one directory
- * together where one browser runs them all, and the xpcshell files as one
- * group, since their harness runs them side by side itself.
+ * Cuts resolved tests into chunks for several browsers, in plan order: the
+ * smallest parts that leave together what shares a browser. Every mochitest
+ * file is one where the mode gives each a browser of its own, the mochitest
+ * files of one directory are one where one browser runs them all, since the
+ * harness gives each directory a browser, and so are the xpcshell files, since
+ * their harness runs them side by side itself. A run for one browser, or with
+ * a reftest list, is one chunk.
  */
-function chunkUnits(
+export function cutChunks(
   tests: readonly { path: string; suite: Suite }[],
-  mode: DispatchMode
+  mode: DispatchMode,
+  browsers: number
 ): { path: string; suite: Suite }[][] {
+  if (browsers < 2 || tests.some((test) => test.suite === 'generic')) return [[...tests]];
   const mochitest = tests.filter((test) => test.suite === 'mochitest');
   const units: { path: string; suite: Suite }[][] = [];
   if (mode === 'one-browser') {
@@ -556,8 +567,30 @@ function chunkUnits(
   return units;
 }
 
-/** Resolves per-unit weights: historical durations in ms when available, else unit file count. */
-function unitWeights(
+/**
+ * What the chunks weigh in the line for a browser: the recorded times of their
+ * files, a file without one counting as the median, or how many they hold when
+ * there are none. With a seed the same weights are dealt out so that the
+ * chunks go in the order the seed gives.
+ */
+function chunkWeights(
+  units: readonly { path: string; suite: Suite }[][],
+  { weights, shuffle }: Pick<TestRequest, 'weights' | 'shuffle'>
+): number[] {
+  const own = ownWeights(units, weights);
+  if (shuffle === undefined) return own;
+  const heaviestFirst = own.toSorted((a, b) => b - a);
+  const dealt = new Map(
+    // Equal weights would leave the chunks in plan order, so each gets a little less than the one before.
+    shuffled([...own.keys()], shuffle).map((unit, place) => [
+      unit,
+      (heaviestFirst[place] ?? 0) - place / 1e6,
+    ])
+  );
+  return own.map((_, unit) => dealt.get(unit) ?? 0);
+}
+
+function ownWeights(
   units: readonly { path: string; suite: Suite }[][],
   weights: ReadonlyMap<string, number> | undefined
 ): number[] {
@@ -570,77 +603,6 @@ function unitWeights(
       Math.round(unit.reduce((sum, test) => sum + (weights.get(test.path) ?? fallback), 0))
     )
   );
-}
-
-/**
- * Cuts resolved tests into the chunks that many browsers work through side
- * by side. The chunks follow each other in plan order and each is a run of
- * whole units ({@link chunkUnits}). When `weights` is supplied, chunks are
- * balanced by total expected duration rather than raw file count.
- */
-export function cutChunks(
-  tests: readonly { path: string; suite: Suite }[],
-  mode: DispatchMode,
-  browsers: number,
-  weights?: ReadonlyMap<string, number>
-): { path: string; suite: Suite }[][] {
-  const whole = [[...tests]];
-  if (browsers < 2 || tests.some((test) => test.suite === 'generic')) return whole;
-  const units = chunkUnits(tests, mode);
-  const count = Math.min(browsers, units.length);
-  if (count < 2) return whole;
-  const sizes = unitWeights(units, weights);
-  /** Total weight of the units before each unit. */
-  const before = [0];
-  for (const size of sizes) before.push((before.at(-1) ?? 0) + size);
-  const held = (from: number, to: number): number => (before[to] ?? 0) - (before[from] ?? 0);
-  /** Whether a greedy cut with no chunk above `cap` needs no more chunks than allowed. */
-  const fits = (cap: number): boolean => {
-    let chunks = 0;
-    let filled = Number.POSITIVE_INFINITY;
-    for (const size of sizes) {
-      if (filled + size > cap) {
-        chunks += 1;
-        filled = 0;
-      }
-      filled += size;
-    }
-    return chunks <= count;
-  };
-  let cap = Math.max(...sizes);
-  let high = before.at(-1) ?? tests.length;
-  while (cap < high) {
-    const middle = Math.floor((cap + high) / 2);
-    if (fits(middle)) high = middle;
-    else cap = middle + 1;
-  }
-  // least[c][i]: the least sum of squared sizes of the first i units in c chunks, none above the cap.
-  const least = Array.from({ length: count + 1 }, () =>
-    new Array<number>(units.length + 1).fill(Number.POSITIVE_INFINITY)
-  );
-  const cutAt = Array.from({ length: count + 1 }, () =>
-    new Array<number>(units.length + 1).fill(0)
-  );
-  (least[0] ?? [])[0] = 0;
-  for (let chunks = 1; chunks <= count; chunks += 1) {
-    for (let end = chunks; end <= units.length; end += 1) {
-      for (let start = chunks - 1; start < end; start += 1) {
-        const size = held(start, end);
-        const sum = (least[chunks - 1]?.[start] ?? Number.POSITIVE_INFINITY) + size * size;
-        if (size <= cap && sum < (least[chunks]?.[end] ?? 0)) {
-          (least[chunks] ?? [])[end] = sum;
-          (cutAt[chunks] ?? [])[end] = start;
-        }
-      }
-    }
-  }
-  const cut: { path: string; suite: Suite }[][] = [];
-  for (let chunks = count, end = units.length; chunks > 0; chunks -= 1) {
-    const start = cutAt[chunks]?.[end] ?? 0;
-    cut.unshift(units.slice(start, end).flat());
-    end = start;
-  }
-  return cut;
 }
 
 /**
@@ -859,7 +821,7 @@ async function filesLeftOut(
   let found: string[];
   // Without the files found, the rest is cut anew, which can leave another file alone in its browser.
   do {
-    const alone = cutChunks(left, mode, request.browsers ?? 1, request.weights)
+    const alone = cutChunks(left, mode, request.browsers ?? 1)
       .flatMap((part) => planDispatches(part, mode, request.runAlone))
       .filter(({ suite, paths }) => suite === 'mochitest' && paths.length === 1)
       .flatMap(({ paths }) => paths);
@@ -922,12 +884,14 @@ export async function planTests(engineDir: string, request: TestRequest): Promis
     .map(({ path }) => path)
     .filter((path) => windowed.includes(path) || elsewhere.includes(path));
   tests = tests.filter(({ path }) => !leftOut.includes(path));
-  const cut = cutChunks(tests, mode, browsers, request.weights);
+  const cut = cutChunks(tests, mode, browsers);
+  const weights = chunkWeights(cut, request);
   const chunks =
     cut.length < 2
       ? undefined
       : cut.map((part, index) => ({
           index: index + 1,
+          weight: weights[index] ?? 0,
           tests: part,
           dispatches: planDispatches(part, mode, request.runAlone),
         }));

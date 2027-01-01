@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 import { describe, expect, it } from 'vitest';
 
+import { parseCss } from '../../syntax/css.js';
 import type { TextStep } from '../../testing/changes.js';
 import { lintSteps } from '../../testing/lint.js';
 import type { Finding } from '../rule.js';
@@ -145,12 +146,12 @@ describe('token scales', () => {
 
   it('reads declarations outside comments and descriptor at-rules', () => {
     const css = '@font-face { font-weight: 700; }\n/* gap: 3px; */\n.a {\n  gap: 3px;\n}\n';
-    expect(cssDeclarations(css)).toEqual([{ property: 'gap', value: '3px', line: 4 }]);
+    expect(cssDeclarations(parseCss(css))).toEqual([{ property: 'gap', value: '3px', line: 4 }]);
   });
 
   it('does not read a selector with a pseudo-class as a declaration', () => {
     const css = 'a:hover,\nbutton:focus-visible { margin: 2px }\n.b { &:hover { gap: 1px } }\n';
-    expect(cssDeclarations(css)).toEqual([
+    expect(cssDeclarations(parseCss(css))).toEqual([
       { property: 'margin', value: '2px', line: 2 },
       { property: 'gap', value: '1px', line: 3 },
     ]);

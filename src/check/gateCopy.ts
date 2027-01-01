@@ -17,7 +17,7 @@ import { readTestDurations } from '../test/durations.js';
 import type { TestPlan } from '../test/plan.js';
 import { prepareEngine } from '../test/prepareEngine.js';
 import { COPY_WORTH_MS, expectedMs, makeTestCopy, type TestCopy } from '../test/testCopy.js';
-import type { Declared, RunContext } from './gateEntries.js';
+import { type Declared, longestChunk, type RunContext } from './gateEntries.js';
 import { type QueueRun, runQueue } from './gateQueue.js';
 import type { GateEntry } from './record.js';
 
@@ -75,9 +75,8 @@ async function copyForLanes(
       continue;
     }
     const { plan, run, refusal } = made;
-    // How many browsers it takes was planned with it: nothing is planned in the copy.
-    const browsers = (): Promise<number> => Promise.resolve(plan.chunks?.length ?? 1);
-    planned.push({ ...entry, run, ...(entry.browsers === undefined ? {} : { browsers }) });
+    // Nothing is planned in the copy.
+    planned.push({ ...entry, run, longest: () => Promise.resolve(longestChunk(plan)) });
     if (refusal === undefined) {
       movable.set(entry.id, plan);
       expected += durations?.get(entry.id) ?? expectedMs(plan, files, { browserSlots });

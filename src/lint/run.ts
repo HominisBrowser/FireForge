@@ -7,11 +7,13 @@
 import type { FireForgeConfig } from '../config/schema/index.js';
 import type { ChangeSet } from '../project/changes.js';
 import { type CheckJsInput, checkOwnedJs } from './checkjs.js';
-import { loadOwnedFiles } from './input.js';
+import { loadOwnedFiles, type OwnedFiles } from './input.js';
 import type { LintReport } from './report.js';
 import {
+  type Draft,
   type EngineReader,
   type Finding,
+  isTestFile,
   type Rule,
   type RuleContext,
   runRule,
@@ -40,8 +42,20 @@ function checkJsInput(context: RuleContext): CheckJsInput {
 const checkJs: Rule = {
   id: 'checkjs-type-error',
   severity: 'error',
-  check(context) {
-    return context.config.patchLint.checkJs ? checkOwnedJs(checkJsInput(context)) : [];
+  async check(context) {
+    if (!context.config.patchLint.checkJs) return [];
+    const found = await checkOwnedJs(checkJsInput(context));
+    const said = new Set(found.map(({ path, line, message }) => `${path}:${line} ${message}`));
+    for (const draft of (await context.testTypes) ?? []) {
+      const { path, line, message } = draft;
+      // The two passes say the same about most errors.
+      if (said.has(`${path}:${line} ${message}`)) continue;
+      found.push({
+        ...draft,
+        group: path === undefined ? undefined : context.owned.get(path)?.group,
+      });
+    }
+    return found;
   },
 };
 
@@ -72,6 +86,12 @@ export interface LintOptions {
   /** Directory of the TypeScript result cache; without it nothing is cached. */
   readonly cacheDir?: string;
   /**
+   * Asks the `typecheck.projects` about owned test files, which
+   * `checkjs-type-error` then reports beside its own findings. Not asked while
+   * that rule or `checkJsTestFiles` is off.
+   */
+  readonly testTypes?: ((tests: readonly string[]) => Promise<readonly Draft[]>) | undefined;
+  /**
    * Engine paths of deployed component files whose sources `furnace
    * validate` judges for the content rules both would otherwise run.
    */
@@ -88,23 +108,47 @@ export function under(paths: readonly string[]): (path: string) => boolean {
   return (path) => prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 }
 
+/** Starts the question to the `typecheck.projects`: their compiler works while the rules run. */
+function askTestTypes(
+  owned: OwnedFiles,
+  selected: (path: string) => boolean,
+  config: FireForgeConfig,
+  { testTypes }: LintOptions
+): RuleContext['testTypes'] {
+  const { checkJs: on, checkJsTestFiles, rules } = config.patchLint;
+  if (testTypes === undefined || !on || !checkJsTestFiles || rules?.[checkJs.id] === 'off')
+    return undefined;
+  const tests = owned
+    .all()
+    .map((file) => file.path)
+    .filter((path) => isTestFile(path) && selected(path));
+  if (tests.length === 0) return undefined;
+  const answer = testTypes(tests);
+  // The rule that awaits the answer reports its failure, unless another rule fails first.
+  answer.catch(() => undefined);
+  return answer;
+}
+
 async function contextFor(
   changes: ChangeSet,
   engine: EngineReader,
   config: FireForgeConfig,
   options: LintOptions
 ): Promise<RuleContext> {
+  const owned = await loadOwnedFiles(changes);
+  const selected =
+    options.paths === undefined || options.paths.length === 0 ? () => true : under(options.paths);
   return {
     changes,
-    owned: await loadOwnedFiles(changes),
+    owned,
     engine,
     config,
     projectRoot: options.projectRoot,
     sequential: options.sequential ?? false,
     tokens: options.tokens,
     cacheDir: options.cacheDir,
-    selected:
-      options.paths === undefined || options.paths.length === 0 ? () => true : under(options.paths),
+    selected,
+    testTypes: askTestTypes(owned, selected, config, options),
     complete: options.paths === undefined || options.paths.length === 0,
     component: under(options.components ?? []),
   };
@@ -144,7 +188,12 @@ export async function runLint(
 ): Promise<LintReport> {
   const context = await contextFor(changes, engine, config, options);
   const findings: Finding[] = [];
-  for (const rule of RULES) findings.push(...(await runRule(rule, context)));
+  try {
+    for (const rule of RULES) findings.push(...(await runRule(rule, context)));
+  } finally {
+    // A rule that fails leaves no compiler at work behind it. What the answer says is its rule's to report.
+    await context.testTypes?.catch(() => undefined);
+  }
   const outcome = applyWaivers(changes, findings);
   const selected = (finding: Finding): boolean =>
     finding.path === undefined || context.selected(finding.path);

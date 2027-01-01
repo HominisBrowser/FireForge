@@ -532,7 +532,7 @@ export const gate = defineCommand({
         'the build always run'
     ),
     fresh: opt.flag(
-      'Run every entry this commit owes, taking no earlier run or pass of one; a commit whose own gate passed is not run again'
+      'Run every entry this commit owes and every check step, taking no earlier run or pass of one; a commit whose own gate passed is not run again'
     ),
     allControls: opt.flag(
       'Run every declared control, whether or not a proof of it stands, also on a commit that ' +

@@ -3,12 +3,18 @@
  * What a test run reports: the `FIREFORGE-VERDICT:` fields, the results
  * document (`--results` and `--json`), and the lines a person reads.
  */
+import { dirname, join } from 'node:path';
+
 import type { VerdictFields } from '../cli/output.js';
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
 import { type JsonObject, writeJson } from '../kernel/json.js';
+import { warn } from '../kernel/log.js';
+import { shellQuote } from '../kernel/text.js';
 import type { HarnessVerdict, IncompleteRun } from './classify.js';
 import { type ControlResult, describeLabels, type MutatedRun } from './control.js';
+import { plannedBrowsers } from './plan.js';
 import { clip } from './rawLog.js';
+import { redFiles, type RedRun, RESULTS_FILE } from './redRun.js';
 import {
   type ChunkResult,
   dispatchReason,
@@ -124,7 +130,7 @@ function verdictFields(
     shuffle: result.plan.shuffle,
     'orphans-reaped': result.reaped > 0 ? result.reaped : undefined,
     copy: result.copy === true ? 'yes' : undefined,
-    browsers: result.chunks?.length,
+    browsers: plannedBrowsers(result.plan),
     chunk: red.length > 0 ? red.map((chunk) => chunk.index).join(',') : undefined,
     'chunk-log': red[0]?.log,
     log: result.log,
@@ -247,6 +253,8 @@ function resultsDocument(result: TestRunResult): JsonObject {
     ...(result.reason === undefined ? {} : { reason: result.reason }),
     log: result.log,
     tree: result.tree,
+    headed: result.plan.headed,
+    dispatchMode: result.plan.dispatch ?? 'shards',
     tests: result.plan.tests.map((test) => ({ ...test })),
     ...(leftOut === undefined ? {} : { leftOut }),
     ...(elsewhere === undefined ? {} : { elsewhere }),
@@ -534,7 +542,7 @@ function renderRun(result: TestRunResult): string[] {
     ];
     lines.push(
       `${unstarted.length} planned test file(s) never started (listed in ${result.unstartedFile}). ` +
-        `Run them with: fireforge test --unstarted ${result.unstartedFile}`
+        `Run them with: fireforge test --unstarted ${shellQuote(result.unstartedFile)}`
     );
   }
   return lines;
@@ -657,6 +665,74 @@ export interface TestReport {
   fields: VerdictFields;
   /** What the command ends with when it did not pass: exit 5 for a red or a failed control, 14 for inconclusive. */
   failure?: FireForgeError;
+}
+
+/**
+ * Keeps the results document in the run's directory, where `--red` finds it,
+ * and names the command that runs the red files of a red run again. A
+ * document that cannot be written is a warning: the run keeps its verdict.
+ *
+ * @param report - The report of the run
+ * @param result - The run
+ */
+export async function keepInRunDirectory(
+  report: TestReport,
+  result: TestRunResult
+): Promise<TestReport> {
+  const dir = dirname(result.log);
+  try {
+    await writeResults(join(dir, RESULTS_FILE), report.document);
+  } catch (error: unknown) {
+    warn(`Could not keep the results document in ${dir}: ${toError(error).message}`);
+    return report;
+  }
+  const files = result.dispatches.flatMap((dispatch) => dispatch.files);
+  if (redFiles(result.reason, files).length === 0) return report;
+  const again = `Run the red files again with: fireforge test --red ${shellQuote(dir)}`;
+  return { ...report, lines: [...report.lines, again] };
+}
+
+/**
+ * The report of a run of another run's red files: it says that it covers only
+ * those, and what of that run it does not look at.
+ *
+ * @param report - The report of the run
+ * @param red - The run whose red files were run
+ * @param gone - Those of them that are no tests any more, so did not run
+ * @param result - The run of the others
+ */
+export function onlyRedReport(
+  report: TestReport,
+  red: RedRun,
+  gone: readonly string[],
+  result: Pick<TestRunResult, 'plan' | 'dispatches'>
+): TestReport {
+  const { skipped } = skippedFiles(result);
+  const files = red.files.filter((file) => !gone.includes(file) && !skipped.includes(file));
+  const notRun = red.files.filter((file) => skipped.includes(file));
+  const lines = [
+    ...(gone.length === 0
+      ? []
+      : [`Not run, since they are no tests of the source any more: ${gone.join(', ')}`]),
+    ...(notRun.length === 0 ? [] : [`Skipped by this run: ${notRun.join(', ')}`]),
+    ...(red.besides.length === 0
+      ? []
+      : [`That run was also red for what this one does not look at: ${red.besides.join('; ')}.`]),
+    `This covers only ${files.length} red file(s) of ${red.from}; a pass says nothing about the rest of that run.`,
+  ];
+  return {
+    ...report,
+    lines: [...report.lines, ...lines],
+    document: {
+      ...report.document,
+      red: { from: red.from, files, skipped: notRun, gone: [...gone], besides: [...red.besides] },
+    },
+    fields: {
+      ...report.fields,
+      'only-red': files.length,
+      'red-gone': gone.length > 0 ? gone.length : undefined,
+    },
+  };
 }
 
 /** What a run that did not pass ends its command with: exit 14 when the engine moved under it, else 5. */

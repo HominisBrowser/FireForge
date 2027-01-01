@@ -123,6 +123,7 @@ FIREFORGE-VERDICT: FAIL reason=check-inconclusive inconclusive=eslint steps=8 pa
 | `steps`        | How many steps the report has                                                          |
 | `passed`       | How many passed                                                                        |
 | `skipped`      | How many did not run                                                                   |
+| `stood`        | How many of the passed steps stood on an earlier run; absent when none did             |
 | `log`          | The whole output of the first step named in `failed` or `inconclusive` that has one    |
 | `logs`         | The directory of the logs, one `<step>.log` each, when more than one such step has one |
 
@@ -138,16 +139,17 @@ The document:
 
 A step:
 
-| Field        | Meaning                                                                                   |
-| ------------ | ----------------------------------------------------------------------------------------- |
-| `name`       | The step                                                                                  |
-| `kind`       | `builtin`, or `extra` for one of `check.extraSteps`                                       |
-| `status`     | `pass`, `fail`, `inconclusive` or `skipped`                                               |
-| `detail`     | One line on how it came out                                                               |
-| `durationMs` | How long it took                                                                          |
-| `skipped`    | `config` (left out by `check.skip` or `--skip`), `unavailable` (nothing to run) or `null` |
-| `output`     | The lines the step reported; of an extra step the last 30                                 |
-| `log`        | The file with the whole output, or `null`                                                 |
+| Field        | Meaning                                                                                     |
+| ------------ | ------------------------------------------------------------------------------------------- |
+| `name`       | The step                                                                                    |
+| `kind`       | `builtin`, or `extra` for one of `check.extraSteps`                                         |
+| `status`     | `pass`, `fail`, `inconclusive` or `skipped`                                                 |
+| `detail`     | One line on how it came out                                                                 |
+| `durationMs` | How long it took                                                                            |
+| `skipped`    | `config` (left out by `check.skip` or `--skip`), `unavailable` (nothing to run) or `null`   |
+| `stood`      | When the green run ended that the step [stands on](quality.md#paths), or `null` when it ran |
+| `output`     | The lines the step reported; of an extra step the last 30                                   |
+| `log`        | The file with the whole output, or `null`                                                   |
 
 A built-in step has `output` and `log` only when it is `fail` or `inconclusive`. An extra step also has them when it passed and printed something. [quality.md](quality.md#check) says when a step is inconclusive.
 
@@ -196,13 +198,14 @@ Keys of a run:
 | `note`                       | See the next table                                                      |
 | `port`                       | With `note=harness-startup`: the port in question                       |
 | `copy`                       | `yes`: the tests ran [from a copy](testing.md#runs-from-a-copy)         |
-| `browsers`                   | The chunks of a run that several browsers shared                        |
+| `browsers`                   | How many browsers could be at work at once, for a run of several        |
 | `chunk`, `chunk-log`         | The chunks that did not pass, and the output of the first of them       |
 | `shuffle`                    | The seed of `--shuffle`                                                 |
 | `orphans-reaped`             | Left-over harness processes that were ended                             |
 | `foreign-files`              | Engine files that are not how the checkout and its components left them |
 | `pref-pinned`                | Preferences of `--setpref` that a manifest sets to another value        |
 | `affected`                   | `--affected`: how many test files the change affects                    |
+| `only-red`, `red-gone`       | `--red`: the red files it covers, and those that are no tests any more  |
 | `log`, `results`             | The whole output, and the `--results` file                              |
 
 | `note`               | Meaning                                                        |
@@ -227,7 +230,7 @@ Keys of a [negative control](testing.md#negative-controls), and of a run [green 
 
 #### The document of a test run
 
-`fireforge test --json` prints it. `--results <path>` writes it to a file, without `affected`. A gate keeps one per lane as `results.json`.
+`fireforge test --json` prints it. `--results <path>` writes it to a file, without `affected`. A run keeps it in its directory as `results.json`, and a gate keeps one per lane. [`fireforge test --red`](testing.md#running-the-red-files-again) reads it.
 
 | Field               | Meaning                                                                                                              |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------- |
@@ -236,6 +239,8 @@ Keys of a [negative control](testing.md#negative-controls), and of a run [green 
 | `reason?`           | Why it did not pass: a `reason` of the table above                                                                   |
 | `log`               | The file with the whole output                                                                                       |
 | `tree`              | The git tree of the engine that was tested                                                                           |
+| `headed`            | Whether the browsers had a window                                                                                    |
+| `dispatchMode`      | How mochitest files shared browsers: `shards`, `one-browser` or `standalone`                                         |
 | `tests`             | The planned files: `{ path, suite }`                                                                                 |
 | `leftOut?`          | Requested files the run left out, since they need a window or are for another build or system                        |
 | `elsewhere?`        | Those of `leftOut` that are for another build or system                                                              |
@@ -251,15 +256,19 @@ Keys of a [negative control](testing.md#negative-controls), and of a run [green 
 | `validateFindings?` | What a validator that rejected the run said, line by line                                                            |
 | `unstartedFile?`    | A file that lists the tests that never started, for `fireforge test --unstarted`                                     |
 | `affected?`         | `--affected`: which tests the change affects, and why                                                                |
+| `red?`              | `--red`: `{ from, files, skipped, gone, besides }`                                                                   |
 | `control?`          | `--expect-green`: `held`, `not-held` or `inconclusive`                                                               |
 | `restoreBuild?`     | `--expect-green`: `done` or `failed`, the build that brought back the original code                                  |
 
 A chunk is `{ index, pass, reason?, tests, log, validateExit?, validateFindings? }`. `tests` is how many files it holds.
 
+`red` says that the run covers only some files of an earlier one. `from` is the document they came from, `files` those that ran, `skipped` those this run skipped, `gone` those that are no tests any more, and `besides` what else made that run red.
+
 `affected` is `{ since, changed, tests, notes }`:
 
 - `since` is the revision the change is counted from, and `changed` how many paths differ.
-- `tests` lists `{ path, reasons }`. A reason is `{ kind: "changed" }`, `{ kind: "loads", path }`, `{ kind: "control", id }` or `{ kind: "mapped", glob }`.
+- `tests` lists `{ path, reasons }`. A reason is `{ kind: "changed" }`, `{ kind: "loads", path, function? }`, `{ kind: "control", id }` or `{ kind: "mapped", glob }`.
+- `function` is the changed function of `path` that the test reaches. Without it the whole file counts.
 - `notes` says what could not be judged.
 
 A command that starts no harness writes a shorter document:

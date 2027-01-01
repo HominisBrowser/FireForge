@@ -96,11 +96,11 @@ const workspace = (name: string): Workspace => ({ name }) as unknown as Workspac
 const project = (gate: Record<string, unknown>, mode = 'source'): Project =>
   ({ mode, config: { gate } }) as unknown as Project;
 const lane = (id: string): Declared => ({ id: `lane:${id}` }) as unknown as Declared;
-/** An entry that takes that many browsers of its workspace, or runs alone in it. */
+/** An entry that may have that many browsers at work, or runs alone in its workspace. */
 const packed = (id: string, browsers: number | undefined): Declared =>
   ({
     id,
-    ...(browsers === undefined ? {} : { browsers: () => Promise.resolve(browsers) }),
+    ...(browsers === undefined ? {} : { browsers }),
   }) as unknown as Declared;
 const entry = (id: string, status: GateEntry['status'] = 'pass'): GateEntry => ({
   id,
@@ -174,61 +174,9 @@ describe('runQueue', () => {
     );
   });
 
-  it('fills the browsers of a workspace with the entries that fit, and empties it for one that runs alone', async () => {
-    // What each entry may have at work: "q" runs alone, as a headed or quiet lane does.
-    const browsers: Record<string, number | undefined> = { a: 2, b: 2, c: 1, q: undefined, d: 1 };
-    const entries = Object.entries(browsers).map(([id, most]) => packed(`lane:${id}`, most));
-    const gates = Object.fromEntries(entries.map((queued) => [queued.id, held()]));
-    const running = new Set<string>();
-    const started: string[][] = [];
-    let most = 0;
-    const queue = runQueue(
-      entries,
-      options({ browsers: 4 }, async (queued, where) => {
-        expect(where.name).toBe('w1');
-        running.add(queued.id);
-        started.push([...running].sort());
-        const taken = [...running]
-          .map((id) => browsers[id.slice('lane:'.length)] ?? 4)
-          .reduce((sum, count) => sum + count, 0);
-        most = Math.max(most, taken);
-        await gates[queued.id]?.until;
-        running.delete(queued.id);
-        return entry(queued.id);
-      })
-    );
-    const until = (count: number): Promise<void> =>
-      waitUntil(() => started.length >= count, `${count} entries at work`);
-    // Two lanes of two browsers fill the four; the one-browser lane behind them does not fit.
-    await until(2);
-    gates['lane:a']?.end();
-    // Two browsers are free, and "c" would fit: the workspace is emptying for "q".
-    await Promise.resolve();
-    expect(started).toHaveLength(2);
-    gates['lane:b']?.end();
-    await until(3);
-    gates['lane:q']?.end();
-    await until(5);
-    gates['lane:c']?.end();
-    gates['lane:d']?.end();
-    const done = await queue;
-    expect(started).toEqual([
-      ['lane:a'],
-      ['lane:a', 'lane:b'],
-      ['lane:q'],
-      ['lane:c'],
-      ['lane:c', 'lane:d'],
-    ]);
-    expect(most).toBe(4);
-    expect([...done.keys()].sort()).toEqual(entries.map((queued) => queued.id).sort());
-    expect(logged).toContain(
-      'Gate: 5 entries run in workspace "w1", up to 4 browsers at work in each, each taking the next when it is free; the output of each is printed whole when it ends.'
-    );
-  });
-
-  it('fills free browsers past an entry that runs alone, and runs that one before anything else once none fits', async () => {
+  it('begins an entry for each free browser, and one that runs alone once its workspace is idle', async () => {
     const entries = [
-      packed('lane:a', 2),
+      packed('lane:a', 1),
       packed('lane:q', undefined),
       ...['c', 'd', 'e'].map((id) => packed(`lane:${id}`, 1)),
     ];
@@ -236,7 +184,8 @@ describe('runQueue', () => {
     const started: string[] = [];
     const queue = runQueue(
       entries,
-      options({ browsers: 4 }, async (queued) => {
+      options({ browsers: 3 }, async (queued, where) => {
+        expect(where.name).toBe('w1');
         started.push(queued.id);
         await gates[queued.id]?.until;
         return entry(queued.id);
@@ -246,17 +195,22 @@ describe('runQueue', () => {
       waitUntil(() => started.length >= count, `${count} entries at work`);
     await until(3);
     expect(started).toEqual(['lane:a', 'lane:c', 'lane:d']);
-    // "e" would fit from here on, and waits.
-    for (const id of ['lane:c', 'lane:d', 'lane:a']) gates[id]?.end();
+    gates['lane:c']?.end();
     await until(4);
-    expect(started.at(-1)).toBe('lane:q');
-    gates['lane:q']?.end();
+    expect(started[3]).toBe('lane:e');
+    for (const id of ['lane:a', 'lane:d']) gates[id]?.end();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(started).toHaveLength(4);
     gates['lane:e']?.end();
-    await queue;
-    expect(started.at(-1)).toBe('lane:e');
+    await until(5);
+    gates['lane:q']?.end();
+    expect((await queue).size).toBe(5);
+    expect(logged).toContain(
+      'Gate: 5 entries run in workspace "w1", up to 3 browsers at work in each, each taking the next when it is free; the output of each is printed whole when it ends.'
+    );
   });
 
-  it('lets an idle workspace take the entry another one is emptying for, and ends every entry at work before it throws', async () => {
+  it('lets an idle workspace take the entry that runs alone, and ends every entry at work before it throws', async () => {
     const entries = [
       packed('lane:a', 1),
       packed('lane:b', 1),
@@ -278,16 +232,12 @@ describe('runQueue', () => {
     );
     const until = (count: number): Promise<void> =>
       waitUntil(() => started.length >= count, `${count} entries at work`);
-    // "a" and "b" fill the first workspace, which then empties for "q"; the second is idle and takes it.
     await until(3);
     expect(started).toEqual(['lane:a in w1', 'lane:b in w1', 'lane:q in w2']);
     gates['lane:a']?.end();
-    // The first workspace no longer waits for "q": the next entry that fits starts beside "b".
     await until(4);
     expect(started[3]).toBe('lane:c in w1');
-    gates['lane:q']?.end();
-    gates['lane:b']?.end();
-    gates['lane:c']?.end();
+    for (const id of ['lane:q', 'lane:b', 'lane:c']) gates[id]?.end();
     await expect(queue).rejects.toMatchObject({ code: 'interrupted' });
     expect(ended.sort()).toEqual(['lane:a', 'lane:b', 'lane:c', 'lane:q']);
   });
@@ -839,186 +789,153 @@ describe('runQueue', () => {
     expect(bodySettled).toBe(true);
   });
 
-  it('lets an idle spare workspace steal chunks of a multi-browser lane and requests spares for a single spread lane', async () => {
-    state.free = ['w2'];
-    const spreadLane: Declared = {
-      ...packed('lane:captures', 2),
-      spreadBrowsers: 4,
+  /** Plays an entry cut into chunks, each held until the test lets it go; notes where each ran. */
+  const inChunks =
+    (chunks: number, ran: string[], until: () => Promise<void>): QueueRun['run'] =>
+    async (queued, _where, browsers) => {
+      await Promise.all(
+        Array.from({ length: chunks }, async (_, chunk) => {
+          const lease = await browsers?.acquire({ weight: chunks - chunk, home: false });
+          ran.push(`${queued.id}-${chunk + 1} in ${lease?.workspace.name ?? 'nowhere'}`);
+          await until();
+          lease?.release();
+        })
+      );
+      return entry(queued.id);
     };
-    const chunkGates = [held(), held(), held(), held()];
-    const chunkWorkspaces: string[] = [];
-    const done = await runQueue(
-      [spreadLane],
-      options({ laneWorkers: 2, browsers: 2 }, async (queued, _where, chunkPool) => {
-        expect(chunkPool?.maxWorkspaces).toBe(2);
+
+  it('asks for a spare for one lane with more browsers than a workspace has, whose chunks then run in both', async () => {
+    const ran: string[] = [];
+    const all = held();
+    const running = runQueue(
+      [packed('lane:captures', 4)],
+      options(
+        { laneWorkers: 2, browsers: 2 },
+        inChunks(5, ran, () => all.until)
+      )
+    );
+    await waitUntil(() => ran.length >= 4, 'four chunks');
+    expect(ran).toEqual(
+      ['1 in w1', '2 in w1', '3 in w2', '4 in w2'].map((each) => `lane:captures-${each}`)
+    );
+    all.end();
+    expect((await running).get('lane:captures')?.status).toBe('pass');
+    expect(ran).toHaveLength(5);
+  });
+
+  it('asks for no spare when the browser slots of the host fit inside one workspace, and has no more browsers at work', async () => {
+    const ran: string[] = [];
+    const all = held();
+    const running = runQueue(
+      [packed('lane:a', 4), packed('lane:b', 4)],
+      options(
+        { laneWorkers: 2, browsers: 4 },
+        inChunks(3, ran, () => all.until),
+        { browserSlots: 3 }
+      )
+    );
+    await waitUntil(() => ran.length >= 3, 'three chunks');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(ran).toHaveLength(3);
+    all.end();
+    await running;
+    expect(ran).toHaveLength(6);
+    state.asked = 0;
+    await runQueue(
+      [packed('lane:a', 4)],
+      options(
+        { laneWorkers: 2, browsers: 2 },
+        inChunks(3, [], () => Promise.resolve()),
+        { browserSlots: 2 }
+      )
+    );
+    expect(state.asked).toBe(0);
+  });
+
+  it('starts the quiet entries only once the validators of the others have ended, which hold no browser', async () => {
+    const judging = held();
+    const events: string[] = [];
+    const running = runQueue(
+      [
+        packed('lane:judged', 2),
+        packed('lane:judged-too', 2),
+        packed('lane:beside', 2),
+        { ...packed('lane:calm', 2), quiet: true },
+      ],
+      options({ browsers: 2 }, async (queued, _where, browsers) => {
+        const lease = await browsers?.acquire({ weight: 1, home: true });
+        events.push(queued.id);
+        lease?.release();
+        if (queued.id.startsWith('lane:judged')) await judging.until;
+        return entry(queued.id);
+      })
+    );
+    await waitUntil(() => events.length >= 3, 'the lane beside the validators');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(events).toEqual(['lane:judged', 'lane:judged-too', 'lane:beside']);
+    judging.end();
+    await running;
+    expect(events.at(-1)).toBe('lane:calm');
+  });
+
+  it('keeps a lane to the browsers of its workspace when the further ones it counts on never came', async () => {
+    state.free = [];
+    let atWork = 0;
+    let most = 0;
+    await runQueue(
+      [packed('lane:a', 2)],
+      options({ browsers: 1, laneWorkers: 2 }, async (queued, _where, browsers) => {
         await Promise.all(
-          chunkGates.map(async (gate, idx) => {
-            const lease = await chunkPool?.acquire();
-            expect(lease).toBeDefined();
-            chunkWorkspaces[idx] = lease?.workspace.name ?? '';
-            if (chunkWorkspaces.filter(Boolean).length === 4) {
-              for (const g of chunkGates) g.end();
-            }
-            await gate.until;
+          [1, 2].map(async (weight) => {
+            const lease = await browsers?.acquire({ weight, home: false });
+            atWork += 1;
+            most = Math.max(most, atWork);
+            await new Promise((resolve) => setImmediate(resolve));
+            atWork -= 1;
             lease?.release();
           })
         );
         return entry(queued.id);
       })
     );
-    expect(done.get('lane:captures')?.status).toBe('pass');
-    expect(chunkWorkspaces.filter((name) => name === 'w1')).toHaveLength(2);
-    expect(chunkWorkspaces.filter((name) => name === 'w2')).toHaveLength(2);
+    expect(most).toBe(1);
   });
 
-  it('lets a workspace with a free browser steal chunks of the entry it was emptying for', async () => {
-    const spread: Declared = { ...packed('lane:s', 2), spreadBrowsers: 3 };
-    const gates = Object.fromEntries(['x', 'b', 'q', 's'].map((id) => [`lane:${id}`, held()]));
-    gates['lane:q']?.end();
-    const started: string[] = [];
-    const chunks: string[] = [];
-    const queue = runQueue(
-      [packed('lane:x', 2), packed('lane:b', 1), packed('lane:q', 2), spread],
-      options({ laneWorkers: 2, browsers: 2 }, async (queued, where, chunkPool) => {
-        started.push(`${queued.id} in ${where.name}`);
-        const gate = gates[queued.id];
-        if (queued.id !== 'lane:s') await gate?.until;
-        else {
-          await Promise.all(
-            [0, 1, 2].map(async () => {
-              const lease = await chunkPool?.acquire();
-              chunks.push(lease?.workspace.name ?? '');
-              await gate?.until;
-              lease?.release();
-            })
-          );
-        }
+  it('ends an entry, its validators included, before the next begins where there is one browser', async () => {
+    const atWork = new Set<string>();
+    const order: string[] = [];
+    await runQueue(
+      [packed('lane:a', 2), packed('lane:b', undefined), packed('lane:c', 2)],
+      options({ browsers: 1 }, async (queued) => {
+        expect([...atWork]).toEqual([]);
+        atWork.add(queued.id);
+        order.push(queued.id);
+        await new Promise((resolve) => setImmediate(resolve));
+        atWork.delete(queued.id);
         return entry(queued.id);
       })
     );
-    await waitUntil(() => started.length >= 2, 'both lanes');
-    expect(started).toEqual(['lane:x in w1', 'lane:b in w2']);
-    // The second workspace empties for "s", which the first one takes after "q"; "b" still runs beside its free browser.
-    gates['lane:x']?.end();
-    await waitUntil(() => chunks.length >= 3, 'the chunks');
-    expect(chunks.sort()).toEqual(['w1', 'w1', 'w2']);
-    gates['lane:s']?.end();
-    gates['lane:b']?.end();
-    expect((await queue).size).toBe(4);
+    expect(order).toEqual(['lane:a', 'lane:b', 'lane:c']);
   });
 
-  it('caps concurrent chunk leases across workspaces at the browser slots of the host without deadlocking', async () => {
-    state.free = ['w2'];
-    const spreadLane: Declared = {
-      ...packed('lane:captures', 2),
-      spreadBrowsers: 4,
-    };
-    let active = 0;
-    let peak = 0;
-    const completed: number[] = [];
-    const done = await runQueue(
-      [spreadLane],
+  it('keeps to that while another place of the gate is at work', async () => {
+    const order: string[] = [];
+    await runQueue(
+      [packed('lane:a', 1), packed('lane:b', 1)],
       options(
-        { laneWorkers: 2, browsers: 2 },
-        async (queued, _where, chunkPool) => {
-          await Promise.all(
-            [0, 1, 2, 3].map(async (idx) => {
-              const lease = await chunkPool?.acquire();
-              expect(lease).toBeDefined();
-              active += 1;
-              peak = Math.max(peak, active);
-              await new Promise((resolve) => setTimeout(resolve, 15));
-              active -= 1;
-              completed.push(idx);
-              lease?.release();
-            })
-          );
+        { browsers: 1 },
+        async (queued, _workspace, pool) => {
+          order.push(`${queued.id} begins`);
+          const lease = await pool?.acquire({ weight: 1, home: true });
+          lease?.release();
+          // What the validator takes.
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          order.push(`${queued.id} ends`);
           return entry(queued.id);
         },
-        { browserSlots: 3 }
+        { beforeQuiet: () => Promise.resolve() }
       )
     );
-    expect(done.get('lane:captures')?.status).toBe('pass');
-    expect(peak).toBe(3);
-    expect(completed.sort()).toEqual([0, 1, 2, 3]);
-  });
-
-  it('does not lease a spare workspace when the browser slots of the host fit inside one workspace', async () => {
-    state.free = ['w2'];
-    const spreadLane: Declared = {
-      ...packed('lane:captures', 2),
-      spreadBrowsers: 4,
-    };
-    let sawPool = false;
-    const done = await runQueue(
-      [spreadLane],
-      options(
-        { laneWorkers: 2, browsers: 2 },
-        (queued, _where, chunkPool) => {
-          sawPool = chunkPool !== undefined;
-          return Promise.resolve(entry(queued.id));
-        },
-        { browserSlots: 2 }
-      )
-    );
-    expect(done.get('lane:captures')?.status).toBe('pass');
-    expect(sawPool).toBe(false);
-    expect(state.asked).toBe(0);
-  });
-
-  it('caps chunkPool.maxWorkspaces by options.maxSpares during feedback runs', async () => {
-    state.free = ['w2', 'w3', 'w4'];
-    const spreadLane: Declared = {
-      ...packed('lane:captures', 2),
-      spreadBrowsers: 8,
-    };
-    let seenMax = 0;
-    const done = await runQueue(
-      [spreadLane],
-      options(
-        { laneWorkers: 4, browsers: 2 },
-        (queued, _where, chunkPool) => {
-          seenMax = chunkPool?.maxWorkspaces ?? 0;
-          return Promise.resolve(entry(queued.id));
-        },
-        { maxSpares: 1 }
-      )
-    );
-    expect(done.get('lane:captures')?.status).toBe('pass');
-    expect(seenMax).toBe(2);
-  });
-
-  it('drains waiting chunks across multiple concurrent spread lanes when the host has few browser slots', async () => {
-    state.free = ['w2'];
-    const lanes: Declared[] = [
-      { ...packed('lane:a', 2), spreadBrowsers: 2 },
-      { ...packed('lane:b', 2), spreadBrowsers: 2 },
-    ];
-    let active = 0;
-    let peak = 0;
-    const done = await runQueue(
-      lanes,
-      options(
-        { laneWorkers: 2, browsers: 2 },
-        async (queued, _where, chunkPool) => {
-          await Promise.all(
-            [0, 1].map(async () => {
-              const lease = await chunkPool?.acquire();
-              expect(lease).toBeDefined();
-              active += 1;
-              peak = Math.max(peak, active);
-              await new Promise((resolve) => setTimeout(resolve, 15));
-              active -= 1;
-              lease?.release();
-            })
-          );
-          return entry(queued.id);
-        },
-        { browserSlots: 2 }
-      )
-    );
-    expect(done.get('lane:a')?.status).toBe('pass');
-    expect(done.get('lane:b')?.status).toBe('pass');
-    expect(peak).toBe(2);
+    expect(order).toEqual(['lane:a begins', 'lane:a ends', 'lane:b begins', 'lane:b ends']);
   });
 });

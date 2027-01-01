@@ -23,7 +23,6 @@ import type { InTurn } from '../kernel/turns.js';
 import type { EngineReader } from '../lint/rule.js';
 import { checkoutEngine, mutationRoots } from '../mode/changes.js';
 import type { Project } from '../project/project.js';
-import type { ChunkWorkspacePool } from '../test/chunkWorkspaces.js';
 import {
   type ControlSession,
   greenDispatches,
@@ -34,18 +33,26 @@ import { type ControlRun, type ControlRunInput, recordControlRun } from '../test
 import { readTestDurations } from '../test/durations.js';
 import { gtestControlReport, gtestReport, runGtest, runGtestControl } from '../test/gtest.js';
 import { runValidator, type Validated } from '../test/host.js';
-import { planDispatches, planTests, type TestPlan, type TestRequest } from '../test/plan.js';
+import {
+  planDispatches,
+  plannedBrowsers,
+  planTests,
+  type TestPlan,
+  type TestRequest,
+} from '../test/plan.js';
 import { describeLostPref, lostPrefs } from '../test/prefPins.js';
 import {
   describeInconclusive,
   holdsPortsExclusively,
   lastFailure,
+  ranNothing,
   runTests,
   skippedFiles,
   type TestRunResult,
 } from '../test/run.js';
 import { buildIdentity } from '../test/runDirectory.js';
 import { copyRefusal } from '../test/testCopy.js';
+import type { UnitBrowsers } from '../test/unitLine.js';
 import { controlReport, runReport, writeResults } from '../test/verdict.js';
 import { preflightDeclared } from './controls.js';
 import { recordGreens } from './gateBaselines.js';
@@ -97,7 +104,7 @@ export interface RunContext {
   reuse?: ReadonlyMap<string, GateEntry> | undefined;
   /** What lanes this run leaves out passed in an earlier gate of its commit: baselines for its controls. */
   earlier?: readonly GreenRun[] | undefined;
-  /** The gate starts over (`--fresh`): its controls take no green a workspace has on record. */
+  /** The gate starts over (`--fresh`): its check and its controls take no green on record. */
   fresh?: boolean | undefined;
   /** What the entries of the run take turns in. */
   turns: Turns;
@@ -117,8 +124,8 @@ export interface RunContext {
   peakLoad?: (() => PeakLoad | undefined) | undefined;
   /** Optional scene baseline override (commit or directory) for feedback `--lane` runs. */
   against?: string | undefined;
-  /** Optional multi-workspace chunk pool so idle wave workspaces can help run chunks of a split lane. */
-  chunkWorkspaces?: ChunkWorkspacePool | undefined;
+  /** Where the tests of a lane wait for the browsers the gate's entries share. */
+  browsers?: UnitBrowsers | undefined;
   /** The browser slots of the host (`browserSlots` of `host.json`), when it sets them. */
   browserSlots?: number | undefined;
   /** Hears that a browser of a lane has its slot of the host. */
@@ -170,16 +177,13 @@ export interface Declared {
   /** For a lane or a stress run: the engine-relative test files, directories, manifests or globs it runs. */
   tests?: readonly string[] | undefined;
   /**
-   * How many browsers the entry has at work at once in a workspace, for an
-   * entry that can share the workspace with others up to `gate.browsers`.
-   * Undefined for one that runs alone in its workspace.
+   * The most browsers the entry may have at work at once, for one that can
+   * share a workspace with others. Undefined for one that runs alone in its
+   * workspace.
    */
-  browsers?: ((workspace: Workspace) => Promise<number>) | undefined;
-  /**
-   * Total browsers explicitly requested by a spreadable multi-browser lane
-   * (may exceed per-workspace `gate.browsers` when multiple workspaces run).
-   */
-  spreadBrowsers?: number | undefined;
+  browsers?: number | undefined;
+  /** How long its longest chunk should take, in milliseconds; undefined when it is not cut into chunks. */
+  longest?: ((workspace: Workspace) => Promise<number | undefined>) | undefined;
   /**
    * For a lane or a stress run: plans it in the workspace, writing into
    * `artifacts`, before it runs there or from a test copy of the workspace's
@@ -236,10 +240,9 @@ const validator = (
 });
 
 /**
- * How many browsers a lane may have at work at once in a gate whose
- * workspaces take `gate.browsers`: its own number or the gate's ceiling
- * (`gate.browsers * workers` when explicitly declared for multi-workspace
- * sharding), whichever is lower. A lane whose output is judged (a validator,
+ * How many browsers a lane may have at work at once in a gate: what one
+ * workspace holds (`gate.browsers`), or its own number up to what all
+ * workspaces of the gate hold (`gate.laneWorkers`). A lane whose output is judged (a validator,
  * scenes) is split only when it says so itself: a chunk's output directory
  * is not the lane's, and what reads it must be declared for that. Undefined
  * for a lane that has its workspace to itself: a headed one (a window holds
@@ -248,19 +251,17 @@ const validator = (
  *
  * @param gate - The gate's declaration
  * @param declared - The lane
- * @param workers - Maximum workspaces participating in the wave (default 1)
+ * @param browserSlots - The browser slots of the host, when it sets them
  */
 export function laneBrowsers(
   gate: GateConfig | undefined,
   declared: GateLane,
-  workers = 1,
-  browserSlots?: number
+  browserSlots = Number.POSITIVE_INFINITY
 ): number | undefined {
   if (declared.headed) return undefined;
   if (declared.quiet && declared.browsers === undefined) return undefined;
   const most = gate?.browsers ?? 1;
-  const rawCap = most * Math.max(1, workers);
-  const cap = browserSlots === undefined ? rawCap : Math.min(rawCap, browserSlots);
+  const cap = Math.min(most * (gate?.laneWorkers ?? 1), browserSlots);
   const judged = declared.validate !== undefined || declared.scenes !== undefined;
   if (declared.browsers !== undefined) return Math.min(declared.browsers, cap);
   return judged ? 1 : Math.min(most, cap);
@@ -283,7 +284,7 @@ const laneRequest = (
   };
 };
 
-/** The tests of a lane cut over the browsers it may have, weighted by recorded file durations when available. */
+/** The tests of a lane cut into chunks for the browsers it may have, weighted by recorded file durations when available. */
 const laneCut = async (
   workspace: Workspace,
   declared: GateLane,
@@ -316,14 +317,10 @@ async function lanePlan(
   workspace: Workspace,
   declared: GateLane,
   artifacts: string,
-  options: {
-    shuffle: number | undefined;
-    workers: number;
-    browserSlots: number | undefined;
-  }
+  options: { shuffle: number | undefined; browserSlots: number | undefined }
 ): Promise<TestPlan> {
-  const { shuffle, workers, browserSlots } = options;
-  const browsers = laneBrowsers(project.config.gate, declared, workers, browserSlots) ?? 1;
+  const { shuffle, browserSlots } = options;
+  const browsers = laneBrowsers(project.config.gate, declared, browserSlots) ?? 1;
   const whole = (): Promise<TestPlan> =>
     dispatchOf(declared, artifacts).then((dispatch) =>
       planTests(workspace.engineDir, {
@@ -363,17 +360,21 @@ async function lanePlan(
 
 /**
  * Runs the validators of a lane whose tests ran to their end red, so both
- * reds are found in one run: each chunk's own and the lane's.
+ * reds are found in one run: each chunk's own, but for one whose files were all skipped, and the
+ * lane's.
  *
  * @returns The first exit status that is not 0, else 0, with what those that rejected found; undefined when the lane has no validator
  */
 async function validateRed(
   context: Pick<RunContext, 'workspace' | 'turns'>,
   plan: TestPlan,
-  helperChunks?: ReadonlyMap<number, Workspace>
+  { dispatches, helperChunks }: Pick<TestRunResult, 'dispatches' | 'helperChunks'>
 ): Promise<Validated | undefined> {
+  const judgeable = (plan.chunks ?? []).filter(
+    ({ index }) => !ranNothing(dispatches.filter(({ chunk }) => chunk === index))
+  );
   const validators = [
-    ...(plan.chunks ?? []).map((chunk) => ({
+    ...judgeable.map((chunk) => ({
       workspace: helperChunks?.get(chunk.index) ?? context.workspace,
       validate: chunk.validate,
       env: chunk.env,
@@ -512,7 +513,8 @@ function judgeLaneResult(params: {
 }): Judged {
   const { result, plan, declared, pinned, redChunks, scenes, flaky, note, findings } = params;
   const passed = result.pass || flaky !== undefined;
-  const spread = result.chunks === undefined ? '' : ` in ${result.chunks.length} browsers`;
+  const most = plannedBrowsers(plan);
+  const spread = most === undefined ? '' : ` in ${most} browsers`;
   const shuffled = plan.shuffle === undefined ? '' : `, shuffle=${plan.shuffle}`;
   const skipped = [...new Set(skippedFiles({ plan, dispatches: result.dispatches }).skipped)];
   const notRun = skipped.length === 0 ? '' : `, ${skipped.length} skipped: ${firstFew(skipped, 3)}`;
@@ -592,15 +594,14 @@ interface PlannedLane {
 
 async function planLane(
   project: Project,
-  context: Pick<RunContext, 'workspace' | 'chunkWorkspaces' | 'browserSlots'>,
+  context: Pick<RunContext, 'workspace' | 'browserSlots'>,
   id: string,
   declared: GateLane,
   artifacts: string
 ): Promise<PlannedLane> {
-  const { workspace, chunkWorkspaces, browserSlots } = context;
+  const { workspace, browserSlots } = context;
   const plan = await lanePlan(project, workspace, declared, artifacts, {
     shuffle: declared.shuffle ? Math.floor(Math.random() * 0x7ffffffe) + 1 : undefined,
-    workers: chunkWorkspaces?.maxWorkspaces ?? 1,
     browserSlots,
   });
   return { plan, pinned: await pinnedPrefs(workspace, id, declared, plan) };
@@ -651,7 +652,7 @@ function lane(
   made?: PlannedLane
 ): Declared['run'] {
   return async (context, artifacts) => {
-    const { workspace, waitMs, source, head, turns, peakLoad, against, chunkWorkspaces } = context;
+    const { workspace, waitMs, source, head, turns, peakLoad, against, browsers } = context;
     const { plan, pinned } = made ?? (await planLane(project, context, id, declared, artifacts));
     // The output directory is cleared right before the entry runs, after a plan that was made before.
     await ensureChunkDirs(artifacts, plan, declared.uploadDir);
@@ -665,7 +666,7 @@ function lane(
       // Another entry may be at work in this workspace.
       beside: (project.config.gate?.browsers ?? 1) > 1,
       ...(waitMs === undefined ? {} : { waitMs }),
-      ...(chunkWorkspaces === undefined ? {} : { chunkWorkspaces }),
+      browsers,
       onBrowser: context.onBrowser,
     };
     // Runs that need the ports as they are follow each other here, before a host lock is asked for them.
@@ -679,7 +680,7 @@ function lane(
     // Tests that ran to their end and were red leave what the validator judges: both reds are found in one run.
     const result =
       ran.reason === 'test-failures'
-        ? withValidated(ran, await validateRed({ workspace, turns }, plan, ran.helperChunks))
+        ? withValidated(ran, await validateRed({ workspace, turns }, plan, ran))
         : ran;
     const redChunks = await keepChunkLogs(result, artifacts);
     await writeResults(join(artifacts, 'results.json'), runReport(result).document);
@@ -969,21 +970,23 @@ function smoke(
   };
 }
 
-/** How many browsers a lane takes of its workspace: the chunks it is cut into. Nothing for a lane that runs alone. */
-function lanePacking(
+/** What a lane asks of the browsers its gate shares out. Nothing for a lane that runs alone. */
+function laneShare(
   gate: GateConfig | undefined,
   declared: GateLane
-): Pick<Declared, 'browsers' | 'spreadBrowsers'> {
-  const most = laneBrowsers(gate, declared);
-  if (most === undefined) return {};
+): Pick<Declared, 'browsers' | 'longest'> {
+  const browsers = laneBrowsers(gate, declared);
+  if (browsers === undefined) return {};
   return {
-    browsers: async (workspace) =>
-      most < 2 ? 1 : ((await laneCut(workspace, declared, most)).chunks?.length ?? 1),
-    ...(declared.browsers !== undefined && declared.browsers >= 2
-      ? { spreadBrowsers: declared.browsers }
-      : {}),
+    browsers,
+    longest: async (workspace) =>
+      browsers < 2 ? undefined : longestChunk(await laneCut(workspace, declared, browsers)),
   };
 }
+
+/** How long the longest chunk of a plan should take, in milliseconds; undefined for a plan that is not split. */
+export const longestChunk = ({ chunks }: TestPlan): number | undefined =>
+  chunks === undefined ? undefined : Math.max(...chunks.map(({ weight }) => weight));
 
 /**
  * Everything the project's gate declares, in the order it runs: lanes,
@@ -1004,7 +1007,7 @@ export function declaredEntries(project: Project): Declared[] {
       tests: entry.files,
       ...(entry.headed ? { headed: true } : {}),
       ...(entry.quiet ? { quiet: true } : {}),
-      ...lanePacking(gate, entry),
+      ...laneShare(gate, entry),
     }));
   return [
     ...lanes('lane', gate?.lanes),

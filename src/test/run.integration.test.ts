@@ -681,10 +681,14 @@ describe('runTests', () => {
     const split = await planTests(ws.engineDir, { paths: [A, B], browsers: 2 });
     const run = await runTests(ws, split, {
       build: true,
-      chunkWorkspaces: {
-        maxWorkspaces: 2,
+      browsers: {
+        quarantine: () => undefined,
         acquire: () =>
-          Promise.resolve({ workspace: turns.shift() ?? helper, release: () => undefined }),
+          Promise.resolve({
+            workspace: turns.shift() ?? helper,
+            waited: false,
+            release: () => undefined,
+          }),
       },
     });
     expect(run).toMatchObject({ pass: false, reason: 'test-failures' });

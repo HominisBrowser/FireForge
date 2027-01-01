@@ -42,12 +42,15 @@ import {
   type TestRequest,
 } from '../test/plan.js';
 import { describeLostPref, type LostPref, lostPrefs } from '../test/prefPins.js';
+import { readRedRun, type RedRun, redTests } from '../test/redRun.js';
 import { type RunOptions, runTests } from '../test/run.js';
 import { readUnstartedList } from '../test/runDirectory.js';
 import { clearDeadCopies } from '../test/testCopy.js';
 import {
   controlReport,
   heldReport,
+  keepInRunDirectory,
+  onlyRedReport,
   refusalLines,
   refusalVerdict,
   runReport,
@@ -271,6 +274,8 @@ interface WorkspaceExecutionParams {
   project: Project;
   paths: readonly string[];
   requested: readonly string[];
+  /** `--red`: the run whose red files are requested. */
+  red: RedRun | undefined;
   profileFiles: readonly string[];
   gtest:
     | {
@@ -314,6 +319,50 @@ async function planRequested(
   for (const pref of lost) warn(describeLostPref(pref));
   onLost(lost);
   return plan;
+}
+
+/**
+ * Runs the requested tests and judges them. Of the red files of a recorded run
+ * it takes those that are still tests of the source, and says so.
+ */
+async function runRequested(
+  workspace: Workspace,
+  params: WorkspaceExecutionParams,
+  extraOf: (tree: string) => Promise<WorkspaceExecutionParams['extra']>,
+  release: (() => Promise<boolean>) | undefined
+): Promise<TestReport> {
+  const { red, run } = params;
+  const selected = red === undefined ? undefined : await redTests(workspace.engineDir, red);
+  if (red !== undefined && selected !== undefined) {
+    info(`Running ${selected.tests.length} red file(s) of ${red.from}.`);
+    for (const path of selected.gone) warn(`${path} is no test of the source any more.`);
+    if (red.besides.length > 0) warn(`Not looked at by --red: ${red.besides.join('; ')}.`);
+  }
+  const plan = await planRequested(
+    workspace,
+    selected === undefined ? params : { ...params, requested: selected.tests }
+  );
+  // What the engine says is asked before it is given back: another command may write into it then.
+  let fields: WorkspaceExecutionParams['extra'] | undefined;
+  const result = await runTests(workspace, plan, {
+    ...run,
+    toTheLastFile: true,
+    ...(release === undefined
+      ? {}
+      : {
+          release: async (tree: string) => {
+            fields = await extraOf(tree);
+            return release();
+          },
+        }),
+  });
+  const report = runReport(result, fields ?? (await extraOf(result.tree)));
+  return keepInRunDirectory(
+    red === undefined || selected === undefined
+      ? report
+      : onlyRedReport(report, red, selected.gone, result),
+    result
+  );
 }
 
 /** Executes the requested test, gtest, or control inside a leased workspace. */
@@ -360,24 +409,10 @@ async function executeInWorkspace(
     }
     return gtestControlReport(gtestResult, await extraOf(gtestResult.engine));
   }
-  const plan = await planRequested(workspace, params);
   if (opts.control === undefined) {
-    // What the engine says is asked before it is given back: another command may write into it then.
-    let fields: typeof extra | undefined;
-    const result = await runTests(workspace, plan, {
-      ...run,
-      toTheLastFile: true,
-      ...(release === undefined
-        ? {}
-        : {
-            release: async (tree: string) => {
-              fields = await extraOf(tree);
-              return release();
-            },
-          }),
-    });
-    return runReport(result, fields ?? (await extraOf(result.tree)));
+    return runRequested(workspace, { ...params, run, extra }, extraOf, release);
   }
+  const plan = await planRequested(workspace, params);
   const roots = await mutationRoots(project);
   if (opts.expectGreen) {
     return heldReport(await runHeld(workspace, plan, { diff: opts.control, roots }, run), extra);
@@ -432,6 +467,7 @@ function validateTestArgs(
     gtest: readonly string[];
     affected: boolean;
     unstarted: string | undefined;
+    red: string | undefined;
   }
 ): void {
   if (
@@ -447,10 +483,44 @@ function validateTestArgs(
     opts.gtest.length === 0 &&
     !opts.affected &&
     opts.unstarted === undefined &&
+    opts.red === undefined &&
     !opts.checkOnly
   ) {
-    throw usageError('One of <paths>, --affected, --unstarted, --gtest is required');
+    throw usageError('One of <paths>, --affected, --unstarted, --red, --gtest is required');
   }
+}
+
+/**
+ * The options with the window and the way of dispatch of a recorded run, where
+ * the command line asks for neither and the run's document says how it ran.
+ */
+function asRecorded<T extends PlanOptions>(opts: T, red: RedRun): T {
+  const mode = opts.shard === undefined && !opts.standalone ? red.dispatchMode : undefined;
+  return {
+    ...opts,
+    headed: opts.headed || red.headed === true,
+    standalone: opts.standalone || mode === 'standalone',
+    shard: mode === undefined || mode === 'standalone' ? opts.shard : mode === 'shards',
+  };
+}
+
+/**
+ * What the command line asks to run: its paths, what the change affects, and
+ * the files an earlier run never started or had red, with the options the run
+ * of them takes.
+ */
+async function selectTests<T extends PlanOptions>(
+  paths: readonly string[],
+  found: Affected | undefined,
+  opts: T & { unstarted: string | undefined; red: string | undefined }
+): Promise<{ requested: string[]; red: RedRun | undefined; ran: T }> {
+  const unstarted = opts.unstarted === undefined ? [] : await readUnstartedList(opts.unstarted);
+  const red = opts.red === undefined ? undefined : await readRedRun(opts.red);
+  return {
+    requested: [...paths, ...affectedPaths(found), ...unstarted, ...(red?.files ?? [])],
+    red,
+    ran: red === undefined ? opts : asRecorded(opts, red),
+  };
 }
 
 /** Refuses what no harness would take as given, before the wait for a workspace. */
@@ -564,7 +634,7 @@ export const test = defineCommand({
       'Run each mochitest file in an invocation of its own that tells the harness it runs standalone'
     ),
     browsers: opt.integer(
-      'Spread the tests over up to this many headless browsers at work at once, each with a chunk of the files (default: test.browsers, else 1)',
+      'Spread the tests over up to this many headless browsers at work at once, each taking the next file (or directory, with --no-shard) when it is free (default: test.browsers, else 1)',
       { min: 1 }
     ),
     repeat: opt.integer('Run everything this many times; every run must pass', {
@@ -603,6 +673,10 @@ export const test = defineCommand({
     ),
     unstarted: opt.path(
       'Run the test files listed in an earlier incomplete run’s unstarted.txt (pass the file or its run directory)'
+    ),
+    red: opt.path(
+      'Run only the files that were red or never ended in a recorded test run (pass its results.json or the directory that holds it)',
+      { valueName: 'run' }
     ),
     gtest: opt.list(
       'Run the native googletest cases this filter selects (Suite.Name, * and ?); repeat for more',
@@ -645,6 +719,9 @@ export const test = defineCommand({
       ['affected', 'unstarted'],
       ['gtest', 'unstarted'],
       ['checkOnly', 'unstarted'],
+      ...(['paths', 'affected', 'unstarted', 'gtest', 'control', 'checkOnly'] as const).map(
+        (other) => ['red', other] as const
+      ),
       ['expectGreen', 'overlay'],
       ['checkOnly', 'affected'],
       ['checkOnly', 'headed'],
@@ -717,9 +794,7 @@ export const test = defineCommand({
         );
         enforceAffectedLimit(found, opts.max, opts.list);
       }
-      const unstartedPaths =
-        opts.unstarted === undefined ? [] : await readUnstartedList(opts.unstarted);
-      const requested = [...normalizedPaths, ...affectedPaths(found), ...unstartedPaths];
+      const { requested, red, ran } = await selectTests(normalizedPaths, found, opts);
       const env = envAssignments(opts.env);
       const gtest =
         opts.gtest.length === 0
@@ -730,7 +805,7 @@ export const test = defineCommand({
               machArgs: opts.machArg,
               env,
             };
-      refuseOptions(opts, gtest);
+      refuseOptions(ran, gtest);
       const profileFiles = await resolveProfileFiles(project.root, ctx.cwd, opts.profileFile);
       // A control that cannot run is refused before the wait for a workspace.
       const preflighted =
@@ -744,7 +819,8 @@ export const test = defineCommand({
               checkOnly: opts.checkOnly,
             });
       // A path the checkout's engine does not hold is refused before the wait for a workspace.
-      if (gtest === undefined && requested.length > 0) {
+      // A red file that is gone is not: the run names it and takes the others.
+      if (gtest === undefined && red === undefined && requested.length > 0) {
         await refuseMissingPaths(requested, (named) => checkoutLacks(project, named));
       }
       if (opts.checkOnly) {
@@ -777,9 +853,10 @@ export const test = defineCommand({
                     project,
                     paths: normalizedPaths,
                     requested,
+                    red,
                     profileFiles,
                     gtest,
-                    opts,
+                    opts: ran,
                     run,
                     extra,
                     against,

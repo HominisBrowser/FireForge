@@ -10,14 +10,14 @@
  * an empty result.
  */
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 
 import { version } from '@typescript/native';
 import type { API, Diagnostic, Program, RawCompilerOptions } from '@typescript/native/async';
 import type { AsyncTransport, AsyncTransportResponse } from '@typescript/native/async/transport';
 
 import { ExitCode, FireForgeError, toError } from '../kernel/errors.js';
-import { exists, listDir, readText } from '../kernel/fs.js';
+import { exists, listDir, readText, toPosixPath } from '../kernel/fs.js';
 import { parseJson } from '../kernel/json.js';
 import { type Conversation, converse } from '../kernel/process/spawn.js';
 import { s } from '../kernel/schema.js';
@@ -63,8 +63,11 @@ export interface ProgramRequest {
   /** Absolute paths, in the order the compiler reads them. */
   readonly roots: readonly string[];
   readonly options: CompilerOptions;
-  /** The files to report on. Without it every file counts, and what is wrong with the program itself. */
-  readonly report?: readonly string[];
+  /**
+   * The files to report on: these, or those of the whole program it picks. Without it every file
+   * counts, and what is wrong with the program itself.
+   */
+  readonly report?: readonly string[] | ((file: string) => boolean);
 }
 
 /** Where a compiler failed. What it had answered before still counts. */
@@ -87,6 +90,22 @@ export type Judge<T> = (
   diagnostics: readonly CompilerDiagnostic[]
 ) => Promise<readonly T[]>;
 
+/** What a directory holds directly, by name. */
+export interface DirectoryEntries {
+  readonly files: readonly string[];
+  readonly directories: readonly string[];
+}
+
+/** A directory the compiler reads through FireForge instead of from disk. Paths are relative to it, with forward slashes. */
+export interface ServedDirectory {
+  /** Its absolute path. What lies there on disk is not seen. */
+  readonly root: string;
+  /** A file's bytes, or undefined when there is no such file. */
+  read(path: string): Promise<Uint8Array | undefined>;
+  /** What a directory holds, the empty path being the root, or undefined when there is no such directory. */
+  list(path: string): Promise<DirectoryEntries | undefined>;
+}
+
 /** What a compiler works on. */
 export interface CompilerSetup {
   /** Files the compiler finds in memory, over those on disk, by absolute path. */
@@ -98,6 +117,8 @@ export interface CompilerSetup {
    * them itself, on disk.
    */
   readonly resolveModule?: (specifier: string) => string | undefined;
+  /** A directory that is not on disk. */
+  readonly served?: ServedDirectory | undefined;
   /** The program to run as the compiler; {@link compilerBinary} by default. */
   readonly binary?: string;
 }
@@ -335,6 +356,42 @@ class Pipes implements AsyncTransport {
   }
 }
 
+/** What the compiler asks about a path, and how a served directory answers. */
+const QUESTIONS: Readonly<
+  Record<string, (served: ServedDirectory, path: string) => Promise<unknown>>
+> = {
+  readFile: async (served, path) => {
+    const bytes = await served.read(path);
+    return bytes === undefined ? undefined : Buffer.from(bytes).toString('utf8');
+  },
+  fileExists: async (served, path) =>
+    path !== '' &&
+    (await served.list(directoryOf(path)))?.files.includes(posix.basename(path)) === true,
+  directoryExists: async (served, path) => (await served.list(path)) !== undefined,
+  getAccessibleEntries: async (served, path) =>
+    (await served.list(path)) ?? { files: [], directories: [] },
+};
+
+/** The directory of a relative path, empty at the top. */
+function directoryOf(path: string): string {
+  const directory = posix.dirname(path);
+  return directory === '.' ? '' : directory;
+}
+
+/** Answers what the compiler asks about files: for a served directory from it, else from disk. */
+function serve(pipes: Pipes, served: ServedDirectory): void {
+  const root = `${toPosixPath(served.root)}/`;
+  for (const [name, answer] of Object.entries(QUESTIONS)) {
+    pipes.registerCallback(name, async (_, asked) => {
+      const path = parseJson(asked);
+      if (typeof path !== 'string') throw new Error(`${name} names no path`);
+      if (!`${path}/`.startsWith(root)) return '{"kind":"useOS"}';
+      const value = await answer(served, path.slice(root.length));
+      return JSON.stringify(value === undefined ? { kind: 'missing' } : { kind: 'value', value });
+    });
+  }
+}
+
 /** A compiler process that holds the files, ready for programs. */
 interface Session {
   readonly api: API;
@@ -352,10 +409,14 @@ async function startSession(setup: CompilerSetup): Promise<Session> {
   const files = [...(await libraryFiles()), ...setup.files];
   const fileSystem =
     resolveModule === undefined ? createFileSystemLayer(files) : createFileSystem(files);
-  const args = ['--api', '--async', '--cwd', '/', '--callbacks=realpath:identity'];
+  const { served } = setup;
+  const callbacks = ['realpath:identity', ...(served === undefined ? [] : Object.keys(QUESTIONS))];
+  const args = ['--api', '--async', '--cwd', '/', `--callbacks=${callbacks.join(',')}`];
   const caseSensitive = !(await exists(join(dirname(binary), 'LIB.DOM.D.TS')));
   args.push(`--useCaseSensitiveFileNames=${caseSensitive}`);
-  const api = new native.API({ transport: new Pipes(setup.binary ?? binary, args) });
+  const pipes = new Pipes(setup.binary ?? binary, args);
+  if (served !== undefined) serve(pipes, served);
+  const api = new native.API({ transport: pipes });
   try {
     const base = await api.createSnapshot({ fileSystem });
     const resolver =
@@ -517,7 +578,8 @@ export class Compiler {
     const findings = await Promise.all(
       batch.map(async (request, index) => {
         const program = this.opened(programs, index);
-        const { report } = request;
+        const report = await this.reported(program, request);
+        if (report?.length === 0) return judge(request, []);
         const said = await Promise.all([
           report === undefined ? this.aboutProgram(program) : [],
           program.getSyntacticDiagnostics(report),
@@ -547,7 +609,8 @@ export class Compiler {
         const about = await this.aboutProgram(program);
         findings.push(...(await judge(request, this.read(session, program, about))));
       }
-      for (file of request.report ?? (await program.getSourceFileNames())) {
+      const report = await this.reported(program, request);
+      for (file of report ?? (await program.getSourceFileNames())) {
         const said = [
           ...(await program.getSyntacticDiagnostics(file)),
           ...(await program.getSemanticDiagnostics(file)),
@@ -559,6 +622,15 @@ export class Compiler {
       if (error instanceof FireForgeError) throw error;
       return { findings, failure: { error: toError(error), file } };
     }
+  }
+
+  private async reported(
+    program: Program,
+    { report }: ProgramRequest
+  ): Promise<readonly string[] | undefined> {
+    return typeof report === 'function'
+      ? (await program.getSourceFileNames()).filter(report)
+      : report;
   }
 
   private opened(programs: readonly Program[], index: number): Program {

@@ -469,6 +469,7 @@ async function checkAlone(
   const { check, checked } = await runCheckEntry(project, {
     waitMs: options.waitMs,
     workspace: options.workspace,
+    fresh: options.fresh,
     ...(docSkip === undefined ? {} : { skip: docSkip }),
   });
   await requireUnmoved(project, commit);

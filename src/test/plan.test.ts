@@ -16,6 +16,7 @@ import {
   resolveTests,
   shuffled,
   type Suite,
+  type TestRequest,
 } from './plan.js';
 
 const dir = useTempDir();
@@ -283,20 +284,19 @@ describe('cutChunks', () => {
     Array.from({ length: count }, (_, index) => browser(`${directory}/browser_${index}.js`));
   const sizes = (chunks: readonly unknown[][]): number[] => chunks.map((chunk) => chunk.length);
 
-  it('cuts between files where each has a browser of its own, in plan order and evenly', () => {
+  it('makes each file a chunk where each has a browser of its own, in plan order', () => {
     const tests = files('a', 7);
-    const chunks = cutChunks(tests, 'shards', 3);
-    expect(sizes(chunks)).toEqual([2, 2, 3]);
-    expect(chunks.flat()).toEqual(tests);
-    expect(sizes(cutChunks(tests, 'standalone', 2))).toEqual([3, 4]);
-    // More browsers than files: a file each.
-    expect(sizes(cutChunks(files('a', 2), 'shards', 6))).toEqual([1, 1]);
+    for (const mode of ['shards', 'standalone'] as const) {
+      const chunks = cutChunks(tests, mode, 3);
+      expect(sizes(chunks)).toEqual([1, 1, 1, 1, 1, 1, 1]);
+      expect(chunks.flat()).toEqual(tests);
+    }
   });
 
-  it('keeps the files of a directory in one browser where one browser runs a directory', () => {
+  it('never splits a directory where one browser runs it', () => {
     const tests = [...files('a', 5), ...files('b', 2), ...files('c', 2), ...files('d', 1)];
-    const chunks = cutChunks(tests, 'one-browser', 3);
-    expect(sizes(chunks)).toEqual([5, 2, 3]);
+    const chunks = cutChunks(tests, 'one-browser', 2);
+    expect(sizes(chunks)).toEqual([5, 2, 2, 1]);
     for (const chunk of chunks) {
       for (const other of chunks) {
         if (chunk === other) continue;
@@ -372,12 +372,12 @@ describe('planTests', () => {
     ]);
   });
 
-  it('plans one browser unless more are asked for, and then a chunk per browser with its own invocations', async () => {
+  it('plans one browser unless more are asked for, and then chunks with their own invocations', async () => {
     const root = await engine();
     const request = { paths: [FORK, 'browser/modules/test/unit'] };
     expect((await planTests(root, request)).chunks).toBeUndefined();
     expect((await planTests(root, { ...request, browsers: 1 })).chunks).toBeUndefined();
-    const plan = await planTests(root, { ...request, browsers: 3 });
+    const plan = await planTests(root, { ...request, browsers: 2 });
     expect(plan.chunks?.map((chunk) => [chunk.index, chunk.tests.length])).toEqual([
       [1, 1],
       [2, 1],
@@ -390,6 +390,42 @@ describe('planTests', () => {
     ]);
     expect(plan.dispatches).toEqual(plan.chunks?.flatMap((chunk) => chunk.dispatches));
     expect(plan.tests).toEqual(plan.chunks?.flatMap((chunk) => chunk.tests));
+  });
+
+  it('weighs a chunk by what its files took, a file nobody measured as the median, and deals the weights out by a seed', async () => {
+    const root = await engine();
+    const request = { paths: [FORK, 'browser/modules/test/unit'], browsers: 2 };
+    const weigh = async (more: Partial<TestRequest> = {}): Promise<number[] | undefined> =>
+      (await planTests(root, { ...request, ...more })).chunks?.map(({ weight }) => weight);
+    expect(await weigh()).toEqual([1, 1, 2]);
+    const [first, , third] = (await planTests(root, request)).tests.map(({ path }) => path);
+    const weights = new Map([
+      [first ?? '', 9_000],
+      [third ?? '', 2_000],
+      ['gone.js', 3_000],
+    ]);
+    expect(await weigh({ weights })).toEqual([9_000, 3_000, 5_000]);
+    // The seed gives the order the chunks go in, whatever they took: 9 s goes first, 3 s last.
+    for (const shuffle of [1, 2, 3, 4]) {
+      const order = [9_000, 5_000, 3_000];
+      const dealt = shuffled([0, 1, 2], shuffle);
+      const expected = [0, 1, 2].map((chunk) => order[dealt.indexOf(chunk)]);
+      expect((await weigh({ weights, shuffle }))?.map(Math.round)).toEqual(expected);
+    }
+  });
+
+  it('gives chunks that weigh the same the order of the seed', async () => {
+    const root = await engine();
+    const orders = new Set<string>();
+    for (const shuffle of [1, 2, 3, 4, 5, 6]) {
+      const { chunks = [] } = await planTests(root, { paths: [FORK], browsers: 2, shuffle });
+      const order = chunks
+        .map((_, at) => at)
+        .toSorted((a, b) => (chunks[b]?.weight ?? 0) - (chunks[a]?.weight ?? 0));
+      expect(order).toEqual(shuffled([...chunks.keys()], shuffle));
+      orders.add(order.join());
+    }
+    expect(orders.size).toBeGreaterThan(1);
   });
 
   it('filters skip-if = ["headless"] tests out of multi-file headless sharded plans but keeps them headed', async () => {

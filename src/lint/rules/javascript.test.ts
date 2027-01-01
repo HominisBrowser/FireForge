@@ -86,6 +86,49 @@ describe('the JavaScript rules over owned changes', () => {
     );
   });
 
+  it('finds an import and a topic that are spelled with escapes', async () => {
+    const findings = await lintSteps(
+      ['relative-import', 'observer-topic-naming', 'unregistered-system-module'],
+      [
+        {
+          path: 'browser/modules/mine/A.sys.mjs',
+          after: [
+            'import { b } from "\\x2e/B.sys.mjs";',
+            'import { c } from "\\x72esource:///modules/mine/A.sys.mjs";',
+            'Services.obs.notify\\u004fbservers(b, "minebad", c);',
+          ].join('\n'),
+        },
+      ]
+    );
+    expect(findings.map(({ rule }) => rule)).toEqual([
+      'unregistered-system-module',
+      'relative-import',
+      'observer-topic-naming',
+    ]);
+  });
+
+  it('gives the event loop its turns while it reads many files', async () => {
+    const body = 'function f() { if (a) { b(c, d => d + 1); } }\n';
+    const steps = Array.from({ length: 60 }, (_, index) => ({
+      path: `browser/a${index}.js`,
+      after: body.repeat(400),
+    }));
+    let longest = 0;
+    let last = performance.now();
+    const watch = setInterval(() => {
+      longest = Math.max(longest, performance.now() - last);
+      last = performance.now();
+    }, 1);
+    const since = last;
+    await lintSteps([], steps, {
+      config: { patchLint: { fileSizeMetric: 'code', rules: { 'chrome-script-jsdoc': 'error' } } },
+    });
+    const took = performance.now() - since;
+    clearInterval(watch);
+    longest = Math.max(longest, performance.now() - last);
+    expect(longest).toBeLessThan(took / 3);
+  });
+
   it('holds created modules to jsdoc and leaves modified ones alone', async () => {
     const findings = await lintSteps(
       ['jsdoc', 'jsdoc-class-method'],

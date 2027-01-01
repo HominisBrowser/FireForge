@@ -474,6 +474,25 @@ describe('check', () => {
       },
       'check.extraSteps: orders its steps in a cycle: a -> b -> a',
     ],
+    [
+      {
+        extraSteps: [
+          { name: 'writes', command: ['x'], paths: ['*.js'] },
+          { name: 'reads', command: ['y'], after: ['lint', 'writes'] },
+        ],
+      },
+      'check.extraSteps: gives step "writes" paths, but "reads" runs after "writes"',
+    ],
+    [
+      {
+        extraSteps: [
+          { name: 'writes', command: ['x'] },
+          { name: 'reads', command: ['y'], after: ['writes'], paths: ['*.js'] },
+        ],
+      },
+      'check.extraSteps: gives step "reads" paths, but "reads" runs after "writes"',
+    ],
+    [{ extraSteps: [{ name: 'a', command: ['x'], paths: [] }] }, 'check.extraSteps[0].paths: '],
     [{ lintReport: '../out.json' }, 'check.lintReport: must be a project-relative path'],
   ])('refuses %j', (fields, expected) => {
     expect(check(fields)).toEqual([expect.stringContaining(expected) as string]);

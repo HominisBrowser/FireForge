@@ -236,9 +236,15 @@ export async function proofSemanticsVersion(): Promise<string> {
   return formatVersion(PROOF_SEMANTICS_VERSION, identity);
 }
 
+/**
+ * The version with its build identity, which holds the uncommitted content of
+ * a development checkout. Throws when the identity cannot be read.
+ */
+export async function buildTag(): Promise<string> {
+  return formatVersion(await packageVersion(), await resolvedIdentity());
+}
+
 /** The string `fireforge --version` prints. Never throws: it degrades to the plain version. */
-export async function cliVersion(): Promise<string> {
-  const version = await packageVersion();
-  const identity = await resolvedIdentity().catch(() => undefined);
-  return formatVersion(version, identity);
+export function cliVersion(): Promise<string> {
+  return buildTag().catch(packageVersion);
 }

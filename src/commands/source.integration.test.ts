@@ -165,9 +165,16 @@ describe('the quality helpers in a source-mode project', () => {
     ]);
   });
 
-  it('typecheck refuses while a typing file Furnace generates is out of date', async () => {
+  it('typecheck refuses while a typing file Furnace generates is out of date, and lint reports it', async () => {
     const project = await makeSourceProject(dir(), {
+      config: {
+        license: 'EUPL-1.2',
+        patchLint: { checkJs: true, checkJsTestFiles: true },
+        typecheck: { projects: ['engine/toolkit/mine/jsconfig.json'] },
+      },
       files: {
+        'src/toolkit/mine/jsconfig.json': '{ "include": ["test/*"] }',
+        'src/toolkit/mine/test/browser_mine.js': 'add_task(async () => {});\n',
         'furnace.json': JSON.stringify({
           custom: {
             'moz-thing': {
@@ -186,5 +193,10 @@ describe('the quality helpers in a source-mode project', () => {
     const refused = await cli(project.root, 'typecheck');
     expect(refused.stderr).toContain('fireforge furnace types');
     expect(refused.exitCode).toBe(9);
+    const { stdout } = await cli(project.root, 'lint', '--json');
+    const { findings } = JSON.parse(stdout) as { findings: { rule: string; message: string }[] };
+    expect(findings.filter(({ rule }) => rule === 'checkjs-type-error')).toMatchObject([
+      { message: expect.stringContaining('fireforge furnace types') as string },
+    ]);
   });
 });

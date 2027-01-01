@@ -24,6 +24,7 @@ import { defined, errnoCode, ExitCode, FireForgeError } from '../kernel/errors.j
 import { exists, readBytesIfExists, toPosixPath } from '../kernel/fs.js';
 import { readLockStatus } from '../kernel/lock.js';
 import { inBatches } from '../kernel/turns.js';
+import type { DirectoryEntries } from '../lint/compiler.js';
 import type { EngineReader, TokenPolicy } from '../lint/rule.js';
 import {
   type ChangeGroup,
@@ -271,6 +272,65 @@ async function engineReader(project: Project, workspace?: Workspace): Promise<En
 }
 
 /**
+ * Lists the directories of the engine a source-mode project builds, without
+ * a workspace: the pristine tree with the owned changes over it. Links and
+ * submodules are left out.
+ */
+async function engineListing(
+  project: SourceProject,
+  changes: ChangeSet
+): Promise<NonNullable<EngineReader['list']>> {
+  const { repo, commit } = await pinnedPristine(project);
+  type Names = Record<'files' | 'directories', Set<string>>;
+  const at = (listing: Map<string, Names>, path: string): Names => {
+    const names = listing.get(path) ?? { files: new Set(), directories: new Set() };
+    listing.set(path, names);
+    return names;
+  };
+  const parent = (path: string): string => posix.dirname(path).replace(/^\.$/, '');
+  const owned = new Map<string, Names>();
+  for (const { kind, path } of changes.net()) {
+    if (kind === 'delete') continue;
+    at(owned, parent(path)).files.add(posix.basename(path));
+    for (let directory = parent(path); directory !== ''; directory = parent(directory))
+      at(owned, parent(directory)).directories.add(posix.basename(directory));
+  }
+  const pristine = inBatches(async (directories) => {
+    const below = directories.filter((path) => path !== '').map((path) => `${path}/`);
+    const entries = [
+      ...(below.length === 0
+        ? []
+        : await listTree(repo, commit, { paths: below, recursive: false })),
+      ...(below.length === directories.length
+        ? []
+        : await listTree(repo, commit, { recursive: false })),
+    ];
+    const listing = new Map<string, Names>();
+    for (const { type, mode, path } of entries) {
+      const names = at(listing, parent(path));
+      if (type === 'tree') names.directories.add(posix.basename(path));
+      else if (mode.startsWith('100') && changes.final(path)?.kind !== 'delete')
+        names.files.add(posix.basename(path));
+    }
+    return listing;
+  });
+  const merged = async (path: string): Promise<DirectoryEntries | undefined> => {
+    const listings = [await pristine(path), owned.get(path)].filter((names) => names !== undefined);
+    if (listings.length === 0) return undefined;
+    return {
+      files: [...new Set(listings.flatMap((names) => [...names.files]))],
+      directories: [...new Set(listings.flatMap((names) => [...names.directories]))],
+    };
+  };
+  const known = new Map<string, Promise<DirectoryEntries | undefined>>();
+  return (path) => {
+    const listed = known.get(path) ?? merged(path);
+    known.set(path, listed);
+    return listed;
+  };
+}
+
+/**
  * Whether a patch-mode project's `engine/` may hold bytes that are not the
  * project's: a command holds it for writing (a negative control's mutation
  * is applied while its tests run), or a command that died left a change it
@@ -409,9 +469,14 @@ export async function lintSubject(
 ): Promise<LintSubject> {
   const furnace = await loadFurnaceConfigIfExists(project);
   const owned = await ownedChanges(project, options);
+  const changes = project.mode === 'source' ? await withComponentFiles(project, owned) : owned;
+  const engine = await engineReader(project, options.workspace);
   return {
-    changes: project.mode === 'source' ? await withComponentFiles(project, owned) : owned,
-    engine: await engineReader(project, options.workspace),
+    changes,
+    engine:
+      project.mode === 'source' && options.workspace === undefined
+        ? { ...engine, list: await engineListing(project, changes) }
+        : engine,
     sequential: project.mode === 'patches',
     components: furnace === undefined ? [] : componentHostFiles(furnace),
     ...(furnace?.tokenPrefix === undefined

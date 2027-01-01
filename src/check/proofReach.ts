@@ -12,6 +12,7 @@ import { hash } from '../kernel/hash.js';
 import { resolveManifestPath } from '../mozbuild/paths.js';
 import { installedPaths, listTests } from '../mozbuild/testManifest.js';
 import { fragmentIncludes } from '../syntax/fragments.js';
+import { functionsReached } from './headFunctions.js';
 import {
   asText,
   blobsAt,
@@ -22,6 +23,7 @@ import {
   inRepository,
   type Listing,
   type Narrow,
+  readingOf,
   type ScriptReading,
   type Side,
   type TestPlace,
@@ -35,7 +37,6 @@ import {
   type Load,
   manifestShare,
   namesAFile,
-  readScript,
   type Script,
   scriptConstants,
   scriptLoads,
@@ -262,7 +263,7 @@ async function narrowReach(
     scripts
   );
   if (counted === undefined) return undefined;
-  return { files: counted, prefixes: shared.prefixes, manifests: shared.manifests };
+  return { ...counted, prefixes: shared.prefixes, manifests: shared.manifests };
 }
 
 /**
@@ -393,20 +394,6 @@ function placed(load: Load, where: LoadPlace): string[] | undefined {
   return found.length === 0 ? undefined : found;
 }
 
-/** A script text read once per judgement; undefined for one that does not parse. */
-function readingOf(context: Context, text: string): ScriptReading | undefined {
-  if (!context.scripts.has(text)) {
-    const script = readScript(text);
-    context.scripts.set(
-      text,
-      script === undefined
-        ? undefined
-        : { script, loads: new Map(), constants: new Map(), named: new Map() }
-    );
-  }
-  return context.scripts.get(text);
-}
-
 /** The known constants a script can use, as a key: those among the names it binds nowhere. */
 const usedKey = (reading: ScriptReading, known: ReadonlyMap<string, string | null>): string =>
   JSON.stringify([...known].filter(([name]) => reading.script.free.has(name)));
@@ -482,7 +469,7 @@ async function loadReach(
   trees: { proof: string; head: string },
   where: LoadPlace,
   scripts: readonly string[]
-): Promise<Narrow['files'] | undefined> {
+): Promise<Pick<Narrow, 'files' | 'scripts' | 'unread'> | undefined> {
   const counted: Narrow['files'] = new Set();
   // Cache by directory and exact file-set digest so multi-manifest directories never alias.
   const filesDigest = hash([...where.files].sort().join('\0')).slice(0, 16);
@@ -497,6 +484,7 @@ async function loadReach(
     for (const file of found) counted.add(file);
   };
   const seen = new Set<string>();
+  let unread = false;
   // The strings top-level constants of the scripts read so far bind; null for a name bound to different strings.
   const known = new Map<string, string | null>();
   for (let round = [...scripts]; round.length > 0;) {
@@ -534,6 +522,7 @@ async function loadReach(
       for (const load of loads) {
         const files = placed(load, where);
         if (files === undefined) return undefined;
+        unread ||= files.length === 0;
         for (const file of files) counted.add(file);
         next.push(...files);
       }
@@ -541,7 +530,7 @@ async function loadReach(
     round = next.filter(isScript);
   }
   await scanTransitiveFixtures(context, trees, where, counted, seen);
-  return counted;
+  return { files: counted, scripts: seen, unread };
 }
 
 /** What a place reaches, cached by proof tree, directory and test; undefined when it cannot be bounded. */
@@ -651,6 +640,27 @@ async function countsAt(
     under(reach.prefixes, path);
 }
 
+/** What two places reach of a changed path together: functions of it, or the whole file when either does. */
+const joined = (
+  one: string[] | 'whole' | undefined,
+  other: string[] | 'whole'
+): string[] | 'whole' =>
+  one === 'whole' || other === 'whole' ? 'whole' : [...new Set([...(one ?? []), ...other])];
+
+/** The changed functions of a path that a place reaches, or the whole file. */
+async function functionsAt(
+  context: Context,
+  inputs: Inputs,
+  trees: { proof: string; head: string },
+  { place, path }: { place: TestPlace; path: string }
+): Promise<string[] | 'whole'> {
+  const { test } = place;
+  if (!context.byFunction || test === undefined) return 'whole';
+  const narrow = await narrowOf(context, inputs, trees, { ...place, test });
+  if (narrow === undefined) return 'whole';
+  return (await functionsReached(context, trees, narrow, { test, path })) ?? 'whole';
+}
+
 /** The changed paths that count for a control, in the order of `changed`. */
 export async function countedInputs(
   context: Context,
@@ -665,12 +675,12 @@ export async function countedInputs(
     for (const path of held?.manifests ?? []) manifests.add(path);
   }
   const open = changed.filter((path) => whole(inputs, manifests, path) === undefined);
-  const reached = new Set<string>();
+  const reached = new Map<string, string[] | 'whole'>();
   const components = inRepository(context, componentsDir(context.project));
   if (inputs.components.size > 0 && open.some((path) => under([components], path))) {
     const reach = await componentsReached(context, inputs, trees);
     for (const path of open) {
-      if (under(reach ?? [components], path)) reached.add(path);
+      if (under(reach ?? [components], path)) reached.set(path, 'whole');
     }
   }
   // What is read of a place is read only when something that could be one of its inputs changed.
@@ -680,17 +690,23 @@ export async function countedInputs(
       for (const path of open) {
         // A place that cannot be read: whatever lies in its root could be an input.
         const counted = counts === undefined ? under([place.root], path) : counts(path);
-        if (counted) reached.add(path);
+        if (counted) {
+          const functions = await functionsAt(context, inputs, trees, { place, path });
+          reached.set(path, joined(reached.get(path), functions));
+        }
       }
     }
   }
   const counted: InputChange[] = [];
   for (const path of changed) {
-    const cause = whole(inputs, manifests, path) ?? (reached.has(path) ? 'other' : undefined);
+    const cause =
+      whole(inputs, manifests, path) ?? (reached.get(path)?.length ? 'other' : undefined);
     if (cause === undefined) continue;
     // Some inputs are read for whether their change can reach the test at all.
     const reach = (): Promise<string[] | undefined> => componentsReached(context, inputs, trees);
-    if (await matters(context, inputs, trees, { path, cause }, reach)) counted.push({ path });
+    if (!(await matters(context, inputs, trees, { path, cause }, reach))) continue;
+    const functions = reached.get(path);
+    counted.push(Array.isArray(functions) ? { path, functions } : { path });
   }
   return counted;
 }

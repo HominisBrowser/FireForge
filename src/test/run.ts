@@ -22,11 +22,10 @@ import { info, warn } from '../kernel/log.js';
 import { interruptedError, isShuttingDown } from '../kernel/signals.js';
 import { type InTurn, inTurns } from '../kernel/turns.js';
 import {
-  type ChunkWorkspacePool,
   createHelperWorkspaces,
   detectAllEngineMoves,
   type HelperWorkspaces,
-  withChunkWorkspace,
+  withUnitBrowser,
 } from './chunkWorkspaces.js';
 import {
   type HarnessVerdict,
@@ -50,6 +49,7 @@ import {
 } from './host.js';
 import { appArguments, type RunApp } from './overlay.js';
 import {
+  plannedBrowsers,
   type PlannedChunk,
   type PlannedDispatch,
   shuffled,
@@ -80,6 +80,7 @@ import {
 import { type SideBySide, sideBySide, under } from './sideBySide.js';
 import { redsShown, type StopAtReds, stoppedVerdict } from './stopAtReds.js';
 import { withTestCopy } from './testCopy.js';
+import { ownLine, type UnitBrowsers } from './unitLine.js';
 import { runToTheLastFile } from './unstarted.js';
 import {
   appPathArguments,
@@ -281,8 +282,12 @@ export interface RunOptions {
    * to look at the engine. When it answers false the run stays in the workspace.
    */
   release?: ((tree: string) => Promise<boolean>) | undefined;
-  /** Optional multi-workspace chunk pool so idle wave workspaces can help run chunks of a split lane. */
-  chunkWorkspaces?: ChunkWorkspacePool;
+  /**
+   * Where each part of the run waits for its browser, for a caller whose runs
+   * share the browsers of one or more workspaces. Alone, a run has a line of
+   * its own with as many browsers as its plan asks for.
+   */
+  browsers?: UnitBrowsers | undefined;
   /** Hears that a browser of the run has its slot of the host. */
   onBrowser?: (() => void) | undefined;
 }
@@ -395,6 +400,8 @@ function fileResults(
 interface Part {
   /** The chunk's place, from 1; undefined for a run that is not split. */
   chunk: number | undefined;
+  /** How long it is expected to take: the longest goes first. */
+  weight: number;
   dispatches: readonly PlannedDispatch[];
   /** How many of the plan's invocations of one repetition stand before its first. */
   offset: number;
@@ -424,6 +431,7 @@ function partsOf(plan: TestPlan): Part[] {
     return [
       {
         chunk: undefined,
+        weight: 0,
         dispatches: plan.dispatches,
         offset: 0,
         tests: plan.tests.length,
@@ -437,6 +445,7 @@ function partsOf(plan: TestPlan): Part[] {
   return plan.chunks.map((chunk) => {
     const part: Part = {
       chunk: chunk.index,
+      weight: chunk.weight,
       dispatches: chunk.dispatches,
       offset,
       tests: chunk.tests.length,
@@ -1021,36 +1030,34 @@ function runPartOnHost(shared: RunShared, part: Part, beside?: SideBySide): Prom
 }
 
 /**
- * Runs the parts of a run: the chunks of a split plan side by side, each
- * with a browser of its own, unless the run holds the harness ports as they
- * are, which only one browser can bind at a time. When `chunkWorkspaces` is
- * supplied, chunks acquire workspaces dynamically from the owner and any
- * idle helper workspaces in the same wave.
+ * Runs the parts of a run, each once a browser is free for it. The chunks of a
+ * split plan stand in the line together, unless the run holds the harness
+ * ports as they are, which only one browser can bind at a time. A chunk may
+ * get a browser of another workspace; a run that is not split stays in its own.
  */
 async function runParts(
   shared: RunShared,
   parts: readonly Part[],
-  chunkWorkspaces?: ChunkWorkspacePool,
-  helpers?: HelperWorkspaces
+  browsers: UnitBrowsers,
+  helpers: HelperWorkspaces
 ): Promise<PartOutcome[]> {
-  if (parts.length > 1 && (await holdsPortsExclusively(shared.workspace, shared.plan))) {
+  const split = parts.length > 1;
+  const inBrowser = (part: Part, home: boolean, beside?: SideBySide): Promise<PartOutcome> =>
+    withUnitBrowser({ weight: part.weight, home }, shared.workspace, browsers, helpers, (ws) =>
+      runPartOnHost(ws === shared.workspace ? shared : { ...shared, workspace: ws }, part, beside)
+    );
+  if (split && (await holdsPortsExclusively(shared.workspace, shared.plan))) {
     info(
       `The run holds the harness ports as they are, so its ${parts.length} chunks run one after another.`
     );
     const outcomes: PartOutcome[] = [];
-    for (const part of parts) outcomes.push(await runPartOnHost(shared, part));
+    const inOrder = parts.toSorted((a, b) => b.weight - a.weight);
+    for (const part of inOrder) outcomes.push(await inBrowser(part, true));
     return outcomes;
   }
-  const beside = parts.length > 1 ? sideBySide() : undefined;
-  const pool = parts.length > 1 ? chunkWorkspaces : undefined;
+  const beside = split ? sideBySide() : undefined;
   // Every part runs to its end before a refusal of one is thrown: none is left writing behind the run.
-  const settled = await Promise.allSettled(
-    parts.map((part) =>
-      withChunkWorkspace(shared.workspace, pool, helpers, (ws) =>
-        runPartOnHost(ws === shared.workspace ? shared : { ...shared, workspace: ws }, part, beside)
-      )
-    )
-  );
+  const settled = await Promise.allSettled(parts.map((part) => inBrowser(part, !split, beside)));
   beside?.ended();
   const outcomes: PartOutcome[] = [];
   for (const entry of settled) {
@@ -1060,7 +1067,15 @@ async function runParts(
   return outcomes;
 }
 
-/** Judges each chunk by its own invocations and runs its own validator on the workspace that executed it. */
+/** Whether the harness skipped every file of some invocations, so that no browser wrote what a validator could judge. */
+export const ranNothing = (dispatches: readonly DispatchResult[]): boolean =>
+  dispatches.length > 0 &&
+  dispatches.every(({ files }) => files.every((file) => !file.planned || file.status === 'SKIP'));
+
+/**
+ * Judges each chunk by its own invocations and runs its own validator on the workspace that
+ * executed it, unless the harness skipped every file of the chunk.
+ */
 async function judgeChunks(
   outcomes: readonly PartOutcome[],
   validate: boolean
@@ -1069,14 +1084,15 @@ async function judgeChunks(
   for (const { workspace, part, dispatches, log } of outcomes) {
     if (part.chunk === undefined || log === undefined) continue;
     const dispatched = worstReason(dispatches.map((entry) => dispatchReason(entry.verdict)));
-    const validated = validate
-      ? await runValidator(
-          workspace,
-          part.validate,
-          part.env,
-          `the harness output of chunk ${part.chunk}`
-        )
-      : undefined;
+    const validated =
+      validate && !ranNothing(dispatches)
+        ? await runValidator(
+            workspace,
+            part.validate,
+            part.env,
+            `the harness output of chunk ${part.chunk}`
+          )
+        : undefined;
     const reason = dispatched ?? ((validated?.exit ?? 0) === 0 ? undefined : 'validate');
     chunks.push({
       index: part.chunk,
@@ -1232,10 +1248,12 @@ async function runHere(
           knownEngineTree: undefined,
           build: false,
           buildVerified,
+          helps: true,
         }),
       options
     );
-    const outcomes = await runParts(shared, parts, options.chunkWorkspaces, helperTracker);
+    const browsers = options.browsers ?? ownLine(workspace, plannedBrowsers(plan) ?? 1);
+    const outcomes = await runParts(shared, parts, browsers, helperTracker);
     ended();
     const helpers = helperTracker.used();
     const helperChunks = new Map<number, Workspace>();

@@ -121,7 +121,7 @@ describe('affectedTests', () => {
     const page = `${DIR}/file_page.html`;
     await f.write({ [page]: '<p>edited</p>\n' });
     expect(await affected(f)).toEqual({ 'browser/test/browser_a.js': [`loads ${page}`] });
-    await f.write({ [page]: FILES[page], [`${DIR}/head_c.js`]: '// edited\n' });
+    await f.write({ [page]: FILES[page], [`${DIR}/head_c.js`]: 'edited();\n' });
     expect(await affected(f)).toEqual({
       'browser/test/browser_c.js': [`loads ${DIR}/head_c.js`],
     });
@@ -132,13 +132,13 @@ describe('affectedTests', () => {
       [both]: FILES[both].replace('"head_c.js"', '"head_c.js ../../toolkit/wide/helper.js"'),
     });
     await git(f.root, ['update-ref', VERIFIED_REF, await f.commit('two heads in one string')]);
-    await f.write({ [`${WIDE}/helper.js`]: '// edited\n' });
+    await f.write({ [`${WIDE}/helper.js`]: 'edited();\n' });
     expect(Object.keys(await affected(f))).toContain('browser/test/browser_c.js');
     await f.write({ [`${WIDE}/helper.js`]: FILES[`${WIDE}/helper.js`] });
     // The head of the directory: every test of it.
     await f.write({
       [`${DIR}/head_c.js`]: FILES[`${DIR}/head_c.js`],
-      [`${DIR}/head.js`]: '// edited\n',
+      [`${DIR}/head.js`]: 'edited();\n',
     });
     expect(Object.keys(await affected(f))).toEqual([
       'browser/test/browser_a.js',
@@ -148,7 +148,7 @@ describe('affectedTests', () => {
     // A head no test loads, and a test of another directory.
     await f.write({
       [`${DIR}/head.js`]: FILES[`${DIR}/head.js`],
-      [`${DIR}/head_nobody.js`]: '// edited\n',
+      [`${DIR}/head_nobody.js`]: 'edited();\n',
     });
     expect(await affected(f)).toEqual({});
   });

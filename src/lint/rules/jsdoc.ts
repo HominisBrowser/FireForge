@@ -11,6 +11,7 @@ import type * as estree from 'estree';
 
 import { toError } from '../../kernel/errors.js';
 import {
+  asScript,
   type JsComment,
   lineAt,
   type ParsedProgram,
@@ -276,15 +277,15 @@ export function moduleJsDocProblems(source: string, known?: ParsedProgram): JsDo
  * subscript, the methods of the classes left out.
  *
  * @param source - The script source
+ * @param known - The source's program, when the caller has it
  * @returns The problems, or undefined when the source does not parse as a script
  */
-export function scriptJsDocProblems(source: string): JsDocProblem[] | undefined {
-  let parsed;
-  try {
-    parsed = parseJs(source, 'script');
-  } catch {
-    return undefined;
-  }
+export function scriptJsDocProblems(
+  source: string,
+  known?: ParsedProgram
+): JsDocProblem[] | undefined {
+  const parsed = asScript(source, known);
+  if (parsed === undefined) return undefined;
   const walk: Walk = { source, comments: parsed.comments, problems: [] };
   for (const node of parsed.program.body as Positioned[]) {
     if (node.type === 'FunctionDeclaration' || node.type === 'ClassDeclaration') {

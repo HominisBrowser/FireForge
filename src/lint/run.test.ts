@@ -170,6 +170,30 @@ describe('configured severities and the report', () => {
   });
 });
 
+describe('the question to the typecheck projects', () => {
+  it('has ended when another rule fails first', async () => {
+    const config = testConfig({
+      patchLint: { checkJs: true, checkJsTestFiles: true, checkJsExtraShim: 'missing.d.ts' },
+    });
+    const steps = [
+      { path: 'browser/modules/Own.sys.mjs', after: 'export const own = 1;\n' },
+      { path: 'browser/base/test/browser_a.js', after: 'add_task(() => {});\n' },
+    ];
+    let atWork = false;
+    const report = runLint(textChangeSet(steps), engineFiles({}), config, {
+      projectRoot: '/nonexistent-project',
+      testTypes: async () => {
+        atWork = true;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        atWork = false;
+        return [];
+      },
+    });
+    await expect(report).rejects.toThrow('missing.d.ts');
+    expect(atWork).toBe(false);
+  });
+});
+
 describe('component files', () => {
   it('leaves the content rules Furnace runs on component sources to Furnace', async () => {
     const steps: TextStep[] = [
